@@ -12,7 +12,7 @@ body:
     attributes:
       label: bitx version
       description: The output of `bitx --version`. Please check the latest `next` release first.
-      placeholder: bitx 0.1.0-alpha.3
+      placeholder: bitx 0.1.0-alpha.4
     validations:
       required: true
   - type: input
