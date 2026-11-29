@@ -1,0 +1,174 @@
+# bitx's release: builds the binary on each platform's own runner, packs the six npm packages, and publishes
+# them only when dispatched by hand with publish=true, by npm trusted publishing (no token: each package's
+# settings on npmjs.com trust GitHub Actions, Cocycles/bitx, release-npm.yml). After npm, a GitHub release
+# v<version> gets the notes and each platform's binary (archives and SHA256SUMS).
+# Pushing a v* tag builds and packs, publishing nothing.
+name: release-npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to npm, then create the GitHub release"
+        type: boolean
+        default: false
+      version:
+        description: "Version to publish; must equal the workspace's Cargo.toml version (the confirmation)"
+        type: string
+        required: false
+      npm-tag:
+        description: "npm dist-tag: auto (a pre-release goes to next, else latest), latest or next"
+        type: choice
+        options: [auto, latest, next]
+        default: auto
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: darwin-arm64, runner: macos-15, triple: aarch64-apple-darwin }
+          - { platform: darwin-x64, runner: macos-15-intel, triple: x86_64-apple-darwin }
+          - { platform: linux-x64, runner: ubuntu-24.04, triple: x86_64-unknown-linux-musl }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, triple: aarch64-unknown-linux-musl }
+          - { platform: win32-x64, runner: windows-2025, triple: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.triple }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: musl toolchain (static linux binary)
+        if: startsWith(matrix.platform, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: build
+        run: scripts/release-npm.sh --build-only --targets ${{ matrix.platform }}
+      - name: smoke test
+        run: dist/bin/${{ matrix.platform }}/bitx* --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: dist/bin/
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bins
+          merge-multiple: true
+      - name: pack the six packages
+        run: scripts/release-npm.sh --bins bins
+      - name: all six packed
+        run: test "$(ls dist/npm/*.tgz | wc -l)" -eq 6
+      - name: install from the tarballs (scratch prefix, no install scripts)
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          p=$RUNNER_TEMP/prefix
+          npm i -g --prefix "$p" --foreground-scripts "dist/npm/cocycles-bitx-linux-x64-$v.tgz" "dist/npm/cocycles-bitx-$v.tgz"
+          "$p/bin/bitx" --version
+          test ! -e "$p/bin/bit"   # bitx only: a `bit` command would shadow the classic Bit CLI
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarballs
+          path: dist/npm/
+          if-no-files-found: error
+
+  # npm trusted publishing: no token - npm trusts this workflow of this repo (set on each package's settings on
+  # npmjs.com: GitHub Actions, Cocycles/bitx, release-npm.yml) through the job's OIDC identity, and attaches
+  # provenance to every package
+  publish:
+    needs: pack
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # trusted publishing needs npm 11.5.1 or later
+      - run: npm install -g npm@latest && npm --version
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarballs
+          path: dist/npm
+      - name: publish (platform packages first, then @cocycles/bitx)
+        env:
+          BITX_PUBLISH_CONFIRM: ${{ inputs.version }}
+          BITX_NPM_TAG: ${{ inputs.npm-tag }}
+          # npm's trusted-publishing token exchange logs why it's refused only at verbose level
+          NPM_CONFIG_LOGLEVEL: verbose
+        run: scripts/release-npm.sh --publish --version "${{ inputs.version }}"
+
+  # the GitHub release, once npm has the version: tag v<version> on the released commit, notes generated from the
+  # merged PRs since the last release, each platform's binary as an archive, and SHA256SUMS. A re-run replaces the
+  # assets of an existing release. (The tag, pushed by GITHUB_TOKEN, doesn't trigger the v* build above.)
+  github-release:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bins
+          merge-multiple: true
+      - name: archives and checksums
+        run: |
+          set -euo pipefail
+          v="${{ inputs.version }}"
+          mkdir -p dist/release
+          for d in bins/*/; do
+            platform=$(basename "$d")
+            name="bitx-$v-$platform"
+            if [ "${platform#win32}" != "$platform" ]; then
+              (cd "$d" && zip -q "$GITHUB_WORKSPACE/dist/release/$name.zip" bitx*)
+            else
+              chmod +x "$d"bitx*
+              tar -C "$d" -czf "dist/release/$name.tar.gz" .
+            fi
+          done
+          test "$(ls dist/release | wc -l)" -eq 5
+          (cd dist/release && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+      - name: create the release (or replace its assets)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v="${{ inputs.version }}"
+          if gh release view "v$v" >/dev/null 2>&1; then
+            gh release upload "v$v" dist/release/* --clobber
+            exit 0
+          fi
+          pre=$([ "${v#*-}" != "$v" ] && echo --prerelease || true)
+          tag=$([ "${{ inputs.npm-tag }}" = auto ] && { [ -n "$pre" ] && echo next || echo latest; } || echo "${{ inputs.npm-tag }}")
+          notes=$(printf 'Install: `npm i -g @cocycles/bitx@%s` or `bvm install --next`. Binaries for each platform are below (SHA256SUMS to verify).\n\nnpm dist-tag: `%s`' "$v" "$tag")
+          gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $pre --generate-notes --notes "$notes"

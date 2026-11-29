@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in bitx doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please describe your workspace generically (no company or project names), and
+        never paste tokens or credentials. Security issues go through private reporting instead: see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: bitx version
+      description: The output of `bitx --version`. Please check the latest `next` release first.
+      placeholder: bitx 0.1.0-alpha.3
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and Node.js
+      description: Your OS and architecture, and `node --version`.
+      placeholder: macOS 15 arm64, Node 22.11.0
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command
+      description: The exact command you ran, from which directory, and what kind of workspace it was (a Bit workspace with `.bitmap`, or npm/pnpm/Yarn/Cargo workspaces discovered by `bitx init`).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+      description: If the legacy `bit` CLI behaves differently on the same workspace, say how.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The full output. If it's an error, run it again with `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log excerpt
+      description: The relevant lines of `~/.bitx/logs/bitx.log` (for example `tail -n 200 ~/.bitx/logs/bitx.log`). For build problems, also `~/.bitx/logs/build-output.log`.
+      render: text
+  - type: textarea
+    id: doctor
+    attributes:
+      label: bitx doctor
+      description: The output of `bitx doctor` (or `bitx doctor --json`), run in the workspace.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: A minimal reproduction, if you have one, helps the most.

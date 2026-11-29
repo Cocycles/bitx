@@ -1,0 +1,195 @@
+name: ci
+
+# pushes run CI on main only; other branches get it through their pull request (a branch without one runs nothing).
+# Pushes and pull requests run Linux only (macOS minutes count 10x, Windows 2x: full runs on every push reached the
+# account's Actions usage cap); "Run workflow" with full=true, or a pull request labelled full-ci, adds macOS and
+# Windows - before a release, or for a change that's platform-specific
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Also macOS and Windows"
+        type: boolean
+        default: true
+
+# a new push to a branch cancels that branch's runs still going: only the latest commit's result matters, and the
+# account's runners (5 macOS at a time) went to commits already replaced
+concurrency:
+  group: ci-${{ github.ref }}
+  # (not on main: each merge gets its whole run - four merges in an hour cancelled each other's, and none finished)
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # (Linux runners have little free disk: three builds of bitx, then Bit's runtime and the cases' installs filled it and
+      # the runner was shut down mid-job - the preinstalled toolchains bitx never uses go first)
+      - name: free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # the crates' own tests (the end-to-end suite runs in the e2e job, against the built binary)
+      - name: unit tests
+        run: cargo test --release --workspace --exclude bitx-e2e
+      - name: build bitx
+        run: cargo build --release
+      - name: build the developers' debug commands
+        run: cargo check --release -p bit-cli --features dev-tools
+
+      # a small mixed workspace end to end: a Rust crate and a TS package, discovered from their manifests
+      - name: end to end
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # (Linux's 8 GB runners: Node capped at 1.5 GB a process - the runtime's builds ask for 8 GB)
+          if [ "$RUNNER_OS" = Linux ]; then export NODE_OPTIONS=--max-old-space-size=1536; fi
+          BITX="$GITHUB_WORKSPACE/target/release/bit"
+          WS="$RUNNER_TEMP/ws"
+          mkdir -p "$WS/crates/core/src" "$WS/packages/hello"
+          cd "$WS"
+          git init -q
+          printf '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n' > Cargo.toml
+          printf '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n' > crates/core/Cargo.toml
+          echo 'pub fn hi() -> &'"'"'static str { "hi" }' > crates/core/src/lib.rs
+          echo '{ "name": "e2e", "private": true, "workspaces": ["packages/*"] }' > package.json
+          echo '{ "name": "@e2e/hello", "version": "0.0.0", "main": "index.ts" }' > packages/hello/package.json
+          printf "import { v4 } from 'uuid';\nexport const hello = (name: string) => \`hello \${name} \${v4()}\`;\n" > packages/hello/index.ts
+
+          "$BITX" init --default-scope e2e.ci
+          "$BITX" status
+          "$BITX" install                 # resolves uuid, records it, links node_modules (junctions on Windows)
+          grep -q '"uuid"' packages/hello/package.json
+          "$BITX" install --frozen        # the lock is complete now
+          "$BITX" compile                 # SWC for the TS package, cargo for the crate
+          test -n "$(find node_modules -path '*hello/dist/index.js' | head -1)"   # compiled output exists
+          "$BITX" build                   # each package on its own
+          "$BITX" snap -m "ci snap"
+          # (grep reads all of it: `grep -q` stopping at the match broke bitx's pipe - exit 141 under pipefail)
+          "$BITX" lane create ci-lane | grep "moved 2" >/dev/null   # main's unexported snaps move to the new lane
+          "$BITX" status
+          "$BITX" why uuid
+
+  # the end-to-end suite (ported from legacy Bit's e2e) against the release binary, offline from bit.cloud: each case
+  # runs its own workspaces, local scopes and local registries; Node and Bit's runtime (from npm) are what it needs.
+  # bitx and the suite's test binaries are built once per platform, here; the shards only run them
+  e2e-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build bitx and the suite's test binaries
+        shell: bash
+        run: |
+          cargo build --release -p bit-cli
+          BITX_E2E_BIN=unused E2E_PACK=dist/e2e ./scripts/e2e.sh
+          cp "target/release/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )" dist/e2e/
+          # (a tar keeps the executables' modes: an artifact's zip doesn't)
+          tar -cf e2e.tar -C dist e2e
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: e2e.tar
+          retention-days: 3
+
+  e2e:
+    needs: e2e-build
+    strategy:
+      fail-fast: false
+      matrix:
+        # the test files dealt out by their last timings (scripts/e2e-timings.tsv): 6 Linux shards, 4 macOS - 2 ran
+        # past GitHub's 2-hour job limit (the account runs 5 macOS jobs at a time: one may queue). Linux runners
+        # have 8 GB: 2 tests at once there, 4 on macOS; 4 Windows shards of 2 tests (4 at once lost both runners)
+        include: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2}]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    # (Windows: reported, not yet required - until the suite has been green on the Windows runners)
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    env:
+      BITX_BIT_CLOUD: "off"
+    steps:
+      - uses: actions/checkout@v4
+      - name: free disk space (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      # (cases build Cargo crates: the toolchain, not a build of bitx)
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+      - name: unpack bitx and the test binaries
+        shell: bash
+        run: mkdir -p dist && tar -xf e2e.tar -C dist
+      # Bit's runtime, the core templates and the default preview, installed once into ~/.bitx: every case links
+      # them, as on a developer's machine. Without it each case installed its own (a cold runner has none) - the
+      # shards ran past the 2-hour limit - and with bit.cloud off those installs couldn't reach the templates,
+      # which only bit.cloud's registry serves (392 Linux failures). bit.cloud is reachable for this step only.
+      - name: warm Bit's runtime and the core templates
+        shell: bash
+        env:
+          BITX_BIT_CLOUD: "on"
+        run: |
+          set -euxo pipefail
+          EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=.exe; fi
+          BITX="$GITHUB_WORKSPACE/dist/e2e/bit$EXE"
+          W="$RUNNER_TEMP/warm"
+          # a fresh workspace each try: a registry that didn't answer once (one shard of six) isn't the suite's failure
+          warm() {
+            rm -rf "$W" && mkdir -p "$W" && cd "$W" &&
+            "$BITX" init --bitmap --default-scope warm.up &&
+            "$BITX" create react ui/button --env teambit.react/react &&
+            "$BITX" create module lib/util &&
+            "$BITX" install
+          }
+          for try in 1 2 3; do
+            if warm; then break; fi
+            if [ "$try" = 3 ]; then exit 1; fi
+            echo "::warning::warming Bit's runtime failed (try $try of 3) - trying again"; sleep $((try * 20))
+          done
+          "$BITX" build --skip-tests || true   # (warms the preview's runtime; a build failure here isn't the suite's)
+          ls "$HOME/.bitx/runtime"
+      - name: end-to-end suite (shard ${{ matrix.shard }}/${{ matrix.of }})
+        shell: bash
+        run: |
+          export BITX_E2E_BIN="$GITHUB_WORKSPACE/dist/e2e/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
+          export E2E_BINS="$GITHUB_WORKSPACE/dist/e2e/bins.txt"
+          # one test file at a time, `threads` tests at once; Node capped a process (Bit's runtime builds ask for
+          # 8 GB): 1.5 GB on Linux's 8 GB runners - 4 tests' Node processes at 3 GB each ran one out of memory and
+          # GitHub shut it down - 3 GB on macOS
+          if [ "$RUNNER_OS" = Linux ]; then export NODE_OPTIONS=--max-old-space-size=1536; else export NODE_OPTIONS=--max-old-space-size=3072; fi
+          # (Linux: memory and disk every 30s - a runner was shut down mid-job)
+          if [ "$RUNNER_OS" = Linux ]; then (while sleep 30; do free -m | awk 'NR==2 {printf "[mem] used %s MB of %s MB", $3, $2}'; df -h / | awk 'NR==2 {print " · [disk] used " $3 " of " $2 " (" $5 ")"}'; done) & fi
+          SHARD=${{ matrix.shard }}/${{ matrix.of }} JOBS=1 THREADS=${{ matrix.threads }} ./scripts/e2e.sh
+      - name: test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs-${{ matrix.os }}-${{ matrix.shard }}
+          path: target/e2e-logs/

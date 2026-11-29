@@ -1,0 +1,218 @@
+//! The env host: a Node process running an env's own code (its compilers) for what bitx doesn't do
+//! natively. Started on first use, one request at a time over JSON lines (env_host.js).
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
+
+const SCRIPT: &str = include_str!("env_host.js");
+
+struct Proc {
+    child: Child,
+    /// the script, in a private temp file (a `-e` argument would hit Windows command-line limits)
+    script: PathBuf,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+#[derive(Default)]
+pub struct EnvHost {
+    proc: Mutex<Option<Proc>>,
+}
+
+impl EnvHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run one job; `Err` when the host couldn't start or the env's code threw.
+    pub fn call(&self, mut job: Value) -> Result<Value> {
+        let mut guard = self.proc.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(spawn()?);
+        }
+        let started = std::time::Instant::now();
+        let what = format!("{} {} {}", job["type"].as_str().unwrap_or_default(), job["writerId"].as_str().unwrap_or_default(), job["envId"].as_str().unwrap_or_default());
+        let p = guard.as_mut().unwrap();
+        p.next_id += 1;
+        job["id"] = Value::from(p.next_id);
+        // one job per line: Node's readline also breaks lines at U+2028/U+2029, which JSON leaves unescaped
+        let line = serde_json::to_string(&job)?.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+        writeln!(p.stdin, "{line}").context("writing to the env host")?;
+        p.stdin.flush()?;
+        let mut line = String::new();
+        if p.stdout.read_line(&mut line)? == 0 {
+            *guard = None;
+            return Err(anyhow!("the env host exited"));
+        }
+        let r: Value = serde_json::from_str(&line).context("env host response")?;
+        if started.elapsed().as_millis() > 1000 {
+            crate::progress::log(&format!("env host: {what} took {} ms", started.elapsed().as_millis()));
+        }
+        match r["error"].as_str() {
+            Some(e) => Err(anyhow!("{}", e.lines().take(8).collect::<Vec<_>>().join("\n"))),
+            None => Ok(r),
+        }
+    }
+}
+
+impl EnvHost {
+    /// End the running host (if any): the next job starts a fresh one.
+    pub fn restart(&self) {
+        if let Some(p) = self.proc.lock().unwrap().take() {
+            finish(p);
+        }
+    }
+}
+
+impl Drop for EnvHost {
+    fn drop(&mut self) {
+        if let Some(p) = self.proc.lock().unwrap().take() {
+            finish(p);
+        }
+    }
+}
+
+/// Closing stdin ends the host; one that hasn't exited after 5 s is killed.
+fn finish(mut p: Proc) {
+    drop(p.stdin);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match p.child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = p.child.kill();
+                let _ = p.child.wait();
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    let _ = std::fs::remove_file(&p.script);
+}
+
+fn spawn() -> Result<Proc> {
+    let node = node_binary().ok_or_else(|| anyhow!("Node.js is needed to run this env's own compiler (none found on PATH)"))?;
+    let script = std::env::temp_dir().join(format!("bitx-env-host-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
+    std::fs::write(&script, SCRIPT).context("writing the env host script")?;
+    // stdout carries the protocol; whatever the env's code prints goes to stderr
+    let mut cmd = node_command(&node);
+    // linters loading TypeScript programs need more than Node's default heap (an explicit NODE_OPTIONS one wins)
+    if !std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size")) {
+        cmd.arg("--max-old-space-size=8192");
+    }
+    // Bit's core aspects (`@teambit/compiler`...), always there for env code in legacy: the installed runtime's
+    if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
+        cmd.env("BITX_BIT_RUNTIME_NM", nm);
+    }
+    let mut child = cmd
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("starting {}", node.display()))?;
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    Ok(Proc { child, script, stdin, stdout, next_id: 0 })
+}
+
+/// Where the Node processes bitx starts keep their compile cache (Node's `NODE_COMPILE_CACHE`): one dir per Node
+/// version and flags inside it, made by Node.
+pub fn node_compile_cache() -> PathBuf {
+    crate::platform::bitx_dir().join("cache").join("node-compile")
+}
+
+/// A Node process to start (`node`: its binary), with Node's compile cache on: the V8 code of the modules it loads
+/// (Bit's runtime, an env, TypeScript, a test runner) is kept and the next process skips compiling them, and the
+/// processes it starts (test workers, bundler threads) inherit it. Node checks each entry against its file's content;
+/// a Node older than 22.1 ignores the variable, and a cache the user set (or `NODE_DISABLE_COMPILE_CACHE`) wins.
+pub fn node_command(node: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(node);
+    if std::env::var_os("NODE_COMPILE_CACHE").is_none() {
+        let dir = node_compile_cache();
+        prune_compile_cache(&dir);
+        cmd.env("NODE_COMPILE_CACHE", dir);
+    }
+    cmd
+}
+
+/// The compile cache kept small, at most once a day and in the background: entries not written for 30 days go
+/// (a host script's temp path, a Node no longer used; a live entry is just written again), and the dirs they empty.
+fn prune_compile_cache(dir: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let dir = dir.to_path_buf();
+    ONCE.call_once(|| {
+        let stamp = dir.join(".pruned");
+        let age = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age(&stamp).is_some_and(|a| a < DAY) || !dir.is_dir() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let _ = std::fs::write(&stamp, "");
+            for version in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+                for entry in std::fs::read_dir(version.path()).into_iter().flatten().flatten() {
+                    if age(&entry.path()).is_some_and(|a| a > 30 * DAY) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+                // (only when empty)
+                let _ = std::fs::remove_dir(version.path());
+            }
+        });
+    });
+}
+
+/// The workspace's `node_modules/@teambit/*` links out of the workspace whose target is gone: a Bit install another
+/// tool linked Bit's core aspects from (legacy's global install, how older installs linked them) that isn't on this
+/// machine, or a workspace that came from another one. Envs importing those aspects then fail to load (`Cannot find
+/// package '@teambit/generator'`); `bitx install` replaces them with links into bitx's runtime. Only the links are
+/// read, wherever they point. Their names, sorted.
+pub fn dangling_global_bit_links(root: &Path) -> Vec<String> {
+    let nm = root.join("node_modules");
+    let Ok(rd) = std::fs::read_dir(nm.join("@teambit")) else { return Vec::new() };
+    let outside = |t: &Path| t.is_absolute() && !t.starts_with(&nm) && !t.starts_with(root);
+    let mut out: Vec<String> = rd
+        .flatten()
+        .filter(|e| std::fs::read_link(e.path()).is_ok_and(|t| outside(&t)) && !e.path().exists())
+        .map(|e| format!("@teambit/{}", e.file_name().to_string_lossy()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// `node` on PATH (`node.exe` on Windows)
+pub fn node_binary() -> Option<PathBuf> {
+    crate::platform::which("node")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_aspect_links_into_a_missing_bit_install_are_found() {
+        let base = std::env::temp_dir().join(format!("bitx-global-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ws");
+        let teambit = root.join("node_modules/@teambit");
+        std::fs::create_dir_all(&teambit).unwrap();
+        let global = base.join("home/.global-bit/node_modules/@teambit");
+        std::fs::create_dir_all(global.join("harmony")).unwrap();
+        // one into an install that's there, two into where nothing is (one into another tool's dir), one link in the
+        // workspace that's gone (an install's own business, not a missing Bit install)
+        std::os::unix::fs::symlink(global.join("harmony"), teambit.join("harmony")).unwrap();
+        std::os::unix::fs::symlink(global.join("generator"), teambit.join("generator")).unwrap();
+        std::os::unix::fs::symlink(base.join("home/.bvm/links/bit/node_modules/@teambit/cli"), teambit.join("cli")).unwrap();
+        std::os::unix::fs::symlink(root.join("node_modules/.pnpm/x/node_modules/@teambit/y"), teambit.join("y")).unwrap();
+        assert_eq!(dangling_global_bit_links(&root), vec!["@teambit/cli".to_string(), "@teambit/generator".to_string()]);
+        assert!(dangling_global_bit_links(&root.join("nothing-here")).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

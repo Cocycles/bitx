@@ -1,0 +1,496 @@
+//! The e2e harness (each tests/<area>.rs has `mod common;`): each case gets its own directory with a private
+//! `HOME`, a workspace and, when it needs one, scope directories as remotes (`file://`). It runs the bitx binary
+//! named by `BITX_E2E_BIN`. bitx's package store and Bit runtime are linked in from the real `~/.bitx`, so a case
+//! never downloads Bit. Cases assert on behavior (state read back as JSON, files, exit codes), not on output
+//! wording. Scenarios follow Bit's own e2e suite (`e2e/**/*.e2e.ts`), as ported in teambit/bit#10813
+//! (`native/cli/tests/e2e`).
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub use serde_json::{json, Value};
+
+mod deps_cache;
+mod serve;
+mod standins;
+#[allow(unused_imports)]
+pub use deps_cache::*;
+#[allow(unused_imports)]
+pub use serve::*;
+#[allow(unused_imports)]
+pub use standins::*;
+
+pub const FOO_FIXTURE: &str = "module.exports = function foo() { return 'got foo'; }";
+
+/// One workspace of a case. The first one owns the case directory (`root`): `home/`, its workspace `ws/`, remotes.
+pub struct Helper {
+    pub root: PathBuf,
+    pub ws: PathBuf,
+    owned: bool,
+    /// what lives as long as the case (servers it started: `keep`)
+    kept: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>,
+}
+
+/// One `bit` run.
+pub struct Run {
+    pub out: String,
+    pub ok: bool,
+}
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The workspaces of this test process's live cases ([`settle_all`] waits on each).
+static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Wait until bitx's detached background work (`refresh-heads` after a switch, `__complete-fetch` after a lane
+/// import) no longer writes the workspace `ws`: it holds `.bit/.bitx-background.lock` while it runs, which bitx's own
+/// commands wait on the same way. Before copying or removing a workspace, which bitx doesn't see.
+pub fn wait_for_background(ws: &Path) {
+    let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(ws.join(".bit").join(".bitx-background.lock")) else { return };
+    let started = std::time::Instant::now();
+    while let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// [`wait_for_background`] for every live case's workspaces in this test process (for helpers that get none).
+pub fn settle_all() {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for ws in live {
+        wait_for_background(&ws);
+    }
+}
+
+/// `std::os::unix::fs::symlink`, portable: on Windows a directory or file symlink by what `src` points at (relative
+/// to `dst`'s directory, as the link resolves it), which needs Developer Mode or admin.
+pub fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+    let (src, dst) = (src.as_ref(), dst.as_ref());
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(src, dst);
+    #[cfg(windows)]
+    {
+        // a relative target with '/' in it doesn't resolve on Windows: its separators are the platform's
+        let src = PathBuf::from(src.to_string_lossy().replace('/', "\\"));
+        let target = if src.is_absolute() { src.clone() } else { dst.parent().unwrap_or(Path::new(".")).join(&src) };
+        if target.is_dir() { std::os::windows::fs::symlink_dir(&src, dst) } else { std::os::windows::fs::symlink_file(&src, dst) }
+    }
+}
+
+/// chmod 755 (a script run as a command); nothing on Windows, where sh runs it by its shebang.
+pub fn make_executable(p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+}
+
+/// The POSIX shell for a case's shell lines: `/bin/sh`; on Windows Git's (see [`posix_tool`]).
+pub fn sh_program() -> PathBuf {
+    if cfg!(not(windows)) {
+        return PathBuf::from("/bin/sh");
+    }
+    posix_tool("sh")
+}
+
+/// A POSIX command-line tool a case runs (`cp`, `sh`, `openssl`, `sha1sum`): from PATH; on Windows Git's
+/// (`<Git>/usr/bin/<name>.exe`, beside the `git` the cases run anyway), whatever shell runs the tests.
+pub fn posix_tool(name: &str) -> PathBuf {
+    if cfg!(windows) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            if dir.join("git.exe").is_file() {
+                // <Git>/cmd or <Git>/mingw64/bin
+                for root in dir.ancestors().skip(1).take(2) {
+                    let tool = root.join("usr").join("bin").join(format!("{name}.exe"));
+                    if tool.is_file() {
+                        return tool;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// A Node package manager's command (`npm`, `npx`, `pnpm`, `yarn`): on Windows its `.cmd` shim, which a process
+/// started without a shell only finds by its full name.
+pub fn node_tool(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.cmd") } else { name.to_string() }
+}
+
+/// Python 3: `python3`; on Windows the `py -3` launcher (there `python3` is only the Microsoft Store's stub).
+pub fn python() -> Command {
+    if cfg!(windows) {
+        let mut c = Command::new("py");
+        c.arg("-3");
+        c
+    } else {
+        Command::new("python3")
+    }
+}
+
+/// A program printing the SHA-1 of its stdin (`<hex>  -`): `shasum`, which macOS has; `sha1sum` from Git on
+/// Windows, which has no `shasum`.
+pub fn sha1_tool() -> PathBuf {
+    if cfg!(windows) { posix_tool("sha1sum") } else { PathBuf::from("shasum") }
+}
+
+/// Remove the link at `p` itself, never what it points at (the harness's link to the real `~/.bitx/store`, say):
+/// on Windows a directory link (a junction) goes with `remove_dir`, which `remove_file` refuses. Absent: nothing.
+pub fn unlink(p: &Path) {
+    if fs::remove_file(p).is_err() && fs::symlink_metadata(p).is_ok() {
+        // (a real directory with files in it: remove_dir fails, and it stays)
+        let _ = fs::remove_dir(p);
+    }
+}
+
+/// A path as a shell line spells it: with forward slashes (Git's sh on Windows takes `C:/…`, and reads the
+/// backslashes of `C:\…` as escapes).
+pub fn shell_path(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+/// Whether Jest's output `out` has the result line `line` (`✓ name` / `✕ name`): on Windows Jest prints its fallback
+/// glyphs, `√` and `×`.
+pub fn jest_has(out: &str, line: &str) -> bool {
+    out.contains(line) || out.contains(&line.replace('✓', "√").replace('✕', "×"))
+}
+
+/// Bit's runtime never prefetched by an install (`BITX_RUNTIME=lazy`): the cases set CI=1, where an install would
+/// install it in the foreground, and elsewhere one would start a detached install - each case gets what it ran, and
+/// nothing outlives it. Set for every bitx a case starts (a case testing the prefetch overrides it with `run_with`);
+/// for the bitx processes a case spawns itself, too, through the test process's environment.
+pub fn lazy_runtime_by_default() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("BITX_RUNTIME").is_none() {
+            std::env::set_var("BITX_RUNTIME", "lazy");
+        }
+    });
+}
+
+/// The bitx binary under test: `BITX_E2E_BIN`.
+pub fn bin() -> PathBuf {
+    PathBuf::from(std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"))
+}
+
+impl Helper {
+    /// A fresh case with an initialized workspace (`.bitmap`, default scope `my-scope`).
+    pub fn new() -> Self {
+        Self::new_with_scope("my-scope")
+    }
+
+    /// A fresh case with an initialized workspace whose default scope is `scope`.
+    pub fn new_with_scope(scope: &str) -> Self {
+        lazy_runtime_by_default();
+        let root = std::env::temp_dir().join(format!("bitx-e2e-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".bitx")).unwrap();
+        let real = PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).expect("HOME")).join(".bitx");
+        if real.join("store").exists() {
+            symlink(&real.join("store"), &home.join(".bitx").join("store")).unwrap();
+        }
+        // the runtime's existing installs are linked one by one, never the runtime directory itself: a case that
+        // installs a runtime the user doesn't have (a new default preview version) installs it into its own HOME,
+        // not half-way into the user's ~/.bitx/runtime
+        if let Ok(rd) = fs::read_dir(real.join("runtime")) {
+            fs::create_dir_all(home.join(".bitx/runtime")).unwrap();
+            for e in rd.flatten() {
+                symlink(&e.path(), &home.join(".bitx/runtime").join(e.file_name())).unwrap();
+            }
+        }
+        let ws = root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        let h = Helper { root, ws, owned: true, kept: Default::default() };
+        h.bit(&format!("init --bitmap --default-scope {scope}"));
+        h
+    }
+
+    /// A workspace whose default scope is the remote `remote` (a scope directory, created), so exports land there.
+    pub fn with_remote(remote: &str) -> Self {
+        let h = Self::new_with_scope(remote);
+        h.remote(remote);
+        h
+    }
+
+    /// A second, fresh workspace in this case (`name`), sharing its HOME and connected to its remotes: e.g. to import
+    /// what the first one exported.
+    pub fn another_workspace(&self, name: &str, default_scope: &str) -> Helper {
+        let ws = self.root.join(name);
+        fs::create_dir_all(&ws).unwrap();
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        let h = Helper { root: self.root.clone(), ws, owned: false, kept: Default::default() };
+        h.bit(&format!("init --bitmap --default-scope {default_scope}"));
+        for e in fs::read_dir(&self.root).unwrap().flatten() {
+            let p = e.path();
+            if p.join("objects").is_dir() && p.join("scope.json").is_file() && !p.join(".bit").exists() {
+                h.connect(&e.file_name().to_string_lossy(), &p);
+            }
+        }
+        h
+    }
+
+    /// Wait for bitx's background work in this workspace ([`wait_for_background`]).
+    pub fn settle(&self) {
+        wait_for_background(&self.ws);
+    }
+
+    /// Keep `v` (a server) running until the case ends.
+    pub fn keep<T: Send + 'static>(&self, v: T) {
+        self.kept.lock().unwrap().push(Box::new(v));
+    }
+
+    /// A bare scope as the remote `name` (`bitx init --bare <name>`, as legacy's e2e does with `bit init --bare`),
+    /// connected to this workspace (`file://` in its scope.json): export goes there, import and fetch read from it.
+    /// Created on first use.
+    pub fn remote(&self, name: &str) -> PathBuf {
+        let dir = self.root.join(name);
+        if !dir.exists() {
+            fs::create_dir_all(&dir).unwrap();
+            let out = Command::new(bin()).current_dir(&dir).args(["init", "--bare", name]).env("HOME", self.root.join("home")).env("USERPROFILE", self.root.join("home")).env("LOCALAPPDATA", self.root.join("home").join("AppData").join("Local")).env("CI", "1").output().unwrap();
+            assert!(out.status.success(), "bit init --bare {name} failed:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        self.connect(name, &dir);
+        dir
+    }
+
+    /// Point this workspace's scope.json at the scope directory `dir` as the remote `name`.
+    pub fn connect(&self, name: &str, dir: &Path) {
+        let p = self.ws.join(".bit").join("scope.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        v["remotes"][name] = Value::String(format!("file://{}", dir.display()));
+        fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+
+    fn command(&self, line: &str) -> Command {
+        let mut c = Command::new(bin());
+        c.current_dir(&self.ws)
+            .args(split(line).into_iter().flat_map(|a| self.glob(a)))
+            .env("HOME", self.root.join("home")).env("USERPROFILE", self.root.join("home")).env("LOCALAPPDATA", self.root.join("home").join("AppData").join("Local"))
+            .env("CI", "1")
+            .env("BITX_RUNTIME", "lazy")
+            // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
+            .env("BITX_DEPS_GRAPH", "1")
+            .env_remove("BITX_DEBUG");
+        // the CI the suite itself runs in doesn't change bitx's output format (a case sets one with `run_with`)
+        for k in ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITLAB_CI", "TF_BUILD", "TEAMCITY_VERSION", "BUILDKITE", "BITBUCKET_BUILD_NUMBER", "CIRCLECI", "JENKINS_URL", "BITX_CI_FORMAT", "FORCE_COLOR"] {
+            c.env_remove(k);
+        }
+        c
+    }
+
+    /// Run `bit <line>`; the output is stdout and stderr together, without colors.
+    pub fn run(&self, line: &str) -> Run {
+        let Output { status, stdout, stderr } = self.command(line).output().unwrap();
+        Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
+    }
+
+    /// `run` with extra environment variables (e.g. a registry URL override).
+    pub fn run_with(&self, line: &str, env: &[(&str, &str)]) -> Run {
+        let Output { status, stdout, stderr } = self.command(line).envs(env.iter().copied()).output().unwrap();
+        Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() }
+    }
+
+    /// Start `bit <line>` with extra environment variables, its stdout and stderr piped: a command that runs while the
+    /// case does something else.
+    pub fn spawn_with(&self, line: &str, env: &[(&str, &str)]) -> std::process::Child {
+        self.command(line).envs(env.iter().copied()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    }
+
+    /// Run `bit <line>`, which must succeed.
+    pub fn bit(&self, line: &str) -> String {
+        let r = self.run(line);
+        assert!(r.ok, "bit {line} failed:\n{}", r.out);
+        r.out
+    }
+
+    /// Run `bit <line>`, which must fail; its output.
+    pub fn fails(&self, line: &str) -> String {
+        let r = self.run(line);
+        assert!(!r.ok, "bit {line} succeeded:\n{}", r.out);
+        r.out
+    }
+
+    /// `bit <line> --json`, parsed.
+    pub fn json(&self, line: &str) -> Value {
+        let out = self.bit(&format!("{line} --json"));
+        let start = out.find(['[', '{']).unwrap_or(0);
+        serde_json::from_str(&out[start..]).unwrap_or_else(|e| panic!("bit {line} --json: {e}\n{out}"))
+    }
+
+    /// `bitx ide <endpoint>` with `{"args": args}` on stdin (an IDE's request): its stdout, which must be JSON only,
+    /// parsed; Err: the error output of a failed call.
+    pub fn ide(&self, endpoint: &str, args: Value) -> Result<Value, String> {
+        use std::io::Write;
+        let mut child = self
+            .command(&format!("ide {endpoint}"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(serde_json::json!({ "args": args }).to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        if !out.status.success() {
+            return Err(strip_ansi(&String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("ide {endpoint}: stdout isn't JSON only ({e}):\n{}", String::from_utf8_lossy(&out.stdout))))
+    }
+
+    /// [`Helper::ide`], which must succeed.
+    pub fn ide_ok(&self, endpoint: &str, args: Value) -> Value {
+        self.ide(endpoint, args).unwrap_or_else(|e| panic!("ide {endpoint} failed:\n{e}"))
+    }
+
+    /// `bit list --json`: the entry of `id`.
+    pub fn listed(&self, id: &str) -> Value {
+        let list = self.json("list");
+        list.as_array().into_iter().flatten().find(|c| c["id"] == id).cloned().unwrap_or_else(|| panic!("{id} not listed: {list}"))
+    }
+
+    /// `bit status --json`.
+    pub fn status(&self) -> Value {
+        self.json("status")
+    }
+
+    pub fn write(&self, relative: &str, data: &str) {
+        let p = self.ws.join(relative);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+
+    pub fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.ws.join(relative)).unwrap()
+    }
+
+    pub fn remove(&self, relative: &str) {
+        let p = self.ws.join(relative);
+        if p.is_dir() {
+            fs::remove_dir_all(p).unwrap();
+        } else {
+            fs::remove_file(p).unwrap();
+        }
+    }
+
+    pub fn path(&self, relative: &str) -> PathBuf {
+        self.ws.join(relative)
+    }
+
+    /// `.bitmap` as JSON (comment header skipped).
+    pub fn bitmap(&self) -> Value {
+        let s = self.read(".bitmap");
+        serde_json::from_str(&s[s.find('{').unwrap()..]).unwrap()
+    }
+
+    /// `createComponentBarFoo` + `addComponentBarFoo`: `bar/foo.js` tracked as `bar/foo`.
+    pub fn bar_foo(&self) {
+        self.write("bar/foo.js", FOO_FIXTURE);
+        self.bit("add bar -i bar/foo");
+    }
+
+    /// `populateComponents(count)`: comp1 requires comp2 … requires compN, by package name (`@<scope>/compN`).
+    pub fn populate(&self, count: usize) {
+        self.populate_in("my-scope", count);
+    }
+
+    pub fn populate_in(&self, scope: &str, count: usize) {
+        for i in 1..=count {
+            let body = if i == count {
+                format!("module.exports = () => 'comp{i}';")
+            } else {
+                let next = i + 1;
+                format!("const comp{next} = require('@{scope}/comp{next}');\nmodule.exports = () => 'comp{i} and ' + comp{next}();")
+            };
+            self.write(&format!("comp{i}/index.js"), &body);
+        }
+        for i in 1..=count {
+            self.bit(&format!("add comp{i}"));
+        }
+        self.bit("link");
+    }
+
+    /// A shell's glob expansion of one argument (`dir/*`: the workspace entries it matches), else the argument.
+    fn glob(&self, arg: String) -> Vec<String> {
+        let Some(prefix) = arg.strip_suffix("/*") else { return vec![arg] };
+        let Ok(entries) = fs::read_dir(self.ws.join(prefix)) else { return vec![arg] };
+        let mut out: Vec<String> = entries.flatten().map(|e| format!("{prefix}/{}", e.file_name().to_string_lossy())).collect();
+        out.sort();
+        out
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // the case's workspaces leave the live list; the owner waits for their background work before removing them
+        let mine: Vec<PathBuf> = {
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            let (mine, rest) = live.drain(..).partition(|ws| if self.owned { ws.starts_with(&self.root) } else { *ws == self.ws });
+            *live = rest;
+            mine
+        };
+        for ws in &mine {
+            wait_for_background(ws);
+        }
+        if self.owned && std::env::var_os("BITX_E2E_KEEP").is_none() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+/// Arguments as a shell would split them: whitespace, and double quotes around one argument.
+fn split(line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut has) = (false, false);
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                has = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if has {
+                    args.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        args.push(cur);
+    }
+    args
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}

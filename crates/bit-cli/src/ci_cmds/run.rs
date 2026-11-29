@@ -1,0 +1,400 @@
+//! `bitx ci run`: one CI entry point. It reads the CI event (bit_core::ci_event: GitHub Actions' event name and
+//! payload, GitLab CI's, Azure Pipelines' or Bitbucket Pipelines' variables), plans the action and runs it with `ci pr` / `ci merge`'s own steps, rollback and summary:
+//!
+//! - a push to a branch, or a pull request opened / reopened / synchronized: `ci verify`, then the branch's lane
+//!   snapped and exported with `--keep-lane` semantics (one lane per branch, its history kept); for a pull request,
+//!   then its bit.cloud change request opened, or updated from the pull request's title and description, and the
+//!   Ripple CI build reported on the pull request (`report.rs`: running, or with `--wait` its result) - with
+//!   `--build`, the build this job ran before the export;
+//! - a push to the default branch: `ci merge`, then the merged pull request's change request closed as merged (bit.cloud
+//!   has no "mark merged" from outside: see bit_core::change_request) before its lane is archived;
+//! - a pull request closed without merging: its change request closed, its lane archived;
+//! - a deleted branch: its lane deleted;
+//! - anything else: nothing, said so, exit 0. No CI event at all is an error naming the explicit commands.
+//!
+//! GitLab, Azure and Bitbucket run no pipeline for a closed pull request or a deleted branch: the run says so.
+//!
+//! Every step looks before it writes (the lane's change request by lane, an unchanged one left alone, the lane's
+//! snaps compared against the remote lane), so a rerun of the same event creates nothing twice and tags nothing twice.
+
+use anyhow::{anyhow, bail, Result};
+use bit_core::change_request::{ChangeRequest, ChangeRequests, GitSource};
+use bit_core::ci_event::{self, Action, Detected, PullRequest};
+use bit_core::heads::LaneId;
+
+use super::*;
+
+pub struct RunOptions {
+    pub lane: Option<String>,
+    pub dry_run: bool,
+    pub json: bool,
+    pub no_verify: bool,
+    /// a pull request's run: wait for the Ripple CI build and report its result (else report it running)
+    pub wait: bool,
+    pub wait_timeout: std::time::Duration,
+    pub wait_interval: std::time::Duration,
+    /// also a Ripple simulation of the lane's dependents (a heavy, billed job)
+    pub simulate: bool,
+    /// the build pipeline in this job before the export (`--build`): the pull request's report is that build
+    pub build: CiBuild,
+}
+
+/// The note that ends the change request of a merged pull request's lane (and marks it handled, for reruns).
+const MERGED_NOTE: &str = "released by `bitx ci merge`";
+
+pub fn run(opts: RunOptions) -> Result<()> {
+    let redirect = if opts.json { StdoutToStderr::start() } else { None };
+    let st = Style::detect();
+    let mut sum = Summary::new("run");
+    let mut guard = None;
+    let env = |k: &str| std::env::var(k).ok();
+    let r = match ci_event::detect(&env) {
+        Some(mut det) => {
+            complete_pull(&mut det);
+            run_event(&st, &opts, &det, &mut sum, &mut guard)
+        }
+        None => Err(anyhow!(
+            "bitx ci run found no CI event: it reads GitHub Actions' GITHUB_EVENT_NAME and GITHUB_EVENT_PATH, GitLab CI's CI_PIPELINE_SOURCE, Azure Pipelines' BUILD_REASON or Bitbucket Pipelines' BITBUCKET_* variables (other CI providers aren't supported yet).\nrun the step itself instead: bitx ci verify (every commit), bitx ci pr (a pull request's lane), bitx ci merge (after merging to the default branch)"
+        )),
+    };
+    let report_opts = ReportOptions { wait: opts.wait, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: opts.simulate, dry_run: opts.dry_run };
+    // a failed Ripple CI build fails the run after the export: nothing to roll back
+    let ran = r.is_ok();
+    let r = report::report(&st, r, &mut sum, &report_opts);
+    finish_run(&st, r, &mut sum, guard.as_ref().filter(|_| !ran), redirect, opts.json)
+}
+
+/// A pull request whose pipeline variables carry no title (Azure, Bitbucket): its title, description and page from
+/// the host's API, when it answers.
+fn complete_pull(det: &mut Detected) {
+    let ci_event::Event::PullRequest { pull, .. } = &mut det.event else { return };
+    let Some(n) = pull.number.filter(|_| pull.title.is_empty()) else { return };
+    let Some(Ok(host)) = super::hosts::from_env() else { return };
+    if let Some((title, body, url)) = host.pull_details(n) {
+        pull.title = title;
+        pull.body = body;
+        pull.url = url.or(pull.url.take());
+    }
+}
+
+/// The repository's default branch: the event's, else the git host's API (Azure, Bitbucket), else git's.
+fn event_default_branch(st: &Style, det: &Detected) -> String {
+    if let Some(b) = &det.default_branch {
+        return b.clone();
+    }
+    if det.provider != "github" {
+        if let Some(b) = super::hosts::from_env().and_then(|h| h.ok()).and_then(|h| h.default_branch()) {
+            return b;
+        }
+    }
+    default_branch(st)
+}
+
+fn action_name(a: &Action) -> &'static str {
+    match a {
+        Action::UpdateLane { change_request: Some(_), .. } => "lane + change request",
+        Action::UpdateLane { .. } => "lane",
+        Action::EditChangeRequest { .. } => "change request",
+        Action::Merge => "merge",
+        Action::CloseLane { .. } => "close",
+        Action::DeleteLane { .. } => "delete lane",
+        Action::Nothing { .. } => "nothing",
+    }
+}
+
+fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
+    let default = event_default_branch(st, det);
+    let action = ci_event::plan(&det.event, &default);
+    sum.event = Some(det.name.clone());
+    sum.action = Some(action_name(&action));
+    println!(" {} {}  {}", st.bold("bitx ci run"), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action))));
+    let undelivered = ci_event::undelivered(det.provider);
+    if !undelivered.is_empty() {
+        note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
+    }
+    match action {
+        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref(), sum, guard),
+        Action::EditChangeRequest { branch, pull } => {
+            let lane = lane_of(opts, &branch)?;
+            sum.lane = Some(lane.to_string());
+            sum.set_git(None);
+            sync_change_request(st, sum, &lane, &pull, det, "edited", opts.dry_run)
+        }
+        Action::Merge => merge_default_branch(st, opts, sum, guard),
+        Action::CloseLane { branch, .. } => close_lane(st, opts, &branch, sum),
+        Action::DeleteLane { branch } => delete_lane(st, opts, &branch, sum),
+        Action::Nothing { reason } => {
+            sum.status = "no-action";
+            sum.set_git(None);
+            println!(" {} nothing to do: {reason}", st.dim("·"));
+            note(st, "the explicit steps: bitx ci verify (every commit) · bitx ci pr (a pull request's lane) · bitx ci merge (after a merge)");
+            Ok(())
+        }
+    }
+}
+
+/// `--lane`, else the branch's lane (`<defaultScope>/<branch>`).
+fn lane_of(opts: &RunOptions, branch: &str) -> Result<LaneId> {
+    let s = match &opts.lane {
+        Some(l) => l.clone(),
+        None => lane_for_branch(&ws()?, branch)?,
+    };
+    LaneId::parse(&s).filter(|l| !l.scope.is_empty()).ok_or_else(|| anyhow!("\"{s}\" isn't a lane id (scope/name)"))
+}
+
+/// verify, then `ci pr --keep-lane` onto the branch's lane; a pull request's change request after it.
+fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull: Option<&PullRequest>, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
+    if let Some(p) = pull {
+        sum.pull = Some(report::PullTarget { number: p.number, head_sha: p.head_sha.clone() });
+    }
+    let lane = lane_of(opts, branch)?;
+    if opts.no_verify {
+        note(st, "skipping ci verify (--no-verify)");
+    } else {
+        sum.phase("verify");
+        verify()?;
+    }
+    // a pull request's checkout is GitHub's merge commit: the snap message is the branch head's commit, else the title
+    let message = pull.and_then(|p| p.head_sha.as_deref().and_then(commit_message).or_else(|| Some(p.title.clone()).filter(|t| !t.is_empty())));
+    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, ..PrOptions::default() };
+    run_pr(st, &pr_opts, sum, guard)?;
+    if let Some(p) = pull {
+        sum.phase("change request");
+        let action = match &det.event {
+            ci_event::Event::PullRequest { action, .. } => action.as_str(),
+            _ => "opened",
+        };
+        sync_change_request(st, sum, &lane, p, det, action, opts.dry_run)?;
+    }
+    Ok(())
+}
+
+/// `ci pr --change-request`: the pull request from the CI event when there is one, else the HEAD commit (subject as
+/// the title, body as the description).
+pub(super) fn change_request_for_pr(st: &Style, sum: &mut Summary, dry_run: bool) -> Result<()> {
+    let lane = sum.lane.as_deref().and_then(LaneId::parse).ok_or_else(|| anyhow!("no lane to open a change request for"))?;
+    let env = |k: &str| std::env::var(k).ok();
+    let det = ci_event::detect(&env);
+    let (pull, action) = match det.as_ref().map(|d| &d.event) {
+        Some(ci_event::Event::PullRequest { pull, action, .. }) => (pull.clone(), action.clone()),
+        _ => {
+            let message = commit_message("HEAD").unwrap_or_default();
+            let (title, body) = message.split_once("\n\n").unwrap_or((&message, ""));
+            let branch = git(&["branch", "--show-current"]).unwrap_or_default();
+            (PullRequest { title: title.trim().to_string(), body: body.trim().to_string(), head_ref: branch, ..Default::default() }, "opened".to_string())
+        }
+    };
+    let det = det.unwrap_or(Detected { provider: "git", repo_provider: "git", name: "local".into(), event: ci_event::Event::Other { name: "local".into() }, repo: None, default_branch: None });
+    sync_change_request(st, sum, &lane, &pull, &det, &action, dry_run)
+}
+
+/// The change request's description: the pull request's, and where it comes from (stable across pushes, so an
+/// unchanged pull request leaves the change request alone).
+fn describe(pull: &PullRequest, det: &Detected) -> String {
+    let mut d = pull.body.trim().to_string();
+    let Some(n) = pull.number else { return d };
+    let link = match &pull.url {
+        Some(u) => format!("[#{n}]({u})"),
+        None => format!("#{n}"),
+    };
+    let base = pull.base_ref.as_deref().map(|b| format!(" → `{b}`")).unwrap_or_default();
+    let link = if det.repo_provider == "gitlab" { link.replacen('#', "!", 1) } else { link };
+    let what = match det.repo_provider {
+        "github" => "GitHub pull request",
+        "gitlab" => "GitLab merge request",
+        "azure-devops" => "Azure DevOps pull request",
+        "bitbucket" => "Bitbucket pull request",
+        other => other,
+    };
+    if !d.is_empty() {
+        d.push_str("\n\n---\n");
+    }
+    d.push_str(&format!("{what} {link} (`{}`{base}), kept in sync by `bitx ci run`.", pull.head_ref));
+    d
+}
+
+fn git_source(pull: &PullRequest, det: &Detected) -> GitSource {
+    GitSource { provider: det.repo_provider.to_string(), repo: det.repo.clone(), pr_number: pull.number, pr_url: pull.url.clone(), branch: pull.head_ref.clone(), base_branch: pull.base_ref.clone() }
+}
+
+/// bit.cloud's change request API, when there's a token; None (said so) without one.
+fn api(st: &Style, sum: &mut Summary) -> Result<Option<ChangeRequests>> {
+    let api = ChangeRequests::new()?;
+    if !api.logged_in() {
+        println!(" {} not logged in to bit.cloud (bitx login, or BIT_CONFIG_USER_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
+        sum.change_request = Some(CrOutcome { note: Some("not logged in".into()), ..CrOutcome::new("skipped") });
+        return Ok(None);
+    }
+    Ok(Some(api))
+}
+
+fn outcome(result: &str, cr: &ChangeRequest, api: &ChangeRequests) -> CrOutcome {
+    CrOutcome { result: result.into(), number: Some(cr.number), url: Some(cr.url(api.cloud_domain())), note: None }
+}
+
+/// The lane's change request in step with the pull request: created when the lane has none (or only finished ones),
+/// its title and description updated when they differ, reopened when the pull request was. A change request closed
+/// on bit.cloud stays closed on a push. The lane must be on the remote: bit.cloud opens change requests of lanes.
+fn sync_change_request(st: &Style, sum: &mut Summary, lane: &LaneId, pull: &PullRequest, det: &Detected, pr_action: &str, dry_run: bool) -> Result<()> {
+    section(st, "📝 Change Request");
+    let title = if pull.title.trim().is_empty() { lane.name.clone() } else { pull.title.trim().to_string() };
+    let description = describe(pull, det);
+    if dry_run {
+        note(st, &format!("dry-run: the change request of {lane} (\"{title}\") isn't opened or updated"));
+        sum.change_request = Some(CrOutcome { note: Some("dry-run".into()), ..CrOutcome::new("skipped") });
+        return Ok(());
+    }
+    if pr_action != "edited" && !remote_has_lane(lane)? {
+        note(st, &format!("lane {lane} isn't on the remote (nothing was snapped): no change request"));
+        sum.change_request = Some(CrOutcome { note: Some("the lane isn't on the remote".into()), ..CrOutcome::new("skipped") });
+        return Ok(());
+    }
+    let Some(api) = api(st, sum)? else { return Ok(()) };
+    let existing = api.find_by_lane(&lane.to_string())?;
+    let (result, cr) = match existing {
+        Some(cr) if cr.is_open() && cr.name == title && cr.description == description => ("unchanged", cr),
+        Some(cr) if cr.is_open() => ("updated", api.edit(&cr, &title, &description)?),
+        Some(cr) if cr.status == "CLOSED" && pr_action == "reopened" => {
+            let cr = api.reopen(&cr)?;
+            if cr.name != title || cr.description != description {
+                api.edit(&cr, &title, &description)?;
+            }
+            ("reopened", cr)
+        }
+        Some(cr) if cr.status == "CLOSED" => {
+            println!(" {} change request #{} of {lane} was closed on bit.cloud: left closed", st.yellow("⚠"), cr.number);
+            sum.change_request = Some(CrOutcome { note: Some("closed on bit.cloud".into()), ..outcome("left-closed", &cr, &api) });
+            return Ok(());
+        }
+        _ if pr_action == "edited" => {
+            note(st, &format!("lane {lane} has no open change request: nothing to edit"));
+            sum.change_request = Some(CrOutcome::new("none"));
+            return Ok(());
+        }
+        // none yet, or only merged / released / archived ones: a new one
+        _ => ("created", api.create(&lane.to_string(), &title, &description, Some(&git_source(pull, det)))?),
+    };
+    let o = outcome(result, &cr, &api);
+    println!(" {} change request #{} {result}  {}", st.green("✓"), cr.number, st.dim(o.url.as_deref().unwrap_or("")));
+    sum.change_request = Some(o);
+    Ok(())
+}
+
+/// `ci merge`, with the merged lane's change request closed as merged before the lane is archived.
+fn merge_default_branch(st: &Style, opts: &RunOptions, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
+    if opts.dry_run {
+        sum.status = "dry-run";
+        sum.lane = Some("main".into());
+        sum.set_git(None);
+        println!(" {} dry-run: would run ci merge (tag, export, commit .bitmap), close the merged lane's change request and archive the lane", st.yellow("◌"));
+        return Ok(());
+    }
+    let merge_opts = MergeOptions {
+        message: None,
+        build: opts.build,
+        strict: false,
+        release: None,
+        pre_id: None,
+        auto_release: None,
+        increment_by: 1,
+        versions: None,
+        verbose: false,
+        auto_merge_resolve: None,
+        force_theirs: false,
+        lane_name: opts.lane.clone(),
+        skip_push: false,
+        no_bitmap_commit: false,
+        json: false,
+        change_request: true,
+    };
+    run_merge(st, &merge_opts, sum, guard)
+}
+
+/// The merged lane's open change request: the merge noted in its description, then closed - bit.cloud can't mark
+/// it merged from outside (its `merge` mutation merges and releases on bit.cloud itself, a second release). A
+/// change request already closed, merged or released is left alone: marked exactly once across reruns.
+pub(super) fn close_merged_change_request(st: &Style, sum: &mut Summary, lane: &LaneId) -> Result<()> {
+    section(st, "📝 Change Request");
+    let Some(api) = api(st, sum)? else { return Ok(()) };
+    let Some(cr) = api.find_by_lane(&lane.to_string())? else {
+        note(st, &format!("lane {lane} has no change request"));
+        sum.change_request = Some(CrOutcome::new("none"));
+        return Ok(());
+    };
+    if !cr.is_open() {
+        note(st, &format!("change request #{} is already {}: nothing to mark", cr.number, cr.status.to_lowercase()));
+        sum.change_request = Some(outcome(&format!("already-{}", cr.status.to_lowercase()), &cr, &api));
+        return Ok(());
+    }
+    if !cr.description.contains(MERGED_NOTE) {
+        let pr = sum.git.as_ref().and_then(|g| g.pr_number.map(|n| format!(" (pull request #{n}, {})", &g.sha[..7.min(g.sha.len())]))).unwrap_or_default();
+        let released: Vec<String> = sum.components.iter().chain(sum.dependents.iter()).map(Released::label).collect();
+        let what = if released.is_empty() { String::new() } else { format!(": {}", released.join(", ")) };
+        let description = format!("{}\n\n---\nMerged in git{pr} and {MERGED_NOTE}{what}.", cr.description.trim_end()).trim_start().to_string();
+        api.edit(&cr, &cr.name, &description)?;
+    }
+    let closed = api.close(&cr)?;
+    println!(" {} change request #{} closed as merged  {}", st.green("✓"), closed.number, st.dim(&closed.url(api.cloud_domain())));
+    sum.change_request = Some(CrOutcome { note: Some("bit.cloud has no external \"mark merged\": closed with a merge note".into()), ..outcome("closed-as-merged", &closed, &api) });
+    Ok(())
+}
+
+/// A pull request closed without merging: its change request closed, its lane archived.
+fn close_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) -> Result<()> {
+    let lane = lane_of(opts, branch)?;
+    sum.lane = Some(lane.to_string());
+    sum.set_git(None);
+    if opts.dry_run {
+        sum.status = "dry-run";
+        println!(" {} dry-run: would close the change request of {lane} and archive the lane", st.yellow("◌"));
+        return Ok(());
+    }
+    sum.phase("change request");
+    section(st, "📝 Change Request");
+    if let Some(api) = api(st, sum)? {
+        match api.find_by_lane(&lane.to_string())? {
+            Some(cr) if cr.is_open() => {
+                let closed = api.close(&cr)?;
+                println!(" {} change request #{} closed", st.green("✓"), closed.number);
+                sum.change_request = Some(outcome("closed", &closed, &api));
+            }
+            Some(cr) => {
+                note(st, &format!("change request #{} is already {}", cr.number, cr.status.to_lowercase()));
+                sum.change_request = Some(outcome(&format!("already-{}", cr.status.to_lowercase()), &cr, &api));
+            }
+            None => {
+                note(st, &format!("lane {lane} has no change request"));
+                sum.change_request = Some(CrOutcome::new("none"));
+            }
+        }
+    }
+    sum.phase("lane cleanup");
+    remove_remote_lane(st, &lane)
+}
+
+/// A deleted branch: its lane deleted on the remote.
+fn delete_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) -> Result<()> {
+    let lane = lane_of(opts, branch)?;
+    sum.lane = Some(lane.to_string());
+    sum.set_git(None);
+    if opts.dry_run {
+        sum.status = "dry-run";
+        println!(" {} dry-run: would delete lane {lane}", st.yellow("◌"));
+        return Ok(());
+    }
+    sum.phase("lane cleanup");
+    remove_remote_lane(st, &lane)
+}
+
+fn remove_remote_lane(st: &Style, lane: &LaneId) -> Result<()> {
+    section(st, "🧹 Lane Cleanup");
+    if !remote_has_lane(lane)? {
+        println!(" {} lane '{lane}' isn't on the remote (already removed)", st.dim("·"));
+        return Ok(());
+    }
+    if !archive_lane(st, lane)? && remote_has_lane(lane)? {
+        bail!("unable to delete remote lane {lane}: the remote still lists it");
+    }
+    println!(" {} lane '{lane}' archived", st.green("✓"));
+    Ok(())
+}

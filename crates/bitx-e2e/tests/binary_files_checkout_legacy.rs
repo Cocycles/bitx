@@ -1,0 +1,83 @@
+//! Binary files on checkout (e2e/harmony/binary-files.e2e.ts): a component with a PNG, tagged twice; a workspace
+//! still at the first tag checks out head with the PNG locally changed (a binary conflict) or untouched.
+//!
+//! Named `binary_files_checkout_legacy.rs` because binary_files_legacy.rs ports the other suite with that name
+//! (e2e/functionalities/binary-files.e2e.ts).
+//!
+//! Translation notes:
+//! - `copyFixtureFile('png/png-fixtureN.png')`: three distinct small PNG byte strings (with NUL bytes, so they read as
+//!   binary, as `git merge-file` decides in legacy's merge-files.ts).
+//! - `cloneWorkspace` / `getClonedWorkspace`: a copy of the workspace directory, put back in place.
+//! - "binary conflict" in the checkout output (`FileStatusWithoutChalk.binaryConflict`): the state legacy leaves
+//!   behind for a binary conflict (apply-version.ts: "leave the file as is"): the checkout succeeds, the component
+//!   moves to head and the local PNG is left as is (no conflict markers written into a binary file).
+//! - "updated" without "binary conflict": the checkout succeeds and the PNG has head's bytes.
+
+#[allow(unused_imports)]
+mod common;
+
+use common::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const R: &str = "remote-scope";
+
+fn png(n: u8) -> Vec<u8> {
+    let mut v = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
+    v.extend_from_slice(&[n, n.wrapping_mul(7), 0, 0xff, 0x00, n, 0x0a, 0x00]);
+    v
+}
+
+fn settle() {
+    settle_all();
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    let _ = fs::remove_dir_all(dst);
+    assert!(Command::new(posix_tool("cp")).arg("-a").arg(src).arg(dst).status().unwrap().success());
+}
+
+/// The setup up to the two tags, then the workspace copy taken after the first tag (`afterFirstTag`) put back.
+fn setup() -> (Helper, PathBuf) {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 1);
+    fs::write(h.path("comp1/icon.png"), png(1)).unwrap();
+    h.bit("tag");
+    h.bit("export");
+    settle();
+    let after_first_tag = h.root.join("after-first-tag");
+    copy_dir(&h.ws, &after_first_tag);
+    fs::write(h.path("comp1/icon.png"), png(2)).unwrap();
+    h.bit("tag");
+    h.bit("export");
+    settle();
+    fs::remove_dir_all(&h.ws).unwrap();
+    copy_dir(&after_first_tag, &h.ws);
+    (h, after_first_tag)
+}
+
+/// when there is a conflict › should checkout with no errors and leave the file as is indicating there was a conflict
+#[test]
+fn checkout_with_a_binary_conflict_leaves_the_file_as_is() {
+    let (h, _) = setup();
+    fs::write(h.path("comp1/icon.png"), png(3)).unwrap();
+    h.bit("import");
+    h.bit("checkout head --all --manual");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(3), "the local binary file is left as is");
+    let modified = h.status()["modifiedComponents"].to_string();
+    assert!(modified.contains("comp1"), "the conflict leaves comp1 modified: {modified}");
+}
+
+/// when there is no conflict › should checkout with no errors and show the binary file as updated
+#[test]
+fn checkout_without_a_conflict_updates_the_binary_file() {
+    let (h, _) = setup();
+    h.bit("import");
+    h.bit("checkout head --all");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+    assert_eq!(fs::read(h.path("comp1/icon.png")).unwrap(), png(2), "the binary file is updated to head's");
+    let modified = h.status()["modifiedComponents"].to_string();
+    assert!(!modified.contains("comp1"), "{modified}");
+}

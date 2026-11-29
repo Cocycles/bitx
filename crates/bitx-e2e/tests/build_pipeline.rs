@@ -1,0 +1,325 @@
+//! `--build` runs legacy's whole build pipeline: the env's own tasks (a stand-in env, offline: a pre-build task at
+//! `location: start` and a custom task writing an artifact, failing a component whose source says FAIL) among Bit's
+//! core tasks, in legacy's order, their artifacts stored in the new versions. And the parity check: the same build
+//! with every task run by its own code (`BITX_BUILD_RUNTIME_ONLY=1`, legacy's builder end to end) records the same
+//! pipeline and artifacts as bitx's (whose ExtractSchema is native).
+
+mod common;
+
+use common::*;
+use std::process::Command;
+
+const R: &str = "pipe-scope";
+const ENV: &str = "stand-in-env";
+
+const STAND_IN_ENV: &str = r#"import * as fs from 'fs';
+import * as path from 'path';
+
+const ASPECT = 'pipe-scope/stand-in-env';
+
+/** runs first (location start); its pre-build marks each capsule before any task runs */
+class Prepare {
+  readonly aspectId = ASPECT;
+  readonly name = 'Prepare';
+  readonly description = 'prepares the capsules';
+  readonly location = 'start';
+  async preBuild(context: any) {
+    for (const c of context.capsuleNetwork.seedersCapsules) fs.writeFileSync(path.join(c.path, '.pre-build'), 'yes');
+  }
+  async execute(context: any) {
+    return { componentsResults: context.capsuleNetwork.seedersCapsules.map((c: any) => ({ component: c.component })) };
+  }
+}
+
+/** writes an artifact per component (saying whether the pre-build ran first); fails a component whose source says FAIL */
+class WriteArtifact {
+  readonly aspectId = ASPECT;
+  readonly name = 'WriteArtifact';
+  readonly description = 'writes the stand-in artifact';
+  async execute(context: any) {
+    const componentsResults = context.capsuleNetwork.seedersCapsules.map((c: any) => {
+      const src = fs.readFileSync(path.join(c.path, 'index.js'), 'utf8');
+      if (src.includes('FAIL')) return { component: c.component, errors: [new Error(`stand-in failure in ${c.component.id.toStringWithoutVersion()}`)] };
+      const pre = fs.existsSync(path.join(c.path, '.pre-build'));
+      fs.mkdirSync(path.join(c.path, 'artifacts', 'stand-in'), { recursive: true });
+      fs.writeFileSync(path.join(c.path, 'artifacts', 'stand-in', 'out.txt'), `built ${c.component.id.toStringWithoutVersion()} pre-build:${pre}`);
+      return { component: c.component };
+    });
+    return { componentsResults, artifacts: [{ name: 'stand-in', globPatterns: ['artifacts/stand-in/**'] }] };
+  }
+}
+
+export class StandInEnv {
+  name = 'stand-in-env';
+  build() {
+    return { compute: () => [new Prepare(), new WriteArtifact()] };
+  }
+}
+
+export default new StandInEnv();
+"#;
+
+/// A workspace with the stand-in env (compiled, installed) and comp1 -> comp2 on it.
+fn stand_in_ws() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write(&format!("{ENV}/{ENV}.bit-env.ts"), STAND_IN_ENV);
+    h.write(&format!("{ENV}/index.ts"), "export { StandInEnv } from './stand-in-env.bit-env';\n");
+    h.bit(&format!("add {ENV}"));
+    h.bit(&format!("env set {ENV} teambit.envs/env"));
+    h.populate_in(R, 2);
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/{ENV}"));
+    h.bit(&format!("env set comp2 {R}/{ENV}"));
+    h.bit("install");
+    h
+}
+
+/// The builder data of a component's latest version.
+fn builder_data(h: &Helper, id: &str) -> Value {
+    let v = h.json(&format!("cat-component {id}@latest"));
+    v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].clone()).unwrap_or_else(|| panic!("no builder data: {v}"))
+}
+
+fn task_ids(data: &Value) -> Vec<String> {
+    data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect()
+}
+
+/// (task, artifact name, its files) of each artifact
+fn artifacts(data: &Value) -> Vec<(String, String, Vec<String>)> {
+    data["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let files = a["files"].as_array().unwrap().iter().map(|f| f["relativePath"].as_str().unwrap().to_string()).collect();
+            (format!("{}:{}", a["task"]["id"].as_str().unwrap(), a["task"]["name"].as_str().unwrap()), a["name"].as_str().unwrap().to_string(), files)
+        })
+        .collect()
+}
+
+#[test]
+fn the_envs_own_tasks_run_in_legacys_order_and_their_artifacts_are_stored() {
+    let h = stand_in_ws();
+    let out = h.bit("snap --build -m built");
+    // legacy's order: the start task before the env's middle tasks, Bit's end tasks (schema, pack) after
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} didn't run: {out}"));
+    assert!(at("[Stand In Env: Prepare]") < at("[Stand In Env: WriteArtifact]"), "{out}");
+    assert!(at("[Stand In Env: WriteArtifact]") < at("[Schema: ExtractSchema]") && at("[Schema: ExtractSchema]") < at("[Pkg: PackComponents]"), "{out}");
+    let data = builder_data(&h, &format!("{R}/comp1"));
+    let tasks = task_ids(&data);
+    let pos = |t: &str| tasks.iter().position(|x| x == t).unwrap_or_else(|| panic!("{t} isn't in the pipeline report: {tasks:?}"));
+    assert!(pos(&format!("{R}/{ENV}:Prepare")) < pos(&format!("{R}/{ENV}:WriteArtifact")), "{tasks:?}");
+    assert!(pos(&format!("{R}/{ENV}:WriteArtifact")) < pos("teambit.pkg/pkg:PackComponents"), "{tasks:?}");
+    // the custom artifact, stored: its file is an object of the version, its content written after the pre-build
+    let mine = artifacts(&data).into_iter().find(|(t, ..)| t == &format!("{R}/{ENV}:WriteArtifact")).unwrap_or_else(|| panic!("{data}"));
+    assert_eq!((mine.1.as_str(), mine.2.clone()), ("stand-in", vec!["artifacts/stand-in/out.txt".to_string()]), "{data}");
+    let dir = h.root.join("saved");
+    h.bit(&format!("artifacts {R}/comp1 --aspect {R}/{ENV} --out-dir {}", dir.display()));
+    let saved = std::fs::read_to_string(dir.join(format!("{R}_comp1")).join("artifacts/stand-in/out.txt")).unwrap();
+    assert_eq!(saved, format!("built {R}/comp1 pre-build:true"));
+    assert_eq!(h.json(&format!("cat-component {R}/comp1@latest"))["buildStatus"], "succeed");
+}
+
+#[test]
+fn skip_tasks_leaves_a_task_out() {
+    let h = stand_in_ws();
+    let out = h.bit("snap --build --skip-tasks WriteArtifact -m built");
+    assert!(!out.contains("WriteArtifact") && out.contains("[Stand In Env: Prepare]"), "{out}");
+    let tasks = task_ids(&builder_data(&h, &format!("{R}/comp1")));
+    assert!(!tasks.iter().any(|t| t.ends_with(":WriteArtifact")), "{tasks:?}");
+}
+
+// ---------------------------------------------------------------- ci pr --build with a failing custom task
+
+fn git(h: &Helper, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(&h.ws)
+        .env("GIT_AUTHOR_NAME", "dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .env_remove("GITHUB_HEAD_REF")
+        .env_remove("CIRCLE_BRANCH")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The stand-in workspace tagged, exported and pushed, then a branch whose commit makes comp1's custom task fail.
+fn failing_branch() -> Helper {
+    let h = stand_in_ws();
+    h.bit("tag -m initial");
+    h.bit("export");
+    h.write(".gitignore", ".bit/\nnode_modules/\n");
+    let origin = h.root.join("origin.git");
+    Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    git(&h, &["init", "-q", "-b", "main"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "initial"]);
+    git(&h, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&h, &["push", "-q", "-u", "origin", "main"]);
+    git(&h, &["checkout", "-q", "-b", "feature/fails"]);
+    h.write("comp1/index.js", "// FAIL\nconst comp2 = require('@pipe-scope/comp2');\nmodule.exports = () => 'comp1 and ' + comp2();\n");
+    git(&h, &["commit", "-q", "-am", "feat: fails the custom task"]);
+    h
+}
+
+fn remote_lanes(h: &Helper) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(h.root.join(R).join("index.json")) else { return Vec::new() };
+    let v: Value = serde_json::from_str(&text).unwrap();
+    v["lanes"].as_array().into_iter().flatten().filter_map(|l| l["id"]["name"].as_str().map(String::from)).collect()
+}
+
+#[test]
+fn a_failing_custom_task_fails_ci_pr_build_with_a_rollback_and_skip_tasks_skips_it() {
+    let h = failing_branch();
+    let r = h.run("ci pr --build");
+    assert!(!r.ok, "the failing task fails the run:\n{}", r.out);
+    assert!(r.out.contains(&format!("Failed task 1: \"{R}/{ENV}:WriteArtifact\"")) && r.out.contains(&format!("stand-in failure in {R}/comp1")), "{}", r.out);
+    assert!(r.out.contains("Rolling Back") && r.out.contains("workspace restored"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "nothing exported");
+    assert!(h.json("status")["modifiedComponents"].to_string().contains("comp1"), "the snap was reset: comp1 is modified again");
+
+    let r = h.run("ci pr --build --skip-tasks WriteArtifact");
+    assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains("WriteArtifact"), "{}", r.out);
+    assert_eq!(remote_lanes(&h), vec!["feature-fails"]);
+}
+
+// ---------------------------------------------------------------- parity with legacy's builder
+
+/// `bit <line>` with extra environment variables.
+fn run_with(h: &Helper, line: &str, env: &[(&str, &str)]) -> String {
+    let mut c = Command::new(bin());
+    c.current_dir(&h.ws).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG");
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = c.output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "bit {line} failed:\n{text}");
+    text
+}
+
+/// The same component built by bitx (native ExtractSchema) and by legacy's builder alone records the same pipeline
+/// report (tasks, order, errors) and artifacts (task, name, files): for a core env (node) and a custom env with its
+/// own tasks.
+fn assert_parity(setup: fn() -> Helper, ids: &[&str]) {
+    let (a, b) = (setup(), setup());
+    run_with(&a, "snap --build -m built", &[]);
+    run_with(&b, "snap --build -m built", &[("BITX_BUILD_RUNTIME_ONLY", "1")]);
+    for id in ids {
+        let (da, db) = (builder_data(&a, id), builder_data(&b, id));
+        assert_eq!(task_ids(&da), task_ids(&db), "{id}: the pipelines differ");
+        let errors = |d: &Value| d["pipeline"].as_array().unwrap().iter().map(|t| t["errors"].clone()).collect::<Vec<_>>();
+        assert_eq!(errors(&da), errors(&db), "{id}: the tasks' errors differ");
+        // (the tarball's name has the snap's hash, each workspace's own)
+        let unhashed = |d: &Value| artifacts(d).into_iter().map(|(t, n, f)| (t, n, f.into_iter().map(|p| without_hashes(&p)).collect::<Vec<_>>())).collect::<Vec<_>>();
+        assert_eq!(unhashed(&da), unhashed(&db), "{id}: the artifacts differ");
+        let aspects = |d: &Value| d["aspectsData"].as_array().unwrap().iter().map(|x| x["aspectId"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(aspects(&da), aspects(&db), "{id}: the aspectsData differ");
+    }
+}
+
+/// `p` with each 40-hex run as `<hash>`.
+fn without_hashes(p: &str) -> String {
+    let (mut out, mut run) = (String::new(), String::new());
+    for c in p.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+            continue;
+        }
+        out.push_str(if run.len() == 40 { "<hash>" } else { &run });
+        run.clear();
+        out.push(c);
+    }
+    out.pop();
+    out
+}
+
+fn node_ws() -> Helper {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    h.write("comp2/comp2.spec.js", "describe('comp2', () => { it('passes', () => { expect(1).toBe(1); }); });\n");
+    h
+}
+
+/// A built version as legacy's tag writes it: the schema's JSDoc tags in legacy's shapes (`@param` a
+/// PropertyLikeTagSchema "parameter" with its name, `@returns` a ReturnTagSchema "return"), the packed package.json
+/// without what only the workspace link has (`exported`, `source`), and the package.json only in the pkg task's
+/// aspectsData - the pkg aspect's own data unchanged by the build.
+#[test]
+fn a_built_version_records_what_legacys_build_does() {
+    let h = Helper::with_remote(R);
+    h.write("trim/index.ts", "/**\n * trims the text\n * @param text the text to trim\n * @returns the trimmed text\n */\nexport function trim(text: string): string {\n  return text.trim();\n}\n");
+    h.bit("add trim");
+    h.bit("install");
+    run_with(&h, "snap --build -m built", &[]);
+    let id = format!("{R}/trim");
+
+    let dir = h.root.join("saved");
+    h.bit(&format!("artifacts {id} --aspect teambit.semantics/schema --out-dir {}", dir.display()));
+    let schema = std::fs::read_to_string(dir.join(format!("{R}_trim")).join("artifacts/schema.json")).unwrap();
+    let schema: Value = serde_json::from_str(&schema).unwrap();
+    let tags = |v: &Value| -> Option<Value> {
+        fn find(v: &Value) -> Option<Value> {
+            match v {
+                Value::Object(m) if m.get("__schema") == Some(&Value::from("DocSchema")) => m.get("tags").cloned(),
+                Value::Object(m) => m.values().find_map(find),
+                Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(v)
+    };
+    let tags = tags(&schema).unwrap_or_else(|| panic!("no JSDoc tags in the schema: {schema}"));
+    let shape: Vec<(String, String, Option<String>)> = tags
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["__schema"].as_str().unwrap().to_string(), t["tagName"].as_str().unwrap().to_string(), t["name"].as_str().map(String::from)))
+        .collect();
+    assert_eq!(shape, vec![("PropertyLikeTagSchema".into(), "parameter".into(), Some("text".into())), ("ReturnTagSchema".into(), "return".into(), None)], "{tags}");
+
+    let v = h.json(&format!("cat-component {id}@latest"));
+    let pkg = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pkg/pkg").cloned().unwrap_or(Value::Null);
+    assert!(pkg["data"].get("pkgJson").is_none(), "the build put a pkgJson in the pkg aspect's data: {pkg}");
+    let data = builder_data(&h, &id);
+    let pj = data["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").map(|a| a["data"]["pkgJson"].clone()).unwrap_or_else(|| panic!("no pkg aspectsData: {data}"));
+    assert_eq!(pj["name"], format!("@{R}/trim"), "{pj}");
+    for k in ["exported", "source", "_bit_local"] {
+        assert!(pj.get(k).is_none(), "the packed package.json has the workspace link's {k}: {pj}");
+    }
+}
+
+#[test]
+fn parity_with_legacys_builder_on_a_core_env() {
+    assert_parity(node_ws, &[&format!("{R}/comp1"), &format!("{R}/comp2")]);
+}
+
+#[test]
+fn parity_with_legacys_builder_on_a_custom_env() {
+    assert_parity(stand_in_ws, &[&format!("{R}/comp1"), &format!("{R}/comp2")]);
+}
+
+/// The build pipeline loads the workspace through Bit's runtime too, so it reads Bit's dependencies cache as `bitx run`
+/// does. An entry another Bit version wrote with one of the runtime's core aspects as a component dependency
+/// (teambit.dependencies/yarn, which Bit 2.3 no longer has as a core aspect) is recomputed. Otherwise the builder
+/// would load the core aspect and its dependencies as the workspace's aspects. The stand-in runtime
+/// (common/deps_cache.rs) records what its cache gave it, then ends the build.
+#[test]
+fn build_recomputes_dependency_cache_entries_another_bit_wrote_with_core_aspects_as_components() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = Helper::new();
+    deps_cache_stand_in(&h);
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    // (the stand-in ends the host before the pipeline runs: the build itself fails)
+    let _ = h.run_with("build comp1", &[("BITX_BIT_CLOUD", "off")]);
+    assert_deps_cache_guarded(&h);
+}

@@ -1,0 +1,72 @@
+#@ preamble: a new azure-pipelines.yml starts with this, the pipeline's own settings (yours to change afterwards)
+# The pipeline's settings, written once by `bitx ci init --azure`: bitx manages only its marked block below.
+trigger:
+  branches:
+    include: ['*']
+  tags:
+    exclude: ['*']
+
+# Azure Repos runs pull request builds through a build validation branch policy on {{default-branch}} (this trigger is
+# for GitHub and Bitbucket repositories)
+pr:
+  branches:
+    include: ['*']
+
+jobs:
+#@ header: the top of the managed block
+# Bit CI, written by `bitx ci init --azure`. `bitx ci run` reads the build's variables and runs the matching step:
+#   - a push to a branch, a pull request's build: the branch's lane snapped and exported; for a pull request, its
+#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "Bit" comment and pull
+#     request status)
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci], the
+#     merged branch's lane archived
+# Azure Pipelines runs no build for a pull request closed without merging or a deleted branch: archive such a lane
+# with `bitx lane remove --remote <lane>`.
+#
+# Pipeline variable (secret): BIT_CONFIG_USER_TOKEN (bit.cloud). The job's System.AccessToken posts the comment and
+# the status and pushes the .bitmap commit: its Build Service needs the repository permissions `bitx ci init` listed.
+#@ job: the managed block in a `jobs:` list (in a `stages:` list, wrapped in a stage); its steps follow
+- job: bit
+  displayName: Bit
+  pool:
+    vmImage: ubuntu-latest
+  steps:
+#@ checkout: a Bit job's first step
+- checkout: self
+  fetchDepth: 0
+  # the .bitmap commit `bitx ci merge` pushes to {{default-branch}}
+  persistCredentials: true
+#@ prepare: instead of the checkout, among a pipeline's own `steps:` (the checkout is the pipeline's own)
+# the pipeline's checkout may be shallow and drops its credentials: the history, and the token for the .bitmap commit
+- script: |
+    git config http.extraheader "AUTHORIZATION: bearer $SYSTEM_ACCESSTOKEN"
+    git fetch --unshallow --quiet || true
+  displayName: Prepare the clone for bitx
+  env:
+    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+#@ steps: the steps after the checkout
+- task: NodeTool@0
+  inputs:
+    versionSpec: '22.x'
+- task: Cache@2
+  displayName: Cache the bitx package store
+  inputs:
+    key: 'bitx-store | "$(Agent.OS)" | {{workspace-prefix}}bit.lock'
+    restoreKeys: |
+      bitx-store | "$(Agent.OS)"
+    path: $(Pipeline.Workspace)/.bitx-store
+- script: npm i -g @cocycles/bitx
+  displayName: Install bitx
+- script: |
+    mkdir -p "$BITX_STORE" ~/.bitx && ln -sfn "$BITX_STORE" ~/.bitx/store
+    # Azure checks out a detached commit: a pushed branch by name, for the merge's .bitmap commit
+    if [ "$BUILD_REASON" != "PullRequest" ]; then git checkout -B "${BUILD_SOURCEBRANCH#refs/heads/}"; fi
+    cd "$WORKSPACE_DIR"
+    # --wait: the "Bit" status waits for the Ripple CI build and fails with it
+    bitx ci run --wait
+  displayName: bitx ci run
+  env:
+    WORKSPACE_DIR: {{working-directory}}
+    BITX_STORE: $(Pipeline.Workspace)/.bitx-store
+    BIT_CONFIG_USER_TOKEN: $(BIT_CONFIG_USER_TOKEN)
+    SYSTEM_ACCESSTOKEN: $(System.AccessToken)

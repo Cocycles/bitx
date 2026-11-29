@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Cocycles/bitx/security/advisories/new
+    about: Please report vulnerabilities privately, not in a public issue.
+  - name: Migrating from the classic bit CLI
+    url: https://github.com/Cocycles/bitx/blob/main/docs/migration-guide.md
+    about: Install, first commands, CI and rollback.

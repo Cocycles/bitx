@@ -1,0 +1,22 @@
+{
+  "name": "@cocycles/bitx-linux-arm64",
+  "version": "0.0.0-dev",
+  "description": "bitx's native binary for linux arm64; installed by @cocycles/bitx, not meant to be installed directly",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cocycles/bitx.git"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "preferUnplugged": true
+}

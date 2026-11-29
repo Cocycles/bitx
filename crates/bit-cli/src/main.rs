@@ -1,0 +1,178 @@
+use anyhow::Result;
+use clap::Parser;
+
+mod agents_view;
+mod background;
+mod ci_cmds;
+mod clone_cmds;
+mod commands;
+mod help_view;
+mod remote_cmds;
+mod list_view;
+mod app_view;
+mod pretty;
+mod units_view;
+mod progress_view;
+mod workspace_cmds;
+mod show_view;
+mod diff_view;
+mod lane_view;
+mod component_cmds;
+mod account_cmds;
+mod generator_cmds;
+mod system_cmds;
+mod update_view;
+mod link_view;
+mod stash_view;
+mod pkg_view;
+mod switch_view;
+mod export_view;
+mod ripple_view;
+mod info_view;
+mod validate_view;
+mod graph_view;
+mod ide;
+mod doctor_view;
+mod script_view;
+mod debug_load_view;
+mod sign_view;
+#[cfg(feature = "dev-tools")]
+mod importer_cmds;
+
+/// Ctrl-C: the default (end the process), except while an export's request runs (uploading, or bit.cloud
+/// storing it) - a running export isn't cut off: the first press says so, a second one leaves (bit.cloud still
+/// completes what it received; the next `bitx export` records it).
+#[cfg(unix)]
+extern "C" fn on_interrupt(_: libc::c_int) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
+        let msg = b"\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bitx export records it. Ctrl-C again to leave anyway\n";
+        // async-signal-safe: write(2) only
+        unsafe {
+            libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
+        }
+        return;
+    }
+    // the dev servers it started go with it (only bitx got the signal when it came from `kill`, not the terminal)
+    bit_core::children::terminate_all();
+    bit_core::children::remove_temp_files();
+    // as if no handler: the default action, so the shell sees the usual interrupted exit
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::raise(libc::SIGINT);
+    }
+}
+
+/// A closed terminal (SIGHUP) or a plain `kill` (SIGTERM): the dev servers bitx started are stopped first, then the
+/// default action ends bitx - they used to be left building and serving on their own
+#[cfg(unix)]
+extern "C" fn on_terminate(sig: libc::c_int) {
+    bit_core::children::terminate_all();
+    bit_core::children::remove_temp_files();
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Windows' Ctrl-C (and Ctrl-Break): the same as on Unix - a running export isn't cut off, the first press says
+/// so, a second one (or any outside an export) ends the process as usual.
+#[cfg(windows)]
+mod win_ctrl {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    unsafe extern "system" fn handler(ctrl: u32) -> i32 {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        // CTRL_C_EVENT 0, CTRL_BREAK_EVENT 1
+        if (ctrl == 0 || ctrl == 1) && bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
+            eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bitx export records it. Ctrl-C again to leave anyway");
+            return 1; // handled: keep running
+        }
+        0 // the default: end the process
+    }
+    pub fn install() {
+        unsafe {
+            SetConsoleCtrlHandler(Some(handler), 1);
+        }
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    win_ctrl::install();
+    // behave like other Unix tools when the reader goes away (`bitx list | head`)
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_terminate as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_terminate as *const () as libc::sighandler_t);
+    }
+    // the env tools bitx runs (Babel, PostCSS, …) don't nag about their browsers data - Browserslist's "caniuse-lite
+    // is outdated. Please run: npx update-browserslist-db": that data is inside the env's dependencies, not the user's
+    // to update (set before any thread starts; a value the user set wins)
+    if std::env::var_os("BROWSERSLIST_IGNORE_OLD_DATA").is_none() {
+        std::env::set_var("BROWSERSLIST_IGNORE_OLD_DATA", "1");
+    }
+    mask_secrets();
+    log_panics();
+    let r = run();
+    // (a failure shows outside any collapsed CI group)
+    bit_core::ci_format::end_group();
+    if let Err(e) = r {
+        // the log keeps what failed, for `bitx doctor --archive` and bug reports
+        bit_core::progress::log(&format!("error: {e:#}"));
+        // BITX_ERROR_TRACE=1 (with RUST_BACKTRACE=1): where the error came from, for bug reports
+        if std::env::var_os("BITX_ERROR_TRACE").is_some() {
+            eprintln!("{e:?}");
+        }
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// A panic (on any thread) is written to `~/.bitx/logs/bitx.log` with its backtrace, then printed as Rust prints it,
+/// pointing at the log: a crash leaves a report `bitx doctor --archive` collects.
+fn log_panics() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        bit_core::progress::log(&format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture()));
+        print(info);
+        let log = bit_core::platform::bitx_dir().join("logs").join("bitx.log");
+        eprintln!("bitx crashed: this is a bug. Please report it with {} (or `bitx doctor --archive`)", log.display());
+    }));
+}
+
+/// In a CI that masks values on request (GitHub Actions, Azure Pipelines): the bit.cloud token bitx reads from its
+/// config or `BIT_CONFIG_USER_TOKEN`, masked before anything could echo it.
+fn mask_secrets() {
+    if matches!(bit_core::ci_format::format(), Some(bit_core::ci_format::Format::GitHub | bit_core::ci_format::Format::Azure)) {
+        if let Some(token) = bit_core::remote::GlobalConfig::load().token() {
+            bit_core::ci_format::mask(&token);
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    // the top-level help is bitx's own (commands grouped by workflow, the workspace's mode); a command's is clap's
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(req) = help_view::request(args.get(1..).unwrap_or_default()) {
+        help_view::print(&req, &help_view::invoked_name(args.first()));
+        return Ok(());
+    }
+    commands::Cli::parse_from(default_subcommands(args)).run()
+}
+
+/// Legacy's `bit lane` without a sub-command lists the lanes, taking `lane list`'s flags (`bit lane -d`).
+fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if args.get(1).is_some_and(|a| a == "lane") {
+        let next = args.get(2).and_then(|a| a.to_str());
+        if next.is_none() || next.is_some_and(|a| a.starts_with('-') && !matches!(a, "-h" | "--help")) {
+            args.insert(2, "list".into());
+        }
+    }
+    args
+}

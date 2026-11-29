@@ -1,0 +1,4544 @@
+//! `bitx api` (alias `schema`): a package's public API, natively. The package's main file is parsed with
+//! SWC and its exports followed (`export *`, `export { x } from`, local declarations and the imports
+//! behind them) to every exported item: its name, kind and signature (the declaration without bodies,
+//! initializers or private members, like a `.d.ts`). Syntax only: what's declared, not what TypeScript
+//! would infer (legacy's schema extractor, run by bit.cloud's build, is the compiler-accurate one).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use swc_common::{sync::Lrc, FileName, SourceMap};
+use swc_ecma_ast::*;
+use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiItem {
+    /// the exported name (`default` for the default export)
+    pub name: String,
+    /// function, class, variable, interface, type, enum, namespace, module (a namespace re-export)
+    pub kind: String,
+    pub signature: String,
+    /// the file declaring it, relative to the package (or the package re-exported from)
+    pub file: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub type_only: bool,
+    /// one line: `name(params): Return` for functions, the field names for interfaces…
+    pub summary: String,
+    /// a class's or interface's members, one line each - a class's and an interface's inherited ones too (`from`
+    /// names the base), so a member moved into a base it extends is still there
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<ApiMember>,
+    /// the TSDoc release tag it's marked with: `internal` (not consumer API), `beta`, `alpha` or `experimental` (API
+    /// whose changes are reported at review level, not breaking)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// a class's or interface's bases whose members couldn't be read (a mixin call, another package's class that
+    /// isn't installed): a member "removed" may be inherited from one of them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_bases: Vec<String>,
+    /// an interface the package's own code implements (`class X implements I`): a required member added to it
+    /// breaks implementers, not only code creating its values
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implemented: bool,
+    /// an interface (or object type) consumers implement and hand to the package - a plugin, a callback object, an
+    /// adapter, an options object (`consumer_implemented`): what they must provide is their contract
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub consumer_implemented: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiMember {
+    pub name: String,
+    /// constructor, method, getter, setter, property, index
+    pub kind: String,
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_static: bool,
+    /// `_name`: internal by convention (or marked `@internal`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
+    /// the base class or interface it's inherited from (none: declared in the item's own body)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// `beta`, `alpha` or `experimental`: its TSDoc release tag
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PackageApi {
+    pub id: String,
+    pub main_file: String,
+    pub items: Vec<ApiItem>,
+    /// the package's other entry points (`exports` subpaths: `./v4`, `./addDays`), each with its own API; absent for
+    /// a package with a single entry (`items` is always the main one's)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryApi>,
+    /// files that couldn't be parsed or resolved: (file or specifier, why)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<(String, String)>,
+    /// a package its package.json marks `private`: never published, so no consumers outside the repository
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EntryApi {
+    /// the `exports` subpath (`./v4`), how consumers import it (`<package>/v4`)
+    pub subpath: String,
+    pub main_file: String,
+    pub items: Vec<ApiItem>,
+}
+
+/// The workspace's packages, for following a re-export of one from another (`export * from '@tanstack/query-core'`
+/// in react-query) from source, with nothing installed: each import specifier (`name`, `name/subpath`) → its source
+/// file, and each package's directory (to name its files `name/<path>`).
+#[derive(Debug, Default, Clone)]
+pub struct WorkspacePackages {
+    pub entries: HashMap<String, PathBuf>,
+    pub dirs: Vec<(String, PathBuf)>,
+}
+
+/// The workspace components' packages (not the workspace-root component: it isn't one).
+pub fn workspace_packages(ws: &crate::workspace::Workspace) -> Result<WorkspacePackages> {
+    Ok(workspace_packages_at(&ws.root, &ws.bitmap()?.entries))
+}
+
+/// The packages of `entries` as they are under `root` - the workspace itself, or a copy of it at another revision
+/// (a component's entry file re-resolved there when it isn't where the workspace has it now).
+pub fn workspace_packages_at(root: &Path, entries: &[crate::workspace::BitMapEntry]) -> WorkspacePackages {
+    let mut out = WorkspacePackages::default();
+    for e in entries.iter().filter(|e| !e.is_workspace_root()) {
+        let dir = root.join(e.root_dir());
+        if !dir.is_dir() {
+            continue;
+        }
+        let pj: Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        let name = pj["name"].as_str().map(String::from).unwrap_or_else(|| crate::deps::detect::component_package_name(&e.id()));
+        let main = entry_file_at(&dir, e.main_file(), &pj);
+        out.entries.insert(name.clone(), dir.join(main));
+        for (sub, file) in crate::workspace::manifest::npm_subpath_entries(&dir, &pj) {
+            out.entries.insert(format!("{name}/{}", sub.trim_start_matches("./")), dir.join(file));
+        }
+        out.dirs.push((name, dir));
+    }
+    out
+}
+
+/// A component's entry file in `dir`: `main_file` when it's there, else what its package.json resolves to there
+/// (another revision of the component may have its entry elsewhere).
+pub fn entry_file_at(dir: &Path, main_file: &str, pj: &Value) -> String {
+    if dir.join(main_file).is_file() {
+        return main_file.to_string();
+    }
+    crate::workspace::manifest::npm_main_file(dir, pj, pj["name"].as_str()).unwrap_or_else(|| main_file.to_string())
+}
+
+/// The API of the package in `dir`, whose entry is `main_file` (relative to `dir`), and of its other entry points
+/// (its package.json's `exports` subpaths). Re-exports of other packages stay as they're written.
+pub fn package_api(id: &str, dir: &Path, main_file: &str) -> PackageApi {
+    package_api_in(id, dir, main_file, &std::sync::Arc::new(WorkspacePackages::default()))
+}
+
+/// `package_api`, following re-exports of the workspace's other packages (`packages`) into their exports.
+pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::sync::Arc<WorkspacePackages>) -> PackageApi {
+    // a Rust crate: its public items, parsed
+    if main_file.ends_with(".rs") {
+        let mut problems = Vec::new();
+        let mut items = crate::api_rust::crate_api(dir, main_file, &mut problems);
+        items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
+        return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false };
+    }
+    // (on a stack of its own: reading follows the module graph recursively)
+    let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
+    let read = move || typescript_package_api(&id, &dir, &main_file, &packages);
+    match std::thread::Builder::new().name("api".into()).stack_size(EXTRACT_STACK).spawn(read.clone()) {
+        Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+        Err(_) => read(),
+    }
+}
+
+fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std::sync::Arc<WorkspacePackages>) -> PackageApi {
+    let mut x = Extractor::new(dir, packages);
+    let pj: Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    // a JavaScript entry with type declarations (a CommonJS `module.exports` with a hand-written or generated
+    // .d.ts): the declarations are its API - what TypeScript consumers compile against
+    let main = typed_entry(dir, main_file, &pj);
+    let mut items = x.sorted_exports(&dir.join(&main));
+    let mut entries: Vec<EntryApi> = crate::workspace::manifest::npm_subpath_entries(dir, &pj)
+        .into_iter()
+        .map(|(subpath, file)| {
+            let file = typed_entry(dir, &file, &Value::Null);
+            EntryApi { items: x.sorted_exports(&dir.join(&file)), subpath, main_file: file }
+        })
+        .collect();
+    // the interfaces the package's own code implements: a required member added to one breaks implementers
+    if items.iter().chain(entries.iter().flat_map(|e| e.items.iter())).any(|i| i.kind == "interface") {
+        let mut implemented = implemented_names(dir);
+        // an interface re-exported from another workspace package: implemented where it's declared, too
+        let declared_in: HashSet<&PathBuf> = items
+            .iter()
+            .chain(entries.iter().flat_map(|e| e.items.iter()))
+            .filter(|i| i.kind == "interface")
+            .filter_map(|i| packages.dirs.iter().find(|(n, _)| i.file.starts_with(&format!("{n}/"))).map(|(_, d)| d))
+            .collect();
+        for d in declared_in {
+            implemented.extend(implemented_names(d));
+        }
+        for i in items.iter_mut().chain(entries.iter_mut().flat_map(|e| e.items.iter_mut())).filter(|i| i.kind == "interface") {
+            i.implemented = implemented.contains(&i.name) || implemented.contains(i.summary.split_whitespace().nth(1).unwrap_or_default().split('<').next().unwrap_or_default());
+        }
+    }
+    mark_consumer_implemented(&mut items, &mut entries);
+    if let Some(why) = &x.exhausted {
+        crate::progress::log(&format!("api: {id}: {NOT_FULLY_ANALYSED} - {why}"));
+        x.problems.push((main.clone(), format!("{NOT_FULLY_ANALYSED}: {why}")));
+    }
+    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: pj["private"].as_bool() == Some(true) }
+}
+
+/// The problem a package's API carries when reading it went over the extractor's budget: what it inherits from bases
+/// left unread is reviewed (the syntax verdict), never followed without bound.
+pub const NOT_FULLY_ANALYSED: &str = "not fully analysed";
+
+/// Whether a package's API was read only in part (`NOT_FULLY_ANALYSED`), and why.
+pub fn partial_reason(api: &PackageApi) -> Option<String> {
+    api.problems.iter().find_map(|(_, p)| p.strip_prefix(NOT_FULLY_ANALYSED).map(|r| r.trim_start_matches(':').trim().to_string()))
+}
+
+/// Marks the interfaces (and object types) consumers implement - `consumer_implemented` - from where the API takes
+/// them in: a type is one when it's a parameter of an exported function, of a class's method or constructor, or of
+/// a method of an interface consumers don't implement themselves (an API object they call), or a property of an
+/// options type (one taken in that way, or named `…Options`/`…Config`/`…Configuration`/`…Settings`/`…Props`/
+/// `…Params`/`…Init`) - and the package has no `implements` of it. What a callback in those positions receives
+/// (`onInit?: (options: InitOptions) => void`) isn't taken in: consumers get it, they don't make it.
+fn mark_consumer_implemented(items: &mut [ApiItem], entries: &mut [EntryApi]) {
+    let all: Vec<&ApiItem> = items.iter().chain(entries.iter().flat_map(|e| e.items.iter())).collect();
+    let shapes: std::collections::BTreeMap<&str, &ApiItem> = all.iter().filter(|i| i.kind == "interface" || (i.kind == "type" && !i.members.is_empty())).map(|i| (i.name.as_str(), *i)).collect();
+    let mut taken: HashSet<String> = HashSet::new();
+    let params_of = |sig: &str, out: &mut HashSet<String>| {
+        if let Some((_, params, _)) = callable(sig) {
+            for p in params {
+                out.extend(taken_idents(&p.ty));
+            }
+        }
+    };
+    for i in &all {
+        match i.kind.as_str() {
+            "function" => {
+                params_of(&i.summary, &mut taken);
+                for m in i.members.iter().filter(|m| m.kind == "overload") {
+                    params_of(&m.signature, &mut taken);
+                }
+            }
+            "class" => {
+                for m in i.members.iter().filter(|m| !m.internal && matches!(m.kind.as_str(), "method" | "constructor" | "setter")) {
+                    params_of(&m.signature, &mut taken);
+                }
+            }
+            "variable" if i.summary.contains("=>") => params_of(i.summary.split_once(':').map(|(_, t)| t).unwrap_or(&i.summary), &mut taken),
+            _ => {}
+        }
+    }
+    let options_name = |n: &str| ["Options", "Config", "Configuration", "Settings", "Props", "Params", "Init"].iter().any(|s| n.ends_with(s));
+    // what's taken in, closed over options types' properties (monotone: a fixed point)
+    let close = |mut taken: HashSet<String>| {
+        loop {
+            let before = taken.len();
+            for (name, i) in &shapes {
+                if !(options_name(name) || taken.contains(*name)) {
+                    continue;
+                }
+                let add: Vec<String> = i.members.iter().filter(|m| !m.internal && m.kind == "property").flat_map(|m| taken_idents(m.signature.split_once(':').map(|(_, t)| t).unwrap_or(""))).filter(|n| n != name).collect();
+                taken.extend(add);
+            }
+            if taken.len() == before {
+                return taken;
+            }
+        }
+    };
+    let direct = close(taken);
+    // an API object's methods (an interface consumers don't implement) take their parameters in; a consumer-made
+    // interface's methods receive theirs - decided from the previous round's set, never from iteration order
+    let mut taken = direct.clone();
+    for _ in 0..4 {
+        let consumer = |n: &str| taken.contains(n) && shapes.get(n).is_some_and(|i| !i.implemented);
+        let mut next = direct.clone();
+        for (name, i) in &shapes {
+            if consumer(name) {
+                continue;
+            }
+            let mut own = HashSet::new();
+            for m in i.members.iter().filter(|m| !m.internal && m.kind == "method") {
+                params_of(&m.signature, &mut own);
+            }
+            own.remove(*name);
+            next.extend(own);
+        }
+        let next = close(next);
+        if next == taken {
+            break;
+        }
+        taken = next;
+    }
+    for i in items.iter_mut().chain(entries.iter_mut().flat_map(|e| e.items.iter_mut())) {
+        if (i.kind == "interface" || (i.kind == "type" && !i.members.is_empty())) && !i.implemented && taken.contains(&i.name) {
+            i.consumer_implemented = true;
+        }
+    }
+}
+
+/// The type names a type written in an input position takes in: its identifiers, without what the parameters of a
+/// function type in it receive (`(e: Event) => void` takes nothing in - a callback gets the `Event`).
+fn taken_idents(ty: &str) -> Vec<String> {
+    let mut s = String::new();
+    let b = ty.as_bytes();
+    let mut i = 0;
+    while i < ty.len() {
+        if b[i] == b'(' {
+            if let Some(close) = closing(ty, i) {
+                // an arrow function's parameter list: left out
+                if ty[close + 1..].trim_start().starts_with("=>") {
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = ty[i..].chars().next().unwrap();
+        s.push(ch);
+        i += ch.len_utf8();
+    }
+    s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_uppercase())).map(String::from).collect()
+}
+
+/// The file whose exports are an entry's API: `main_file`, or - for a JavaScript one - its type declarations (the
+/// package.json's `types`/`typings` for the main entry, else the `.d.ts` beside it), when they're there.
+fn typed_entry(dir: &Path, main_file: &str, pj: &Value) -> String {
+    let js = [".js", ".cjs", ".mjs", ".jsx"].iter().any(|e| main_file.ends_with(e));
+    if !js {
+        return main_file.to_string();
+    }
+    let declared = ["types", "typings"].iter().filter_map(|k| pj[*k].as_str()).map(|t| t.trim_start_matches("./").to_string());
+    declaration_beside(main_file).into_iter().chain(declared).find(|f| dir.join(f).is_file()).unwrap_or_else(|| main_file.to_string())
+}
+
+/// The names the package's own TypeScript implements (`class X implements A, ns.B<T>` → `A`, `B`), from its source
+/// files (its tests and docs included: an interface they implement is one users implement too).
+fn implemented_names(dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files = 0;
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let path = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !name.starts_with('.') && !matches!(name.as_str(), "node_modules" | "dist" | "build" | "coverage") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !matches!(path.extension().and_then(|x| x.to_str()), Some("ts" | "tsx" | "mts" | "cts" | "mdx")) || name.ends_with(".d.ts") {
+                continue;
+            }
+            files += 1;
+            if files > 5000 {
+                return out;
+            }
+            let Ok(src) = std::fs::read_to_string(&path) else { continue };
+            for (i, _) in src.match_indices("implements ") {
+                let rest = &src[i + "implements ".len()..];
+                let list = &rest[..rest.find('{').unwrap_or(rest.len()).min(300)];
+                for t in split_top(list, ',') {
+                    let t = t.split('<').next().unwrap_or_default().trim();
+                    let t = t.rsplit('.').next().unwrap_or(t);
+                    if !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+                        out.insert(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The components `bitx api` reads: like check-types' (the pattern's, else new and modified, all with
+/// `unmodified`) - and in manifest mode, the root package too: there, the root is a single-package repo's own
+/// package, not a workspace-root component.
+pub fn select(ws: &crate::workspace::Workspace, pattern: Option<&str>, unmodified: bool) -> Result<Vec<crate::models::ComponentId>> {
+    let manifest_root = (!ws.root.join(crate::workspace::BITMAP).exists())
+        .then(|| ws.bitmap().ok())
+        .flatten()
+        .and_then(|b| b.entries.iter().find(|e| e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR).map(|e| e.id()));
+    let wants_root = |root: &crate::models::ComponentId| match pattern {
+        Some(p) => p.split(',').map(str::trim).any(|p| crate::models::matches_pattern(root, p) || root.to_string() == p || root.name == p),
+        None => unmodified,
+    };
+    let mut ids = match crate::check_types::select(ws, pattern, unmodified) {
+        Ok(ids) => ids,
+        // a pattern only the root package matches
+        Err(_) if manifest_root.as_ref().is_some_and(|r| wants_root(r)) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    if let Some(root) = manifest_root.filter(|r| wants_root(r) && !ids.contains(r)) {
+        ids.push(root);
+    }
+    Ok(ids)
+}
+
+/// The API of each of the workspace components `ids`, in parallel.
+pub fn workspace_api(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<PackageApi>> {
+    use rayon::prelude::*;
+    let bitmap = ws.bitmap()?;
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| ids.contains(&e.id())).collect();
+    let packages = std::sync::Arc::new(workspace_packages(ws)?);
+    let mut out: Vec<PackageApi> = entries.par_iter().map(|e| package_api_in(&e.id().to_string(), &ws.root.join(e.root_dir()), e.main_file(), &packages)).collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "function" => 0,
+        "class" => 1,
+        "variable" => 2,
+        "interface" => 3,
+        "type" => 4,
+        "enum" => 5,
+        "namespace" => 6,
+        _ => 7,
+    }
+}
+
+/// How much reading one package's API may do: module reads (a module's exports, or one name looked up through a
+/// module that's still being read) and bases resolved. Far above what a large generated SDK needs (thousands of
+/// models, each read once); past it, bases are left unread - reviewed, never followed without bound.
+const EXTRACT_STEPS: usize = 400_000;
+/// ... and how long it may take, whatever the steps (a backstop: steps are what keeps verdicts deterministic).
+const EXTRACT_SECS: u64 = 60;
+/// How deep modules may nest while being read (a chain of bases each read through the namespace that re-exports it
+/// nests a few modules per base): deeper, a base isn't followed - reviewed - rather than the stack overflowing.
+const MAX_NESTING: usize = 600;
+/// The stack reading a package's API runs on: its recursion follows the module graph.
+const EXTRACT_STACK: usize = 256 << 20;
+
+struct Extractor {
+    dir: PathBuf,
+    /// by path, normalized (`a/b/../c.ts` is `a/c.ts`): a module reached by two relative paths is read once, and a
+    /// cycle through `../index` is seen as one
+    modules: HashMap<PathBuf, Option<(Lrc<Module>, Lrc<Tags>)>>,
+    exports: HashMap<PathBuf, Vec<ApiItem>>,
+    visiting: HashSet<PathBuf>,
+    /// names being looked up through a module that's still being read (`export_named`), against cycles
+    seeking: HashSet<(PathBuf, String)>,
+    /// each module's local bindings and function overloads, made once
+    locals: HashMap<PathBuf, Lrc<Locals>>,
+    /// the names each module exports, from its export statements alone (`export_names`)
+    names: HashMap<PathBuf, Lrc<HashSet<String>>>,
+    problems: Vec<(String, String)>,
+    /// the workspace's packages a bare specifier may name (empty: re-exports of other packages stay as written)
+    packages: std::sync::Arc<WorkspacePackages>,
+    /// specifiers resolved, by (importing directory, specifier): a file's lookups are stat calls, made once
+    resolved: std::cell::RefCell<HashMap<(PathBuf, String), Option<PathBuf>>>,
+    /// installed packages' declaration entries, by (importing directory, specifier)
+    installed: std::cell::RefCell<HashMap<(PathBuf, String), Option<PathBuf>>>,
+    steps: usize,
+    max_steps: usize,
+    started: std::time::Instant,
+    /// the budget is spent: no more bases are followed
+    spent: bool,
+    /// why reading left something unfollowed (the budget ran out, or modules nested too deep)
+    exhausted: Option<String>,
+}
+
+/// A module's local bindings, and its functions' overloads.
+type Locals = (HashMap<String, Binding>, HashMap<String, Vec<(String, String)>>);
+
+/// What a local name in a module is bound to.
+enum Binding {
+    Item(ApiItem),
+    /// `import { imported as local } from src` (`default` for a default import, `*` for a namespace one)
+    Import { src: String, imported: String },
+}
+
+impl Extractor {
+    fn new(dir: &Path, packages: &std::sync::Arc<WorkspacePackages>) -> Self {
+        Extractor {
+            dir: dir.to_path_buf(),
+            modules: HashMap::new(),
+            exports: HashMap::new(),
+            visiting: HashSet::new(),
+            seeking: HashSet::new(),
+            locals: HashMap::new(),
+            names: HashMap::new(),
+            problems: Vec::new(),
+            packages: packages.clone(),
+            resolved: Default::default(),
+            installed: Default::default(),
+            steps: 0,
+            max_steps: EXTRACT_STEPS,
+            started: std::time::Instant::now(),
+            spent: false,
+            exhausted: None,
+        }
+    }
+
+    /// A module's local bindings and overloads (`local_bindings`, `overloads_of`), once.
+    fn locals(&mut self, path: &Path, module: &Module, file: &str, tags: &Tags) -> Lrc<Locals> {
+        if let Some(l) = self.locals.get(path) {
+            return l.clone();
+        }
+        let l = Lrc::new((local_bindings(module, file, tags), overloads_of(module)));
+        self.locals.insert(path.to_path_buf(), l.clone());
+        l
+    }
+
+    /// The names the module at `path` may export, from its export statements alone - what it declares, re-exports
+    /// by name, and what the modules it re-exports `*` from may (none of it read further): so a name looked up
+    /// through `export *` reads only the module that has it. Once per module; a module in a cycle of `export *`s
+    /// adds nothing to itself.
+    fn export_names(&mut self, path: &Path) -> Lrc<HashSet<String>> {
+        if let Some(n) = self.names.get(path) {
+            return n.clone();
+        }
+        // (while it's being listed: what it adds so far - nothing - for a cycle back to it)
+        self.names.insert(path.to_path_buf(), Lrc::new(HashSet::new()));
+        let mut out = HashSet::new();
+        if let Some((module, tags)) = self.parse(path) {
+            for item in &module.body {
+                let ModuleItem::ModuleDecl(decl) = item else { continue };
+                match decl {
+                    ModuleDecl::ExportDecl(e) => match declared_names(&e.decl) {
+                        Some(names) => out.extend(names),
+                        None => out.extend(decl_items(&e.decl, "", &tags).into_iter().map(|i| i.name)),
+                    },
+                    ModuleDecl::ExportDefaultDecl(_) | ModuleDecl::ExportDefaultExpr(_) => {
+                        out.insert("default".to_string());
+                    }
+                    ModuleDecl::ExportNamed(e) => {
+                        for spec in &e.specifiers {
+                            out.insert(match spec {
+                                ExportSpecifier::Named(n) => n.exported.as_ref().map(export_name).unwrap_or_else(|| export_name(&n.orig)),
+                                ExportSpecifier::Namespace(n) => export_name(&n.name),
+                                ExportSpecifier::Default(d) => d.exported.sym.to_string(),
+                            });
+                        }
+                    }
+                    ModuleDecl::ExportAll(e) => {
+                        let src = e.src.value.to_atom_lossy().to_string();
+                        if let Some(target) = self.resolve(path, &src).filter(|t| is_code(t)) {
+                            out.extend(self.export_names(&target).iter().filter(|n| *n != "default").cloned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let out = Lrc::new(out);
+        self.names.insert(path.to_path_buf(), out.clone());
+        out
+    }
+
+    /// Whether modules being read nest too deep to read another inside them (`MAX_NESTING`); said once.
+    fn too_deep(&mut self) -> bool {
+        let deep = self.visiting.len() + self.seeking.len() >= MAX_NESTING;
+        if deep && self.exhausted.is_none() {
+            self.exhausted = Some(format!("modules nest more than {MAX_NESTING} deep, so bases past that are reviewed"));
+        }
+        deep
+    }
+
+    /// One more step of work; false once the budget is spent (and from then on).
+    fn step(&mut self) -> bool {
+        if self.spent {
+            return false;
+        }
+        self.steps += 1;
+        // (the clock read every so often: it's a backstop)
+        let late = self.steps % 256 == 0 && self.started.elapsed().as_secs() >= EXTRACT_SECS;
+        if self.steps > self.max_steps || late {
+            self.spent = true;
+            self.exhausted = Some(if late { format!("reading it took over {EXTRACT_SECS}s") } else { format!("reading it took over {} steps", self.max_steps) } + ", so bases left unread are reviewed");
+            return false;
+        }
+        true
+    }
+
+    /// A module's exports as `bitx api` lists them: summaries filled, sorted by kind then name.
+    fn sorted_exports(&mut self, path: &Path) -> Vec<ApiItem> {
+        let mut items = self.exports_of(&normalized(path.to_path_buf()));
+        for i in &mut items {
+            if i.summary.is_empty() {
+                i.summary = one_line(&i.signature);
+            }
+        }
+        items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
+        items
+    }
+
+    fn rel(&self, p: &Path) -> String {
+        if let Ok(r) = p.strip_prefix(&self.dir) {
+            return r.to_string_lossy().replace('\\', "/");
+        }
+        // a file of another workspace package (a re-export followed into it): `<package>/<path>`
+        if let Some((name, r)) = self.packages.dirs.iter().find_map(|(n, d)| p.strip_prefix(d).ok().map(|r| (n, r))) {
+            return format!("{name}/{}", r.to_string_lossy().replace('\\', "/"));
+        }
+        p.to_string_lossy().replace('\\', "/")
+    }
+
+    fn parse(&mut self, path: &Path) -> Option<(Lrc<Module>, Lrc<Tags>)> {
+        if let Some(m) = self.modules.get(path) {
+            return m.clone();
+        }
+        let parsed = parse_module(path);
+        let m = match parsed {
+            Ok((m, tags)) => Some((Lrc::new(m), Lrc::new(tags))),
+            Err(e) => {
+                self.problems.push((self.rel(path), e.to_string()));
+                None
+            }
+        };
+        self.modules.insert(path.to_path_buf(), m.clone());
+        m
+    }
+
+    /// A relative specifier from `from`, resolved to a file of the package (TypeScript's lookup order), its path
+    /// normalized; once per importing directory and specifier.
+    fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        let key = (from.parent().map(Path::to_path_buf).unwrap_or_default(), spec.to_string());
+        if let Some(r) = self.resolved.borrow().get(&key) {
+            return r.clone();
+        }
+        let r = self.resolve_uncached(from, spec).map(normalized);
+        self.resolved.borrow_mut().insert(key, r.clone());
+        r
+    }
+
+    fn resolve_uncached(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        if !spec.starts_with('.') {
+            // another workspace package (or one of its subpaths), read from its source; anything else is external -
+            // but inside an installed package's types (a base class read there), its own imports are followed too
+            let workspace = self.packages.entries.get(spec).filter(|f| f.is_file()).cloned();
+            let installed = || from.components().any(|c| c.as_os_str() == "node_modules").then(|| self.installed_types(from, spec)).flatten();
+            return workspace.or_else(installed);
+        }
+        let base = from.parent()?.join(spec);
+        let exts = ["ts", "tsx", "mts", "cts", "d.ts", "js", "jsx", "mjs", "cjs"];
+        // `./x.js` written for ESM resolves to `./x.ts`
+        let stem = base.to_string_lossy().trim_end_matches(".js").trim_end_matches(".jsx").to_string();
+        // (`./x.js` beside `x.ts` or `x.d.ts`: the TypeScript one - a build in place, or CommonJS with declarations)
+        let js = [".js", ".jsx", ".mjs", ".cjs"].iter().any(|e| spec.ends_with(e));
+        let mut candidates = if js { Vec::new() } else { vec![base.clone()] };
+        candidates.extend(exts.iter().map(|e| PathBuf::from(format!("{stem}.{e}"))));
+        if js {
+            let s = base.to_string_lossy();
+            candidates.extend(declaration_beside(&s).into_iter().map(PathBuf::from));
+            candidates.push(base.clone());
+        }
+        candidates.extend(exts.iter().map(|e| base.join(format!("index.{e}"))));
+        candidates.into_iter().find(|c| c.is_file())
+    }
+
+    /// `installed_types`, once per importing directory and specifier.
+    fn installed_types(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        let key = (from.parent().map(Path::to_path_buf).unwrap_or_default(), spec.to_string());
+        if let Some(r) = self.installed.borrow().get(&key) {
+            return r.clone();
+        }
+        let r = installed_types(from, spec).map(normalized);
+        self.installed.borrow_mut().insert(key, r.clone());
+        r
+    }
+
+    /// Every export of the module at `path`.
+    fn exports_of(&mut self, path: &Path) -> Vec<ApiItem> {
+        self.read_exports(path);
+        self.exports.get(path).cloned().unwrap_or_default()
+    }
+
+    /// Reads the module at `path` into `exports` (once; not while it's being read - a cycle).
+    fn read_exports(&mut self, path: &Path) {
+        if self.exports.contains_key(path) || self.visiting.contains(path) || self.too_deep() {
+            return;
+        }
+        self.visiting.insert(path.to_path_buf());
+        self.step();
+        if let Some(out) = self.collect(path, None) {
+            self.exports.insert(path.to_path_buf(), out);
+        }
+        self.visiting.remove(path);
+    }
+
+    /// Export `name` of the module at `path`. A module that's still being read - a cycle: a model that extends
+    /// `ns.Base` through the `../index` that re-exports it - has the name looked up through its declarations
+    /// alone (`collect` for that one name), so the cycle is never entered again.
+    fn export_named(&mut self, path: &Path, name: &str) -> Option<ApiItem> {
+        if !self.visiting.contains(path) {
+            self.read_exports(path);
+            return self.exports.get(path)?.iter().find(|i| i.name == name).cloned();
+        }
+        let key = (path.to_path_buf(), name.to_string());
+        if !self.step() || self.too_deep() || !self.seeking.insert(key.clone()) {
+            return None;
+        }
+        let found = self.collect(path, Some(name)).and_then(|items| items.into_iter().find(|i| i.name == name));
+        self.seeking.remove(&key);
+        found
+    }
+
+    /// The exports of the module at `path` (None when it can't be parsed) - or, with `only`, those named `only`:
+    /// re-exports followed only where they may export it.
+    fn collect(&mut self, path: &Path, only: Option<&str>) -> Option<Vec<ApiItem>> {
+        let (module, tags) = self.parse(path)?;
+        let wanted = |name: &str| only.is_none_or(|o| o == name);
+        let file = self.rel(path);
+        let locals = self.locals(path, &module, &file, &tags);
+        let (bindings, overloads) = (&locals.0, &locals.1);
+        let mut out: Vec<ApiItem> = Vec::new();
+        // (each name's place in `out`: an index module re-exports thousands)
+        let mut at: HashMap<String, usize> = HashMap::new();
+        // (a name declared again - a function's overloads - is its first item: `with_overloads` carries the rest)
+        let mut push = |out: &mut Vec<ApiItem>, item: ApiItem| match at.get(&item.name) {
+            None => {
+                at.insert(item.name.clone(), out.len());
+                out.push(item)
+            }
+            // a class (function, interface, enum) merged with a namespace of the same name (`class X {}` and
+            // `namespace X {}`): the class is the API, whichever is declared first
+            Some(&i) if merges_over(&out[i], &item) => out[i] = item,
+            Some(_) => {}
+        };
+        for item in &module.body {
+            let ModuleItem::ModuleDecl(decl) = item else { continue };
+            match decl {
+                // (looking for one name: a declaration of others isn't read)
+                ModuleDecl::ExportDecl(e) if only.is_some_and(|o| declared_names(&e.decl).is_some_and(|n| !n.iter().any(|n| n == o))) => {}
+                ModuleDecl::ExportDecl(e) => {
+                    for item in decl_items(&e.decl, &file, &tags).into_iter().filter(|i| wanted(&i.name)) {
+                        let local = item.name.clone();
+                        let mut item = with_overloads(item, overloads, &local);
+                        item.release = item.release.or_else(|| tag_at(&tags, e.span.lo));
+                        push(&mut out, item);
+                    }
+                }
+                ModuleDecl::ExportDefaultDecl(_) | ModuleDecl::ExportDefaultExpr(_) if !wanted("default") => {}
+                ModuleDecl::ExportDefaultDecl(e) => {
+                    let mut item = match &e.decl {
+                        // a default class is a class: its members compared like a named one's
+                        DefaultDecl::Class(c) => {
+                            let decl = Decl::Class(ClassDecl { ident: c.ident.clone().unwrap_or_else(|| Ident::new_no_ctxt("default".into(), c.class.span)), declare: false, class: c.class.clone() });
+                            let mut i = decl_items(&decl, &file, &tags).remove(0);
+                            let (_, signature) = default_decl_signature(&e.decl);
+                            i.name = "default".into();
+                            i.signature = signature;
+                            i
+                        }
+                        _ => {
+                            let (kind, signature) = default_decl_signature(&e.decl);
+                            ApiItem { name: "default".into(), kind, signature, file: file.clone(), ..Default::default() }
+                        }
+                    };
+                    item.release = tag_at(&tags, e.span.lo);
+                    push(&mut out, with_overloads(item, &overloads, "default"));
+                }
+                ModuleDecl::ExportDefaultExpr(e) => {
+                    let item = match &*e.expr {
+                        Expr::Ident(i) => self.binding_item(path, &bindings, &i.sym, "default"),
+                        expr => Some(ApiItem { name: "default".into(), kind: expr_kind(expr).into(), signature: format!("export default {}", expr_signature(expr)), file: file.clone(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() }),
+                    };
+                    if let Some(item) = item {
+                        push(&mut out, item);
+                    }
+                }
+                ModuleDecl::ExportNamed(e) => {
+                    for spec in &e.specifiers {
+                        match spec {
+                            ExportSpecifier::Named(n) => {
+                                let orig = export_name(&n.orig);
+                                let exported = n.exported.as_ref().map(export_name).unwrap_or_else(|| orig.clone());
+                                if !wanted(&exported) {
+                                    continue;
+                                }
+                                let item = match &e.src {
+                                    Some(src) => self.import_item(path, &src.value.to_atom_lossy(), &orig, &exported),
+                                    None => self.binding_item(path, &bindings, &orig, &exported),
+                                };
+                                if let Some(mut item) = item {
+                                    item.type_only |= e.type_only || n.is_type_only;
+                                    push(&mut out, item);
+                                }
+                            }
+                            ExportSpecifier::Namespace(n) => {
+                                let name = export_name(&n.name);
+                                if !wanted(&name) {
+                                    continue;
+                                }
+                                let src = e.src.as_ref().map(|s| s.value.to_atom_lossy().to_string()).unwrap_or_default();
+                                // its exports are its members: one removed breaks `ns.x`
+                                let members = self.resolve(path, &src).filter(|t| is_code(t)).map(|t| module_members(&self.exports_of(&t))).unwrap_or_default();
+                                push(&mut out, ApiItem { name: name.clone(), kind: "module".into(), signature: format!("export * as {name} from '{src}'"), file: file.clone(), type_only: e.type_only, summary: String::new(), members, ..Default::default() });
+                            }
+                            ExportSpecifier::Default(d) if wanted(&d.exported.sym) => {
+                                let src = e.src.as_ref().map(|s| s.value.to_atom_lossy().to_string()).unwrap_or_default();
+                                if let Some(item) = self.import_item(path, &src, "default", &d.exported.sym) {
+                                    push(&mut out, item);
+                                }
+                            }
+                            ExportSpecifier::Default(_) => {}
+                        }
+                    }
+                }
+                ModuleDecl::ExportAll(e) => {
+                    let src = e.src.value.to_atom_lossy().to_string();
+                    match self.resolve(path, &src) {
+                        Some(target) if !is_code(&target) => {}
+                        Some(target) => match only {
+                            None => {
+                                for mut item in self.exports_of(&target) {
+                                    if item.name != "default" {
+                                        item.type_only |= e.type_only;
+                                        push(&mut out, item);
+                                    }
+                                }
+                            }
+                            Some("default") => {}
+                            // (a module that can't export it isn't read for it)
+                            Some(name) if !self.export_names(&target).contains(name) => {}
+                            Some(name) => {
+                                if let Some(mut item) = self.export_named(&target, name) {
+                                    item.type_only |= e.type_only;
+                                    push(&mut out, item);
+                                }
+                            }
+                        },
+                        None if only.is_some() => {}
+                        None => {
+                            // another package's exports, re-exported: what its installed types export, when they're
+                            // there (an export moved into a sibling package is still exported, through this)
+                            let members = self.installed_exports(path, &src).map(|items| module_members(&items)).unwrap_or_default();
+                            push(&mut out, ApiItem { name: format!("* from {src}"), kind: "module".into(), signature: format!("export * from '{src}'"), file: file.clone(), type_only: e.type_only, summary: String::new(), members, ..Default::default() })
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // a class or interface declared here: with what it inherits from the bases it extends
+        for item in out.iter_mut().filter(|i| matches!(i.kind.as_str(), "class" | "interface") && i.file == file) {
+            self.inherit(path, &bindings, item, 0);
+        }
+        // a const that aliases a function or a class's (static) method this package declares: its signature
+        for item in out.iter_mut().filter(|i| i.kind == "variable" && i.file == file) {
+            if let Some(resolved) = self.alias_signature(path, &bindings, item) {
+                item.summary = one_line(resolved.lines().next().unwrap_or_default());
+                item.signature = format!("{}\n{resolved}", item.signature);
+            }
+        }
+        Some(out)
+    }
+
+    /// A class's or interface's members with those of the bases it extends: each base resolved where it's declared
+    /// (this module, another file, a workspace package, or - for a class - an installed package's types), its
+    /// members not declared here again added with `from` naming it (a constructor only when the class has none), and
+    /// a base whose members can't be read (a mixin call, a global, a package that isn't installed) named in
+    /// `unresolved_bases`. So a member moved into a base the class now extends is still the class's.
+    fn inherit(&mut self, path: &Path, bindings: &HashMap<String, Binding>, item: &mut ApiItem, depth: usize) {
+        if depth > 8 || item.members.iter().any(|m| m.from.is_some()) || !item.unresolved_bases.is_empty() {
+            return;
+        }
+        let class = item.kind == "class";
+        for base in extends_of(&item.summary) {
+            let mut found = Vec::new();
+            // (past the budget, a base isn't read: what it brings is reviewed)
+            let resolved = self.step() && !self.too_deep() && self.resolve_base(path, bindings, &base, class, depth, &mut found);
+            if !resolved {
+                item.unresolved_bases.push(base.clone());
+            }
+            for b in found {
+                item.unresolved_bases.extend(b.unresolved_bases.iter().cloned());
+                let label = b.name.clone();
+                let has_constructor = item.members.iter().any(|m| m.kind == "constructor");
+                // (by name and staticness, looked up - not searched: a base may bring hundreds of members)
+                let own: HashSet<(String, bool)> = item.members.iter().filter(|x| x.from.is_none()).map(|x| (x.name.clone(), x.is_static)).collect();
+                let mut brought: HashSet<(String, bool, String)> = item.members.iter().filter(|x| x.from.is_some()).map(|x| (x.name.clone(), x.is_static, x.signature.clone())).collect();
+                for m in b.members.iter().filter(|m| !m.internal) {
+                    // declared here again: the class's own (an override); a constructor only when it declares none
+                    let own = if m.kind == "constructor" { has_constructor } else { own.contains(&(m.name.clone(), m.is_static)) };
+                    // (an interface member another base already brought: once)
+                    if !own && brought.insert((m.name.clone(), m.is_static, m.signature.clone())) {
+                        item.members.push(ApiMember { from: Some(m.from.clone().unwrap_or_else(|| label.clone())), ..m.clone() });
+                    }
+                }
+            }
+        }
+        item.unresolved_bases.dedup();
+    }
+
+    /// The class or interface a base expression (`Base`, `Base<T>`, `ns.Base`, `Mixin(Base)`) stands for, into
+    /// `found`; false when what it brings can't all be read (a mixin's own members, a name declared nowhere here).
+    fn resolve_base(&mut self, path: &Path, bindings: &HashMap<String, Binding>, base: &str, class: bool, depth: usize, found: &mut Vec<ApiItem>) -> bool {
+        let base = base.trim();
+        // `Mixin(Base)`: what the mixin adds is a call's result - Base's members are still inherited
+        if let Some(open) = base.find('(').filter(|i| !base[..*i].contains('<')) {
+            let args = base[open + 1..].trim_end().strip_suffix(')').unwrap_or(&base[open + 1..]);
+            for a in split_top(args, ',') {
+                let a = a.trim();
+                if !a.is_empty() && a.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$') {
+                    self.resolve_base(path, bindings, a, class, depth, found);
+                }
+            }
+            return false;
+        }
+        let name = base.split('<').next().unwrap_or(base).trim();
+        let wanted = |i: &ApiItem| i.kind == if class { "class" } else { "interface" } || (!class && i.kind == "type" && !i.members.is_empty());
+        let item = match name.split_once('.') {
+            // `ns.Base`: a namespace import's export
+            Some((ns, member)) => match bindings.get(ns) {
+                Some(Binding::Import { src, imported }) if imported == "*" => {
+                    let (src, member) = (src.clone(), member.to_string());
+                    match self.resolve(path, &src).filter(|t| is_code(t)) {
+                        Some(t) => self.export_named(&t, &member),
+                        None if class => self.installed_export(path, &src, &member),
+                        None => None,
+                    }
+                }
+                _ => None,
+            },
+            None => match bindings.get(name) {
+                Some(Binding::Item(i)) => {
+                    let mut i = i.clone();
+                    self.inherit(path, bindings, &mut i, depth + 1);
+                    Some(i)
+                }
+                Some(Binding::Import { src, imported }) => {
+                    let (src, imported) = (src.clone(), imported.clone());
+                    let problems = self.problems.len();
+                    let i = self.import_item(path, &src, &imported, name);
+                    self.problems.truncate(problems);
+                    match i {
+                        Some(i) if i.kind == "re-export" && class => self.installed_export(path, &src, &imported),
+                        other => other,
+                    }
+                }
+                None => None,
+            },
+        };
+        match item.filter(|i| wanted(i)) {
+            Some(i) => {
+                found.push(ApiItem { name: name.to_string(), ..i });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Export `name` of an installed package (`src` from `path`), read from its type declarations: a base class
+    /// from another package.
+    fn installed_export(&mut self, path: &Path, src: &str, name: &str) -> Option<ApiItem> {
+        let file = self.installed_types(path, src)?;
+        let problems = self.problems.len();
+        let item = self.export_named(&file, name);
+        self.problems.truncate(problems);
+        item
+    }
+
+    /// The exports of an installed package (`src` from `path`), read from its type declarations; None when it has
+    /// none here. Its parse problems aren't the package's.
+    fn installed_exports(&mut self, path: &Path, src: &str) -> Option<Vec<ApiItem>> {
+        let file = self.installed_types(path, src)?;
+        let problems = self.problems.len();
+        let items = self.exports_of(&file);
+        self.problems.truncate(problems);
+        Some(items)
+    }
+
+    /// `const x = Y` / `const x = Y.m` (zod: `const recordType = ZodRecord.create`): the signature of what it
+    /// aliases when this package declares it - a function's (all its overloads), a class's, or a class member's (all
+    /// its overloads, static ones first). Syntax only: the const's type isn't inferred, the name is followed.
+    fn alias_signature(&mut self, path: &Path, bindings: &HashMap<String, Binding>, item: &ApiItem) -> Option<String> {
+        let rest = item.signature.strip_prefix("const ")?;
+        let (_, rhs) = rest.split_once(" = ")?;
+        let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !s.starts_with(|c: char| c.is_ascii_digit());
+        let (base, member) = match rhs.split_once('.') {
+            Some((b, m)) if ident(b) && ident(m) => (b, Some(m)),
+            None if ident(rhs) => (rhs, None),
+            _ => return None,
+        };
+        let target = match bindings.get(base)? {
+            Binding::Item(i) => i.clone(),
+            Binding::Import { src, imported } => {
+                let (src, imported) = (src.clone(), imported.clone());
+                self.import_item(path, &src, &imported, base)?
+            }
+        };
+        match member {
+            // a function, a class, or a const holding a function (`const useX = (…): R => …`, its signature has `=>`)
+            None => (matches!(target.kind.as_str(), "function" | "class") || (target.kind == "variable" && target.signature.contains("=>"))).then(|| target.signature.clone()),
+            Some(m) if target.kind == "class" => {
+                let named: Vec<&ApiMember> = target.members.iter().filter(|x| x.name == m).collect();
+                let statics: Vec<&ApiMember> = named.iter().copied().filter(|x| x.is_static).collect();
+                let pick = if statics.is_empty() { named } else { statics };
+                (!pick.is_empty()).then(|| pick.iter().map(|x| x.signature.as_str()).collect::<Vec<_>>().join("\n"))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// The item a local name of `path` stands for, exported as `exported`.
+    fn binding_item(&mut self, path: &Path, bindings: &HashMap<String, Binding>, local: &str, exported: &str) -> Option<ApiItem> {
+        match bindings.get(local)? {
+            Binding::Item(item) => Some(ApiItem { name: exported.to_string(), ..item.clone() }),
+            Binding::Import { src, imported } => {
+                let (src, imported) = (src.clone(), imported.clone());
+                self.import_item(path, &src, &imported, exported)
+            }
+        }
+    }
+
+    /// Export `name` of the module `src` imports from `path`, exported again as `exported`.
+    fn import_item(&mut self, path: &Path, src: &str, name: &str, exported: &str) -> Option<ApiItem> {
+        if let Some(target) = self.resolve(path, src).filter(|t| !is_code(t)) {
+            // a style, document or asset module: exported as a value, not parsed
+            let signature = if name == exported { format!("export {{ {name} }} from '{src}'") } else { format!("export {{ {name} as {exported} }} from '{src}'") };
+            return Some(ApiItem { name: exported.to_string(), kind: "asset".into(), signature, file: self.rel(&target), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() });
+        }
+        let Some(target) = self.resolve(path, src) else {
+            // another package's export, re-exported
+            let signature = if name == exported { format!("export {{ {name} }} from '{src}'") } else { format!("export {{ {name} as {exported} }} from '{src}'") };
+            return Some(ApiItem { name: exported.to_string(), kind: "re-export".into(), signature, file: src.to_string(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() });
+        };
+        if name == "*" {
+            let members = module_members(&self.exports_of(&target));
+            return Some(ApiItem { name: exported.to_string(), kind: "module".into(), signature: format!("export * as {exported} from '{src}'"), file: self.rel(&target), type_only: false, summary: String::new(), members, ..Default::default() });
+        }
+        let found = self.export_named(&target, name);
+        if found.is_none() {
+            self.problems.push((format!("{} → {src}", self.rel(path)), format!("no export named {name}")));
+            // another workspace package followed in, whose API as read here lacks the name: the re-export stays as
+            // written (what it was before packages were followed), never dropped
+            if !src.starts_with('.') {
+                let signature = if name == exported { format!("export {{ {name} }} from '{src}'") } else { format!("export {{ {name} as {exported} }} from '{src}'") };
+                return Some(ApiItem { name: exported.to_string(), kind: "re-export".into(), signature, file: src.to_string(), type_only: false, summary: String::new(), members: Vec::new(), ..Default::default() });
+            }
+        }
+        found.map(|i| ApiItem { name: exported.to_string(), ..i })
+    }
+}
+
+/// A module's exports as the members of a namespace that re-exports it (`export * as ns`, `export * from 'pkg'`):
+/// each by name, kind and one-line signature; `@internal` ones aren't API.
+fn module_members(items: &[ApiItem]) -> Vec<ApiMember> {
+    items
+        .iter()
+        .filter(|i| !i.name.starts_with("* from "))
+        .map(|i| {
+            let summary = if i.summary.is_empty() { one_line(&i.signature) } else { one_line(&i.summary) };
+            ApiMember { internal: i.release.as_deref() == Some("internal"), release: i.release.clone().filter(|r| r != "internal"), ..member(i.name.clone(), &i.kind, summary, false) }
+        })
+        .collect()
+}
+
+/// `path` with its `.` and `..` components resolved, so a module has one path however it's reached (`a/b/../c.ts` is
+/// `a/c.ts`). Lexically - but a `..` after a link (a pnpm package directory) goes where the file system goes: up
+/// from the link's target.
+fn normalized(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    if !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return path;
+    }
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+                if std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) {
+                    match std::fs::canonicalize(&out) {
+                        Ok(real) => out = real,
+                        Err(_) => return path,
+                    }
+                }
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The type declarations of an installed package `spec` (`pkg`, `@scope/pkg`, `pkg/sub`), from the nearest
+/// `node_modules` above `from`: its package.json's `types`/`typings`, its `exports` `types` condition, else the
+/// `.d.ts` beside its `main` or `index.d.ts`.
+fn installed_types(from: &Path, spec: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = spec.split('/').collect();
+    let (pkg, sub) = if spec.starts_with('@') { (parts.get(..2)?.join("/"), parts[2..].join("/")) } else { (parts[0].to_string(), parts[1..].join("/")) };
+    let mut dir = from.parent();
+    while let Some(d) = dir {
+        let root = d.join("node_modules").join(&pkg);
+        if root.join("package.json").is_file() {
+            return declaration_entry(&root, &sub);
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The declaration file of a package directory's entry (`sub` empty) or subpath.
+fn declaration_entry(root: &Path, sub: &str) -> Option<PathBuf> {
+    let pj: Value = std::fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let key = if sub.is_empty() { ".".to_string() } else { format!("./{sub}") };
+    let mut candidates: Vec<String> = Vec::new();
+    fn types_of(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(t) = m.get("types").and_then(|t| t.as_str()) {
+                    out.push(t.to_string());
+                }
+                for (k, x) in m {
+                    if k != "types" {
+                        types_of(x, out);
+                    }
+                }
+            }
+            Value::String(s) if s.ends_with(".d.ts") || s.ends_with(".d.mts") || s.ends_with(".d.cts") => out.push(s.clone()),
+            _ => {}
+        }
+    }
+    match &pj["exports"] {
+        Value::Object(m) if m.keys().any(|k| k.starts_with('.')) => types_of(m.get(&key).unwrap_or(&Value::Null), &mut candidates),
+        other if sub.is_empty() => types_of(other, &mut candidates),
+        _ => {}
+    }
+    if sub.is_empty() {
+        for k in ["types", "typings"] {
+            candidates.extend(pj[k].as_str().map(String::from));
+        }
+        if let Some(m) = pj["main"].as_str() {
+            candidates.extend(declaration_beside(m));
+        }
+        candidates.push("index.d.ts".into());
+    } else {
+        candidates.push(format!("{sub}.d.ts"));
+        candidates.push(format!("{sub}/index.d.ts"));
+    }
+    candidates.into_iter().map(|c| root.join(c.trim_start_matches("./"))).find(|p| p.is_file())
+}
+
+/// The declaration files that may sit beside a JavaScript file: `index.js` → `index.d.ts`, `x.cjs` → `x.d.cts`.
+fn declaration_beside(js: &str) -> Vec<String> {
+    let js = js.trim_start_matches("./");
+    for (ext, decl) in [(".mjs", ".d.mts"), (".cjs", ".d.cts"), (".jsx", ".d.ts"), (".js", ".d.ts")] {
+        if let Some(stem) = js.strip_suffix(ext) {
+            return vec![format!("{stem}{decl}"), format!("{stem}.d.ts")];
+        }
+    }
+    Vec::new()
+}
+
+/// A module bitx parses (JavaScript or TypeScript), not a style, document or asset one.
+fn is_code(path: &Path) -> bool {
+    matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"))
+}
+
+/// The TSDoc release tag (`@internal`, `@alpha`, `@beta`, `@experimental`) of each declaration whose doc comment
+/// has one, by where the declaration starts.
+type Tags = HashMap<swc_common::BytePos, &'static str>;
+
+fn tag_at(tags: &Tags, pos: swc_common::BytePos) -> Option<String> {
+    tags.get(&pos).map(|t| t.to_string())
+}
+
+/// A doc comment's release tag: `@internal`, `@alpha`, `@beta` or `@experimental` as a whole word.
+fn release_tag(doc: &str) -> Option<&'static str> {
+    ["internal", "alpha", "beta", "experimental"].into_iter().find(|t| {
+        doc.match_indices(&format!("@{t}")).any(|(i, m)| !doc[i + m.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') && (i == 0 || !doc[..i].ends_with('{')))
+    })
+}
+
+fn parse_module(path: &Path) -> Result<(Module, Tags)> {
+    let src = std::fs::read_to_string(path)?;
+    let name = path.to_string_lossy();
+    let syntax = if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts") {
+        Syntax::Typescript(TsSyntax { decorators: true, dts: name.ends_with(".d.ts"), ..Default::default() })
+    } else if name.ends_with(".tsx") {
+        Syntax::Typescript(TsSyntax { tsx: true, decorators: true, ..Default::default() })
+    } else {
+        Syntax::Es(EsSyntax { jsx: true, decorators: true, ..Default::default() })
+    };
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(Lrc::new(FileName::Custom(name.to_string())), src);
+    let comments = swc_common::comments::SingleThreadedComments::default();
+    let mut parser = Parser::new(syntax, StringInput::from(&*fm), Some(&comments));
+    let module = parser.parse_module().map_err(|e| anyhow!("parse error: {:?}", e.kind()))?;
+    let (leading, _) = comments.borrow_all();
+    // the doc comment right before a declaration (its last `/** */`)
+    let tags = leading
+        .iter()
+        .filter_map(|(pos, cs)| {
+            let doc = cs.iter().rev().find(|c| c.kind == swc_common::comments::CommentKind::Block && c.text.starts_with('*'))?;
+            release_tag(&doc.text).map(|t| (*pos, t))
+        })
+        .collect();
+    Ok((module, tags))
+}
+
+/// TypeScript overloads: for each function declared more than once in a module, its body-less declarations'
+/// (signature, summary) - what a caller sees (the implementation's signature isn't). Functions declared once aren't
+/// listed: their item is the declaration itself.
+fn overloads_of(module: &Module) -> HashMap<String, Vec<(String, String)>> {
+    let mut decls: HashMap<String, Vec<&FnDecl>> = HashMap::new();
+    // `export default function f(…): T;` overloads (redux's compose, uuid's v1ToV6), under "default"
+    let mut defaults: Vec<&FnExpr> = Vec::new();
+    for item in &module.body {
+        let f = match item {
+            ModuleItem::Stmt(Stmt::Decl(Decl::Fn(f))) => f,
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl { decl: Decl::Fn(f), .. })) => f,
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(ExportDefaultDecl { decl: DefaultDecl::Fn(f), .. })) => {
+                defaults.push(f);
+                continue;
+            }
+            _ => continue,
+        };
+        decls.entry(f.ident.sym.to_string()).or_default().push(f);
+    }
+    let default_sigs: Vec<(String, String)> = if defaults.len() > 1 {
+        defaults
+            .iter()
+            .filter(|f| f.function.body.is_none())
+            .map(|f| {
+                let (_, s) = default_decl_signature(&DefaultDecl::Fn((*f).clone()));
+                let summary = one_line(&s);
+                (s, summary)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut out: HashMap<String, Vec<(String, String)>> = decls
+        .into_iter()
+        .filter(|(_, ds)| ds.len() > 1)
+        .filter_map(|(name, ds)| {
+            let sigs: Vec<(String, String)> = ds
+                .iter()
+                .filter(|d| d.function.body.is_none())
+                .map(|d| {
+                    let mut f = (*d).clone();
+                    strip_function(&mut f.function);
+                    f.declare = false;
+                    (code(&Decl::Fn(f.clone())), fn_summary(&f.ident.sym, &f.function))
+                })
+                .collect();
+            (!sigs.is_empty()).then_some((name, sigs))
+        })
+        .collect();
+    if !default_sigs.is_empty() {
+        out.insert("default".into(), default_sigs);
+    }
+    out
+}
+
+/// A function item with its overloads, when it has them: every overload's signature, one per line (so removing or
+/// changing one changes the signature), and the first one's summary with how many more there are.
+fn with_overloads(mut item: ApiItem, overloads: &HashMap<String, Vec<(String, String)>>, local: &str) -> ApiItem {
+    if item.kind == "function" {
+        if let Some(sigs) = overloads.get(local) {
+            item.signature = sigs.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join("\n");
+            item.summary = match sigs.len() {
+                1 => sigs[0].1.clone(),
+                n => format!("{} (+{} overloads)", sigs[0].1, n - 1),
+            };
+            // each overload a member too, so a diff pairs them one by one (an overload added is a feature, a changed
+            // one is judged like any signature) - one declaration is a plain function
+            item.members = if sigs.len() > 1 { sigs.iter().map(|(_, summary)| member(local.to_string(), "overload", one_line(summary), false)).collect() } else { Vec::new() };
+        }
+    }
+    item
+}
+
+/// Names declared or imported at the top level of a module.
+fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, Binding> {
+    let overloads = overloads_of(module);
+    let mut out = HashMap::new();
+    for item in &module.body {
+        match item {
+            ModuleItem::Stmt(Stmt::Decl(d)) => {
+                for i in decl_items(d, file, tags) {
+                    let local = i.name.clone();
+                    let i = with_overloads(i, &overloads, &local);
+                    if !matches!(out.get(&local), Some(Binding::Item(prev)) if merges_over(&i, prev)) {
+                        if !matches!(out.get(&local), Some(Binding::Item(prev)) if merges_over(&i, prev)) {
+                        out.insert(local.clone(), Binding::Item(i));
+                    }
+                    }
+                }
+            }
+            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(e)) => {
+                for i in decl_items(&e.decl, file, tags) {
+                    let local = i.name.clone();
+                    let mut i = with_overloads(i, &overloads, &local);
+                    i.release = i.release.or_else(|| tag_at(tags, e.span.lo));
+                    out.insert(local.clone(), Binding::Item(i));
+                }
+            }
+            ModuleItem::ModuleDecl(ModuleDecl::Import(imp)) => {
+                let src = imp.src.value.to_atom_lossy().to_string();
+                for s in &imp.specifiers {
+                    let (local, imported) = match s {
+                        ImportSpecifier::Named(n) => (n.local.sym.to_string(), n.imported.as_ref().map(export_name).unwrap_or_else(|| n.local.sym.to_string())),
+                        ImportSpecifier::Default(d) => (d.local.sym.to_string(), "default".to_string()),
+                        ImportSpecifier::Namespace(n) => (n.local.sym.to_string(), "*".to_string()),
+                    };
+                    out.insert(local, Binding::Import { src: src.clone(), imported });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names a declaration declares, as `decl_items` names its items - None when that can't be told without them.
+fn declared_names(decl: &Decl) -> Option<Vec<String>> {
+    Some(match decl {
+        Decl::Fn(f) => vec![f.ident.sym.to_string()],
+        Decl::Class(c) => vec![c.ident.sym.to_string()],
+        Decl::TsInterface(i) => vec![i.id.sym.to_string()],
+        Decl::TsTypeAlias(t) => vec![t.id.sym.to_string()],
+        Decl::TsEnum(e) => vec![e.id.sym.to_string()],
+        _ => return None,
+    })
+}
+
+fn export_name(n: &ModuleExportName) -> String {
+    match n {
+        ModuleExportName::Ident(i) => i.sym.to_string(),
+        ModuleExportName::Str(s) => s.value.to_atom_lossy().to_string(),
+    }
+}
+
+fn code<N: swc_ecma_codegen::Node>(node: &N) -> String {
+    swc_ecma_codegen::to_code(node).trim().trim_end_matches(';').to_string()
+}
+
+/// The items a declaration introduces, each with its body-less signature.
+fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
+    use swc_common::Spanned;
+    let release = tag_at(tags, decl.span().lo);
+    let item = |name: String, kind: &str, signature: String| ApiItem { summary: one_line(&signature), name, kind: kind.into(), signature, file: file.to_string(), release: release.clone(), ..Default::default() };
+    match decl {
+        Decl::Fn(f) => {
+            let mut f = f.clone();
+            strip_function(&mut f.function);
+            f.declare = false;
+            let mut i = item(f.ident.sym.to_string(), "function", code(&Decl::Fn(f.clone())));
+            i.summary = fn_summary(&f.ident.sym, &f.function);
+            vec![i]
+        }
+        Decl::Class(c) => {
+            // an untyped property holding a function (`static create = (p?: P): T => …`): its signature is read from
+            // the declaration before stripping drops the value
+            let with_values = class_members(&c.class, tags);
+            let mut c = c.clone();
+            strip_class(&mut c.class);
+            c.declare = false;
+            let mut i = item(c.ident.sym.to_string(), "class", code(&Decl::Class(c.clone())));
+            i.members = class_members(&c.class, tags)
+                .into_iter()
+                .map(|m| match with_values.iter().find(|v| m.kind == "property" && v.kind == "property" && v.name == m.name && v.is_static == m.is_static && m.signature == m.name) {
+                    Some(v) => ApiMember { signature: v.signature.clone(), ..m },
+                    None => m,
+                })
+                .collect();
+            i.summary = class_summary(&c.ident.sym, &c.class);
+            vec![i]
+        }
+        Decl::Var(v) => v
+            .decls
+            .iter()
+            .flat_map(|d| {
+                let kind = match v.kind {
+                    VarDeclKind::Const => "const",
+                    VarDeclKind::Let => "let",
+                    VarDeclKind::Var => "var",
+                };
+                let Pat::Ident(b) = &d.name else {
+                    // `const { a, b } = f()`: each name, with where it comes from
+                    let from = d.init.as_deref().map(|i| match i {
+                        Expr::Call(c) => match &c.callee {
+                            Callee::Expr(e) => format!(" = {}(…)", code(&**e)),
+                            _ => " = call".to_string(),
+                        },
+                        other => format!(" = {}", expr_kind(other)),
+                    });
+                    let mut names = Vec::new();
+                    pat_names(&d.name, &mut names);
+                    return names.into_iter().map(|n| item(n.clone(), "variable", format!("{kind} {{ {n} }}{}", from.clone().unwrap_or_default()))).collect::<Vec<_>>();
+                };
+                let ty = match (&b.type_ann, d.init.as_deref()) {
+                    (Some(t), _) => format!(": {}", code(&*t.type_ann)),
+                    (None, Some(init)) => var_init_signature(init),
+                    (None, None) => String::new(),
+                };
+                let mut it = item(b.id.sym.to_string(), "variable", format!("{kind} {}{ty}", b.id.sym));
+                // an object of constants (`const Colors = { primary: '…' } as const`, `Object.freeze({…})`): its keys
+                // are API - one removed breaks `Colors.primary` (an untyped one only: a typed const has its type)
+                if b.type_ann.is_none() {
+                    it.members = d.init.as_deref().map(object_keys).unwrap_or_default();
+                }
+                vec![it]
+            })
+            .collect(),
+        Decl::TsInterface(i) => {
+            let mut it = item(i.id.sym.to_string(), "interface", code(&Decl::TsInterface(i.clone())));
+            it.members = interface_members(&i.body.body, tags);
+            let ext: Vec<String> = i.extends.iter().map(code).collect();
+            it.summary = format!("interface {}{}{}", i.id.sym, i.type_params.as_ref().map(|t| code(&**t)).unwrap_or_default(), if ext.is_empty() { String::new() } else { format!(" extends {}", ext.join(", ")) });
+            vec![it]
+        }
+        Decl::TsTypeAlias(t) => {
+            let mut it = item(t.id.sym.to_string(), "type", code(&Decl::TsTypeAlias(t.clone())));
+            // an object type (`type X = { a: string; b?: number }`) is compared member by member, as an interface is:
+            // to its callers it is one - an optional property added is a feature, not a whole type changed
+            if let TsType::TsTypeLit(lit) = &*t.type_ann {
+                it.members = interface_members(&lit.members, tags);
+                it.summary = format!("type {}{} = {{…}}", t.id.sym, t.type_params.as_ref().map(|p| code(&**p)).unwrap_or_default());
+            }
+            vec![it]
+        }
+        Decl::TsEnum(e) => {
+            let mut it = item(e.id.sym.to_string(), "enum", code(&Decl::TsEnum(e.clone())));
+            let names: Vec<String> = e.members.iter().map(|m| match &m.id {
+                TsEnumMemberId::Ident(i) => i.sym.to_string(),
+                TsEnumMemberId::Str(s) => s.value.to_atom_lossy().to_string(),
+            }).collect();
+            it.summary = format!("enum {} {{ {} }}", e.id.sym, names.join(", "));
+            it.members = e
+                .members
+                .iter()
+                .zip(names.iter())
+                .map(|(m, n)| member(n.clone(), "member", match &m.init {
+                    Some(init) => format!("{n} = {}", one_line(&code(&**init))),
+                    None => n.clone(),
+                }, false))
+                .collect();
+            vec![it]
+        }
+        Decl::TsModule(m) => {
+            let name = match &m.id {
+                TsModuleName::Ident(i) => i.sym.to_string(),
+                TsModuleName::Str(s) => s.value.to_atom_lossy().to_string(),
+            };
+            let mut it = item(name, "namespace", code(&Decl::TsModule(m.clone())));
+            // its exported declarations are its members: one removed breaks `NS.x`
+            if let Some(TsNamespaceBody::TsModuleBlock(block)) = &m.body {
+                for el in &block.body {
+                    if let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(e)) = el {
+                        for inner in decl_items(&e.decl, file, tags) {
+                            it.members.push(ApiMember { release: inner.release.clone().filter(|r| r != "internal"), internal: inner.release.as_deref() == Some("internal"), ..member(inner.name.clone(), &inner.kind, one_line(&inner.summary), false) });
+                        }
+                    }
+                }
+                it.summary = format!("namespace {}", it.name);
+            }
+            vec![it]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `new`, declared under the same name as `existing`, is the one to keep: a class, function, interface or enum
+/// over the namespace merged with it (TypeScript's declaration merging).
+fn merges_over(existing: &ApiItem, new: &ApiItem) -> bool {
+    existing.kind == "namespace" && matches!(new.kind.as_str(), "class" | "function" | "interface" | "enum")
+}
+
+/// Whitespace collapsed: a multi-line signature on one line.
+pub fn one_line(s: &str) -> String {
+    let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.replace("{ }", "{}").replace(";}", " }").replace("; }", " }")
+}
+
+/// A parameter as a caller sees it: no `readonly`/`private` property modifiers.
+fn param_text(p: &str) -> String {
+    let mut p = p.trim();
+    for m in ["public ", "private ", "protected ", "readonly ", "override "] {
+        while let Some(rest) = p.strip_prefix(m) {
+            p = rest;
+        }
+    }
+    one_line(p)
+}
+
+/// `name<T>(a: A, b?: B): R`
+fn fn_summary(name: &str, f: &Function) -> String {
+    let params: Vec<String> = f.params.iter().map(|p| param_text(&code(&p.pat))).collect();
+    let tp = f.type_params.as_ref().map(|t| code(&**t)).unwrap_or_default();
+    let ret = f.return_type.as_ref().map(|r| format!(": {}", one_line(&code(&*r.type_ann)))).unwrap_or_default();
+    format!("{name}{tp}({}){ret}", params.join(", "))
+}
+
+fn class_summary(name: &str, c: &Class) -> String {
+    let tp = c.type_params.as_ref().map(|t| code(&**t)).unwrap_or_default();
+    let sup = c.super_class.as_ref().map(|s| format!(" extends {}", code(&**s))).unwrap_or_default();
+    let imp: Vec<String> = c.implements.iter().map(code).collect();
+    format!("class {name}{tp}{sup}{}", if imp.is_empty() { String::new() } else { format!(" implements {}", imp.join(", ")) })
+}
+
+fn prop_name(k: &PropName) -> String {
+    match k {
+        PropName::Ident(i) => i.sym.to_string(),
+        PropName::Str(s) => s.value.to_atom_lossy().to_string(),
+        PropName::Num(n) => n.value.to_string(),
+        PropName::Computed(c) => format!("[{}]", code(&*c.expr)),
+        PropName::BigInt(b) => b.value.to_string(),
+    }
+}
+
+fn member(name: String, kind: &str, signature: String, is_static: bool) -> ApiMember {
+    ApiMember { internal: name.starts_with('_'), name, kind: kind.into(), signature, is_static, ..Default::default() }
+}
+
+/// The keys of an object literal (`{ a: 1, b }`, `{…} as const`, `Object.freeze({…})`), each a member; none for
+/// anything else, or an object spreading another (its keys aren't all here).
+fn object_keys(e: &Expr) -> Vec<ApiMember> {
+    let obj = match e {
+        Expr::Object(o) => o,
+        Expr::TsAs(a) => return object_keys(&a.expr),
+        Expr::TsSatisfies(s) => return object_keys(&s.expr),
+        Expr::TsConstAssertion(a) => return object_keys(&a.expr),
+        Expr::Paren(p) => return object_keys(&p.expr),
+        Expr::Call(c) if matches!(&c.callee, Callee::Expr(f) if code(&**f) == "Object.freeze") && c.args.len() == 1 => return object_keys(&c.args[0].expr),
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for p in &obj.props {
+        let name = match p {
+            PropOrSpread::Spread(_) => return Vec::new(),
+            PropOrSpread::Prop(p) => match &**p {
+                Prop::Shorthand(i) => i.sym.to_string(),
+                Prop::KeyValue(kv) => prop_name(&kv.key),
+                Prop::Method(m) => prop_name(&m.key),
+                Prop::Getter(g) => prop_name(&g.key),
+                Prop::Setter(s) => prop_name(&s.key),
+                Prop::Assign(a) => a.key.sym.to_string(),
+            },
+        };
+        if !out.iter().any(|m: &ApiMember| m.name == name) {
+            out.push(member(name.clone(), "key", name, false));
+        }
+    }
+    out
+}
+
+fn class_members(c: &Class, tags: &Tags) -> Vec<ApiMember> {
+    use swc_common::Spanned;
+    let mut out = Vec::new();
+    for m in &c.body {
+        let before = out.len();
+        match m {
+            ClassMember::Constructor(k) => {
+                // `constructor(public x: T)`: a property of the class too
+                for p in &k.params {
+                    if let ParamOrTsParamProp::TsParamProp(tp) = p {
+                        if tp.accessibility == Some(Accessibility::Private) {
+                            continue;
+                        }
+                        let (b, optional) = match &tp.param {
+                            TsParamPropParam::Ident(b) => (b.clone(), b.id.optional),
+                            TsParamPropParam::Assign(a) => match &*a.left {
+                                Pat::Ident(b) => (b.clone(), true),
+                                _ => continue,
+                            },
+                        };
+                        let name = b.id.sym.to_string();
+                        let ty = b.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
+                        out.push(member(name.clone(), "property", format!("{}{name}{}{ty}", if tp.readonly { "readonly " } else { "" }, if optional { "?" } else { "" }), false));
+                    }
+                }
+                let params: Vec<String> = k
+                    .params
+                    .iter()
+                    .map(|p| match p {
+                        ParamOrTsParamProp::Param(p) => param_text(&code(&p.pat)),
+                        ParamOrTsParamProp::TsParamProp(tp) => param_text(&match &tp.param {
+                            TsParamPropParam::Ident(b) => code(&Pat::Ident(b.clone())),
+                            TsParamPropParam::Assign(a) => code(&Pat::Assign(a.clone())),
+                        }),
+                    })
+                    .collect();
+                out.push(member("constructor".into(), "constructor", format!("constructor({})", params.join(", ")), false));
+            }
+            ClassMember::Method(m) => {
+                let name = prop_name(&m.key);
+                let (kind, prefix) = match m.kind {
+                    MethodKind::Getter => ("getter", "get "),
+                    MethodKind::Setter => ("setter", "set "),
+                    MethodKind::Method => ("method", ""),
+                };
+                out.push(member(name.clone(), kind, format!("{prefix}{}", fn_summary(&name, &m.function)), m.is_static));
+            }
+            ClassMember::ClassProp(p) => {
+                let name = prop_name(&p.key);
+                // (a property holding a function - `static create = (params?: P): ZodString => …` - has its signature)
+                let ty = match (&p.type_ann, p.value.as_deref()) {
+                    (Some(t), _) => format!(": {}", one_line(&code(&*t.type_ann))),
+                    (None, Some(v @ (Expr::Arrow(_) | Expr::Fn(_)))) => one_line(&var_init_signature(v)),
+                    _ => String::new(),
+                };
+                out.push(member(name.clone(), "property", format!("{}{name}{}{ty}", if p.readonly { "readonly " } else { "" }, if p.is_optional { "?" } else { "" }), p.is_static));
+            }
+            ClassMember::TsIndexSignature(i) => out.push(member("[index]".into(), "index", one_line(&code(i)), i.is_static)),
+            // `accessor x: T`: a property to its users
+            ClassMember::AutoAccessor(a) if a.accessibility != Some(Accessibility::Private) => {
+                if let Key::Public(k) = &a.key {
+                    let name = prop_name(k);
+                    let ty = a.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
+                    out.push(member(name.clone(), "property", format!("{name}{ty}"), a.is_static));
+                }
+            }
+            _ => {}
+        }
+        mark_release(&mut out[before..], tag_at(tags, m.span().lo));
+    }
+    out
+}
+
+/// Members declared under a doc comment with a release tag: `@internal` ones aren't API, `@beta`/`@alpha` ones are
+/// labelled so.
+fn mark_release(members: &mut [ApiMember], tag: Option<String>) {
+    for m in members {
+        match tag.as_deref() {
+            Some("internal") => m.internal = true,
+            Some(t) => m.release = Some(t.to_string()),
+            None => {}
+        }
+    }
+}
+
+fn interface_members(body: &[TsTypeElement], tags: &Tags) -> Vec<ApiMember> {
+    use swc_common::Spanned;
+    let key = |e: &Expr| match e {
+        Expr::Ident(i) => i.sym.to_string(),
+        Expr::Lit(Lit::Str(s)) => s.value.to_atom_lossy().to_string(),
+        other => format!("[{}]", code(other)),
+    };
+    body.iter()
+        .map(|el| match el {
+            TsTypeElement::TsPropertySignature(p) => {
+                let name = key(&p.key);
+                let ty = p.type_ann.as_ref().map(|t| format!(": {}", one_line(&code(&*t.type_ann)))).unwrap_or_default();
+                member(name.clone(), "property", format!("{}{name}{}{ty}", if p.readonly { "readonly " } else { "" }, if p.optional { "?" } else { "" }), false)
+            }
+            TsTypeElement::TsMethodSignature(m) => {
+                let name = key(&m.key);
+                member(name, "method", one_line(&code(el)), false)
+            }
+            // `get value(): T` / `set value(v: S)`: the property, as an accessor pair
+            TsTypeElement::TsGetterSignature(g) => member(key(&g.key), "getter", one_line(&code(el)), false),
+            TsTypeElement::TsSetterSignature(st) => member(key(&st.key), "setter", one_line(&code(el)), false),
+            other => member(String::new(), "index", one_line(&code(other)), false),
+        })
+        .zip(body.iter())
+        .map(|(mut m, el)| {
+            mark_release(std::slice::from_mut(&mut m), tag_at(tags, el.span().lo));
+            m
+        })
+        .collect()
+}
+
+/// The names a destructuring pattern binds.
+fn pat_names(p: &Pat, out: &mut Vec<String>) {
+    match p {
+        Pat::Ident(b) => out.push(b.id.sym.to_string()),
+        Pat::Array(a) => a.elems.iter().flatten().for_each(|e| pat_names(e, out)),
+        Pat::Rest(r) => pat_names(&r.arg, out),
+        Pat::Assign(a) => pat_names(&a.left, out),
+        Pat::Object(o) => {
+            for prop in &o.props {
+                match prop {
+                    ObjectPatProp::KeyValue(kv) => pat_names(&kv.value, out),
+                    ObjectPatProp::Assign(a) => out.push(a.key.sym.to_string()),
+                    ObjectPatProp::Rest(r) => pat_names(&r.arg, out),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `const x = (a: A) => …` reads as `const x: (a: A) => R`; other initializers by their kind.
+fn var_init_signature(init: &Expr) -> String {
+    match init {
+        Expr::Arrow(a) => {
+            let params: Vec<String> = a.params.iter().map(code).collect();
+            let ret = a.return_type.as_ref().map(|r| code(&*r.type_ann)).unwrap_or_else(|| "…".into());
+            format!(": {}({}) => {ret}", if a.is_async { "async " } else { "" }, params.join(", "))
+        }
+        Expr::Fn(f) => {
+            let params: Vec<String> = f.function.params.iter().map(|p| code(&p.pat)).collect();
+            let ret = f.function.return_type.as_ref().map(|r| code(&*r.type_ann)).unwrap_or_else(|| "…".into());
+            format!(": ({}) => {ret}", params.join(", "))
+        }
+        Expr::TsAs(a) => format!(": {}", code(&*a.type_ann)),
+        Expr::TsSatisfies(s) => format!(" satisfies {}", code(&*s.type_ann)),
+        Expr::Lit(l) => format!(" = {}", code(l)),
+        Expr::Call(c) => match &c.callee {
+            Callee::Expr(e) => format!(" = {}(…)", one_line(&code(&**e))),
+            _ => " = call".to_string(),
+        },
+        Expr::New(n) => format!(" = new {}(…)", one_line(&code(&*n.callee))),
+        // an alias of another name (`= ZodRecord.create`, `= parse`): the name, which exports_of follows
+        Expr::Ident(i) => format!(" = {}", i.sym),
+        Expr::Member(m) if matches!(&*m.obj, Expr::Ident(_)) && matches!(&m.prop, MemberProp::Ident(_)) => format!(" = {}", code(m)),
+        other => format!(" = {}", expr_kind(other)),
+    }
+}
+
+fn expr_kind(e: &Expr) -> &'static str {
+    match e {
+        Expr::Arrow(_) | Expr::Fn(_) => "function",
+        Expr::Class(_) => "class",
+        Expr::Object(_) => "object",
+        Expr::Array(_) => "array",
+        Expr::Call(_) | Expr::New(_) => "call",
+        Expr::Lit(_) => "literal",
+        _ => "value",
+    }
+}
+
+fn expr_signature(e: &Expr) -> String {
+    match e {
+        Expr::Arrow(_) | Expr::Fn(_) => format!("function{}", var_init_signature(e).trim_start_matches(':')),
+        Expr::Lit(l) => code(l),
+        other => expr_kind(other).to_string(),
+    }
+}
+
+fn default_decl_signature(d: &DefaultDecl) -> (String, String) {
+    match d {
+        DefaultDecl::Fn(f) => {
+            let mut f = f.clone();
+            strip_function(&mut f.function);
+            ("function".into(), format!("export default {}", code(&Expr::Fn(f))))
+        }
+        DefaultDecl::Class(c) => {
+            let mut c = c.clone();
+            strip_class(&mut c.class);
+            ("class".into(), format!("export default {}", code(&Expr::Class(c))))
+        }
+        DefaultDecl::TsInterfaceDecl(i) => ("interface".into(), format!("export default {}", code(&Decl::TsInterface(i.clone())))),
+    }
+}
+
+fn strip_function(f: &mut Function) {
+    f.body = None;
+    f.decorators.clear();
+    for p in &mut f.params {
+        p.decorators.clear();
+        strip_default(&mut p.pat);
+    }
+}
+
+/// `x: T = value` is `x?: T` to a caller, and so is `{ a }: T = {}` (`{ a }?: T`). A default inside a
+/// destructuring pattern (`{ a = 1 }: T`) stays: the parameter itself is still required.
+fn strip_default(pat: &mut Pat) {
+    if let Pat::Assign(a) = pat {
+        let mut left = (*a.left).clone();
+        match &mut left {
+            Pat::Ident(b) => b.id.optional = true,
+            Pat::Object(o) => o.optional = true,
+            Pat::Array(a) => a.optional = true,
+            _ => {}
+        }
+        *pat = left;
+    }
+}
+
+/// The class as its users see it: no bodies, initializers, decorators or private members.
+fn strip_class(c: &mut Class) {
+    c.decorators.clear();
+    // an overloaded method's implementation isn't what callers see: its overloads are
+    let key = |m: &ClassMethod| (prop_name(&m.key), m.is_static, m.kind);
+    let declared: HashSet<(String, bool, MethodKind)> = c.body.iter().filter_map(|m| match m {
+        ClassMember::Method(m) if m.function.body.is_none() => Some(key(m)),
+        _ => None,
+    }).collect();
+    c.body.retain(|m| match m {
+        ClassMember::Method(m) => m.function.body.is_none() || !declared.contains(&key(m)),
+        _ => true,
+    });
+    c.body.retain(|m| match m {
+        ClassMember::PrivateMethod(_) | ClassMember::PrivateProp(_) | ClassMember::StaticBlock(_) | ClassMember::Empty(_) => false,
+        ClassMember::Method(m) => m.accessibility != Some(Accessibility::Private),
+        ClassMember::ClassProp(p) => p.accessibility != Some(Accessibility::Private),
+        _ => true,
+    });
+    for m in &mut c.body {
+        match m {
+            ClassMember::Constructor(k) => {
+                k.body = None;
+                for p in &mut k.params {
+                    if let ParamOrTsParamProp::TsParamProp(tp) = p {
+                        tp.decorators.clear();
+                        if let TsParamPropParam::Assign(a) = &tp.param {
+                            if let Pat::Ident(b) = &*a.left {
+                                let mut b = b.clone();
+                                b.id.optional = true;
+                                tp.param = TsParamPropParam::Ident(b);
+                            }
+                        }
+                    }
+                    if let ParamOrTsParamProp::Param(p) = p {
+                        p.decorators.clear();
+                        strip_default(&mut p.pat);
+                    }
+                }
+            }
+            ClassMember::Method(m) => strip_function(&mut m.function),
+            ClassMember::ClassProp(p) => {
+                p.value = None;
+                p.decorators.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diffs_exports_and_members() {
+        let item = |name: &str, kind: &str, sig: &str, members: Vec<ApiMember>| ApiItem { name: name.into(), kind: kind.into(), signature: sig.into(), file: "x.ts".into(), type_only: false, summary: sig.into(), members, ..Default::default() };
+        let m = |name: &str, sig: &str| ApiMember { name: name.into(), kind: "method".into(), signature: sig.into(), is_static: false, internal: name.starts_with('_'), ..Default::default() };
+        let old = vec![
+            item("signIn", "function", "signIn(user: string)", vec![]),
+            item("Gone", "type", "type Gone = string", vec![]),
+            item("Svc", "class", "class Svc", vec![m("a", "a(): void"), m("b", "b(x: number)"), m("_i", "_i()")]),
+        ];
+        let new = vec![
+            item("signIn", "function", "signIn(user: string, opts: Opts)", vec![]),
+            item("refresh", "function", "refresh(token: string)", vec![]),
+            item("Svc", "class", "class Svc", vec![m("a", "a(): void"), m("c", "c()"), m("_j", "_j()")]),
+        ];
+        let d = diff(&old, &new);
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| c.change.as_str());
+        assert_eq!(get("signIn"), Some("changed"));
+        assert_eq!(get("refresh"), Some("added"));
+        assert_eq!(get("Gone"), Some("removed"));
+        assert_eq!(get("Svc.c"), Some("added"));
+        assert_eq!(get("Svc.b"), Some("removed"));
+        assert_eq!(get("Svc.a"), None);
+        assert!(d.iter().all(|c| !c.name.contains('_')), "{d:?}");
+        assert_eq!(d.len(), 5);
+        let verdict = |n: &str| d.iter().find(|c| c.name == n).map(|c| (c.verdict.as_str(), c.reason.clone().unwrap_or_default()));
+        assert_eq!(verdict("signIn"), Some((BREAKING, "required parameter `opts` added".to_string())));
+        assert_eq!(verdict("refresh").map(|v| v.0), Some(FEATURE));
+        assert_eq!(verdict("Gone"), Some((BREAKING, "export removed".to_string())));
+        assert_eq!(verdict("Svc.c").map(|v| v.0), Some(FEATURE));
+        assert_eq!(verdict("Svc.b"), Some((BREAKING, "method removed".to_string())));
+        assert_eq!(bump(&d), "major");
+    }
+
+    #[test]
+    fn classifies_changes_from_a_consumers_side() {
+        let f = |before: &str, after: &str| {
+            let item = |sig: &str| ApiItem { name: "f".into(), kind: "function".into(), signature: sig.into(), file: "x.ts".into(), type_only: false, summary: sig.into(), members: vec![], ..Default::default() };
+            let d = diff(&[item(before)], &[item(after)]);
+            assert_eq!(d.len(), 1, "{before} → {after}: {d:?}");
+            (d[0].verdict.clone(), d[0].reason.clone().unwrap_or_default())
+        };
+        let v = |before: &str, after: &str| f(before, after).0;
+        assert_eq!(f("f(input: string)", "f(input: string, sep?: string)"), (FEATURE.into(), "optional parameter `sep` added".into()));
+        assert_eq!(f("f(input: string)", "f(input: string, sep: string)"), (BREAKING.into(), "required parameter `sep` added".into()));
+        assert_eq!(f("f(a: string, b: number)", "f(a: string)"), (BREAKING.into(), "parameter `b` removed".into()));
+        assert_eq!(f("f(a?: string)", "f(a: string)"), (BREAKING.into(), "parameter `a` is now required".into()));
+        assert_eq!(f("f(a: string)", "f(a?: string)"), (FEATURE.into(), "parameter `a` is now optional".into()));
+        assert_eq!(f("f(a: string)", "f(a: string | number)"), (REVIEW.into(), "parameter `a` type changed".into()));
+        assert_eq!(f("f(a: string): void", "f(a: string): string"), (REVIEW.into(), "return type changed".into()));
+        assert_eq!(f("f(a: string)", "f(x: string)"), (COMPATIBLE.into(), "parameter names only".into()));
+        assert_eq!(v("f<T>(a: T)", "f<T, U>(a: T)"), REVIEW);
+        // commas and arrows inside types aren't parameter boundaries
+        assert_eq!(v("f(o: { a: number; b: string }, cb: (x: number, y: number) => void)", "f(o: { a: number; b: string }, cb: (x: number, y: number) => void, n?: number)"), FEATURE);
+        assert_eq!(v("f(m: Map<string, number>)", "f(m: Map<string, number>, extra: boolean)"), BREAKING);
+        // arrow constants are callables too
+        assert_eq!(v("const f: (token: string) => boolean", "const f: (token: string, force?: boolean) => boolean"), FEATURE);
+        // a breaking change outranks the rest of the same signature
+        assert_eq!(f("f(a: string): void", "f(a: string, b: number): string"), (BREAKING.into(), "required parameter `b` added".into()));
+        // a type written out where it was inferred: still review, said so
+        assert_eq!(f("f(a)", "f(a: string)"), (REVIEW.into(), "parameter `a` type now written out (was inferred): likely the same".into()));
+        // a default dropped: the calls that left it out break, the type written out or not
+        assert_eq!(f("f(id: string, attempts?)", "f(id: string, attempts: number)").0, BREAKING);
+        assert_eq!(f("f(id: string, attempts?)", "f(id: string, attempts: number)").1, "parameter `attempts` is now required");
+        assert_eq!(f("f(a?: number)", "f(a: string)").0, BREAKING);
+        // a default inside a destructured parameter isn't the parameter's: it was required and still is
+        assert_eq!(f("X({ a, b = 'x' }: Props)", "X({ a, b }: Props)"), (REVIEW.into(), "default value removed for `b`".into()));
+        assert_eq!(f("X({ a, b = 'x', c = 2 }: Props)", "X({ a, b = 'y', c }: Props)"), (REVIEW.into(), "default value changed for `b`; default value removed for `c`".into()));
+        assert_eq!(f("X({ a, b = 'x' }?: Props)", "X({ a, b = 'x' }: Props)").0, BREAKING);
+        assert_eq!(f("f(opts = {})", "f(opts: Opts)"), (BREAKING.into(), "parameter `opts` is now required".into()));
+        assert_eq!(required_params("X({ a, b = 'x' }: Props)"), Some(1));
+        assert_eq!(f("f()", "f(): void"), (REVIEW.into(), "return type now written out (was inferred): likely the same".into()));
+        // a rest parameter takes what was removed
+        assert_eq!(v("f(a: string, b: string)", "f(...args: string[])"), REVIEW);
+        // Rust: a closure type's `->` inside the parameters, a `mut` binding
+        assert_eq!(f("fn wait_for(&mut self, mut f: impl FnMut(&T) -> bool,) -> Result<T>", "fn wait_for(&mut self, f: impl FnMut(&T) -> bool,) -> Result<T>"), (COMPATIBLE.into(), "parameter names only".into()));
+        // inserted before an existing parameter: existing calls shift, optional or not
+        assert_eq!(f("parse(input: string, opts?: Options)", "parse(input: string, sep: string, opts?: Options)"), (BREAKING.into(), "required parameter `sep` inserted before `opts`".into()));
+        assert_eq!(f("f(a: string, cb?: Cb)", "f(a: string, n?: number, cb?: Cb)"), (BREAKING.into(), "parameter `n` inserted before `cb`".into()));
+        // removed from the middle
+        assert_eq!(f("f(a: string, b: number, c: boolean)", "f(a: string, c: boolean)"), (BREAKING.into(), "parameter `b` removed".into()));
+    }
+
+    #[test]
+    fn overloads_and_enum_members_are_api() {
+        let items = |src: &str| api(&[("index.ts", src)]);
+        let one = items("export function f(a: string): void;\nexport function f(a: any): void {}\nexport enum E { A, B = 'b' }\n");
+        let two = items("export function f(a: string): void;\nexport function f(a: number): void;\nexport function f(a: any): void {}\nexport enum E { A, C = 'c' }\n");
+        let f = two.iter().find(|i| i.name == "f").unwrap();
+        assert_eq!(f.members.len(), 2, "the implementation isn't an overload: {f:?}");
+        assert!(one.iter().find(|i| i.name == "f").unwrap().members.is_empty(), "one declaration is a plain function");
+        let d = diff(&one, &two);
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| (c.verdict.as_str(), c.reason.clone().unwrap_or_default())).unwrap_or_else(|| panic!("{n}: {d:#?}"));
+        assert_eq!(get("f"), (FEATURE, String::new()));
+        assert_eq!(get("E.C").0, FEATURE);
+        assert_eq!(get("E.B"), (BREAKING, "member removed".into()));
+        // an interface's accessor pair is its property
+        let r1 = items("export interface Ref<T> { value: T }\n");
+        let r2 = items("export interface Ref<T, S = T> { get value(): T; set value(_: S) }\n");
+        let d = diff(&r1, &r2);
+        assert!(d.iter().all(|c| c.verdict != BREAKING), "a property turned accessors isn't removed: {d:#?}");
+        assert_eq!(d.len(), 3, "{d:#?}");
+        let back = diff(&two, &one);
+        assert_eq!(back.iter().find(|c| c.name == "f").map(|c| c.verdict.as_str()), Some(REVIEW), "f keeps an overload: {back:#?}");
+        // an overload whose return type changed is a changed signature, not one removed and one added
+        let v1 = items("export function ref<T>(value: T): Ref<T>;\nexport function ref<T = any>(): Ref<T | undefined>;\nexport function ref(value?: unknown) {}\n");
+        let v2 = items("export function ref<T>(value: T): Ref<T, T>;\nexport function ref<T = any>(): Ref<T | undefined>;\nexport function ref(value?: unknown) {}\n");
+        let d = diff(&v1, &v2);
+        assert_eq!(d.iter().map(|c| (c.name.as_str(), c.change.as_str(), c.verdict.as_str())).collect::<Vec<_>>(), vec![("ref", "changed", REVIEW)], "{d:#?}");
+    }
+
+    #[test]
+    fn overloads_pair_by_parameters_not_position() {
+        let items = |src: &str| api(&[("index.ts", src)]);
+        // two overloads merged into one: the rest pair by their parameters; the merged-away ones aren't "breaking"
+        let v1 = items("export function m(o: { a: 1 }): R;\nexport function m(o: { b: 1 }): R;\nexport function m(name: string, o: { a: 1 }): R;\nexport function m(name: string, o: { b: 1 }): R;\nexport function m(): any {}\n");
+        let v2 = items("export function m(o: { a: 1 } | { b: 1 }): R;\nexport function m(name: string, o: { a: 1 } | { b: 1 }): R;\nexport function m(): any {}\n");
+        let d = diff(&v1, &v2);
+        assert!(d.iter().all(|c| c.verdict == if c.change == "removed" { COMPATIBLE } else { REVIEW }), "the merged-away overloads' calls are all still accepted: {d:#?}");
+        assert_eq!(d.iter().filter(|c| c.change == "changed").count(), 2, "{d:#?}");
+    }
+
+    #[test]
+    fn overloaded_methods_pair_by_signature() {
+        let m = |sig: &str| ApiMember { name: "component".into(), kind: "method".into(), signature: sig.into(), is_static: false, internal: false, ..Default::default() };
+        let app = |members: Vec<ApiMember>| ApiItem { name: "App".into(), kind: "interface".into(), signature: "interface App".into(), file: "x.ts".into(), type_only: false, summary: "interface App".into(), members, ..Default::default() };
+        let d = diff(
+            &[app(vec![m("component(name: string): Component | undefined"), m("component(name: string, component: Component): this")])],
+            &[app(vec![m("component(name: string): Component | undefined"), m("component<T extends Component>(name: string, component: T): this")])],
+        );
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!((d[0].name.as_str(), d[0].verdict.as_str()), ("App.component", REVIEW));
+    }
+
+    #[test]
+    fn classifies_rust_changes() {
+        let rust = |src: &str| {
+            let dir = std::env::temp_dir().join(format!("bitx-api-rs-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), src).unwrap();
+            let a = package_api("x", &dir, "src/lib.rs");
+            assert!(a.problems.is_empty(), "{:?}", a.problems);
+            let _ = std::fs::remove_dir_all(&dir);
+            a.items
+        };
+        let v = |old: &str, new: &str| {
+            let d = diff(&rust(old), &rust(new));
+            d.iter().map(|c| (c.name.clone(), c.verdict.clone(), c.reason.clone().unwrap_or_default())).collect::<Vec<_>>()
+        };
+        let one = |old: &str, new: &str| {
+            let d = v(old, new);
+            assert_eq!(d.len(), 1, "{old} → {new}: {d:?}");
+            (d[0].1.clone(), d[0].2.clone())
+        };
+        // no optional parameters in Rust: any new one breaks every call
+        assert_eq!(one("pub fn f(a: u32) {}", "pub fn f(a: u32, b: u32) {}"), (BREAKING.into(), "required parameter `b` added".into()));
+        assert_eq!(one("pub fn f(mut a: u32) {}", "pub fn f(a: u32) {}").0, COMPATIBLE);
+        assert_eq!(one("pub fn f() -> u32 { 0 }", "pub fn f() -> u64 { 0 }"), (REVIEW.into(), "return type changed".into()));
+        // a path written longer or shorter is the same type
+        assert_eq!(one("pub fn f(s: std::string::String) -> std::io::Result<()> { todo!() }", "pub fn f(s: String) -> io::Result<()> { todo!() }").0, COMPATIBLE);
+        assert_eq!(one("pub struct P { pub name: std::string::String, inner: u8 }", "pub struct P { pub name: String, inner: u8 }").0, COMPATIBLE);
+        // a struct literal elsewhere names every public field: a new one breaks it, unless it can't be built there
+        assert_eq!(one("pub struct P { pub x: i32 }", "pub struct P { pub x: i32, pub y: i32 }").0, BREAKING);
+        assert_eq!(one("pub struct P { pub x: i32, inner: u8 }", "pub struct P { pub x: i32, pub y: i32, inner: u8 }").0, FEATURE);
+        assert_eq!(one("#[non_exhaustive]\npub struct P { pub x: i32 }", "#[non_exhaustive]\npub struct P { pub x: i32, pub y: i32 }").0, FEATURE);
+        // a match elsewhere covers every variant: a new one breaks it, unless the enum is non_exhaustive
+        assert_eq!(one("pub enum E { A }", "pub enum E { A, B }"), (BREAKING.into(), "variant added: exhaustive matches elsewhere must handle it".into()));
+        assert_eq!(one("#[non_exhaustive]\npub enum E { A }", "#[non_exhaustive]\npub enum E { A, B }").0, FEATURE);
+        // implementors write every required item; a provided one they get
+        assert_eq!(one("pub trait T { fn a(&self); }", "pub trait T { fn a(&self); fn b(&self); }").0, BREAKING);
+        assert_eq!(one("pub trait T { fn a(&self); }", "pub trait T { fn a(&self); fn b(&self) {} }").0, FEATURE);
+        // methods and trait impls are the type's API
+        assert_eq!(one("pub struct S;\nimpl S { pub fn go(&self) {} }", "pub struct S;\nimpl S { pub fn go(&self, n: u8) {} }").0, BREAKING);
+        assert_eq!(one("pub struct S;\nimpl Clone for S { fn clone(&self) -> S { S } }", "pub struct S;"), (BREAKING.into(), "trait implementation removed".into()));
+        // what isn't pub isn't API
+        assert!(v("fn private() {}\npub(crate) fn c() {}", "").is_empty());
+    }
+
+    #[test]
+    fn members_that_may_be_inherited_now_are_reviewed() {
+        let items = |src: &str| api(&[("index.ts", src)]);
+        // the members moved into a parent the interface now extends (date-fns 4's IntlFormatDistanceOptions)
+        let d = diff(&items("export interface O { unit?: U; numeric?: N }\n"), &items("export interface O extends Intl.RelativeTimeFormatOptions { unit?: U }\n"));
+        let numeric = d.iter().find(|c| c.name == "O.numeric").unwrap_or_else(|| panic!("{d:#?}"));
+        assert_eq!(numeric.verdict, REVIEW, "{d:#?}");
+        assert!(numeric.reason.as_deref().unwrap().contains("Intl.RelativeTimeFormatOptions"), "{d:#?}");
+        // an interface that became an alias of one carrying the members (date-fns 4's NormalizedInterval)
+        let d = diff(&items("export interface N<D> { start: D; end: D }\n"), &items("export type N<D> = Interval<D, D>\n"));
+        assert!(d.iter().filter(|c| c.change == "removed").all(|c| c.verdict == REVIEW), "{d:#?}");
+        // a member really removed, the interface's parents unchanged: still breaking
+        let d = diff(&items("export interface P extends B { a: A; b: B }\n"), &items("export interface P extends B { a: A }\n"));
+        assert_eq!(d.iter().find(|c| c.name == "P.b").map(|c| c.verdict.as_str()), Some(BREAKING), "{d:#?}");
+    }
+
+    #[test]
+    fn classifies_interface_members() {
+        let prop = |name: &str, sig: &str| ApiMember { name: name.into(), kind: "property".into(), signature: sig.into(), is_static: false, internal: false, ..Default::default() };
+        let opts = |members: Vec<ApiMember>| ApiItem { name: "Options".into(), kind: "interface".into(), signature: "interface Options".into(), file: "x.ts".into(), type_only: false, summary: "interface Options".into(), members, ..Default::default() };
+        let d = diff(
+            &[opts(vec![prop("timeout", "timeout: number"), prop("legacyMode", "legacyMode?: boolean"), prop("retries", "retries?: number")])],
+            &[opts(vec![prop("timeout", "timeout?: number"), prop("retries", "retries: number"), prop("signal", "signal?: AbortSignal"), prop("name", "name: string")])],
+        );
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| (c.verdict.as_str(), c.reason.clone().unwrap_or_default())).unwrap_or_else(|| panic!("{n}: {d:?}"));
+        assert_eq!(get("Options.legacyMode"), (BREAKING, "property removed".into()));
+        assert_eq!(get("Options.signal").0, FEATURE);
+        assert_eq!(get("Options.name").0, REVIEW);
+        assert_eq!(get("Options.retries"), (REVIEW, "property is now required".into()));
+        // a single method or constructor whose parameter count changed is one changed signature
+        let m = |name: &str, kind: &str, sig: &str| ApiMember { name: name.into(), kind: kind.into(), signature: sig.into(), is_static: false, internal: false, ..Default::default() };
+        let class = |members: Vec<ApiMember>| ApiItem { name: "C".into(), kind: "class".into(), signature: "class C".into(), file: "x.ts".into(), type_only: false, summary: "class C".into(), members, ..Default::default() };
+        let d = diff(&[class(vec![m("m", "method", "m(a: string): void"), m("constructor", "constructor", "constructor(a: string, b: number)")])], &[class(vec![m("m", "method", "m(a: string, b?: number): void"), m("constructor", "constructor", "constructor(a: string)")])]);
+        assert_eq!(d.iter().map(|c| (c.name.as_str(), c.change.as_str(), c.verdict.as_str())).collect::<Vec<_>>(), vec![("C.m", "changed", FEATURE), ("C.constructor", "changed", BREAKING)], "{d:#?}");
+        assert_eq!(get("Options.timeout"), (REVIEW, "property is now optional: readers may get undefined".into()));
+    }
+
+    /// TypeScript overloads (TanStack Query v4's `useQuery`): every overload is in the signature, the implementation's
+    /// isn't - so removing one (v5's positional `useQuery(key, fn)`) shows as a change
+    #[test]
+    fn function_overloads_are_all_listed() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-overloads-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("index.ts"),
+            "export function useQuery(options: Options): Result;\n\
+             export function useQuery(queryKey: Key, queryFn?: Fn): Result;\n\
+             export function useQuery(arg1: Options | Key, arg2?: Fn): Result { return run(arg1, arg2); }\n\
+             function local(a: string): string;\n\
+             function local(a: number): number;\n\
+             function local(a: any) { return a; }\n\
+             export { local };\n\
+             export function single(x: number): number { return x; }\n\
+             export * from './src/declared';\n\
+             export { default as compose } from './src/compose';\n",
+        )
+        .unwrap();
+        // overloaded default export, re-exported by name (redux's compose)
+        std::fs::write(dir.join("src/compose.ts"), "export default function compose(): number;\nexport default function compose(f: string): string;\nexport default function compose(...fns: any[]) { return fns; }\n").unwrap();
+        // a .d.ts-style module: every declaration is an overload
+        std::fs::write(dir.join("src/declared.ts"), "export declare function fmt(d: Date): string;\nexport declare function fmt(d: number, f: string): string;\n").unwrap();
+        let a = package_api("x", &dir, "index.ts");
+        std::fs::remove_dir_all(&dir).ok();
+        let get = |n: &str| a.items.iter().find(|i| i.name == n).unwrap_or_else(|| panic!("{n} missing: {:?}", a.items));
+        let uq = get("useQuery");
+        assert_eq!(uq.signature, "function useQuery(options: Options): Result\nfunction useQuery(queryKey: Key, queryFn?: Fn): Result");
+        assert_eq!(uq.summary, "useQuery(options: Options): Result (+1 overloads)");
+        assert!(!uq.signature.contains("arg1"), "the implementation signature isn't public");
+        assert_eq!(get("local").signature, "function local(a: string): string\nfunction local(a: number): number");
+        assert_eq!(get("single").signature, "function single(x: number): number", "a single declaration is unchanged");
+        assert_eq!(get("fmt").signature, "function fmt(d: Date): string\nfunction fmt(d: number, f: string): string");
+        assert_eq!(get("compose").signature, "export default function compose(): number\nexport default function compose(f: string): string");
+        assert_eq!(a.items.iter().filter(|i| i.name == "useQuery").count(), 1, "still one item per export");
+    }
+
+    /// a const aliasing a function or a class's static method (zod v3: `const recordType = ZodRecord.create;
+    /// export { recordType as record }`) carries the aliased signature - so `z.record(value)` → `z.record(key, value)`
+    /// is visible; anything else stays as it was
+    #[test]
+    fn const_aliases_carry_the_aliased_signature() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-alias-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.ts"),
+            "export class ZodRecord {\n\
+               static create<V>(valueType: V): ZodRecord;\n\
+               static create<K, V>(keySchema: K, valueType: V): ZodRecord;\n\
+               static create(a: any, b?: any): ZodRecord { return new ZodRecord(); }\n\
+             }\n\
+             export class ZodString { static create = (params?: Params): ZodString => new ZodString(); }\n\
+             const recordType = ZodRecord.create;\n\
+             const stringType = ZodString.create;\n\
+             function parseImpl(s: string): number { return 1; }\n\
+             export const parse = parseImpl;\n\
+             const useInfiniteQuery = (options: Opts): Result => run(options);\n\
+             export const createInfiniteQuery = useInfiniteQuery;\n\
+             export const notAlias = someCall();\n\
+             export const unknownRef = Elsewhere.thing;\n\
+             export { recordType as record, stringType as string };\n",
+        )
+        .unwrap();
+        let a = package_api("x", &dir, "index.ts");
+        std::fs::remove_dir_all(&dir).ok();
+        let get = |n: &str| a.items.iter().find(|i| i.name == n).unwrap_or_else(|| panic!("{n} missing: {:?}", a.items));
+        let record = &get("record").signature;
+        assert!(record.starts_with("const recordType = ZodRecord.create\n"), "{record}");
+        assert!(record.contains("create<V>(valueType: V): ZodRecord") && record.contains("create<K, V>(keySchema: K, valueType: V): ZodRecord"), "{record}");
+        assert_eq!(get("string").signature, "const stringType = ZodString.create\ncreate: (params?: Params) => ZodString");
+        assert_eq!(get("parse").signature, "const parse = parseImpl\nfunction parseImpl(s: string): number");
+        assert_eq!(get("createInfiniteQuery").signature, "const createInfiniteQuery = useInfiniteQuery\nconst useInfiniteQuery: (options: Opts) => Result");
+        assert_eq!(get("notAlias").signature, "const notAlias = someCall(…)");
+        assert_eq!(get("unknownRef").signature, "const unknownRef = Elsewhere.thing", "an unresolvable alias keeps its name, nothing invented");
+    }
+
+    /// every `exports` subpath is an entry point with its own API (date-fns' `date-fns/addDays`, zod's `zod/v4`), and a
+    /// diff names changes inside one `<subpath>:<export>` and reports subpaths removed (`date-fns/esm`)
+    #[test]
+    fn subpath_entry_points_and_their_diff() {
+        let pkg = |name: &str, files: &[(&str, &str)], exports: Value| {
+            let dir = std::env::temp_dir().join(format!("bitx-api-entries-{name}-{}", uuid::Uuid::new_v4().simple()));
+            for (f, src) in files {
+                let p = dir.join(f);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, src).unwrap();
+            }
+            std::fs::write(dir.join("package.json"), serde_json::json!({ "name": "lib", "exports": exports }).to_string()).unwrap();
+            let a = package_api("x", &dir, "src/index.ts");
+            std::fs::remove_dir_all(&dir).ok();
+            a
+        };
+        let v2 = pkg(
+            "v2",
+            &[("src/index.ts", "export function addDays(d: Date, n: number): Date { return d; }\n"), ("src/addDays/index.ts", "export default function addDays(d: Date, n: number): Date { return d; }\n"), ("src/esm/index.ts", "export const x = 1;\n")],
+            serde_json::json!({ ".": "./dist/index.js", "./addDays": { "types": "./dist/addDays/index.d.ts", "default": "./dist/addDays/index.js" }, "./esm": "./dist/esm/index.js", "./package.json": "./package.json", "./locale/*": "./dist/locale/*.js", "./styles.css": "./dist/styles.css" }),
+        );
+        assert_eq!(v2.items.len(), 1, "the main entry's items are as before");
+        assert_eq!(v2.entries.iter().map(|e| (e.subpath.as_str(), e.main_file.as_str())).collect::<Vec<_>>(), vec![("./addDays", "src/addDays/index.ts"), ("./esm", "src/esm/index.ts")], "wildcards, package.json and styles aren't entries");
+        assert_eq!(v2.entries[0].items[0].name, "default");
+        // v3: default -> named in the deep import, ./esm gone
+        let v3 = pkg(
+            "v3",
+            &[("src/index.ts", "export function addDays(d: Date, n: number): Date { return d; }\n"), ("src/addDays/index.ts", "export function addDays(d: Date, n: number): Date { return d; }\n")],
+            serde_json::json!({ ".": "./dist/index.js", "./addDays": { "types": "./dist/addDays/index.d.ts", "default": "./dist/addDays/index.js" } }),
+        );
+        let d = package_diff(&v2, &v3);
+        let names: Vec<(String, String)> = d.iter().map(|c| (c.name.clone(), c.change.clone())).collect();
+        assert!(names.contains(&("./addDays:default".into(), "removed".into())), "{names:?}");
+        assert!(names.contains(&("./addDays:addDays".into(), "added".into())), "{names:?}");
+        assert!(names.contains(&("./esm".into(), "removed".into())), "{names:?}");
+        assert!(!names.iter().any(|(n, _)| !n.starts_with("./")), "the main entry didn't change: {names:?}");
+        // no exports map (or only `.`): no entries, the output as before
+        let single = pkg("single", &[("src/index.ts", "export const a = 1;\n")], serde_json::json!({ ".": "./dist/index.js" }));
+        assert!(single.entries.is_empty());
+    }
+
+    /// a re-export of another workspace package (react-query's `export * from '@tanstack/query-core'`, a named one,
+    /// a subpath) is followed into that package's source; without the workspace's packages it stays as written
+    #[test]
+    fn reexports_of_workspace_packages_are_followed() {
+        let root = std::env::temp_dir().join(format!("bitx-api-ws-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("core/src/index.ts", "export class QueryClient { fetch(key: string): void {} }\nexport function hashKey(k: string): string { return k; }\nexport interface Settings { retries: number }\nclass SettingsImpl implements Settings { retries = 1 }\n");
+        write("core/src/utils.ts", "export const isServer = typeof window === 'undefined';\n");
+        write("react/src/index.ts", "export * from '@x/core';\nexport { isServer } from '@x/core/utils';\nexport function useQuery(key: string): void {}\nexport * from 'react';\n");
+        let mut packages = WorkspacePackages::default();
+        packages.entries.insert("@x/core".into(), root.join("core/src/index.ts"));
+        packages.entries.insert("@x/core/utils".into(), root.join("core/src/utils.ts"));
+        packages.dirs.push(("@x/core".into(), root.join("core")));
+        let followed = package_api_in("x", &root.join("react"), "src/index.ts", &std::sync::Arc::new(packages));
+        let names: Vec<&str> = followed.items.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"QueryClient") && names.contains(&"hashKey") && names.contains(&"isServer") && names.contains(&"useQuery"), "{names:?}");
+        assert_eq!(followed.items.iter().find(|i| i.name == "hashKey").unwrap().file, "@x/core/src/index.ts");
+        // an interface re-exported from the package that implements it: implemented there
+        assert!(followed.items.iter().find(|i| i.name == "Settings").unwrap().implemented);
+        // an external package isn't in the workspace: still a module line
+        assert!(names.contains(&"* from react"), "{names:?}");
+        // without the workspace's packages: as before
+        let plain = package_api("x", &root.join("react"), "src/index.ts");
+        std::fs::remove_dir_all(&root).ok();
+        let names: Vec<&str> = plain.items.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"* from @x/core") && !names.contains(&"hashKey"), "{names:?}");
+    }
+
+    #[test]
+    fn types_left_to_inference_are_recognized() {
+        let items = api(&[("index.ts", "function helper() { return 42; }\nexport const total = () => helper();\nexport function sum(a: number) { return helper() + a; }\nexport const LIMIT = helper();\nexport const typed = (): number => 1;\nexport function ann(a: number): number { return a; }\nexport interface Shape { a: number }\nexport class Box { get v() { return helper(); } size(): number { return 1; } }\n")]);
+        let pkg = PackageApi { id: "x".into(), main_file: "index.ts".into(), items, entries: vec![], problems: vec![], private: false };
+        let mut names = inferred_names(&pkg);
+        names.sort();
+        // `typed`, `ann` and `Shape` are written out; `Box` has a getter whose type is inferred
+        assert_eq!(names, ["Box", "LIMIT", "sum", "total"]);
+        // the same source on both sides: a probe for each inferred export and member, nothing for the rest
+        let probes = inferred_probes(&pkg, &pkg);
+        let mut probed: Vec<&str> = probes.iter().map(|p| p.name.as_str()).collect();
+        probed.sort();
+        assert_eq!(probed, ["Box.v", "LIMIT", "sum", "total"]);
+        assert!(probes.iter().all(|p| p.probe && p.verdict == REVIEW && p.before == p.after));
+    }
+
+    #[test]
+    fn settled_probes_go_unless_typescript_found_a_change() {
+        let probe = |name: &str, verdict: &str, reason: &str| ApiChange { name: name.into(), kind: "function".into(), change: "changed".into(), before: Some("() => number".into()), after: Some("() => string".into()), verdict: verdict.into(), reason: Some(reason.into()), probe: true };
+        let mut changes = std::collections::BTreeMap::new();
+        changes.insert("a".to_string(), vec![probe("same", COMPATIBLE, "same type (TypeScript)"), probe("broke", BREAKING, "the new type doesn't fit where the old one was used (TypeScript): () => number → () => string"), probe("unjudged", REVIEW, PROBE_REASON)]);
+        changes.insert("b".to_string(), vec![probe("only", COMPATIBLE, "same type (TypeScript)")]);
+        let mut pass = TypesPass { ran: true, refined: 3, ..Default::default() };
+        settle_probes(&mut changes, &mut pass);
+        // b had nothing but an unchanged type: gone; a keeps the change TypeScript found
+        assert_eq!(changes.keys().collect::<Vec<_>>(), ["a"]);
+        let a = &changes["a"];
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].name, "broke");
+        assert!(!a[0].probe);
+        assert_eq!(a[0].reason.as_deref(), Some("inferred type: the new type doesn't fit where the old one was used"));
+        // the unjudged one is said, not hidden; the unchanged ones aren't counted as verdicts
+        assert_eq!(pass.uncompared["a"], ["unjudged"]);
+        assert_eq!(pass.refined, 1);
+    }
+
+    /// internal API's inferred types are probed too: what TypeScript finds changed is listed as internal, an
+    /// unchanged or uncompared one isn't said
+    #[test]
+    fn internal_apis_probes_are_listed_as_internal() {
+        let item = |name: &str| ApiItem { name: name.into(), kind: "variable".into(), signature: "const x = make()".into(), ..Default::default() };
+        let pkg = |items: Vec<ApiItem>, entry: Vec<ApiItem>| PackageApi { id: "x".into(), items, entries: vec![EntryApi { subpath: "./internal".into(), main_file: "i.ts".into(), items: entry }], ..Default::default() };
+        let probes = inferred_probes(&pkg(vec![item("_hidden"), item("open")], vec![item("helper")]), &pkg(vec![item("_hidden"), item("open")], vec![item("helper")]));
+        let why = |n: &str| probes.iter().find(|c| c.name == n).and_then(|c| c.reason.clone()).unwrap();
+        assert_eq!(why("open"), PROBE_REASON);
+        assert_eq!(why("_hidden"), INTERNAL_PROBE_REASON);
+        assert_eq!(why("./internal:helper"), INTERNAL_PROBE_REASON);
+        let mut changes = std::collections::BTreeMap::from([("x".to_string(), probes)]);
+        for c in changes.get_mut("x").unwrap().iter_mut() {
+            let internal = c.reason.as_deref() == Some(INTERNAL_PROBE_REASON);
+            if c.name == "_hidden" {
+                apply_typescript_verdict(c, BREAKING, Some("the new type doesn't fit where the old one was used (TypeScript)"));
+                label_internal(c);
+            } else if !internal {
+                apply_typescript_verdict(c, COMPATIBLE, Some("same type (TypeScript)"));
+            }
+        }
+        let mut pass = TypesPass::default();
+        settle_probes(&mut changes, &mut pass);
+        let list = &changes["x"];
+        assert_eq!(list.len(), 1, "{list:#?}");
+        assert_eq!((list[0].name.as_str(), list[0].verdict.as_str()), ("_hidden", INTERNAL));
+        assert_eq!(list[0].reason.as_deref(), Some("internal API: inferred type: the new type doesn't fit where the old one was used"));
+        assert!(pass.uncompared.is_empty(), "internal API left uncompared isn't said: {:?}", pass.uncompared);
+    }
+
+    #[test]
+    fn a_default_inside_a_destructured_parameter_is_behaviour_not_optionality() {
+        let reasons = |before: &str, after: &str| {
+            let props = "type Props = { a: string; b?: string; c?: { d?: number } };\n";
+            let old = api(&[("index.ts", &format!("{props}export function X({before}) {{ return null; }}\n"))]);
+            let new = api(&[("index.ts", &format!("{props}export function X({after}) {{ return null; }}\n"))]);
+            let d = diff(&old, &new);
+            assert_eq!(d.len(), 1, "{before} → {after}: {d:#?}");
+            (d[0].verdict.clone(), d[0].reason.clone().unwrap_or_default())
+        };
+        // the props parameter was required before and after: only `b`'s default went
+        assert_eq!(reasons("{ a, b = 'x' }: Props", "{ a, b }: Props"), (REVIEW.into(), "default value removed for `b`".into()));
+        assert_eq!(reasons("{ a, b }: Props", "{ a, b = 'x' }: Props"), (REVIEW.into(), "default value added for `b`".into()));
+        assert_eq!(reasons("{ a, b = 'x, y' }: Props", "{ a, b = 'z' }: Props"), (REVIEW.into(), "default value changed for `b`".into()));
+        assert_eq!(reasons("{ a, c: { d = 1 } = {} }: Props", "{ a, c: { d } = {} }: Props"), (REVIEW.into(), "default value removed for `c.d`".into()));
+        assert_eq!(reasons("[a, b = 1]: number[]", "[a, b]: number[]"), (REVIEW.into(), "default value removed for `b`".into()));
+        // the whole parameter's default removed: the calls leaving it out break
+        assert_eq!(reasons("{ a, b = 'x' }: Props = { a: '' }", "{ a, b = 'x' }: Props").0, BREAKING);
+        assert!(reasons("{ a, b = 'x' }: Props = { a: '' }", "{ a, b = 'x' }: Props").1.ends_with("is now required"));
+        assert_eq!(reasons("opts: Props = { a: '' }", "opts: Props"), (BREAKING.into(), "parameter `opts` is now required".into()));
+        assert_eq!(reasons("n = 1", "n: number").0, BREAKING);
+        assert_eq!(reasons("n = 1", "n: number").1, "parameter `n` is now required");
+    }
+
+    #[test]
+    fn an_object_type_alias_is_compared_member_by_member() {
+        let old = api(&[("index.ts", "export type Purchase = { id: string; amount: number };\n")]);
+        let optional = api(&[("index.ts", "export type Purchase = { id: string; amount: number; trialEndsAt?: Date };\n")]);
+        let changes = diff(&old, &optional);
+        // one optional property added: a feature, not the whole type changed
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!((changes[0].name.as_str(), changes[0].change.as_str(), changes[0].verdict.as_str()), ("Purchase.trialEndsAt", "added", FEATURE));
+        let required = api(&[("index.ts", "export type Purchase = { id: string; amount: number; currency: string };\n")]);
+        let changes = diff(&old, &required);
+        assert_eq!(changes[0].verdict, REVIEW, "{changes:?}");
+        assert!(changes[0].reason.as_deref().unwrap_or("").contains("required property added"), "{changes:?}");
+        // a non-object alias is still one item
+        let union = api(&[("index.ts", "export type Status = 'ok' | 'failed';\n")]);
+        assert!(union[0].members.is_empty());
+    }
+
+    /// (name, change, verdict) of each change - for asserting a whole diff at once
+    fn summary(d: &[ApiChange]) -> Vec<(String, String, String)> {
+        d.iter().map(|c| (c.name.clone(), c.change.clone(), c.verdict.clone())).collect()
+    }
+
+    fn breaking(d: &[ApiChange]) -> Vec<String> {
+        d.iter().filter(|c| c.verdict == BREAKING).map(|c| format!("{} {}: {}", c.name, c.change, c.reason.clone().unwrap_or_default())).collect()
+    }
+
+    /// a class whose members move into a base it now extends (an `abstract class Base` in the same file, in another
+    /// file, in another workspace package, in an installed package's types) keeps them: nothing is removed
+    #[test]
+    fn members_moved_into_a_base_class_are_inherited_not_removed() {
+        let own = "export class Button {\n  constructor(label: string) {}\n  label: string;\n  click(times?: number): void {}\n  get pressed(): boolean { return false; }\n  static create(label: string): Button { return new Button(label); }\n  protected render(): string { return ''; }\n}\n";
+        let old = api(&[("index.ts", own)]);
+        // the same file
+        let same_file = api(&[("index.ts", "abstract class Base {\n  constructor(label: string) {}\n  label: string;\n  click(times?: number): void {}\n  get pressed(): boolean { return false; }\n  static create(label: string): Button { return new Button(label); }\n  protected render(): string { return ''; }\n}\nexport class Button extends Base {}\n")]);
+        let d = diff(&old, &same_file);
+        assert_eq!(summary(&d), vec![("Button".to_string(), "changed".to_string(), COMPATIBLE.to_string())], "{d:#?}");
+        assert!(d[0].reason.as_deref().unwrap().contains("now extends Base"), "{d:#?}");
+        let button = same_file.iter().find(|i| i.name == "Button").unwrap();
+        assert!(button.members.iter().all(|m| m.from.as_deref() == Some("Base")), "{:#?}", button.members);
+        // another file, the base exported from there - and a chain of bases (Base extends Root)
+        let other_file = api(&[
+            ("index.ts", "import { Base } from './base';\nexport class Button extends Base {\n  click(times?: number): void {}\n}\n"),
+            ("base.ts", "import { Root } from './root';\nexport abstract class Base extends Root {\n  constructor(label: string) { super(); }\n  label: string;\n  get pressed(): boolean { return false; }\n  protected render(): string { return ''; }\n}\n"),
+            ("root.ts", "export abstract class Root {\n  static create(label: string): Button { return null as any; }\n}\n"),
+        ]);
+        assert!(breaking(&diff(&old, &other_file)).is_empty(), "{:#?}", diff(&old, &other_file));
+        // a member really removed - from the class, or from the base it inherits it from - still breaks
+        let removed = api(&[
+            ("index.ts", "import { Base } from './base';\nexport class Button extends Base {}\n"),
+            ("base.ts", "export abstract class Base {\n  constructor(label: string) {}\n  label: string;\n  get pressed(): boolean { return false; }\n  static create(label: string): Button { return null as any; }\n  protected render(): string { return ''; }\n}\n"),
+        ]);
+        let d = diff(&old, &removed);
+        assert_eq!(breaking(&d), vec!["Button.click removed: method removed".to_string()], "{d:#?}");
+        let base_v2 = api(&[
+            ("index.ts", "import { Base } from './base';\nexport class Button extends Base {}\n"),
+            ("base.ts", "export abstract class Base {\n  constructor(label: string) {}\n  label: string;\n  click(times?: number): void {}\n  get pressed(): boolean { return false; }\n  static create(label: string): Button { return null as any; }\n  protected render(): string { return ''; }\n}\n"),
+        ]);
+        let base_v3 = api(&[
+            ("index.ts", "import { Base } from './base';\nexport class Button extends Base {}\n"),
+            ("base.ts", "export abstract class Base {\n  constructor(label: string) {}\n  label: string;\n  click(times: number, force: boolean): void {}\n  get pressed(): boolean { return false; }\n  protected render(): string { return ''; }\n}\n"),
+        ]);
+        let d = diff(&base_v2, &base_v3);
+        let b = breaking(&d);
+        assert!(b.iter().any(|x| x.starts_with("Button.create removed")), "a member removed from the base is removed from the class: {d:#?}");
+        assert!(b.iter().any(|x| x.starts_with("Button.click changed") && x.contains("required parameter `force` added")), "{d:#?}");
+        // a changed type through the base: review, not hidden
+        let base_v4 = api(&[
+            ("index.ts", "import { Base } from './base';\nexport class Button extends Base {}\n"),
+            ("base.ts", "export abstract class Base {\n  constructor(label: string) {}\n  label: number;\n  click(times?: number): void {}\n  get pressed(): boolean { return false; }\n  static create(label: string): Button { return null as any; }\n  protected render(): string { return ''; }\n}\n"),
+        ]);
+        let d = diff(&base_v2, &base_v4);
+        assert_eq!(d.iter().find(|c| c.name == "Button.label").map(|c| c.verdict.as_str()), Some(REVIEW), "{d:#?}");
+    }
+
+    #[test]
+    fn a_base_class_from_another_package_is_read() {
+        let root = std::env::temp_dir().join(format!("bitx-api-base-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        // a workspace package (followed from source) and an installed one (its .d.ts)
+        write("core/src/index.ts", "export abstract class FieldBase {\n  value: string;\n  validate(): boolean { return true; }\n}\n");
+        write("ui/node_modules/@ds/elements/package.json", r#"{ "name": "@ds/elements", "main": "dist/index.js", "types": "dist/index.d.ts" }"#);
+        // (re-exported from another installed package, whose class extends a third one's: a Lit-style chain)
+        write("ui/node_modules/@ds/elements/dist/index.d.ts", "export * from '@ds/element-base';\n");
+        write("ui/node_modules/@ds/element-base/package.json", r#"{ "name": "@ds/element-base", "exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" } } }"#);
+        write("ui/node_modules/@ds/element-base/lib/index.d.ts", "import { Reactive } from '@ds/reactive';\nexport declare class LitLike extends Reactive {\n    connectedCallback(): void;\n}\n");
+        write("ui/node_modules/@ds/reactive/package.json", r#"{ "name": "@ds/reactive", "typings": "index.d.ts" }"#);
+        write("ui/node_modules/@ds/reactive/index.d.ts", "export declare abstract class Reactive extends HTMLElement {\n    requestUpdate(name?: string): void;\n}\n");
+        write("ui/old/index.ts", "export class Field {\n  value: string;\n  validate(): boolean { return true; }\n}\nexport class Panel {\n  connectedCallback(): void {}\n  requestUpdate(name?: string): void {}\n  open(): void {}\n}\n");
+        write("ui/new/index.ts", "import { FieldBase } from '@ds/core';\nimport { LitLike } from '@ds/elements';\nexport class Field extends FieldBase {}\nexport class Panel extends LitLike {\n  open(): void {}\n}\n");
+        let mut packages = WorkspacePackages::default();
+        packages.entries.insert("@ds/core".into(), root.join("core/src/index.ts"));
+        packages.dirs.push(("@ds/core".into(), root.join("core")));
+        let packages = std::sync::Arc::new(packages);
+        let old = package_api_in("x", &root.join("ui/old"), "index.ts", &packages);
+        let new = package_api_in("x", &root.join("ui/new"), "index.ts", &packages);
+        std::fs::remove_dir_all(&root).ok();
+        assert!(new.problems.is_empty(), "{:?}", new.problems);
+        let d = diff(&old.items, &new.items);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert!(d.iter().all(|c| c.change == "changed" && !c.name.contains('.')), "only the classes' lines changed: {d:#?}");
+        let panel = new.items.iter().find(|i| i.name == "Panel").unwrap();
+        assert_eq!(panel.unresolved_bases, vec!["HTMLElement".to_string()], "a global base is named, not read");
+    }
+
+    /// a mixin (`extends Focusable(Base)`): Base's members are read, the mixin's can't be - a member "removed" that may
+    /// come from it is review (TypeScript settles it), not breaking
+    /// a class extending a base from an installed package, read where the package is installed (the workspace) and
+    /// where it isn't (a version extracted elsewhere): with no source change, no API change - the base's members are
+    /// unknown on the side that couldn't read it, never "added" or "removed"
+    #[test]
+    fn a_base_read_on_one_side_only_changes_nothing() {
+        let src = "import { BaseEnv } from '@scope/base-env';\nexport class AppEnv extends BaseEnv {\n  name = 'app-env';\n  compiler(): string { return ''; }\n}\nexport default new AppEnv();\n";
+        let dir = write_tree(&[
+            ("installed/index.ts".to_string(), src.to_string()),
+            ("installed/env.jsonc".to_string(), "{ \"policy\": { \"runtime\": [{ \"name\": \"webpack\" }] } }\n".to_string()),
+            ("installed/node_modules/@scope/base-env/package.json".to_string(), r#"{ "name": "@scope/base-env", "types": "index.d.ts" }"#.to_string()),
+            ("installed/node_modules/@scope/base-env/index.d.ts".to_string(), "export declare class BaseEnv {\n  [key: string]: any;\n  icon: string;\n  snap(): void;\n  tag(): void;\n}\n".to_string()),
+            ("extracted/index.ts".to_string(), src.to_string()),
+            ("extracted/env.jsonc".to_string(), "{}\n".to_string()),
+        ]);
+        let (before, now) = (package_api("x", &dir.join("extracted"), "index.ts"), package_api("x", &dir.join("installed"), "index.ts"));
+        std::fs::remove_dir_all(&dir).ok();
+        let env = now.items.iter().find(|i| i.name == "AppEnv").unwrap();
+        assert!(env.members.iter().any(|m| m.name == "snap" && m.from.is_some()), "read where it's installed: {:?}", env.members);
+        assert!(!before.items.iter().find(|i| i.name == "AppEnv").unwrap().unresolved_bases.is_empty());
+        let d = package_diff(&before, &now);
+        assert!(d.is_empty(), "{d:#?}");
+        // and the other way round
+        assert!(package_diff(&now, &before).is_empty());
+        // an own member added is still a change
+        let mut grown = now.items.clone();
+        grown.iter_mut().find(|i| i.name == "AppEnv").unwrap().members.push(ApiMember { name: "linter".into(), kind: "method".into(), signature: "linter(): string".into(), ..Default::default() });
+        let d = diff(&before.items, &grown);
+        assert_eq!(d.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["AppEnv.linter"], "{d:#?}");
+        // a base read on both sides (another one unread on the old side): a member it newly brings is still added
+        let member = |name: &str, from: Option<&str>| ApiMember { name: name.into(), kind: "method".into(), signature: format!("{name}(): void"), from: from.map(String::from), ..Default::default() };
+        let class = |members: Vec<ApiMember>, unresolved: &[&str]| ApiItem { name: "Client".into(), kind: "class".into(), signature: "class Client extends Methods".into(), summary: "class Client extends Methods".into(), members, unresolved_bases: unresolved.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let d = diff(&[class(vec![member("list", Some("Methods"))], &["Emitter"])], &[class(vec![member("list", Some("Methods")), member("search", Some("Methods")), member("emit", Some("Emitter"))], &[])]);
+        assert_eq!(d.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Client.search"], "{d:#?}");
+    }
+
+    #[test]
+    fn a_mixin_base_leaves_its_members_to_review() {
+        let old = api(&[("index.ts", "export class Input {\n  value: string;\n  focus(): void {}\n}\n")]);
+        let new = api(&[("index.ts", "class Base { value: string; }\nexport class Input extends Focusable(Base) {}\n")]);
+        let d = diff(&old, &new);
+        assert_eq!(d.iter().find(|c| c.name == "Input.value"), None, "inherited from Base: {d:#?}");
+        let focus = d.iter().find(|c| c.name == "Input.focus").unwrap_or_else(|| panic!("{d:#?}"));
+        assert_eq!(focus.verdict, REVIEW, "{d:#?}");
+        assert!(focus.reason.as_deref().unwrap().contains("Focusable(Base)"), "{d:#?}");
+        assert_eq!(new.iter().find(|i| i.name == "Input").unwrap().unresolved_bases, vec!["Focusable(Base)".to_string()]);
+        // the same mixin in both: a member removed is a removal
+        let still = api(&[("index.ts", "class Base { value: string; }\nexport class Input extends Focusable(Base) { focus(): void {} }\n")]);
+        let d = diff(&still, &new);
+        assert_eq!(breaking(&d), vec!["Input.focus removed: method removed".to_string()], "{d:#?}");
+    }
+
+    /// a class body reorganised - members reordered, a property made a constructor parameter property, a method given
+    /// overloads whose implementation isn't public, an `accessor` - is the same API
+    #[test]
+    fn a_reorganised_class_body_is_the_same_api() {
+        let old = api(&[("index.ts", "export class Store {\n  readonly name: string;\n  size: number;\n  constructor(name: string) { this.name = name; }\n  get(key: string): string | undefined { return undefined; }\n  set(key: string, value: string): this { return this; }\n  label: string;\n}\n")]);
+        let new = api(&[("index.ts", "export class Store {\n  accessor label: string;\n  set(key: string, value: string): this;\n  set(key: any, value: any): this { return this; }\n  get(key: string): undefined | string { return undefined; }\n  size: number;\n  constructor(readonly name: string) {}\n}\n")]);
+        let d = diff(&old, &new);
+        assert!(d.is_empty(), "{d:#?}");
+    }
+
+    #[test]
+    fn reordered_unions_are_not_changes() {
+        let v = |a: &str, b: &str| diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+        assert!(v("export type Size = 'sm' | 'md' | 'lg';\n", "export type Size = 'lg' | 'sm' | 'md';\n").is_empty());
+        assert!(v("export function f(s: 'a' | 'b', o?: { k: 1 | 2 }): 'x' | 'y' { return 'x'; }\n", "export function f(s: 'b' | 'a', o?: { k: 2 | 1 }): 'y' | 'x' { return 'x'; }\n").is_empty());
+        assert!(v("export interface P { size: 'sm' | 'md'; on?: (e: A | B) => void }\n", "export interface P { size: 'md' | 'sm'; on?: (e: B | A) => void }\n").is_empty());
+        assert!(v("export type T = Array<'a' | 'b'> & Base;\n", "export type T = Base & Array<'b' | 'a'>;\n").is_empty());
+        // a member really added to a union is still a change
+        assert_eq!(v("export type Size = 'sm' | 'md';\n", "export type Size = 'md' | 'sm' | 'lg';\n").len(), 1);
+        assert_eq!(canon_type("'a' | 'b'"), canon_type("| 'b' | 'a'"));
+    }
+
+    /// a parameter's own default (not a destructured one's): optional to callers
+    #[test]
+    fn parameter_defaults_are_optional_parameters() {
+        let v = |a: &str, b: &str| {
+            let d = diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+            d.iter().map(|c| (c.verdict.clone(), c.reason.clone().unwrap_or_default())).collect::<Vec<_>>()
+        };
+        // the same optional parameter, written as a default or with `?`
+        assert!(v("export function f(x?: number): void {}\n", "export function f(x: number = 1): void {}\n").is_empty());
+        assert!(v("export class C { m(x?: number): void {} }\n", "export class C { m(x: number = 1): void {} }\n").is_empty());
+        // made optional by a default: a feature
+        assert_eq!(v("export function f(x: number): void {}\n", "export function f(x: number = 1): void {}\n"), vec![(FEATURE.to_string(), "parameter `x` is now optional".to_string())]);
+        // its default removed: breaking
+        assert_eq!(v("export function f(x: number = 1): void {}\n", "export function f(x: number): void {}\n"), vec![(BREAKING.to_string(), "parameter `x` is now required".to_string())]);
+        // the default moved into an overload: `f()` and `f(x)` still compile
+        let d = v("export function f(x: number = 1): void {}\n", "export function f(): void;\nexport function f(x: number): void;\nexport function f(x = 1): void {}\n");
+        assert!(d.iter().all(|(v, _)| v != BREAKING), "{d:#?}");
+    }
+
+    /// a signature split into overloads is compatible when every old call is still accepted; an overload removed
+    /// whose calls no other takes breaks
+    #[test]
+    fn overload_splits_keep_every_call() {
+        let v = |a: &str, b: &str| diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+        let d = v("export function on(type: string, cb?: Cb): Off { return null as any; }\n", "export function on(type: string): Off;\nexport function on(type: string, cb: Cb): Off;\nexport function on(type: string, cb?: Cb): Off { return null as any; }\n");
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        let d = v("export function on(type: 'a' | 'b'): Off { return null as any; }\n", "export function on(type: 'a'): Off;\nexport function on(type: 'b'): Off;\nexport function on(type: any): Off { return null as any; }\n");
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        // in a class
+        let d = v("export class E { on(type: string, cb?: Cb): Off { return null as any; } }\n", "export class E {\n  on(type: string): Off;\n  on(type: string, cb: Cb): Off;\n  on(type: string, cb?: Cb): Off { return null as any; }\n}\n");
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        // an overload removed that took two arguments: those calls break
+        let d = v("export function on(type: string): Off;\nexport function on(type: string, cb: Cb): Off;\nexport function on(type: string, cb?: Cb): Off { return null as any; }\n", "export function on(type: string): Off;\nexport function on(type: string, cb?: Cb): Off { return null as any; }\n");
+        assert_eq!(breaking(&d), vec!["on removed: overload removed: calls that used it match no remaining overload".to_string()], "{d:#?}");
+    }
+
+    /// an export moved into a sibling package the package now re-exports (`export * from '@scope/core'`) is still
+    /// exported; one the sibling doesn't export is removed
+    #[test]
+    fn exports_moved_to_a_reexported_sibling_package() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-star-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("node_modules/@scope/core/package.json", r#"{ "name": "@scope/core", "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } } }"#);
+        write("node_modules/@scope/core/dist/index.d.ts", "export * from './tooltip';\n");
+        write("node_modules/@scope/core/dist/tooltip.d.ts", "export declare function tooltip(el: HTMLElement): void;\n");
+        write("old/index.ts", "export function tooltip(el: HTMLElement): void {}\nexport function popover(el: HTMLElement): void {}\n");
+        write("new/index.ts", "export * from '@scope/core';\n");
+        let old = package_api("x", &dir.join("old"), "index.ts");
+        let new = package_api("x", &dir.join("new"), "index.ts");
+        std::fs::remove_dir_all(&dir).ok();
+        let d = diff(&old.items, &new.items);
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| (c.verdict.as_str(), c.reason.clone().unwrap_or_default())).unwrap_or_else(|| panic!("{n}: {d:#?}"));
+        assert_eq!(get("tooltip").0, REVIEW, "{d:#?}");
+        assert!(get("tooltip").1.contains("now re-exported from `@scope/core`"), "{d:#?}");
+        assert_eq!(get("popover"), (BREAKING, "export removed".into()));
+    }
+
+    /// TSDoc release tags: `@internal` isn't consumer API (its changes are listed as internal, never breaking),
+    /// `@beta`/`@alpha` API's breaking changes are review, labelled so
+    #[test]
+    fn release_tags_decide_what_is_consumer_api() {
+        let old = api(&[("index.ts", "/** @internal */\nexport function helper(a: string): void {}\n/**\n * Experimental.\n * @beta\n */\nexport function preview(a: string): void {}\nexport class Grid {\n  /** @internal */\n  _cache: Map<string, number>;\n  /** @internal */\n  layout(): void {}\n  /** @alpha */\n  virtualize(): void {}\n  render(): void {}\n}\nexport function stable(a: string): void {}\n")]);
+        let new = api(&[("index.ts", "/** @beta */\nexport function preview(a: string, b: number): void {}\nexport class Grid {\n  render(): void {}\n}\n/** @internal */\nexport function stable(a: string): void {}\n/** {@link internal} isn't a tag */\nexport function linked(): void {}\n")]);
+        let d = diff(&old, &new);
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| (c.verdict.as_str(), c.reason.clone().unwrap_or_default()));
+        assert_eq!(get("helper"), Some((INTERNAL, "internal API: export removed".into())), "an @internal export removed is listed as internal: {d:#?}");
+        assert_eq!(get("Grid.layout"), None, "{d:#?}");
+        assert_eq!(get("preview").map(|v| v.0), Some(REVIEW), "{d:#?}");
+        assert!(get("preview").unwrap().1.starts_with("@beta API: required parameter `b` added"), "{d:#?}");
+        assert_eq!(get("Grid.virtualize").map(|v| v.0), Some(REVIEW), "{d:#?}");
+        assert_eq!(get("stable"), Some((REVIEW, "now marked @internal: no longer public API".into())), "{d:#?}");
+        assert_eq!(get("linked").map(|v| v.0), Some(FEATURE), "{d:#?}");
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+    }
+
+    /// a required member added to an interface only the package implements: compatible (code outside reads it); to
+    /// one nobody is known to implement: review, labelled
+    #[test]
+    fn required_members_added_to_interfaces_only_the_package_implements_are_compatible() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-impl-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, src: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        write("old/index.ts", "export interface Adapter { read(): string }\nexport interface Snapshot { size: number }\n");
+        write("new/index.ts", "export interface Adapter { read(): string; write(s: string): void; flush?(): void }\nexport interface Snapshot { size: number; mode: string; label?: string; reset(): void }\n");
+        write("new/memory.ts", "import type { Adapter } from './index';\nexport class MemoryAdapter implements Adapter { read() { return ''; } write(s: string) {} }\n");
+        let old = package_api("x", &dir.join("old"), "index.ts");
+        let new = package_api("x", &dir.join("new"), "index.ts");
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(new.items.iter().find(|i| i.name == "Adapter").unwrap().implemented);
+        let d = diff(&old.items, &new.items);
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| c.verdict.as_str()).unwrap_or_else(|| panic!("{n}: {d:#?}"));
+        assert_eq!(get("Adapter.write"), COMPATIBLE);
+        assert_eq!(get("Adapter.flush"), FEATURE);
+        assert_eq!(get("Snapshot.mode"), REVIEW);
+        assert_eq!(get("Snapshot.reset"), REVIEW);
+        assert_eq!(get("Snapshot.label"), FEATURE);
+        let reason = |n: &str| d.iter().find(|c| c.name == n).and_then(|c| c.reason.clone()).unwrap_or_default();
+        assert!(reason("Adapter.write").contains("only this package implements `Adapter`"), "{d:#?}");
+        assert!(reason("Snapshot.mode").contains("breaks code that implements `Snapshot`"), "{d:#?}");
+    }
+
+    /// interfaces consumers implement - handed in through an exported function, a class's method or an options
+    /// type's property: a required member added breaks them; what a member receives changing doesn't; what a
+    /// callback in those positions receives isn't theirs to implement
+    #[test]
+    fn interfaces_consumers_implement_are_judged_from_their_side() {
+        let src = |extra_member: &str, init_param: &str| {
+            format!(
+                "export interface InitOptions {{ config: string; {init_param} }}\n\
+                 export interface Plugin {{ name: string; onInit?(options: InitOptions): void; teardown(): Promise<void>; {extra_member} }}\n\
+                 export interface Formatter {{ format(v: string): string; {extra_member} }}\n\
+                 export interface ClientSettings {{ plugins?: Plugin[]; onEvent?: (e: EventPayload) => void }}\n\
+                 export interface EventPayload {{ kind: string; {extra_member} }}\n\
+                 export interface Report {{ total: number; {extra_member} }}\n\
+                 export function createClient(settings: ClientSettings): Report {{ return null as any; }}\n\
+                 export class Registry {{ add(formatter: Formatter): void {{}} }}\n"
+            )
+        };
+        let dir = write_tree(&[("old/index.ts".to_string(), src("", "")), ("new/index.ts".to_string(), src("priority: number;", "region?: string; debug: boolean;"))]);
+        let (old, new) = (package_api("x", &dir.join("old"), "index.ts"), package_api("x", &dir.join("new"), "index.ts"));
+        std::fs::remove_dir_all(&dir).ok();
+        let flag = |n: &str| new.items.iter().find(|i| i.name == n).unwrap().consumer_implemented;
+        // handed in: a settings type's property, a method's parameter
+        assert!(flag("Plugin") && flag("Formatter") && flag("ClientSettings"));
+        // what a callback receives, what a function returns, what a plugin's hook receives: not theirs to implement
+        assert!(!flag("EventPayload") && !flag("Report") && !flag("InitOptions"), "{} {} {}", flag("EventPayload"), flag("Report"), flag("InitOptions"));
+        let d = diff(&old.items, &new.items);
+        let get = |n: &str| d.iter().find(|c| c.name == n).map(|c| (c.verdict.clone(), c.reason.clone().unwrap_or_default())).unwrap_or_else(|| panic!("{n}: {d:#?}"));
+        assert_eq!(get("Plugin.priority").0, BREAKING);
+        assert!(get("Plugin.priority").1.contains("breaks code that implements `Plugin`"));
+        assert_eq!(get("Formatter.priority").0, BREAKING);
+        // what a plugin's hook receives changed shape: its implementations still compile
+        assert_eq!(get("InitOptions.debug").0, REVIEW, "a required field on what plugins receive: who implements it can't be told");
+        assert_eq!(get("EventPayload.priority").0, REVIEW);
+        assert_eq!(get("Report.priority").0, REVIEW);
+        let changed = |extra: &str| {
+            let a = api(&[("index.ts", "export interface Plugin { onInit(options: { a: string }): void; describe(): string }\nexport function use(p: Plugin): void {}\n")]);
+            let b = api(&[("index.ts", &format!("export interface Plugin {{ {extra} }}\nexport function use(p: Plugin): void {{}}\n"))]);
+            diff(&a, &b)
+        };
+        let d = changed("onInit(options: { a: string; b: number }): void; describe(): string");
+        assert_eq!(d.len(), 1, "{d:#?}");
+        assert_eq!((d[0].name.as_str(), d[0].verdict.as_str()), ("Plugin.onInit", COMPATIBLE), "{d:#?}");
+        assert!(d[0].reason.as_deref().unwrap().contains("what implementations of `Plugin` receive changed"));
+        // a return type narrowed: their implementations must return less; widened: what they return still fits
+        let d = changed("onInit(options: { a: string }): void; describe(): 'a' | 'b'");
+        assert_eq!((d[0].name.as_str(), d[0].verdict.as_str()), ("Plugin.describe", REVIEW), "not a subset of `string`: left to TypeScript {d:#?}");
+        let d = changed("onInit(options: { a: string }): void | false; describe(): string");
+        assert_eq!((d[0].name.as_str(), d[0].verdict.as_str()), ("Plugin.onInit", COMPATIBLE), "{d:#?}");
+        let narrowed = {
+            let a = api(&[("index.ts", "export interface Plugin { describe(): string | number }\nexport function use(p: Plugin): void {}\n")]);
+            let b = api(&[("index.ts", "export interface Plugin { describe(): string }\nexport function use(p: Plugin): void {}\n")]);
+            diff(&a, &b)
+        };
+        assert_eq!(narrowed[0].verdict, BREAKING, "{narrowed:#?}");
+        assert!(narrowed[0].reason.as_deref().unwrap().contains("breaks code that implements `Plugin`"));
+    }
+
+    /// removals syntax used to miss: a namespace's member, a re-exported module's (`export * as ns`), a default
+    /// class's member, an object of constants' key
+    #[test]
+    fn removals_inside_namespaces_defaults_and_constant_objects_are_seen() {
+        let old = api(&[
+            ("index.ts", "export namespace Utils { export function a(): void {}\nexport function b(): void {} }\nexport * as icons from './icons';\nexport { default as Dialog } from './dialog';\nexport const Colors = { primary: '#000', secondary: '#fff' } as const;\nexport const Sizes = Object.freeze({ sm: 1, md: 2 });\n"),
+            ("icons.ts", "export const close = 'x';\nexport const open = 'o';\n"),
+            ("dialog.ts", "export default class Dialog { open(): void {} close(): void {} }\n"),
+        ]);
+        let new = api(&[
+            ("index.ts", "export namespace Utils { export function a(): void {} }\nexport * as icons from './icons';\nexport { default as Dialog } from './dialog';\nexport const Colors = { primary: '#111' } as const;\nexport const Sizes = Object.freeze({ md: 2, sm: 1 });\n"),
+            ("icons.ts", "export const close = 'x';\n"),
+            ("dialog.ts", "export default class Dialog { open(): void {} }\n"),
+        ]);
+        let d = diff(&old, &new);
+        let mut b = breaking(&d);
+        b.sort();
+        assert_eq!(b, vec!["Colors.secondary removed: member removed", "Dialog.close removed: method removed", "Utils.b removed: member removed", "icons.open removed: member removed"], "{d:#?}");
+    }
+
+    /// a class exported now as a constructor-typed const, or turned into a function component: its members can't be
+    /// read by syntax - review (TypeScript tells which), not every member removed
+    #[test]
+    fn a_class_no_longer_declared_as_one_leaves_its_members_to_review() {
+        let old = api(&[("index.ts", "export class Client {\n  static VERSION: string;\n  customers: Resource;\n  on(e: string): void {}\n}\nexport class Group extends React.Component<P> {\n  state: S;\n  componentDidMount(): void {}\n  render(): Node { return null; }\n}\n")]);
+        let new = api(&[("index.ts", "class ClientImpl { static VERSION: string; customers: Resource; on(e: string): void {} }\nexport const Client: ClientConstructor = ClientImpl as any;\nexport const Group = (props: P): Node => null;\n")]);
+        let d = diff(&old, &new);
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        let on = d.iter().find(|c| c.name == "Client.on").unwrap_or_else(|| panic!("{d:#?}"));
+        assert_eq!(on.verdict, REVIEW);
+        assert!(on.reason.as_deref().unwrap().contains("no longer declared as a class (now a variable)"), "{d:#?}");
+        assert!(d.iter().filter(|c| c.name.starts_with("Group.")).all(|c| c.verdict == REVIEW), "{d:#?}");
+    }
+
+    /// an `export *` whose module couldn't be read, gone: review - what it exported is unknown
+    #[test]
+    fn an_unread_export_star_removed_is_review() {
+        let old = api(&[("index.ts", "export * from './icons/index';\nexport const a = 1;\n")]);
+        let new = api(&[("index.ts", "export const a = 1;\n")]);
+        let d = diff(&old, &new);
+        assert_eq!(summary(&d), vec![("* from ./icons/index".to_string(), "removed".to_string(), REVIEW.to_string())], "{d:#?}");
+    }
+
+    /// TypeScript's verdict replaces syntax's review - but API marked @beta (or now @internal) stays review, labelled
+    #[test]
+    fn typescript_never_makes_unstable_api_breaking() {
+        let change = |reason: &str| ApiChange { name: "P.x".into(), kind: "property".into(), change: "removed".into(), before: Some("x?: boolean".into()), after: None, verdict: REVIEW.into(), reason: Some(reason.into()), probe: false };
+        let mut beta = change("@beta API: property removed");
+        apply_typescript_verdict(&mut beta, BREAKING, Some("removed: not on `P`, own or inherited (TypeScript)"));
+        assert_eq!((beta.verdict.as_str(), beta.reason.as_deref()), (REVIEW, Some("@beta API: removed: not on `P`, own or inherited (TypeScript)")));
+        let mut internal = change("now marked @internal: no longer public API");
+        apply_typescript_verdict(&mut internal, BREAKING, Some("x"));
+        assert_eq!(internal.verdict, REVIEW);
+        let mut plain = change("`P` now extends B: `x` may come from it");
+        apply_typescript_verdict(&mut plain, BREAKING, Some("removed: not on `P`, own or inherited (TypeScript)"));
+        assert_eq!(plain.verdict, BREAKING);
+        let mut fine = change("@beta API: property removed");
+        apply_typescript_verdict(&mut fine, COMPATIBLE, Some("still there"));
+        assert_eq!((fine.verdict.as_str(), fine.reason.as_deref()), (COMPATIBLE, Some("still there")));
+    }
+
+    /// a class merged with a namespace of the same name (`class Cache {}` + `namespace Cache {}`): the class is the
+    /// export, its members compared - whichever is declared first
+    #[test]
+    fn a_class_merged_with_a_namespace_keeps_its_members() {
+        let old = api(&[("index.ts", "export class Cache {\n  restore(data: object): this { return this; }\n  extract(): object { return {}; }\n}\n")]);
+        let new = api(&[("index.ts", "export declare namespace Cache { type Options = {}; }\nexport class Cache {\n  extract(): object { return {}; }\n  restore(data: object): this { return this; }\n}\n")]);
+        assert_eq!(new.iter().find(|i| i.name == "Cache").unwrap().kind, "class");
+        let d = diff(&old, &new);
+        assert!(d.is_empty(), "{d:#?}");
+        let local = api(&[("index.ts", "class Cache { restore(): void {} }\nnamespace Cache { export type O = 1; }\nexport { Cache };\n")]);
+        assert_eq!(local[0].kind, "class");
+    }
+
+    /// `_`-prefixed exports (`_INTERNAL_x`) and entry points named internal aren't consumer API: their changes are
+    /// listed as internal, never breaking, never dropped; an interface now re-exported from another package (no
+    /// members read here) leaves its members to review
+    #[test]
+    fn underscore_exports_internal_entries_and_reexported_interfaces() {
+        let old = api(&[("index.ts", "export function _INTERNAL_flush(): void {}\nexport interface StrategyContext { flagKey: string; flagType: string }\n")]);
+        let new = api(&[("index.ts", "export { StrategyContext } from '@scope/core';\n")]);
+        let d = diff(&old, &new);
+        let flush = d.iter().find(|c| c.name == "_INTERNAL_flush").expect("listed");
+        assert_eq!((flush.verdict.as_str(), flush.reason.as_deref()), (INTERNAL, Some("internal API: export removed")));
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert!(d.iter().filter(|c| c.name.starts_with("StrategyContext.")).all(|c| c.verdict == REVIEW && c.reason.as_deref().unwrap().contains("no longer declared as an interface")), "{d:#?}");
+        let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items };
+        let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), items: vec![], entries, problems: vec![], private: false };
+        let gone = api(&[("index.ts", "export const a = 1;\n")]);
+        let d = package_diff(&pkg(vec![entry("./utilities/internal", gone.clone()), entry("./internal", gone.clone())]), &pkg(vec![entry("./utilities/internal", vec![])]));
+        let names: Vec<&str> = d.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{d:#?}");
+        assert!(names.contains(&"./utilities/internal:a") && names.contains(&"./internal"), "{d:#?}");
+        assert!(d.iter().all(|c| c.verdict == INTERNAL && c.reason.as_deref().unwrap().starts_with("internal API: ")), "{d:#?}");
+        assert_eq!(bump(&d), "patch");
+    }
+
+    /// a private package (package.json `private: true`, never published): its breaking changes are review, labelled
+    #[test]
+    fn a_private_packages_changes_are_not_breaking() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-private-{}", uuid::Uuid::new_v4().simple()));
+        for (side, src) in [("old", "export function a(): void {}\nexport function b(): void {}\n"), ("new", "export function a(): void {}\n")] {
+            std::fs::create_dir_all(dir.join(side)).unwrap();
+            std::fs::write(dir.join(side).join("index.ts"), src).unwrap();
+            std::fs::write(dir.join(side).join("package.json"), r#"{ "name": "@scope-internal/tools", "private": true }"#).unwrap();
+        }
+        let (old, new) = (package_api("x", &dir.join("old"), "index.ts"), package_api("x", &dir.join("new"), "index.ts"));
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(new.private);
+        let d = package_diff(&old, &new);
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].verdict.as_str(), d[0].reason.as_deref()), (REVIEW, Some("private package (not published): export removed")));
+        let mut c = d[0].clone();
+        apply_typescript_verdict(&mut c, BREAKING, Some("removed: not exported, re-exports included (TypeScript)"));
+        assert_eq!(c.verdict, REVIEW);
+    }
+
+    /// required type parameters added to a class, interface or type alias break references written without them; ones
+    /// with defaults, or a function's (inferred at calls), don't. An object alias that became an alias of a generic
+    /// base type leaves its members to review (TypeScript looks them up through the alias)
+    #[test]
+    fn required_type_parameters_and_aliased_object_types() {
+        let v = |a: &str, b: &str| diff(&api(&[("index.ts", a)]), &api(&[("index.ts", b)]));
+        let d = v("export class Strategy { run(): void {} }\n", "export class Strategy<TStatus, TProvider> { run(): void {} }\n");
+        assert_eq!(breaking(&d), vec!["Strategy changed: required type parameters added: references to `Strategy` without type arguments stop compiling".to_string()], "{d:#?}");
+        assert!(breaking(&v("export interface Opts { a: string }\n", "export interface Opts<T = unknown> { a: string }\n")).is_empty());
+        assert!(breaking(&v("export function f(a: string): void {}\n", "export function f<T>(a: string): void {}\n")).is_empty());
+        assert_eq!(breaking(&v("export type R = { a: string };\n", "export type R<T> = { a: string };\n")).len(), 1);
+        let d = v("export type FinalResult<T> = { details?: T; errors?: string[] };\n", "export type FinalResult<T> = BaseFinalResult<T, Status>;\n");
+        assert!(breaking(&d).is_empty(), "{d:#?}");
+        assert!(d.iter().filter(|c| c.name.starts_with("FinalResult.")).all(|c| c.verdict == REVIEW), "{d:#?}");
+    }
+
+    /// a CommonJS entry with its own declarations (`index.js` + `index.d.ts`): the declarations are its API
+    #[test]
+    fn a_commonjs_entry_is_read_from_its_declarations() {
+        let items = api(&[("index.ts", "export * from './lib/index.js';\n"), ("lib/index.js", "module.exports = { parse: function () {} };\n"), ("lib/index.d.ts", "export declare function parse(s: string): object;\n")]);
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["parse"]);
+        let dir = std::env::temp_dir().join(format!("bitx-api-cjs-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.js"), "module.exports = function f() {};\n").unwrap();
+        std::fs::write(dir.join("index.d.ts"), "declare function f(a: number): void;\nexport = f;\nexport declare const version: string;\n").unwrap();
+        let a = package_api("x", &dir, "index.js");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(a.main_file, "index.d.ts");
+        assert!(a.items.iter().any(|i| i.name == "version"), "{:#?}", a.items);
+    }
+
+    /// A generated SDK's shape: hundreds of models re-exported through `export *` chains, each importing the
+    /// namespace that re-exports it (`import type * as Api from "../index"`) to extend another model through it -
+    /// cycles through `../index` at every level - with base classes and big unions. Read in seconds, every inherited
+    /// member found (a cycle reached by another relative path was once read again, and again, without end).
+    fn generated_sdk(models: usize, version: usize) -> Vec<(String, String)> {
+        let union = |n: usize| (0..n).map(|k| format!("\"value_{k}\"")).collect::<Vec<_>>().join(" | ");
+        let mut files = vec![
+            ("index.ts".to_string(), "export * as Api from \"./api/index.js\";\nexport * from \"./api/index.js\";\nexport { Client } from \"./Client.js\";\nexport * from \"./errors/index.js\";\n".to_string()),
+            ("api/index.ts".into(), "export * from \"./resources/index.js\";\nexport * from \"./types/index.js\";\n".into()),
+            ("errors/index.ts".into(), "export { ApiError } from \"./ApiError.js\";\nexport { TimeoutError } from \"./TimeoutError.js\";\n".into()),
+            ("errors/ApiError.ts".into(), "export class ApiError extends Error {\n    readonly statusCode?: number;\n    constructor(message: string) { super(message); }\n}\n".into()),
+            ("errors/TimeoutError.ts".into(), "import * as errors from \"./index.js\";\nexport class TimeoutError extends errors.ApiError {\n    readonly timeoutMs: number = 0;\n}\n".into()),
+            ("Client.ts".into(), "import * as Api from \"./api/index.js\";\nexport class Client {\n    get models(): Api.Model0 { return null as any; }\n}\n".into()),
+        ];
+        let mut types = String::new();
+        let mut resources = String::new();
+        for i in 0..models {
+            types.push_str(&format!("export * from \"./Model{i}.js\";\n"));
+            // chains of bases through the namespace, 25 deep: Model{i} extends Model{i+1} (read before its base)
+            let bases = if (i + 1) % 25 != 0 && i + 1 < models { format!(" extends Api.Model{}", i + 1) } else { String::new() };
+            let extra = if version > 0 && i % 7 == 0 { format!("    added{i}?: string;\n") } else { String::new() };
+            files.push((format!("api/types/Model{i}.ts"), format!("import type * as Api from \"../index.js\";\n\nexport interface Model{i}{bases} {{\n    field{i}: string;\n    kind{i}?: {} | undefined;\n    nested{i}?: Api.Model{}[] | (Api.Model{} & {{ tag: {} }});\n{extra}}}\n", union(40 + version), (i + 3) % models, (i + 5) % models, union(12))));
+            if i % 10 == 0 {
+                let r = i / 10;
+                resources.push_str(&format!("export * as resource{r} from \"./resource{r}/index.js\";\nexport * from \"./resource{r}/types/index.js\";\n"));
+                files.push((format!("api/resources/resource{r}/index.ts"), "export * from \"./types/index.js\";\nexport * from \"./client/index.js\";\n".into()));
+                files.push((format!("api/resources/resource{r}/client/index.ts"), format!("import type * as Api from \"../../../index.js\";\nexport interface Resource{r}Options {{ timeout?: number }}\nexport class Resource{r}Client {{\n    list(request?: Api.Request{r}): Promise<Api.Model{i}[]> {{ return null as any; }}\n}}\n")));
+                files.push((format!("api/resources/resource{r}/types/index.ts"), format!("export * from \"./Request{r}.js\";\n")));
+                files.push((format!("api/resources/resource{r}/types/Request{r}.ts"), format!("import type * as Api from \"../../../../index.js\";\n\nexport interface Request{r} extends Api.Model{i} {{\n    page?: number;\n}}\n")));
+            }
+        }
+        files.push(("api/types/index.ts".into(), types));
+        files.push(("api/resources/index.ts".into(), resources));
+        files
+    }
+
+    fn on_api_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| std::thread::Builder::new().stack_size(EXTRACT_STACK).spawn_scoped(s, f).unwrap().join().unwrap())
+    }
+
+    fn write_tree(files: &[(String, String)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bitx-api-{}", uuid::Uuid::new_v4().simple()));
+        for (f, src) in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_generated_sdk_with_cycles_through_its_index_is_read_in_seconds() {
+        let (old_dir, new_dir) = (write_tree(&generated_sdk(200, 0)), write_tree(&generated_sdk(200, 1)));
+        let started = std::time::Instant::now();
+        let (old, new) = (package_api("x", &old_dir, "index.ts"), package_api("x", &new_dir, "index.ts"));
+        let changes = package_diff(&old, &new);
+        let secs = started.elapsed().as_secs_f64();
+        assert!(secs < 10.0, "a generated SDK's API took {secs:.1}s");
+        assert!(old.problems.is_empty() && new.problems.is_empty(), "{:?}", new.problems);
+        let ns = new.items.iter().find(|i| i.name == "Api").expect("the namespace");
+        assert_eq!(ns.members.iter().filter(|m| m.name.starts_with("Model")).count(), 200);
+        // the first model inherits every field down its chain of bases, through the cycle
+        let x = on_api_stack(|| {
+            let mut x = Extractor::new(&new_dir, &std::sync::Arc::new(WorkspacePackages::default()));
+            x.sorted_exports(&new_dir.join("index.ts"));
+            (x.exhausted, x.exports)
+        });
+        assert!(x.0.is_none(), "{:?}", x.0);
+        let exports = x.1;
+        let model0 = exports[&new_dir.join("api/types/Model0.ts")].iter().find(|i| i.name == "Model0").unwrap().clone();
+        assert!(model0.unresolved_bases.is_empty(), "{:?}", model0.unresolved_bases);
+        for i in [1, 12, 24] {
+            assert!(model0.members.iter().any(|m| m.name == format!("field{i}") && m.from.is_some()), "field{i} inherited: {:?}", model0.members.iter().map(|m| &m.name).collect::<Vec<_>>());
+        }
+        let timeout = exports[&new_dir.join("errors/TimeoutError.ts")][0].clone();
+        assert!(timeout.members.iter().any(|m| m.name == "statusCode" && m.from.as_deref() == Some("errors.ApiError")), "{:?}", timeout.members);
+        // what was added are optional properties: features, nothing breaks
+        assert!(changes.iter().any(|c| c.name == "Api.Model0" || c.name.contains("added7")), "{changes:?}");
+        assert!(changes.iter().all(|c| c.verdict != BREAKING), "{:?}", changes.iter().filter(|c| c.verdict == BREAKING).collect::<Vec<_>>());
+        let _ = (std::fs::remove_dir_all(&old_dir), std::fs::remove_dir_all(&new_dir));
+    }
+
+    #[test]
+    fn a_module_has_one_path_however_it_is_reached() {
+        assert_eq!(normalized(PathBuf::from("/w/src/api/types/../index.ts")), PathBuf::from("/w/src/api/index.ts"));
+        assert_eq!(normalized(PathBuf::from("/w/src/./a/../../b.ts")), PathBuf::from("/w/b.ts"));
+        // `..` after a link goes up from where the link points (a pnpm package directory)
+        let dir = write_tree(&[("store/pkg/dist/index.d.ts".to_string(), String::new()), ("store/types.d.ts".to_string(), String::new())]);
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("store/pkg"), dir.join("node_modules/pkg")).unwrap();
+            let up = normalized(dir.join("node_modules/pkg/../types.d.ts"));
+            assert_eq!(up.canonicalize().unwrap(), dir.join("store/types.d.ts").canonicalize().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_budget_bounds_reading_and_leaves_bases_to_review() {
+        let dir = write_tree(&generated_sdk(60, 0));
+        let (items, exhausted, exports) = on_api_stack(|| {
+            let mut x = Extractor::new(&dir, &std::sync::Arc::new(WorkspacePackages::default()));
+            x.max_steps = 50;
+            (x.sorted_exports(&dir.join("index.ts")), x.exhausted, x.exports)
+        });
+        assert!(exhausted.is_some());
+        // every export is still read; the bases past the budget are named as unread, for review
+        let ns = items.iter().find(|i| i.name == "Api").unwrap();
+        assert_eq!(ns.members.iter().filter(|m| m.name.starts_with("Model")).count(), 60);
+        assert!(exports.values().flatten().any(|i| !i.unresolved_bases.is_empty()));
+        let a = package_api("x", &dir, "index.ts");
+        assert!(partial_reason(&a).is_none(), "the default budget is far above this: {:?}", a.problems);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn api(files: &[(&str, &str)]) -> Vec<ApiItem> {
+        // one directory per call: tests run in parallel
+        let dir = std::env::temp_dir().join(format!("bitx-api-{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (f, src) in files {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        let a = package_api("x", &dir, "index.ts");
+        assert!(a.problems.is_empty(), "{:?}", a.problems);
+        a.items
+    }
+
+    #[test]
+    fn follows_exports_and_strips_bodies() {
+        let items = api(&[
+            ("index.ts", "export * from './auth';\nexport * from './util';\nexport { Session as AuthSession } from './session';\nimport { helper } from './util';\nexport { helper };\nexport default function main(a: number): string { return '' }\nexport function opts(o: { a: number } = { a: 1 }, n = 2): void {}\n"),
+            ("auth.ts", "export async function signIn(user: string, opts?: { remember: boolean }): Promise<void> { await x(); }\nexport const refresh = (token: string): boolean => true;\nexport interface User { id: string }\n"),
+            ("session.ts", "export class Session {\n  private secret = 1;\n  constructor(public id: string) { this.x = 1; }\n  renew(ms: number): void { }\n  #hidden() {}\n}\n"),
+            ("util.ts", "export const helper = 42;\nexport const { useTheme, Provider: ThemeProvider } = createTheme<T>({});\nexport { default as Docs } from './docs.mdx';\n"),
+            ("docs.mdx", "# Hello 💻\n"),
+        ]);
+        let get = |n: &str| items.iter().find(|i| i.name == n).unwrap_or_else(|| panic!("{n} missing: {items:#?}"));
+        assert_eq!(get("signIn").kind, "function");
+        assert!(get("signIn").signature.contains("signIn(user: string, opts?: {"), "{}", get("signIn").signature);
+        assert!(!get("signIn").signature.contains("await"));
+        assert_eq!(get("refresh").signature, "const refresh: (token: string) => boolean");
+        assert_eq!(get("helper").signature, "const helper = 42");
+        let s = &get("AuthSession").signature;
+        assert!(s.contains("renew(ms: number): void") && !s.contains("secret") && !s.contains("hidden") && !s.contains("this.x"), "{s}");
+        assert_eq!(get("User").kind, "interface");
+        assert_eq!(get("useTheme").signature, "const { useTheme } = createTheme(…)");
+        assert_eq!(get("ThemeProvider").kind, "variable");
+        assert_eq!(get("Docs").kind, "asset");
+        assert_eq!(get("opts").signature, "function opts(o?: {\n    a: number;\n}, n?): void");
+        assert_eq!(get("default").kind, "function");
+        assert!(get("default").signature.contains("main(a: number): string"), "{}", get("default").signature);
+    }
+}
+
+/// One change to a component's API between two versions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiChange {
+    /// the export, or `Export.member` for a class's or interface's member
+    pub name: String,
+    pub kind: String,
+    /// added, removed or changed
+    pub change: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// what it means for consumers: breaking, feature, compatible, or review (a type change syntax can't judge)
+    pub verdict: String,
+    /// why, in a consumer's terms: "required parameter `sep` added"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// an export whose type is left to inference, unchanged as written: for TypeScript to compare (`inferred_probes`),
+    /// gone again once it has (`settle_probes`)
+    #[serde(skip)]
+    pub probe: bool,
+}
+
+pub const BREAKING: &str = "breaking";
+pub const FEATURE: &str = "feature";
+pub const COMPATIBLE: &str = "compatible";
+pub const REVIEW: &str = "review";
+/// a change to internal API (`@internal`, an internal entry point, an `_`-prefixed export): listed, never breaking
+pub const INTERNAL: &str = "internal";
+/// the reason's prefix for a change to internal API
+pub const INTERNAL_LABEL: &str = "internal API";
+
+/// Worst first: one breaking change makes the release breaking.
+pub fn verdict_rank(v: &str) -> u8 {
+    match v {
+        BREAKING => 3,
+        REVIEW => 2,
+        FEATURE => 1,
+        _ => 0,
+    }
+}
+
+/// The semver bump a set of changes calls for: major (breaking), minor (feature), else patch. A change to
+/// review counts as `review` - the caller decides between major and minor.
+pub fn bump(changes: &[ApiChange]) -> &'static str {
+    match changes.iter().map(|c| verdict_rank(&c.verdict)).max().unwrap_or(0) {
+        3 => "major",
+        2 => "review",
+        1 => "minor",
+        _ => "patch",
+    }
+}
+
+/// A parameter as a caller sees it: its name, whether it can be left out, and its type (whitespace-free).
+#[derive(Debug, PartialEq)]
+struct Param {
+    name: String,
+    optional: bool,
+    rest: bool,
+    ty: String,
+}
+
+/// The top-level pieces of `s` split at `sep`, skipping nested brackets and `=>`'s `>`.
+fn split_top(s: &str, sep: char) -> Vec<String> {
+    let (mut out, mut cur, mut depth, mut prev) = (Vec::new(), String::new(), 0i32, ' ');
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '>' if prev != '=' && prev != '-' => depth -= 1,
+            _ => {}
+        }
+        if c == sep && depth == 0 {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+        prev = c;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The index of the bracket closing the one opening at `open` in `s` (`=>`'s `>` isn't one).
+fn closing(s: &str, open: usize) -> Option<usize> {
+    let (mut depth, mut prev) = (0i32, ' ');
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '>' if prev != '=' && prev != '-' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return Some(open + i);
+        }
+        prev = c;
+    }
+    None
+}
+
+/// Where `s` has `pat` at its top level (outside brackets and quotes).
+fn top_level(s: &str, pat: &str) -> Option<usize> {
+    let (mut depth, mut prev, mut quote) = (0i32, ' ', None::<char>);
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if c == q && prev != '\\' {
+                quote = None;
+            }
+            prev = c;
+            continue;
+        }
+        if depth == 0 && s[i..].starts_with(pat) {
+            return Some(i);
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '>' if prev != '=' && prev != '-' => depth -= 1,
+            _ => {}
+        }
+        prev = c;
+    }
+    None
+}
+
+/// A type written canonically, for comparing: a union's or an intersection's members sorted (`'a' | 'b'` and
+/// `'b' | 'a'` are one type), at every depth, whitespace normalized. Never shown - only compared.
+fn canon_type(s: &str) -> String {
+    let s = s.trim();
+    if let Some(i) = top_level(s, "=>") {
+        return format!("{} => {}", canon_groups(&s[..i]), canon_type(&s[i + 2..]));
+    }
+    for sep in ['|', '&'] {
+        let parts: Vec<String> = split_top(s, sep).iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        if parts.len() > 1 {
+            let mut parts: Vec<String> = parts.iter().map(|p| canon_type(p)).collect();
+            parts.sort();
+            parts.dedup();
+            return parts.join(&format!(" {sep} "));
+        }
+    }
+    canon_groups(s)
+}
+
+/// `s` with what's inside its brackets canonical (`canon_type` for each element: a parameter's type, a property's,
+/// a type argument).
+fn canon_groups(s: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    let b = s.as_bytes();
+    while i < s.len() {
+        let c = b[i] as char;
+        if matches!(c, '(' | '[' | '{' | '<') {
+            if let Some(close) = closing(s, i) {
+                let inner = &s[i + 1..close];
+                let elements: Vec<String> = split_top(inner, ';')
+                    .iter()
+                    .map(|part| {
+                        split_top(part, ',')
+                            .iter()
+                            .map(|el| match top_level(el, ":") {
+                                Some(at) => format!("{}: {}", canon_groups(el[..at].trim()), canon_type(&el[at + 1..])),
+                                None => canon_type(el),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .collect();
+                out.push(c);
+                out.push_str(&elements.join("; "));
+                out.push(s[close..].chars().next().unwrap_or(' '));
+                i = close + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    one_line(&out)
+}
+
+/// A signature written canonically, line by line (an overloaded function's are one per line): what comes after its
+/// name - a type alias's `=`, a property's or a function's return `:` - as a canonical type, its brackets' contents too.
+fn canon_sig(sig: &str) -> String {
+    // one declaration per overload (a declaration's own text may span lines)
+    let joined = one_line(sig);
+    let mut pieces = Vec::new();
+    let mut rest = joined.as_str();
+    while let Some(at) = rest.char_indices().nth(1).and_then(|(skip, _)| top_level(&rest[skip..], " function ").map(|i| i + skip)) {
+        pieces.push(&rest[..at]);
+        rest = &rest[at..];
+    }
+    pieces.push(rest);
+    pieces
+        .into_iter()
+        .map(|l| {
+            let l = one_line(l);
+            let at = [top_level(&l, " = "), top_level(&l, ":")].into_iter().flatten().min();
+            match at {
+                Some(at) if l[at..].starts_with(" = ") => format!("{} = {}", canon_groups(&l[..at]), canon_type(&l[at + 3..])),
+                Some(at) => format!("{}: {}", canon_groups(&l[..at]), canon_type(&l[at + 1..])),
+                None => canon_groups(&l),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A callable signature's type parameters, parameters and return type: `f<T>(a: A, b?: B): R`,
+/// `const f: (a: A) => R`, `constructor(a: A)`. `None` when it isn't one.
+fn callable(sig: &str) -> Option<(String, Vec<Param>, String)> {
+    let s = one_line(sig);
+    // the parameter list: the first `(` outside type parameters
+    let (mut depth, mut prev, mut open) = (0i32, ' ', None);
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if prev != '=' && prev != '-' => depth -= 1,
+            '(' if depth == 0 => {
+                open = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    let open = open?;
+    let (mut depth, mut prev, mut close) = (0i32, ' ', None);
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 && c == ')' {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            '>' if prev != '=' && prev != '-' => depth -= 1,
+            _ => {}
+        }
+        prev = c;
+    }
+    let close = close?;
+    let head = &s[..open];
+    let generics = head.find('<').map(|i| head[i..].replace(' ', "")).unwrap_or_default();
+    let ret = s[close + 1..].trim().trim_end_matches(';').trim();
+    let ret = ret.strip_prefix("=>").or_else(|| ret.strip_prefix("->")).or_else(|| ret.strip_prefix(':')).unwrap_or(ret).trim();
+    // (a union's members in any order are one type)
+    let ret = crate::api_rust::short_paths(&if ret.is_empty() { String::new() } else { canon_type(ret) }.replace(' ', ""));
+    let params = split_top(&s[open + 1..close], ',')
+        .iter()
+        .map(|p| {
+            let p = param_text(p);
+            let rest = p.starts_with("...");
+            let p = p.trim_start_matches("...");
+            let (name, ty) = match split_top(p, ':').as_slice() {
+                [n] => (n.trim().to_string(), String::new()),
+                [n, t @ ..] => (n.trim().to_string(), canon_type(&t.join(":")).replace(' ', "")),
+                [] => (String::new(), String::new()),
+            };
+            // `n = 2` stripped to `n?` by the extractor; a default left in still means optional
+            // (a Rust path written shorter or longer - `std::string::String`, `String` - is the same type)
+            let ty = crate::api_rust::short_paths(&ty);
+            // (only a top-level `=`: `{ a, b = 1 }` is a required parameter with a default inside)
+            let assign = top_level_assign(&name);
+            let optional = name.ends_with('?') || assign.is_some();
+            // (Rust: `mut x: T` binds `x`)
+            let name = name[..assign.unwrap_or(name.len())].trim().trim_end_matches('?').trim_start_matches("mut ").to_string();
+            Param { name, optional, rest, ty }
+        })
+        .collect();
+    Some((generics, params, ret))
+}
+
+/// Where `s` assigns at its top level (`opts = {}`), outside brackets and quotes; not `=>`, `==`, `<=`, `!=`.
+fn top_level_assign(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut quote) = (0i32, None::<u8>);
+    for (i, &c) in b.iter().enumerate() {
+        if let Some(q) = quote {
+            if c == q && (i == 0 || b[i - 1] != b'\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            b'\'' | b'"' | b'`' => quote = Some(c),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' if depth == 0 => {
+                let prev = if i > 0 { b[i - 1] } else { b' ' };
+                let next = b.get(i + 1).copied().unwrap_or(b' ');
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && !matches!(next, b'>' | b'=') {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `s` split at `sep` outside brackets and quotes (a default value's text: `'a, b'`, `{ x: 1 }`).
+fn split_code(s: &str, sep: char) -> Vec<String> {
+    let (mut out, mut cur, mut depth, mut quote, mut prev) = (Vec::new(), String::new(), 0i32, None::<char>, ' ');
+    for c in s.chars() {
+        if let Some(q) = quote {
+            if c == q && prev != '\\' {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\'' | '"' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            if c == sep && depth == 0 {
+                out.push(std::mem::take(&mut cur));
+                prev = c;
+                continue;
+            }
+        }
+        cur.push(c);
+        prev = c;
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// The bindings of a destructuring parameter (`{ a, b = 'x', c: { d = 1 }, ...rest }`) with their default
+/// values (whitespace-free): `[("a", None), ("b", Some("'x'")), ("c.d", Some("1"))]`. Empty when `pat` isn't one.
+fn pattern_defaults(pat: &str, prefix: &str, out: &mut Vec<(String, Option<String>)>) {
+    let pat = pat.trim();
+    let object = pat.starts_with('{') && pat.ends_with('}');
+    if !object && !(pat.starts_with('[') && pat.ends_with(']')) {
+        return;
+    }
+    for (i, el) in split_code(&pat[1..pat.len() - 1], ',').iter().enumerate() {
+        let el = el.trim();
+        if el.is_empty() || el.starts_with("...") {
+            continue;
+        }
+        let (left, default) = match top_level_assign(el) {
+            Some(at) => (el[..at].trim(), Some(el[at + 1..].split_whitespace().collect::<String>())),
+            None => (el, None),
+        };
+        // `key: binding` (renamed or nested) in an object; the binding itself in an array
+        let (key, binding) = match (object, split_code(left, ':').as_slice()) {
+            (true, [k, b, ..]) => (k.trim().to_string(), b.trim().to_string()),
+            _ if object => (left.to_string(), left.to_string()),
+            _ => (if left.starts_with('{') || left.starts_with('[') { i.to_string() } else { left.to_string() }, left.to_string()),
+        };
+        let name = format!("{prefix}{key}");
+        if binding.starts_with('{') || binding.starts_with('[') {
+            pattern_defaults(&binding, &format!("{name}."), out);
+        }
+        out.push((name, default));
+    }
+}
+
+/// How a destructuring parameter's defaults changed, binding by binding: a default removed, added or changed is
+/// behaviour to review - the parameter's type and whether it can be left out are the same.
+fn default_changes(before: &str, after: &str) -> Vec<String> {
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    pattern_defaults(before, "", &mut old);
+    pattern_defaults(after, "", &mut new);
+    let mut out = Vec::new();
+    for (name, n) in &new {
+        let Some((_, o)) = old.iter().find(|(o, _)| o == name) else { continue };
+        match (o, n) {
+            (Some(_), None) => out.push(format!("default value removed for `{name}`")),
+            (None, Some(_)) => out.push(format!("default value added for `{name}`")),
+            (Some(o), Some(n)) if o != n => out.push(format!("default value changed for `{name}`")),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// How many arguments a call to `sig` must pass (its parameters before the first optional or rest one); None when
+/// it isn't a callable signature
+pub fn required_params(sig: &str) -> Option<usize> {
+    let (_, params, _) = callable(sig)?;
+    Some(params.iter().take_while(|p| !p.optional && !p.rest).count())
+}
+
+/// A callable's change from a caller's side: what breaks a call that compiled before, what only adds.
+fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)> {
+    let (og, op, or) = callable(before)?;
+    let (ng, np, nr) = callable(after)?;
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let name = |p: &Param| if p.name.is_empty() { "a parameter".to_string() } else { format!("`{}`", p.name) };
+    let in_old = |n: &str| !n.is_empty() && op.iter().any(|o| o.name == n);
+    let in_new = |n: &str| !n.is_empty() && np.iter().any(|p| p.name == n);
+    // the same parameter in both: by name, else renamed in place (neither name is in the other version)
+    let compare = |o: &Param, n: &Param, found: &mut Vec<(&'static str, String)>| {
+        // optional → required breaks the calls that left it out, whatever the type does
+        // (`attempts = 3` → `attempts: number`)
+        let now_required = o.optional && !n.optional && !n.rest;
+        if now_required {
+            found.push((BREAKING, format!("parameter {} is now required", name(n))));
+        }
+        if o.ty.is_empty() && !n.ty.is_empty() && o.rest == n.rest {
+            found.push((REVIEW, format!("parameter {} type now written out (was inferred): likely the same", name(n))));
+        } else if o.ty != n.ty || o.rest != n.rest {
+            found.push((REVIEW, format!("parameter {} type changed", name(n))));
+        } else if !o.optional && n.optional {
+            found.push((FEATURE, format!("parameter {} is now optional", name(n))));
+        }
+        for reason in default_changes(&o.name, &n.name) {
+            found.push((REVIEW, reason));
+        }
+    };
+    for (i, n) in np.iter().enumerate() {
+        if let Some(o) = op.iter().find(|o| !n.name.is_empty() && o.name == n.name) {
+            compare(o, n, &mut found);
+        } else if let Some(o) = op.get(i).filter(|o| !in_new(&o.name)) {
+            compare(o, n, &mut found);
+        } else if let Some(o) = op.get(i) {
+            // before a parameter that was already there: every call passing it now passes it here instead
+            found.push((BREAKING, format!("{}parameter {} inserted before {}", if n.optional || n.rest { "" } else { "required " }, name(n), name(o))));
+        } else if n.optional || n.rest {
+            found.push((FEATURE, format!("optional parameter {} added", name(n))));
+        } else {
+            found.push((BREAKING, format!("required parameter {} added", name(n))));
+        }
+    }
+    let rest_at_end = np.last().is_some_and(|p| p.rest);
+    for (j, o) in op.iter().enumerate() {
+        let renamed = np.get(j).is_some_and(|n| !in_old(&n.name)) && !in_new(&o.name);
+        if in_new(&o.name) || renamed {
+            continue;
+        }
+        if rest_at_end {
+            found.push((REVIEW, format!("parameter {} folded into a rest parameter", name(o))));
+        } else {
+            found.push((BREAKING, format!("parameter {} removed", name(o))));
+        }
+    }
+    if or.is_empty() && !nr.is_empty() {
+        found.push((REVIEW, "return type now written out (was inferred): likely the same".into()));
+    } else if or != nr {
+        found.push((REVIEW, "return type changed".into()));
+    }
+    if og != ng {
+        found.push((REVIEW, "type parameters changed".into()));
+    }
+    if found.is_empty() {
+        return Some((COMPATIBLE, "parameter names only".into()));
+    }
+    let worst = found.iter().map(|(v, _)| verdict_rank(v)).max().unwrap_or(0);
+    let reasons: Vec<String> = found.iter().filter(|(v, _)| verdict_rank(v) == worst).map(|(_, r)| r.clone()).collect();
+    Some((found.iter().find(|(v, _)| verdict_rank(v) == worst).unwrap().0, reasons.join("; ")))
+}
+
+/// A property signature's optional mark: `name?: T`, `readonly name?: T`.
+fn property_optional(sig: &str) -> bool {
+    split_top(&one_line(sig), ':').first().is_some_and(|n| n.trim_end().ends_with('?'))
+}
+
+/// What a change means for consumers. `parent` is the kind of the class or interface a member is in.
+fn classify(c: &mut ApiChange, parent: Option<&str>) {
+    let callable_kind = matches!(c.kind.as_str(), "function" | "method" | "constructor" | "variable" | "overload" | "required");
+    let (verdict, reason): (&str, Option<String>) = match c.change.as_str() {
+        "removed" => (BREAKING, Some(format!("{} removed", match (parent, c.kind.as_str()) {
+            (_, "overload") => "overload",
+            (None, _) => "export",
+            (_, k @ ("getter" | "setter" | "method" | "property" | "constructor" | "field" | "variant")) => k,
+            (_, "impl") => "trait implementation",
+            (_, "required") => "trait item",
+            _ => "member",
+        }))),
+        // Rust: what code elsewhere wrote against the old shape that no longer compiles
+        "added" if c.kind == "field" => (BREAKING, Some("public field added: struct literals and patterns elsewhere must name it".into())),
+        "added" if c.kind == "variant" => (BREAKING, Some("variant added: exhaustive matches elsewhere must handle it".into())),
+        "added" if c.kind == "required" => (BREAKING, Some("required trait item added: implementors must add it".into())),
+        "added" if matches!(parent, Some("interface") | Some("type")) && c.kind == "property" && !property_optional(c.after.as_deref().unwrap_or("")) => {
+            (REVIEW, Some("required property added: code that creates this type must now set it".into()))
+        }
+        "added" => (FEATURE, None),
+        // the same declaration, its paths written differently (`std::io::Result<T>`, `io::Result<T>`)
+        "changed" if crate::api_rust::short_paths(&one_line(c.before.as_deref().unwrap_or(""))) == crate::api_rust::short_paths(&one_line(c.after.as_deref().unwrap_or(""))) => {
+            (COMPATIBLE, Some("same declaration, its paths written differently".into()))
+        }
+        _ => {
+            let (before, after) = (c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""));
+            match callable_kind.then(|| callable_verdict(before, after)).flatten() {
+                Some((v, r)) => (v, Some(r)),
+                None if c.kind == "property" => {
+                    let (o, n) = (property_optional(before), property_optional(after));
+                    let inferred = !before.contains(':') && after.contains(':');
+                    (REVIEW, Some(match (o, n) {
+                        _ if inferred && o == n => "type now written out (was inferred): likely the same".into(),
+                        (true, false) => "property is now required".into(),
+                        (false, true) => "property is now optional: readers may get undefined".into(),
+                        _ => "property type changed".into(),
+                    }))
+                }
+                None if c.kind == "member" => (REVIEW, Some("value changed".into())),
+                None if c.kind == "field" => (REVIEW, Some("field type changed".into())),
+                None if c.kind == "variant" => (REVIEW, Some("variant's fields changed".into())),
+                // `const v = value` → `const v: string`
+                None if c.kind == "variable" && before.contains(" = ") && !before.contains(": ") && after.contains(": ") => {
+                    (REVIEW, Some("type now written out (was inferred): likely the same".into()))
+                }
+                None => (REVIEW, Some("signature changed".into())),
+            }
+        }
+    };
+    c.verdict = verdict.to_string();
+    c.reason = reason;
+}
+
+/// An overload removed while the function keeps others: a call that used it may resolve to another, or may not -
+/// review, not breaking. Run over a diff's changes after `classify`.
+fn soften_overload_removals(out: &mut [ApiChange], new: &[ApiItem]) {
+    for c in out.iter_mut().filter(|c| c.kind == "overload" && c.change == "removed") {
+        if new.iter().any(|i| i.name == c.name && i.kind == "function") {
+            c.verdict = REVIEW.to_string();
+            c.reason = Some("overload removed: calls that used it may resolve to another overload".into());
+        }
+    }
+}
+
+/// What changed from `old` to `new`: exports added, removed or with another signature, and for classes and
+/// interfaces, their public members (internal `_` members aren't API).
+pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
+    let mut out = Vec::new();
+    let change = |name: String, kind: &str, change: &str, before: Option<String>, after: Option<String>| ApiChange { name, kind: kind.to_string(), change: change.to_string(), before, after, verdict: String::new(), reason: None, probe: false };
+    // the kind of the class or interface each member change is in
+    let parents: HashMap<&str, &str> = old.iter().chain(new.iter()).map(|i| (i.name.as_str(), i.kind.as_str())).collect();
+    // `@internal` (TSDoc, `stripInternal`): not consumer API - its changes are listed as internal, never breaking
+    // (and, like a member's, an export whose name starts with `_` - `_INTERNAL_x`)
+    let internal = |i: &ApiItem| i.release.as_deref() == Some("internal") || i.name.starts_with('_');
+    // the exports internal wherever they are (an export now marked @internal is a change to public API)
+    let internal_names: HashSet<&str> = {
+        let public: HashSet<&str> = old.iter().chain(new.iter()).filter(|i| !internal(i)).map(|i| i.name.as_str()).collect();
+        old.iter().chain(new.iter()).filter(|i| internal(i) && !public.contains(i.name.as_str())).map(|i| i.name.as_str()).collect()
+    };
+    // signatures written canonically, each once: an inherited member is in every class that extends its base
+    let canon_cache: std::cell::RefCell<HashMap<String, std::rc::Rc<str>>> = Default::default();
+    let canon = |sig: &str| -> std::rc::Rc<str> {
+        if let Some(c) = canon_cache.borrow().get(sig) {
+            return c.clone();
+        }
+        let c: std::rc::Rc<str> = canon_sig(sig).into();
+        canon_cache.borrow_mut().insert(sig.to_string(), c.clone());
+        c
+    };
+    let old_by_name: HashMap<&str, &ApiItem> = old.iter().rev().map(|o| (o.name.as_str(), o)).collect();
+    for n in new {
+        match old_by_name.get(n.name.as_str()).copied() {
+            _ if internal(n) && !internal_names.contains(n.name.as_str()) => {
+                if let Some(o) = old.iter().find(|o| o.name == n.name && !internal(o)) {
+                    out.push(change(n.name.clone(), &n.kind, "changed", Some(o.summary.clone()), Some(format!("@internal {}", n.summary))));
+                }
+            }
+            None => out.push(change(n.name.clone(), &n.kind, "added", None, Some(n.summary.clone()))),
+            Some(o) if !n.members.is_empty() || !o.members.is_empty() => {
+                // a class's or interface's own line (extends, type parameters) is API; an enum's or an overloaded
+                // function's summary only lists its members
+                let summary_is_members = n.kind == o.kind && ((n.kind == "enum" && n.summary.contains('{')) || n.kind == "function");
+                if !summary_is_members && canon(&o.summary) != canon(&n.summary) {
+                    out.push(change(n.name.clone(), &n.kind, "changed", Some(o.summary.clone()), Some(n.summary.clone())));
+                }
+                let key = |m: &ApiMember| format!("{}{}", if m.is_static { "static " } else { "" }, m.name);
+                let public = |ms: &[ApiMember]| ms.iter().filter(|m| !m.internal).cloned().collect::<Vec<_>>();
+                // a function without overloads is one signature: going to two overloads adds one
+                let overloads = |i: &ApiItem| if i.kind == "function" && i.members.is_empty() { vec![ApiMember { name: i.name.clone(), kind: "overload".into(), signature: one_line(&i.summary), is_static: false, internal: false, ..Default::default() }] } else { i.members.clone() };
+                let (mut om, mut nm) = (public(&overloads(o)), public(&overloads(n)));
+                // a base read on one side but not the other (an installed package found for the workspace, not for
+                // a version extracted elsewhere): what it brings is unknown on the side that couldn't read it - its
+                // inherited members are neither added nor removed, only own members and shared ones compared
+                // (a base read on both sides brings members labelled with it to both: one whose label the other
+                // side has no member from wasn't read there)
+                let known = |m: &ApiMember, other: &[ApiMember]| other.iter().any(|x| key(x) == key(m) || (x.from.is_some() && x.from == m.from));
+                let (om0, nm0) = (om.clone(), nm.clone());
+                if !o.unresolved_bases.is_empty() {
+                    nm.retain(|m| m.from.is_none() || known(m, &om0));
+                }
+                if !n.unresolved_bases.is_empty() {
+                    om.retain(|m| m.from.is_none() || known(m, &nm0));
+                }
+                // members by name, new order first; a name can hold several signatures (overloads)
+                let mut keys: Vec<String> = Vec::new();
+                let (mut by_key_old, mut by_key_new): (HashMap<String, Vec<&ApiMember>>, HashMap<String, Vec<&ApiMember>>) = Default::default();
+                for m in nm.iter() {
+                    by_key_new.entry(key(m)).or_default().push(m);
+                }
+                for m in om.iter() {
+                    by_key_old.entry(key(m)).or_default().push(m);
+                }
+                let mut seen = HashSet::new();
+                for m in nm.iter().chain(om.iter()) {
+                    if seen.insert(key(m)) {
+                        keys.push(key(m));
+                    }
+                }
+                for k in keys {
+                    let mut before: Vec<&ApiMember> = by_key_old.remove(&k).unwrap_or_default();
+                    let mut after: Vec<&ApiMember> = by_key_new.remove(&k).unwrap_or_default();
+                    // an overload's change names its function; a member's, `Export.member`
+                    let name = |m: &ApiMember| if m.kind == "overload" { n.name.clone() } else { format!("{}.{}", n.name, m.name) };
+                    // the same signature in both pairs off; the rest pair in order (a changed signature), and what's
+                    // left over was added or removed
+                    before.retain(|b| match after.iter().position(|a| canon(&a.signature) == canon(&b.signature)) {
+                        Some(i) => {
+                            after.remove(i);
+                            false
+                        }
+                        None => true,
+                    });
+                    // callables pair with the one taking the same parameters (by name, then by count), then whatever is
+                    // left on both sides pairs in order (one method whose parameters changed, a property turned accessors)
+                    let params = |m: &ApiMember| callable(&m.signature).map(|(_, ps, _)| ps.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+                    let mut pairs: Vec<(&ApiMember, &ApiMember)> = Vec::new();
+                    for pass in 0..3 {
+                        let mut i = 0;
+                        while i < before.len() {
+                            let b = before[i];
+                            let fits = |a: &ApiMember| match (params(b), params(a)) {
+                                _ if pass == 2 => true,
+                                (Some(x), Some(y)) => (pass == 0 && x == y) || (pass == 1 && x.len() == y.len()),
+                                _ => false,
+                            };
+                            match after.iter().position(|a| fits(a)) {
+                                Some(j) => {
+                                    pairs.push((b, after.remove(j)));
+                                    before.remove(i);
+                                }
+                                None => i += 1,
+                            }
+                        }
+                    }
+                    for (b, a) in pairs {
+                        out.push(change(name(a), &a.kind, "changed", Some(b.signature.clone()), Some(a.signature.clone())));
+                    }
+                    for a in &after {
+                        out.push(change(name(a), &a.kind, "added", None, Some(a.signature.clone())));
+                    }
+                    for b in &before {
+                        out.push(change(name(b), &b.kind, "removed", Some(b.signature.clone()), None));
+                    }
+                }
+            }
+            Some(o) => {
+                if canon_sig(&o.signature) != canon_sig(&n.signature) || o.kind != n.kind {
+                    out.push(change(n.name.clone(), &n.kind, "changed", Some(o.summary.clone()), Some(n.summary.clone())));
+                }
+            }
+        }
+    }
+    let new_names: HashSet<&str> = new.iter().map(|n| n.name.as_str()).collect();
+    for o in old.iter().filter(|o| !new_names.contains(o.name.as_str()) && (!internal(o) || internal_names.contains(o.name.as_str()))) {
+        out.push(change(o.name.clone(), &o.kind, "removed", Some(o.summary.clone()), None));
+    }
+    for c in &mut out {
+        // `Export.member`: the member of a class or interface (an export's own name has no dot)
+        let parent = c.name.split_once('.').and_then(|(p, _)| parents.get(p).copied()).filter(|_| !parents.contains_key(c.name.as_str()));
+        classify(c, parent);
+    }
+    soften_overload_removals(&mut out, new);
+    settle_call_shapes(&mut out, new);
+    soften_inherited_removals(&mut out, old, new);
+    soften_reexported_removals(&mut out, new);
+    classify_heritage_changes(&mut out, old, new);
+    classify_type_parameters(&mut out);
+    classify_interface_additions(&mut out, new);
+    label_releases(&mut out, old, new);
+    for c in out.iter_mut().filter(|c| internal_names.contains(c.name.split_once('.').map(|(o, _)| o).unwrap_or(&c.name))) {
+        label_internal(c);
+    }
+    out
+}
+
+/// A change to internal API: listed as such, never breaking (`INTERNAL`), its reason kept after the label.
+fn label_internal(c: &mut ApiChange) {
+    c.verdict = INTERNAL.into();
+    let why = c.reason.take().filter(|r| !r.is_empty()).unwrap_or_else(|| format!("{} {}", match c.kind.as_str() { "entry" => "entry point", _ => "export" }, c.change));
+    c.reason = Some(if why.starts_with(INTERNAL_LABEL) { why } else { format!("{INTERNAL_LABEL}: {why}") });
+}
+
+/// The signatures a function (`f`) or a class's or interface's method (`X.m`) has in `items`: every overload.
+fn signatures_of<'a>(items: &'a [ApiItem], name: &str) -> Vec<String> {
+    match name.split_once('.') {
+        None => match items.iter().find(|i| i.name == name && i.kind == "function") {
+            Some(i) if i.members.is_empty() => vec![one_line(&i.summary)],
+            Some(i) => i.members.iter().map(|m| m.signature.clone()).collect(),
+            None => Vec::new(),
+        },
+        Some((owner, member)) => items.iter().find(|i| i.name == owner).map(|i| i.members.iter().filter(|m| m.name == member && matches!(m.kind.as_str(), "method" | "constructor")).map(|m| m.signature.clone()).collect()).unwrap_or_default(),
+    }
+}
+
+/// Whether every call `old` accepted still compiles against one of `new`'s overloads: `Some(true)` when each
+/// argument count it took is taken by an overload with the same (or a wider: a union holding it, `any`, `unknown`)
+/// type for each argument and the same return type; `Some(false)` when some argument count is taken by none (those
+/// calls break, whatever the types); `None` when the counts fit but the types differ (TypeScript's call).
+fn call_shapes_accepted(old: &str, new: &[String]) -> Option<bool> {
+    let (_, op, or) = callable(old)?;
+    let news: Vec<(Vec<Param>, String)> = new.iter().filter_map(|n| callable(n).map(|(_, p, r)| (p, r))).collect();
+    if news.is_empty() {
+        return Some(false);
+    }
+    let required = |ps: &[Param]| ps.iter().take_while(|p| !p.optional && !p.rest).count();
+    let parts = |t: &str| -> Vec<String> { split_top(t, '|').into_iter().map(|p| p.trim().to_string()).collect() };
+    let covers = |n: &str, o: &str| n == o || n.is_empty() || matches!(n, "any" | "unknown") || { let np = parts(n); parts(o).iter().all(|p| np.contains(p)) };
+    let elem = |t: &str| t.strip_suffix("[]").map(|e| e.trim_start_matches('(').trim_end_matches(')').to_string()).or_else(|| t.strip_prefix("Array<").and_then(|e| e.strip_suffix('>')).map(String::from)).unwrap_or_default();
+    let max = if op.last().is_some_and(|p| p.rest) { op.len() + 1 } else { op.len() };
+    let mut unsure = false;
+    for k in required(&op)..=max {
+        // the argument types of a call passing k arguments (a rest parameter's element type for those beyond)
+        let arg = |i: usize| -> String { match op.get(i) { Some(p) if p.rest => elem(&p.ty), Some(p) => p.ty.clone(), None => op.last().map(|p| elem(&p.ty)).unwrap_or_default() } };
+        let takes = |ps: &[Param]| required(ps) <= k && (k <= ps.len() || ps.last().is_some_and(|p| p.rest));
+        let candidates: Vec<&(Vec<Param>, String)> = news.iter().filter(|(ps, _)| takes(ps)).collect();
+        if candidates.is_empty() {
+            return Some(false);
+        }
+        let fits = candidates.iter().any(|(ps, r)| {
+            (*r == or || r.is_empty() && or.is_empty()) && (0..k).all(|i| {
+                let n = match ps.get(i) { Some(p) if p.rest => elem(&p.ty), Some(p) => p.ty.clone(), None => ps.last().map(|p| elem(&p.ty)).unwrap_or_default() };
+                covers(&n, &arg(i))
+            })
+        });
+        unsure |= !fits;
+    }
+    if unsure { None } else { Some(true) }
+}
+
+/// A signature split into overloads, or overloads merged: a breaking change, or an overload removed, whose every
+/// old call is still accepted by the new overloads is compatible; an overload removed whose argument count no
+/// overload takes any more breaks those calls.
+fn settle_call_shapes(out: &mut [ApiChange], new: &[ApiItem]) {
+    for c in out.iter_mut() {
+        let removed_overload = c.change == "removed" && c.kind == "overload";
+        let broken_call = c.change == "changed" && c.verdict == BREAKING && matches!(c.kind.as_str(), "overload" | "function" | "method" | "constructor");
+        if !removed_overload && !broken_call {
+            continue;
+        }
+        let sigs = signatures_of(new, &c.name);
+        if sigs.is_empty() {
+            continue;
+        }
+        let Some(before) = c.before.clone() else { continue };
+        match call_shapes_accepted(&before, &sigs) {
+            Some(true) => {
+                c.verdict = COMPATIBLE.into();
+                c.reason = Some(format!("every call it took is still accepted ({})", if sigs.len() > 1 { format!("by its {} overloads", sigs.len()) } else { "by the new signature".into() }));
+            }
+            Some(false) if removed_overload => {
+                c.verdict = BREAKING.into();
+                c.reason = Some("overload removed: calls that used it match no remaining overload".into());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An export "removed" that the package may still export through another package's `export *`: re-exported from it
+/// (the installed package's types say so) is review with where it went, for TypeScript to compare the types; a
+/// package whose exports can't be read here (not installed) leaves it to review too.
+fn soften_reexported_removals(out: &mut [ApiChange], new: &[ApiItem]) {
+    // an `export *` of a module that couldn't be read, gone: what it exported is unknown here - review, not "an
+    // export removed" (its exports, when they were read, are compared one by one)
+    for c in out.iter_mut().filter(|c| c.change == "removed" && c.kind == "module" && c.name.starts_with("* from ")) {
+        c.verdict = REVIEW.into();
+        c.reason = Some(format!("an `export *` whose module couldn't be read is gone: `{}` - what it exported may be gone too", c.name.trim_start_matches("* from ")));
+    }
+    let stars: Vec<&ApiItem> = new.iter().filter(|i| i.kind == "module" && i.name.starts_with("* from ")).collect();
+    for c in out.iter_mut().filter(|c| c.change == "removed" && c.verdict == BREAKING && !c.name.contains('.') && !c.name.contains(':')) {
+        if let Some(star) = stars.iter().find(|s| s.members.iter().any(|m| m.name == c.name)) {
+            c.verdict = REVIEW.into();
+            c.reason = Some(format!("now re-exported from `{}` (export *): the same export if its type is", star.name.trim_start_matches("* from ")));
+        } else if let Some(star) = stars.iter().find(|s| s.members.is_empty()) {
+            c.verdict = REVIEW.into();
+            c.reason = Some(format!("may be re-exported through `export * from '{}'`, whose exports aren't installed here", star.name.trim_start_matches("* from ")));
+        }
+    }
+}
+
+/// A class, interface or type alias that now requires more type arguments (`class S` → `class S<A, B>`, no defaults):
+/// every reference written without them (`extends S`, `: S`) stops compiling. (A function's type parameters are
+/// inferred at calls: not this.)
+fn classify_type_parameters(out: &mut [ApiChange]) {
+    // the required (default-less) type parameters of a declaration line: `class X<A, B = C> extends …` → 1
+    let required = |s: &str| -> usize {
+        let s = one_line(s);
+        let mut rest = s.as_str();
+        for kw in ["export ", "default ", "declare ", "abstract ", "class ", "interface ", "type "] {
+            rest = rest.strip_prefix(kw).unwrap_or(rest);
+        }
+        let name_len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
+        let rest = &rest[name_len..];
+        if !rest.starts_with('<') {
+            return 0;
+        }
+        let Some(close) = closing(rest, 0) else { return 0 };
+        split_top(&rest[1..close], ',').iter().filter(|p| !p.trim().is_empty() && top_level_assign(p.trim()).is_none()).count()
+    };
+    for c in out.iter_mut().filter(|c| c.change == "changed" && matches!(c.kind.as_str(), "class" | "interface" | "type") && !c.name.contains('.')) {
+        let (before, after) = (required(c.before.as_deref().unwrap_or("")), required(c.after.as_deref().unwrap_or("")));
+        if after > before {
+            c.verdict = BREAKING.into();
+            c.reason = Some(format!("required type parameter{} added: references to `{}` without type arguments stop compiling", if after - before > 1 { "s" } else { "" }, c.name.rsplit(':').next().unwrap_or(&c.name)));
+        }
+    }
+}
+
+/// A class that now extends a base (`class X` → `class X extends Base`), its other declaration the same: what it
+/// inherits is compared as its own members, so the line itself changes nothing for its users.
+fn classify_heritage_changes(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiItem]) {
+    for c in out.iter_mut().filter(|c| c.change == "changed" && c.kind == "class" && !c.name.contains('.')) {
+        let (Some(o), Some(n)) = (old.iter().find(|i| i.name == c.name), new.iter().find(|i| i.name == c.name)) else { continue };
+        let without_extends = |s: &str| {
+            let s = one_line(s);
+            match (top_level(&s, " extends "), top_level(&s, " implements ")) {
+                (Some(e), imp) => format!("{}{}", &s[..e], imp.map(|i| &s[i..]).unwrap_or("")),
+                (None, _) => s,
+            }
+        };
+        if extends_of(&o.summary).is_empty() && !extends_of(&n.summary).is_empty() && without_extends(&o.summary) == without_extends(&n.summary) {
+            c.verdict = COMPATIBLE.into();
+            c.reason = Some(format!("now extends {}: its members are compared with what it inherits", extends_of(&n.summary).join(", ")));
+        }
+    }
+}
+
+/// Who implements an interface (or object type) decides what a required member added to it means: only the package
+/// (`implements` in its own code, never taken in from consumers) - compatible, code outside only reads it;
+/// consumers (`consumer_implemented`: a plugin, callback object, adapter or options object they hand in) -
+/// breaking, their implementations must add it; can't tell - review, labelled. And for an interface consumers
+/// implement, a member whose callable signature changed only in what it receives still fits their
+/// implementations - compatible; one whose return type changed is left for TypeScript to judge from their side.
+fn classify_interface_additions(out: &mut [ApiChange], new: &[ApiItem]) {
+    for c in out.iter_mut() {
+        let Some((owner, member)) = c.name.split_once('.') else { continue };
+        let Some(n) = new.iter().find(|i| i.name == owner && (i.kind == "interface" || (i.kind == "type" && !i.members.is_empty()))) else { continue };
+        if c.change == "changed" && n.consumer_implemented && matches!(c.kind.as_str(), "method" | "property") && c.verdict != BREAKING {
+            let (before, after) = (c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""));
+            if let (Some((_, op, or)), Some((_, np, nr))) = (callable(before), callable(after)) {
+                // what they return, as union members: all the old ones still there - their values still fit; some
+                // gone and none added - they must return less
+                let members = |t: &str| split_top(&canon_type(t), '|').into_iter().map(|m| m.trim().to_string()).collect::<HashSet<String>>();
+                let (o, n) = (members(&or), members(&nr));
+                if o == n && op != np {
+                    c.verdict = COMPATIBLE.into();
+                    c.reason = Some(format!("what implementations of `{owner}` receive changed: they still compile"));
+                } else if o != n && o.is_subset(&n) {
+                    c.verdict = COMPATIBLE.into();
+                    c.reason = Some(format!("what implementations of `{owner}` return still fits: the return type only got wider"));
+                } else if o != n && n.is_subset(&o) {
+                    c.verdict = BREAKING.into();
+                    c.reason = Some(format!("breaks code that implements `{owner}`: what it returns must now be narrower"));
+                }
+            }
+            continue;
+        }
+        if c.change != "added" {
+            continue;
+        }
+        let sig = one_line(c.after.as_deref().unwrap_or(""));
+        let required = match c.kind.as_str() {
+            "property" => !property_optional(&sig),
+            // `m?(…)`: optional
+            "method" => !sig.trim_start_matches("readonly ").starts_with(&format!("{member}?")),
+            _ => false,
+        };
+        if !required {
+            continue;
+        }
+        let what = if c.kind == "method" { "required method" } else { "required property" };
+        if n.consumer_implemented {
+            c.verdict = BREAKING.into();
+            c.reason = Some(format!("{what} added: breaks code that implements `{owner}` (consumers hand it to the package), which must add it"));
+        } else if n.implemented {
+            c.verdict = COMPATIBLE.into();
+            c.reason = Some(format!("{what} added: only this package implements `{owner}` - code outside reads it"));
+        } else {
+            c.verdict = REVIEW.into();
+            c.reason = Some(format!("{what} added: breaks code that implements `{owner}`"));
+        }
+    }
+}
+
+/// Changes to API marked `@beta`, `@alpha` or `@experimental` (TSDoc): reported, labelled so, at review level - such
+/// API is published as subject to change, so a change to it isn't breaking for consumers.
+fn label_releases(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiItem]) {
+    let unstable = |r: &Option<String>| matches!(r.as_deref(), Some("beta" | "alpha" | "experimental"));
+    let release_of = |items: &[ApiItem], name: &str| -> Option<String> {
+        let (owner, member) = name.split_once('.').map(|(o, m)| (o, Some(m))).unwrap_or((name, None));
+        let i = items.iter().find(|i| i.name == owner)?;
+        member.and_then(|m| i.members.iter().find(|x| x.name == m).and_then(|x| x.release.clone())).or_else(|| i.release.clone())
+    };
+    for c in out.iter_mut() {
+        if c.after.as_deref().is_some_and(|a| a.starts_with("@internal ")) {
+            c.verdict = REVIEW.into();
+            c.reason = Some("now marked @internal: no longer public API".into());
+            continue;
+        }
+        let release = release_of(old, &c.name).filter(|_| c.change != "added").or_else(|| release_of(new, &c.name));
+        if unstable(&release) && c.verdict == BREAKING {
+            c.verdict = REVIEW.into();
+            c.reason = Some(format!("@{} API: {}", release.unwrap_or_default(), c.reason.clone().unwrap_or_default()));
+        }
+    }
+}
+
+/// A class's or an interface's `extends` list from its summary: `interface X<T extends Y> extends A, B<C>` → [`A`,
+/// `B<C>`], `class X extends Mixin(Base) implements I` → [`Mixin(Base)`] (not a type parameter's constraint).
+fn extends_of(summary: &str) -> Vec<String> {
+    let at = |s: &str, word: &str| -> Option<usize> {
+        let (mut depth, mut prev) = (0i32, ' ');
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' | '[' | '{' | '<' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '>' if prev != '=' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 && s[i..].starts_with(word) {
+                return Some(i);
+            }
+            prev = c;
+        }
+        None
+    };
+    let Some(i) = at(summary, " extends ") else { return Vec::new() };
+    let rest = &summary[i + " extends ".len()..];
+    let rest = &rest[..at(rest, " implements ").unwrap_or(rest.len())];
+    split_top(rest, ',').into_iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()
+}
+
+/// Members "removed" that may well still be there, where syntax can't see them: an interface that now extends a
+/// type it didn't (`extends Intl.RelativeTimeFormatOptions` brings `localeMatcher`), or one that became a type alias
+/// (`type NormalizedInterval = Interval<D, D>`). Review, not breaking - the workspace's TypeScript, when it runs,
+/// looks them up through the alias and the parents and settles it.
+fn soften_inherited_removals(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiItem]) {
+    for c in out.iter_mut().filter(|c| c.change == "removed" && c.verdict == BREAKING) {
+        let Some((owner, member)) = c.name.split_once('.') else { continue };
+        let (Some(o), Some(n)) = (old.iter().find(|i| i.name == owner), new.iter().find(|i| i.name == owner)) else { continue };
+        let reason = if (o.kind == "interface" || o.kind == "type") && n.kind == "type" && n.members.is_empty() {
+            Some(format!("`{owner}` is now an alias of another type: `{member}` may come with what it aliases"))
+        } else if o.kind != n.kind && n.members.iter().all(|m| m.from.is_some() || m.name != member) && !matches!(n.kind.as_str(), "class" | "interface") {
+            // a class exported now as a constructor-typed const (its members are its type's), or turned into a
+            // function (a class component made a function component: state and lifecycle gone, JSX unaffected) -
+            // TypeScript, when it runs, tells which
+            Some(format!("`{owner}` is no longer declared as a{} {} (now a {}): `{member}` can't be read here", if o.kind.starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" }, o.kind, n.kind))
+        } else if o.kind == n.kind && matches!(n.kind.as_str(), "interface" | "class") {
+            // a base it extends now whose members couldn't be read here (a mixin, another package's class that
+            // isn't installed): the member may be inherited from it - TypeScript, when it runs, looks it up there
+            let added: Vec<String> = n.unresolved_bases.iter().filter(|e| !o.unresolved_bases.contains(e)).cloned().collect();
+            (!added.is_empty()).then(|| format!("`{owner}` now extends {}: `{member}` may come from it", added.join(", ")))
+        } else {
+            None
+        };
+        if let Some(r) = reason {
+            c.verdict = REVIEW.to_string();
+            c.reason = Some(r);
+        }
+    }
+}
+
+/// What changed between two versions of a package's API: the main entry's changes (as `diff`), then each other entry
+/// point's - named `<subpath>:<export>` (`./v4:record`) - and entry points removed or added (`./esm`).
+/// A signature whose type the source leaves to inference: a function or method without a return type
+/// (`sum(a: number)`, `get v()`), a variable without one (`const LIMIT = helper(…)`) or with part of it elided
+/// (`const total: () => …`). What changes behind it doesn't show in the source.
+fn inferred(kind: &str, sig: &str) -> bool {
+    match kind {
+        "function" | "method" | "getter" => callable(sig).is_some_and(|(_, _, ret)| ret.is_empty()),
+        "variable" | "property" => {
+            if sig.contains('…') {
+                return true;
+            }
+            // `const NAME: Type` is written out; `const NAME = …` isn't
+            let rest = ["export ", "declare "].iter().fold(sig.trim(), |s, p| s.strip_prefix(p).unwrap_or(s));
+            let rest = ["const ", "let ", "var ", "readonly ", "static "].iter().fold(rest, |s, p| s.strip_prefix(p).unwrap_or(s));
+            let after_name = rest.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '?' || c == '!');
+            !after_name.trim_start().starts_with(':')
+        }
+        _ => false,
+    }
+}
+
+/// The exports (and class members) of `now` whose types are left to inference and read the same as in `before`:
+/// syntax can't see a change behind them, so each goes to TypeScript as a change to review (`probe`).
+pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
+    let mut out = Vec::new();
+    let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
+        for n in new {
+            let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
+            // (internal API's probes are marked: what TypeScript finds there is listed as internal)
+            let why = if internal_entry(prefix.trim_end_matches(':')) || n.release.as_deref() == Some("internal") || n.name.starts_with('_') { INTERNAL_PROBE_REASON } else { PROBE_REASON };
+            let probe = |name: String, kind: &str, sig: &str| ApiChange { name, kind: kind.to_string(), change: "changed".into(), before: Some(sig.to_string()), after: Some(sig.to_string()), verdict: REVIEW.into(), reason: Some(why.into()), probe: true };
+            if o.signature == n.signature && inferred(&n.kind, &n.signature) {
+                out.push(probe(format!("{prefix}{}", n.name), &n.kind, &n.signature));
+            }
+            // (a namespace's re-exported members are probed as the exports they are, in their own module)
+            for m in n.members.iter().filter(|m| !m.internal && m.kind != "constructor" && n.kind != "module" && n.kind != "namespace") {
+                if o.members.iter().any(|om| om.name == m.name && om.kind == m.kind && om.signature == m.signature) && inferred(&m.kind, &m.signature) {
+                    out.push(probe(format!("{prefix}{}.{}", n.name, m.name), &m.kind, &m.signature));
+                }
+            }
+        }
+    };
+    entry("", &before.items, &now.items);
+    for n in &now.entries {
+        if let Some(b) = before.entries.iter().find(|b| b.subpath == n.subpath) {
+            entry(&format!("{}:", n.subpath), &b.items, &n.items);
+        }
+    }
+    out
+}
+
+/// The names of `api`'s exports whose types are left to inference (what can't be compared without TypeScript)
+pub fn inferred_names(api: &PackageApi) -> Vec<String> {
+    api.items.iter().filter(|i| inferred(&i.kind, &i.signature) || i.members.iter().any(|m| !m.internal && inferred(&m.kind, &m.signature))).map(|i| i.name.clone()).collect()
+}
+
+const PROBE_REASON: &str = "type left to inference";
+/// A probe of internal API's inferred type
+const INTERNAL_PROBE_REASON: &str = "type left to inference (internal API)";
+
+/// After the TypeScript pass: a probe it found the same goes, one it judged different becomes a change, and one it
+/// couldn't judge goes too - into `pass.uncompared`, so it's said that it wasn't compared.
+pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>, pass: &mut TypesPass) {
+    for (id, list) in changes.iter_mut() {
+        let mut uncompared = Vec::new();
+        list.retain_mut(|c| {
+            if !c.probe {
+                return true;
+            }
+            match c.verdict.as_str() {
+                // the same type: nothing changed, and not a verdict worth counting
+                COMPATIBLE => {
+                    pass.refined = pass.refined.saturating_sub(1);
+                    false
+                }
+                REVIEW if c.reason.as_deref() == Some(PROBE_REASON) => {
+                    uncompared.push(c.name.clone());
+                    false
+                }
+                // (internal API left uncompared: not said - it isn't consumer API)
+                REVIEW if c.reason.as_deref() == Some(INTERNAL_PROBE_REASON) => false,
+                _ => {
+                    c.probe = false;
+                    // (the types are in before/after: the reason without them)
+                    let why = c.reason.clone().unwrap_or_default();
+                    let why = why.split(" (TypeScript)").next().unwrap_or(&why).to_string();
+                    c.reason = Some(match why.strip_prefix(&format!("{INTERNAL_LABEL}: ")) {
+                        Some(w) => format!("{INTERNAL_LABEL}: inferred type: {w}"),
+                        None => format!("inferred type: {why}"),
+                    });
+                    true
+                }
+            }
+        });
+        if !uncompared.is_empty() {
+            pass.uncompared.entry(id.clone()).or_default().extend(uncompared);
+        }
+    }
+    changes.retain(|_, l| !l.is_empty());
+}
+
+pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
+    let mut out = diff(&before.items, &now.items);
+    // an entry point consumers import: removing it breaks every import of it, adding one adds API
+    let entry = |name: &str, change: &str| ApiChange { name: name.to_string(), kind: "entry".into(), change: change.into(), before: None, after: None, verdict: if change == "removed" { BREAKING.into() } else { FEATURE.into() }, reason: Some(format!("entry point {change}")), probe: false };
+    // an entry point named internal (`./internal`, `./utilities/internal`): not consumer API
+    let internal = internal_entry;
+    // (its changes are listed as internal API, never breaking)
+    let mark = |mut c: ApiChange, sub: &str| {
+        if internal(sub) {
+            label_internal(&mut c);
+        }
+        c
+    };
+    for n in &now.entries {
+        match before.entries.iter().find(|b| b.subpath == n.subpath) {
+            Some(b) => out.extend(diff(&b.items, &n.items).into_iter().map(|c| mark(ApiChange { name: format!("{}:{}", n.subpath, c.name), ..c }, &n.subpath))),
+            // (a package that had a single entry gains its first subpaths: added, not a change to the main one)
+            None => out.push(mark(entry(&n.subpath, "added"), &n.subpath)),
+        }
+    }
+    for b in before.entries.iter().filter(|b| !now.entries.iter().any(|n| n.subpath == b.subpath)) {
+        out.push(mark(entry(&b.subpath, "removed"), &b.subpath));
+    }
+    // a private package (never published): its API has no consumers outside the repository - its changes are
+    // reported, not breaking
+    if now.private {
+        for c in out.iter_mut().filter(|c| c.verdict == BREAKING) {
+            c.verdict = REVIEW.into();
+            c.reason = Some(format!("{PRIVATE_LABEL}: {}", c.reason.clone().unwrap_or_default()));
+        }
+    }
+    out
+}
+
+const PRIVATE_LABEL: &str = "private package (not published)";
+
+/// An entry point named internal (`./internal`, `./utilities/internal`): not consumer API.
+fn internal_entry(sub: &str) -> bool {
+    sub.split('/').any(|seg| seg == "internal" || seg == "_internal" || seg == "__internal")
+}
+
+/// A snapped version's files (from the scope's objects) written into `dir`; its main file.
+fn write_version(repo: &crate::repo::Repository, v: &crate::models::Version, dir: &Path) -> Option<String> {
+    let main = v.value["mainFile"].as_str()?.to_string();
+    let _ = std::fs::remove_dir_all(dir);
+    for f in v.value["files"].as_array().into_iter().flatten() {
+        let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { continue };
+        let Ok(Some(obj)) = repo.load(hash) else { continue };
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, &obj.body);
+    }
+    Some(main)
+}
+
+/// The API of a snapped version: its files in a scratch directory, extracted.
+pub fn version_api(repo: &crate::repo::Repository, id: &str, v: &crate::models::Version) -> Option<PackageApi> {
+    let dir = std::env::temp_dir().join(format!("bitx-api-{}-{}", std::process::id(), &v.hash[..v.hash.len().min(16)]));
+    let main = write_version(repo, v, &dir)?;
+    let api = package_api(id, &dir, &main);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(api)
+}
+
+/// The API changes of the workspace's components with changes of their own (new ones have no API to compare),
+/// by id - with the workspace's TypeScript judging the type changes when `typescript` and it's installed. What
+/// `bitx tag` and the CI runs read before snapping or tagging (afterwards there's nothing to compare).
+pub fn changed_components(ws: &crate::workspace::Workspace, typescript: bool) -> std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>> {
+    changed_components_with_pass(ws, typescript).0
+}
+
+/// `changed_components`, with what the TypeScript pass did (and the exports left to inference it couldn't compare)
+pub fn changed_components_with_pass(ws: &crate::workspace::Workspace, typescript: bool) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
+    let Some(api) = crate::status::status(ws).ok().map(|r| r.with_api(ws)).and_then(|r| r.api) else { return Default::default() };
+    let mut list: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
+    let pass = if typescript { refine_with_typescript(ws, &mut list) } else { TypesPass::default() };
+    (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
+}
+
+/// One line for a component's API changes: the verdict and its most severe change, `breaking: \`b\` export
+/// removed (+2 more)`.
+pub fn summary_line(changes: &[ApiChange]) -> Option<String> {
+    let worst = changes.iter().max_by_key(|c| verdict_rank(&c.verdict))?;
+    let what = worst.reason.clone().unwrap_or_else(|| format!("{} {}", worst.kind, worst.change));
+    let n = changes.len();
+    Some(format!("{}: `{}` {what}{}", worst.verdict, worst.name, if n > 1 { format!(" (+{} more)", n - 1) } else { String::new() }))
+}
+
+const TYPES_SCRIPT: &str = include_str!("api_types.js");
+
+/// What the TypeScript pass over a diff did.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct TypesPass {
+    /// the workspace's TypeScript judged the changes syntax couldn't
+    pub ran: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// changes TypeScript gave a verdict
+    pub refined: usize,
+    /// why it didn't run, or what failed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    /// exports whose types are left to inference that couldn't be compared (TypeScript didn't run, or couldn't
+    /// resolve them), by component: a change behind them can't be seen
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub uncompared: std::collections::BTreeMap<String, Vec<String>>,
+    /// components whose API was read only in part (`NOT_FULLY_ANALYSED`: the extractor's budget ran out), and why:
+    /// their verdicts are syntax's, what they inherit from bases left unread reviewed
+    #[serde(rename = "notFullyAnalysed", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub partial: std::collections::BTreeMap<String, String>,
+}
+
+/// The nearest tsconfig.json from `dir` up to `root`.
+fn tsconfig_above(root: &Path, dir: &Path) -> Option<PathBuf> {
+    let mut d = Some(dir);
+    while let Some(cur) = d {
+        if cur.join("tsconfig.json").is_file() {
+            return Some(cur.join("tsconfig.json"));
+        }
+        if cur == root {
+            break;
+        }
+        d = cur.parent();
+    }
+    None
+}
+
+/// The changes syntax left to `review`, judged by the workspace's own TypeScript (its assignability, both
+/// ways): a type that's the same, one that still fits where the old one was used, or one that doesn't - and the
+/// exports left to inference compared through the types TypeScript infers for them. Needs node and the workspace
+/// installed; without them the syntax verdicts stand, and the pass says why. What `bitx api --diff` runs.
+pub fn refine_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
+    refine(ws, changes, true)
+}
+
+/// `refine_with_typescript` for `bitx status`: the same verdicts for the changes syntax left to review, but only for
+/// the components that have one (no inferred exports probed: a component whose syntax verdict is settled costs
+/// nothing), and from the cache when nothing that decides them changed since the last run.
+pub fn refine_reviews_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
+    refine(ws, changes, false)
+}
+
+/// What a component's TypeScript verdicts were, cached under `<scope>/cache/api-types/`.
+#[derive(Serialize, Deserialize)]
+struct JudgedEntry {
+    version: String,
+    changes: Vec<ApiChange>,
+    #[serde(default)]
+    uncompared: Vec<String>,
+}
+
+/// Everything in the workspace a TypeScript verdict can depend on, fingerprinted: the components' files (size and
+/// modification time - an edit anywhere, a dependency's included, is a new fingerprint), `.bitmap` (the versions
+/// compared against), the lockfiles and configs that decide what's installed, and the TypeScript it runs.
+fn types_fingerprint(ws: &crate::workspace::Workspace, bitmap: &crate::workspace::BitMap, probes: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(TYPES_SCRIPT.as_bytes());
+    h.update(format!("{API_CACHE_VERSION}\0{probes}\0").as_bytes());
+    for f in [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "package.json", "tsconfig.json", "workspace.jsonc", "node_modules/typescript/package.json"] {
+        h.update(f.as_bytes());
+        h.update(std::fs::read(ws.root.join(f)).unwrap_or_default());
+    }
+    fn walk(dir: &Path, h: &mut Sha256) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name();
+            if matches!(name.to_str(), Some("node_modules" | "dist" | ".git")) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&e.path(), h);
+            } else {
+                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+                h.update(format!("{}\0{}\0{mtime}\0", e.path().display(), meta.len()).as_bytes());
+            }
+        }
+    }
+    let mut dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    dirs.sort();
+    dirs.dedup();
+    for d in dirs {
+        walk(&ws.root.join(d), &mut h);
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// The cached verdicts in `dir`, by key
+fn read_judged(dir: &Path, key: &str) -> Option<JudgedEntry> {
+    serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()
+}
+
+/// Caches `entry` under `key` in `dir`, dropping entries not used for a week (every edit makes new keys)
+fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let file = dir.join(format!("{key}.json"));
+    let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, serde_json::to_vec(entry).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool) -> TypesPass {
+    if changes.iter().all(|(_, c)| c.is_none()) {
+        return TypesPass::default();
+    }
+    // status: only the components with a change to review go to TypeScript
+    if !probes && !changes.iter().any(|(_, c)| c.as_ref().is_some_and(|l| l.iter().any(|x| x.verdict == REVIEW))) {
+        return TypesPass::default();
+    }
+    let modules = ws.root.join("node_modules");
+    let (Ok(bitmap), Ok(repo)) = (ws.bitmap(), crate::repo::Repository::open(&ws.scope_path)) else {
+        return TypesPass { skipped: Some("the workspace couldn't be read".into()), ..Default::default() };
+    };
+    // the old versions under node_modules, so their imports resolve like the workspace's (this run's own directory:
+    // another bitx may be judging at the same time)
+    let cache = modules.join(".cache").join("bitx-api").join(std::process::id().to_string());
+    // the verdicts of an earlier run, when nothing that decides them changed since
+    let judged_dir = ws.scope_path.join("cache").join("api-types");
+    let fingerprint = modules.is_dir().then(|| types_fingerprint(ws, &bitmap, probes));
+    let mut hits: std::collections::BTreeMap<String, JudgedEntry> = std::collections::BTreeMap::new();
+    let mut keys: Vec<(String, String, Vec<ApiChange>)> = Vec::new();
+    let mut items = Vec::new();
+    let mut by_id: std::collections::BTreeMap<String, Vec<ApiChange>> = std::collections::BTreeMap::new();
+    // without the workspace installed: the exports left to inference can't be compared - said, not hidden
+    let mut not_installed: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
+        let has_review = list.iter().any(|x| x.verdict == REVIEW);
+        if !probes && !has_review {
+            continue;
+        }
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
+        let new_dir = ws.root.join(e.root_dir());
+        let now = if probes { Some(package_api(&id.to_string(), &new_dir, e.main_file())) } else { None };
+        let has_inferred = now.as_ref().is_some_and(|now| !inferred_names(now).is_empty());
+        if !has_review && !has_inferred {
+            continue;
+        }
+        let Some(v) = crate::models::ModelComponent::load(&repo, id)
+            .ok()
+            .flatten()
+            .and_then(|m| m.resolve(e.version()))
+            .filter(|_| !e.version().is_empty())
+            .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
+        else {
+            continue;
+        };
+        let Some(fingerprint) = &fingerprint else {
+            if has_inferred {
+                not_installed.insert(id.to_string(), now.as_ref().map(inferred_names).unwrap_or_default());
+            }
+            continue;
+        };
+        let key = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(format!("{fingerprint}\0{id}\0{}\0{}", v.hash, serde_json::to_string(list).unwrap_or_default()).as_bytes()))
+        };
+        if let Some(entry) = read_judged(&judged_dir, &key) {
+            hits.insert(id.to_string(), entry);
+            continue;
+        }
+        keys.push((id.to_string(), key, list.clone()));
+        let now = now.unwrap_or_else(|| package_api(&id.to_string(), &new_dir, e.main_file()));
+        let old_dir = cache.join(&v.hash[..v.hash.len().min(16)]).join(e.root_dir());
+        let t = std::time::Instant::now();
+        let Some(old_main) = write_version(&repo, &v, &old_dir) else { continue };
+        let before = package_api(&id.to_string(), &old_dir, &old_main);
+        crate::progress::log(&format!("api types: old version of {id} written and read in {:?}", t.elapsed()));
+        let mut list = list.clone();
+        if probes {
+            list.extend(inferred_probes(&before, &now));
+        }
+        if list.iter().any(|x| x.verdict == REVIEW) {
+            items.extend(typescript_items(&ws.root, &cache.join(&v.hash[..v.hash.len().min(16)]), &id.to_string(), &before, &old_dir, &now, &new_dir, &list));
+            by_id.insert(id.to_string(), list);
+        }
+    }
+    let t = std::time::Instant::now();
+    let n_items = items.len();
+    if n_items > 0 {
+        crate::progress::phase("comparing types with the workspace's TypeScript".to_string(), 0);
+    }
+    let mut pass = judge_items(ws, items, &mut by_id);
+    crate::progress::log(&format!("api types: TypeScript over {n_items} items in {:?} ({} from the cache)", t.elapsed(), hits.len()));
+    let _ = std::fs::remove_dir_all(&cache);
+    settle_probes(&mut by_id, &mut pass);
+    // what this run judged, for the next one (not when TypeScript failed: the next run tries again)
+    if pass.ran || (n_items == 0 && pass.skipped.is_none()) {
+        for (id, key, original) in keys {
+            let entry = JudgedEntry {
+                version: pass.version.clone(),
+                changes: by_id.get(&id).cloned().unwrap_or_else(|| original.into_iter().filter(|c| !c.probe).collect()),
+                uncompared: pass.uncompared.get(&id).cloned().unwrap_or_default(),
+            };
+            write_judged(&judged_dir, &key, &entry);
+        }
+    }
+    if !not_installed.is_empty() {
+        pass.uncompared.extend(not_installed);
+        pass.skipped.get_or_insert_with(|| "the workspace isn't installed (bitx install)".into());
+    }
+    for (id, entry) in hits {
+        if !entry.version.is_empty() {
+            pass.ran = true;
+            if pass.version.is_empty() {
+                pass.version = entry.version.clone();
+            }
+        }
+        // (a verdict TypeScript gave: counted as this run's)
+        pass.refined += entry.changes.iter().filter(|c| c.reason.as_deref().is_some_and(|r| r.contains("(TypeScript)") || r.starts_with("inferred type:"))).count();
+        if !entry.uncompared.is_empty() {
+            pass.uncompared.insert(id.clone(), entry.uncompared);
+        }
+        by_id.insert(id, entry.changes);
+    }
+    for (id, c) in changes.iter_mut() {
+        if let Some(list) = c.as_mut() {
+            if let Some(judged) = by_id.remove(&id.to_string()) {
+                *list = judged;
+            } else if pass.uncompared.contains_key(&id.to_string()) || list.iter().any(|x| x.probe) {
+                list.retain(|x| !x.probe);
+            }
+        }
+    }
+    pass
+}
+
+/// The TypeScript worker's input for one component: an item per entry point with changes to review (the main
+/// entry, then each `exports` subpath - its changes named `<subpath>:<export>`), each with its old and new entry
+/// file. A change goes by its name within the entry, its full name echoed back (`orig`).
+pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &PackageApi, before_dir: &Path, now: &PackageApi, now_dir: &Path, changes: &[ApiChange]) -> Vec<serde_json::Value> {
+    let project = tsconfig_above(ws_root, now_dir);
+    // the entry points: (subpath, old file, new file, the new entry's items - for the parents' kinds)
+    let mut entries: Vec<(Option<&str>, String, String, &[ApiItem])> = vec![(None, before.main_file.clone(), now.main_file.clone(), &now.items)];
+    for n in &now.entries {
+        if let Some(b) = before.entries.iter().find(|b| b.subpath == n.subpath) {
+            entries.push((Some(n.subpath.as_str()), b.main_file.clone(), n.main_file.clone(), &n.items));
+        }
+    }
+    let mut out = Vec::new();
+    for (sub, old_file, new_file, items) in entries {
+        let kinds: HashMap<&str, &str> = items.iter().map(|i| (i.name.as_str(), i.kind.as_str())).collect();
+        let owners: HashMap<&str, Option<&str>> = items.iter().map(|i| (i.name.as_str(), if i.consumer_implemented { Some("consumers") } else if i.implemented { Some("package") } else { None })).collect();
+        let review: Vec<serde_json::Value> = changes
+            .iter()
+            .filter(|c| c.verdict == REVIEW && c.kind != "entry")
+            .filter_map(|c| {
+                let name = match sub {
+                    Some(s) => c.name.strip_prefix(&format!("{s}:"))?,
+                    None if c.name.starts_with("./") => return None,
+                    None => c.name.as_str(),
+                };
+                let parent = name.split_once('.').and_then(|(p, _)| kinds.get(p)).filter(|_| !kinds.contains_key(name));
+                // who implements the interface a member is in: consumers (their side is judged), the package alone
+                // (only reading is), or unknown
+                let implemented_by = name.split_once('.').and_then(|(p, _)| owners.get(p)).copied().flatten();
+                Some(serde_json::json!({ "name": name, "orig": c.name, "kind": c.kind, "parentKind": parent, "change": c.change, "implementedBy": implemented_by }))
+            })
+            .collect();
+        if !review.is_empty() {
+            // (the trees' roots: their paths are left out when the types are compared)
+            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": before_dir.join(&old_file), "newMain": now_dir.join(&new_file), "oldRoot": before_root.canonicalize().unwrap_or_else(|_| before_root.to_path_buf()), "newRoot": ws_root.canonicalize().unwrap_or_else(|_| ws_root.to_path_buf()), "changes": review }));
+        }
+    }
+    out
+}
+
+/// Runs the workspace's TypeScript over `items` (`typescript_items`) and gives each change it judged its verdict, in
+/// `changes` (by component id). Needs node and the workspace installed - else nothing changes, and the pass says why.
+pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Value>, changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) -> TypesPass {
+    let mut pass = TypesPass::default();
+    if items.is_empty() {
+        if changes.values().flatten().any(|c| c.verdict == REVIEW) && !ws.root.join("node_modules").is_dir() {
+            pass.skipped = Some("the workspace isn't installed (bitx install)".into());
+        }
+        return pass;
+    }
+    let Some(node) = crate::env_host::node_binary() else {
+        pass.skipped = Some("node isn't installed".into());
+        return pass;
+    };
+    let run = || -> Result<serde_json::Value> {
+        use std::io::Write;
+        let script = std::env::temp_dir().join(format!("bitx-api-types-{}.js", std::process::id()));
+        std::fs::write(&script, TYPES_SCRIPT)?;
+        let mut child = crate::env_host::node_command(&node)
+            .arg(&script)
+            .current_dir(&ws.root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("stdin").write_all(serde_json::json!({ "root": ws.root, "items": items }).to_string().as_bytes())?;
+        // its output read as it comes (a full pipe would stall it), and the worker given a deadline: past it, the
+        // syntax verdicts stand - not fully analysed - instead of the diff hanging
+        let read_all = |r: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = r {
+                    let _ = r.read_to_end(&mut buf);
+                }
+                buf
+            })
+        };
+        let stdout = read_all(child.stdout.take().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+        let stderr = read_all(child.stderr.take().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+        let limit = types_timeout();
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if started.elapsed() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&script);
+                crate::progress::log(&format!("api types: TypeScript ran over {}s and was stopped - the syntax verdicts stand ({NOT_FULLY_ANALYSED})", limit.as_secs()));
+                anyhow::bail!("TypeScript ran over {}s: the syntax verdicts stand ({NOT_FULLY_ANALYSED}; BITX_API_TYPES_TIMEOUT sets the limit)", limit.as_secs());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let (out, err) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+        let _ = std::fs::remove_file(&script);
+        if !status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&err).lines().last().unwrap_or("TypeScript failed"));
+        }
+        Ok(serde_json::from_slice(&out)?)
+    };
+    let v = match run() {
+        Ok(v) => v,
+        Err(e) => {
+            pass.skipped = Some(format!("{e:#}"));
+            return pass;
+        }
+    };
+    if let Some(e) = v["errors"].as_array().and_then(|e| e.iter().find(|e| e["id"] == "*")) {
+        pass.skipped = e["error"].as_str().map(String::from);
+        return pass;
+    }
+    pass.ran = true;
+    pass.version = v["version"].as_str().unwrap_or_default().to_string();
+    for r in v["results"].as_array().into_iter().flatten() {
+        let (Some(id), Some(name), Some(verdict)) = (r["id"].as_str(), r["name"].as_str(), r["verdict"].as_str()) else { continue };
+        let Some(list) = changes.get_mut(id) else { continue };
+        for c in list.iter_mut().filter(|c| c.name == name && c.verdict == REVIEW) {
+            let internal_probe = c.probe && c.reason.as_deref() == Some(INTERNAL_PROBE_REASON);
+            apply_typescript_verdict(c, verdict, r["reason"].as_str());
+            if internal_probe && c.verdict != COMPATIBLE {
+                label_internal(c);
+            }
+            // a type left to inference reads the same in both: what TypeScript resolved is what changed
+            if c.probe {
+                c.before = r["before"].as_str().map(String::from).or(c.before.take());
+                c.after = r["after"].as_str().map(String::from).or(c.after.take());
+            }
+            pass.refined += 1;
+        }
+    }
+    pass
+}
+
+/// How long the TypeScript worker may judge a diff: `BITX_API_TYPES_TIMEOUT` seconds, else 10 minutes - far above
+/// what a large generated SDK takes (seconds), so only a pathological case reaches it.
+fn types_timeout() -> std::time::Duration {
+    let secs = std::env::var("BITX_API_TYPES_TIMEOUT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(600);
+    std::time::Duration::from_secs(secs)
+}
+
+/// TypeScript's verdict on a change syntax left to review - except that API marked `@beta`/`@alpha`/`@experimental`, or
+/// now `@internal`, stays review whatever TypeScript finds (labelled so): its changes aren't breaking for consumers.
+fn apply_typescript_verdict(c: &mut ApiChange, verdict: &str, reason: Option<&str>) {
+    let label = c.reason.as_deref().and_then(|r| match r.split_once(" API: ") {
+        Some((tag, _)) if tag.starts_with('@') && !tag.contains(' ') => Some(format!("{tag} API")),
+        _ if r.starts_with("now marked @internal") => Some("now marked @internal".to_string()),
+        _ if r.starts_with(PRIVATE_LABEL) => Some(PRIVATE_LABEL.to_string()),
+        _ => None,
+    });
+    match label {
+        Some(l) if verdict == BREAKING => {
+            c.verdict = REVIEW.to_string();
+            c.reason = reason.map(|why| format!("{l}: {why}"));
+        }
+        _ => {
+            c.verdict = verdict.to_string();
+            c.reason = reason.map(String::from);
+        }
+    }
+}
+
+/// A version's API, from the scope's cache when it's been extracted before: a version never changes, so its API
+/// is extracted once (`<scope>/cache/api/<hash>.json`, keyed by the extractor's own version too).
+fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v: &crate::models::Version) -> Option<PackageApi> {
+    let file = scope.join("cache").join("api").join(format!("{}-{}.json", API_CACHE_VERSION, v.hash));
+    if let Some(api) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<PackageApi>(&b).ok()) {
+        return Some(api);
+    }
+    let api = version_api(repo, id, v)?;
+    // a version whose files couldn't all be read isn't cached: the next run tries again
+    if api.problems.is_empty() {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+            if std::fs::write(&tmp, serde_json::to_vec(&api).unwrap_or_default()).is_ok() {
+                let _ = std::fs::rename(&tmp, &file);
+            }
+        }
+    }
+    Some(api)
+}
+
+/// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
+const API_CACHE_VERSION: &str = "v12";
+
+/// Each component's API changes since its current version (`None`: a new component, everything is new).
+pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {
+    use rayon::prelude::*;
+    let bitmap = ws.bitmap()?;
+    let repo = crate::repo::Repository::open(&ws.scope_path)?;
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| ids.contains(&e.id())).collect();
+    let mut out: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> = entries
+        .par_iter()
+        .map(|e| {
+            let id = e.id();
+            let now = package_api(&id.to_string(), &ws.root.join(e.root_dir()), e.main_file());
+            let before = crate::models::ModelComponent::load(&repo, &id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.resolve(e.version()))
+                .filter(|_| !e.version().is_empty())
+                .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
+                .and_then(|v| cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v));
+            (id, before.map(|b| package_diff(&b, &now)))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}

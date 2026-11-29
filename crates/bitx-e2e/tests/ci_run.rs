@@ -1,0 +1,1393 @@
+//! `bitx ci run`: one CI entry point that reads the git event and runs the branch ↔ lane lifecycle. A git
+//! repository with a bare `origin`, a scope directory as the remote, and mocks on 127.0.0.1 for bit.cloud's GraphQL
+//! (change requests) and GitHub's API (a commit's pull requests). Nothing reaches bit.cloud or GitHub: every run sets
+//! BITX_BIT_CLOUD=off (bitx then talks only to a loopback API), a fake token and a private HOME.
+
+mod common;
+
+use common::*;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+const R: &str = "ci-scope";
+
+fn git(h: &Helper, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(&h.ws)
+        .env("GIT_AUTHOR_NAME", "dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .env_remove("GITHUB_HEAD_REF")
+        .env_remove("CIRCLE_BRANCH")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A git repository with a bare origin, the workspace committed on main (`tagged`: its components tagged and
+/// exported first, else new).
+fn repo(tagged: bool) -> Helper {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    if tagged {
+        h.bit("compile");
+        h.bit("tag -m initial");
+        h.bit("export");
+    }
+    h.write(".gitignore", ".bit/\nnode_modules/\n");
+    let origin = h.root.join("origin.git");
+    Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    git(&h, &["init", "-q", "-b", "main"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "initial"]);
+    git(&h, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&h, &["push", "-q", "-u", "origin", "main"]);
+    git(&h, &["remote", "set-head", "origin", "main"]);
+    h
+}
+
+fn remote_lanes(h: &Helper) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(h.root.join(R).join("index.json")) else { return Vec::new() };
+    let v: Value = serde_json::from_str(&text).unwrap();
+    v["lanes"].as_array().into_iter().flatten().filter_map(|l| l["id"]["name"].as_str().map(String::from)).collect()
+}
+
+fn change(h: &Helper, text: &str) {
+    let f = "comp1/index.js";
+    let mut s = h.read(f);
+    s.push_str(&format!("\n// {text}\n"));
+    h.write(f, &s);
+}
+
+// ---------------------------------------------------------------- local reruns of ci pr
+
+#[test]
+fn ci_pr_rerun_after_exporting_new_components_snaps_again() {
+    let h = repo(false);
+    git(&h, &["checkout", "-q", "-b", "feature/new"]);
+    change(&h, "one");
+    git(&h, &["commit", "-q", "-am", "one"]);
+    let out = h.bit("ci pr");
+    assert!(out.contains("snapped 2 components"), "{out}");
+    // the next commit on the branch, run locally again: the lane is replaced with a fresh snap
+    change(&h, "two");
+    git(&h, &["commit", "-q", "-am", "two"]);
+    let out = h.bit("ci pr");
+    assert!(out.contains("status      success"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["feature-new"], "{out}");
+    let out = h.bit("ci pr --keep-lane");
+    assert!(out.contains("status      no-changes") || out.contains("status      success"), "{out}");
+}
+
+#[test]
+fn ci_pr_keep_lane_rerun_after_exporting_new_components() {
+    let h = repo(false);
+    git(&h, &["checkout", "-q", "-b", "feature/keep"]);
+    change(&h, "one");
+    git(&h, &["commit", "-q", "-am", "one"]);
+    h.bit("ci pr --keep-lane");
+    change(&h, "two");
+    git(&h, &["commit", "-q", "-am", "two"]);
+    let out = h.bit("ci pr --keep-lane");
+    assert!(out.contains("reusing it") && out.contains("status      success"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["feature-keep"], "{out}");
+}
+
+#[test]
+fn plain_switch_keeps_the_lanes_versions_on_main() {
+    // only ci runs make the lane's new components new again: a plain switch back to main leaves them (legacy)
+    let h = repo(false);
+    git(&h, &["checkout", "-q", "-b", "feature/sw"]);
+    change(&h, "one");
+    git(&h, &["commit", "-q", "-am", "one"]);
+    h.bit("ci pr");
+    let bm = h.bitmap();
+    assert_eq!(bm["comp1"]["isAvailableOnCurrentLane"], false, "{bm}");
+    assert!(!bm["comp1"]["version"].as_str().unwrap_or_default().is_empty(), "{bm}");
+}
+
+// ---------------------------------------------------------------- mocks: bit.cloud's GraphQL, GitHub's API
+
+/// One GraphQL request the bit.cloud mock got: its operation and variables.
+#[derive(Clone, Debug)]
+struct Op {
+    name: String,
+    vars: Value,
+    auth: String,
+}
+
+/// bit.cloud's change request API on 127.0.0.1, with state: change requests created, listed by source lane, edited,
+/// closed and reopened as the server does (closing a change request that isn't open is an error, like its AccessDenied).
+struct Cloud {
+    url: String,
+    ops: Arc<Mutex<Vec<Op>>>,
+    crs: Arc<Mutex<Vec<Value>>>,
+    ripple: Arc<Mutex<Option<Ripple>>>,
+}
+
+/// Ripple CI on the bit.cloud mock: the lane's one job, whose `getJob` answers walk through `phases` (the last one
+/// repeats); its container's build log streams `log` (SSE). None: the lane has no job.
+struct Ripple {
+    phases: Vec<&'static str>,
+    polls: usize,
+    log: Vec<&'static str>,
+}
+
+const JOB_SLUG: &str = "job-1-slug";
+const CONTAINER: &str = "comp1-container";
+
+fn ripple_job(id: &str, phase: &str, with_graph: bool) -> Value {
+    let mut job = json!({ "id": id, "slug": format!("{id}-slug"), "name": "fix-cart", "laneId": "ci-scope/fix-cart", "status": { "startedAt": "2026-11-07T10:00:00.000Z", "phase": phase } });
+    if phase != "RUNNING" {
+        job["status"]["finishedAt"] = "2026-11-07T10:03:12.000Z".into();
+    }
+    if with_graph {
+        let node_phase = if phase == "RUNNING" { "PENDING" } else { phase };
+        job["ciGraph"] = json!({ "nodes": [{ "id": CONTAINER, "attr": { "ids": ["ci-scope/comp1@abc"], "status": { "name": CONTAINER, "phase": node_phase } } }] }).to_string().into();
+    }
+    job
+}
+
+/// The Ripple CI operations, when the mock has a Ripple state (None: not a Ripple operation).
+fn ripple_answer(ripple: &Mutex<Option<Ripple>>, op: &str, vars: &Value) -> Option<Value> {
+    let mut guard = ripple.lock().unwrap();
+    let r = guard.as_mut()?;
+    let phase = |r: &Ripple, i: usize| r.phases[i.min(r.phases.len() - 1)];
+    Some(match op {
+        "listJobs" => json!({ "data": { op: [ripple_job("job-1", phase(r, 0), false)] } }),
+        "getJob" => {
+            let p = phase(r, r.polls);
+            r.polls += 1;
+            json!({ "data": { "getJob": ripple_job(vars["jobId"].as_str().unwrap_or("job-1"), p, true) } })
+        }
+        "simulateLane" => json!({ "data": { op: ripple_job("sim-1", "RUNNING", false) } }),
+        "getComponentBuildSummary" => json!({ "data": { op: { "id": "ci-scope/comp1@abc", "name": "comp1", "tasks": [{ "name": "TypeScript", "status": { "status": "FAILURE" } }, { "name": "JestTest", "status": { "status": "SUCCESS" } }] } } }),
+        _ => return None,
+    })
+}
+
+fn op_name(body: &Value) -> String {
+    let q = body["query"].as_str().unwrap_or_default().trim_start();
+    let rest = q.strip_prefix("query ").or_else(|| q.strip_prefix("mutation ")).unwrap_or(q);
+    rest.split(|c: char| c == '(' || c.is_whitespace()).next().unwrap_or_default().to_string()
+}
+
+fn cloud_answer(crs: &Mutex<Vec<Value>>, op: &str, v: &Value) -> Value {
+    let mut crs = crs.lock().unwrap();
+    let find = |crs: &mut Vec<Value>, n: &Value| crs.iter().position(|c| c["changeRequestId"] == *n);
+    match op {
+        "listChangeRequests" => {
+            let lanes: Vec<Value> = v["filters"]["source"].as_array().cloned().unwrap_or_default();
+            json!({ "data": { op: crs.iter().filter(|c| lanes.contains(&c["source"]["laneId"])).cloned().collect::<Vec<_>>() } })
+        }
+        "createChangeRequest" => {
+            let n = crs.len() as u64 + 1;
+            let input = &v["changeReq"];
+            let cr = json!({ "id": format!("cr-{n}"), "changeRequestId": n, "slug": n.to_string(), "name": input["name"], "description": input["description"], "status": "OPEN", "source": { "laneId": input["sourceId"] } });
+            crs.push(cr.clone());
+            json!({ "data": { op: cr } })
+        }
+        "editChangeRequest" => match find(&mut crs, &v["changeRequestId"]) {
+            Some(i) => {
+                for k in ["name", "description"] {
+                    if !v["editCr"][k].is_null() {
+                        crs[i][k] = v["editCr"][k].clone();
+                    }
+                }
+                json!({ "data": { op: crs[i].clone() } })
+            }
+            None => json!({ "errors": [{ "message": "change request not found" }] }),
+        },
+        "closeChangeRequest" | "openChangeRequest" => match find(&mut crs, &v["changeRequestId"]) {
+            Some(i) => {
+                let (from, to) = if op == "closeChangeRequest" { ("OPEN", "CLOSED") } else { ("CLOSED", "OPEN") };
+                if crs[i]["status"] != from {
+                    return json!({ "errors": [{ "message": "access denied" }] });
+                }
+                crs[i]["status"] = to.into();
+                json!({ "data": { op: crs[i].clone() } })
+            }
+            None => json!({ "errors": [{ "message": "change request not found" }] }),
+        },
+        _ => json!({ "errors": [{ "message": format!("unexpected operation {op}") }] }),
+    }
+}
+
+impl Cloud {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let crs = Arc::new(Mutex::new(Vec::new()));
+        let ripple: Arc<Mutex<Option<Ripple>>> = Arc::new(Mutex::new(None));
+        let (rec, state, ripple_state) = (ops.clone(), crs.clone(), ripple.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let (mut len, mut auth) = (0usize, String::new());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = h[14..].trim().to_string();
+                    }
+                }
+                let mut out = stream;
+                // a build log: the container's lines as server-sent events
+                if first.split_whitespace().nth(1).is_some_and(|p| p.starts_with("/ripple-ci/api/job/log/")) {
+                    let log: Vec<&str> = ripple_state.lock().unwrap().as_ref().map(|r| r.log.clone()).unwrap_or_default();
+                    let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                    for l in log {
+                        let _ = write!(out, "data: {}\n\n", json!({ "message": l }));
+                    }
+                    continue;
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let name = op_name(&body);
+                rec.lock().unwrap().push(Op { name: name.clone(), vars: body["variables"].clone(), auth });
+                let resp = ripple_answer(&ripple_state, &name, &body["variables"]).unwrap_or_else(|| cloud_answer(&state, &name, &body["variables"])).to_string();
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
+            }
+        });
+        Cloud { url, ops, crs, ripple }
+    }
+
+    /// The lane's Ripple CI job from now on: its phases, poll by poll, and its build log.
+    fn ripple(&self, phases: Vec<&'static str>, log: Vec<&'static str>) {
+        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log });
+    }
+
+    fn ops(&self) -> Vec<Op> {
+        self.ops.lock().unwrap().clone()
+    }
+
+    /// How many requests of an operation it got.
+    fn count(&self, name: &str) -> usize {
+        self.ops().iter().filter(|o| o.name == name).count()
+    }
+
+    fn crs(&self) -> Vec<Value> {
+        self.crs.lock().unwrap().clone()
+    }
+}
+
+/// GitHub's API on 127.0.0.1: every commit's pull requests are `pulls`.
+fn github(pulls: Value) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+            let body = if path.starts_with("/repos/acme/shop/commits/") && path.ends_with("/pulls") { pulls.to_string() } else { "[]".into() };
+            let mut out = stream;
+            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    url
+}
+
+/// `bitx ci run <args>` as a GitHub Actions job for `event` with `payload`, against the mocks.
+fn ci_run_with(h: &Helper, cloud: &Cloud, gh: Option<&str>, event: Option<(&str, Value)>, args: &str, env: &[(&str, &str)]) -> Run {
+    let mut c = Command::new(bin());
+    c.current_dir(&h.ws).args(["ci", "run"]).args(args.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN").env_remove("BITX_CR_GIT_SOURCE").env_remove("CIRCLE_BRANCH").env_remove("BITX_DEBUG");
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GITHUB_")) {
+        c.env_remove(k);
+    }
+    if let Some((name, payload)) = event {
+        let file = h.root.join(format!("event-{}.json", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::write(&file, payload.to_string()).unwrap();
+        c.env("GITHUB_ACTIONS", "true").env("GITHUB_EVENT_NAME", name).env("GITHUB_EVENT_PATH", &file).env("GITHUB_REPOSITORY", "acme/shop");
+    }
+    if let Some(api) = gh {
+        c.env("GITHUB_API_URL", api).env("GITHUB_TOKEN", "not-a-real-token");
+    }
+    c.envs(env.iter().copied());
+    let out = c.output().unwrap();
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))), ok: out.status.success() }
+}
+
+fn ci_run(h: &Helper, cloud: &Cloud, event: &str, payload: Value, args: &str) -> String {
+    let r = ci_run_with(h, cloud, None, Some((event, payload)), args, &[]);
+    assert!(r.ok, "bitx ci run {args} ({event}) failed:\n{}", r.out);
+    r.out
+}
+
+fn push(branch: &str) -> Value {
+    json!({ "ref": format!("refs/heads/{branch}"), "repository": { "default_branch": "main", "full_name": "acme/shop" } })
+}
+
+fn pull_request(h: &Helper, action: &str, merged: bool, title: &str) -> Value {
+    let head = git(h, &["rev-parse", "HEAD"]);
+    json!({
+        "action": action,
+        "repository": { "default_branch": "main" },
+        "pull_request": { "number": 7, "title": title, "body": "Fixes the cart total.", "html_url": "https://github.com/acme/shop/pull/7", "merged": merged, "head": { "ref": "fix/cart", "sha": head }, "base": { "ref": "main" } }
+    })
+}
+
+/// A tagged workspace on the branch `fix/cart` with one commit changing comp1.
+fn on_branch() -> Helper {
+    let h = repo(true);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    change(&h, "cart");
+    git(&h, &["commit", "-q", "-am", "fix: the cart total"]);
+    h
+}
+
+// ---------------------------------------------------------------- events
+
+/// A pull request's API changes are what it changes compared with where it branched from its base - not with the
+/// components' last versions (main may have moved since they were tagged).
+#[test]
+fn pull_request_api_changes_are_measured_from_its_base_branch() {
+    let h = repo(true);
+    // main moves on after the tag: comp1 gets an API of two functions
+    h.write("comp1/index.js", "export function total() { return 1; }\nexport function legacy() { return 2; }\n");
+    git(&h, &["commit", "-q", "-am", "comp1: total and legacy"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    // the pull request removes one
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("comp1/index.js", "export function total() { return 1; }\n");
+    git(&h, &["commit", "-q", "-am", "fix: drop legacy"]);
+    let base = git(&h, &["rev-parse", "--short=7", "main"]);
+    let cloud = Cloud::start();
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Drop legacy"), "--no-verify --json");
+    let v: Value = serde_json::Deserializer::from_str(&out).into_iter::<Value>().next().unwrap().unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(v["apiBase"], format!("main @ {base}"), "{v}");
+    let api = v["api"].as_array().unwrap_or_else(|| panic!("no api: {v}"));
+    assert_eq!(api.len(), 1, "only comp1's API changed since main: {v}");
+    assert!(api[0]["id"].as_str().unwrap().ends_with("comp1"), "{v}");
+    // against its last version (CommonJS, no named exports) both would be new; against main, one is gone
+    assert_eq!(api[0]["bump"], "major", "{v}");
+    assert!(api[0]["summary"].as_str().unwrap().contains("`legacy`"), "{v}");
+}
+
+#[test]
+fn push_to_a_branch_verifies_and_keeps_one_lane_with_its_history() {
+    let h = on_branch();
+    h.bit("install");
+    let cloud = Cloud::start();
+    let out = ci_run(&h, &cloud, "push", push("fix/cart"), "");
+    assert!(out.contains("push → lane") && out.contains("verified"), "{out}");
+    assert!(out.contains("snapped 1 component"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "{out}");
+    assert!(cloud.ops().is_empty(), "a push opens no change request: {:?}", cloud.ops());
+    // the next push reuses the lane: its history grows
+    change(&h, "again");
+    git(&h, &["commit", "-q", "-am", "fix: again"]);
+    let out = ci_run(&h, &cloud, "push", push("fix/cart"), "--no-verify");
+    assert!(out.contains("reusing it") && out.contains("snapped 1 component"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+    h.bit("lane import ci-scope/fix-cart");
+    let log = h.bit("log ci-scope/comp1");
+    assert!(log.contains("fix: the cart total") && log.contains("fix: again"), "{log}");
+}
+
+#[test]
+fn pull_request_opens_then_updates_its_change_request_and_reruns_create_nothing() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify");
+    assert!(out.contains("change request #1 created"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "{out}");
+    let crs = cloud.crs();
+    assert_eq!(crs.len(), 1);
+    assert_eq!(crs[0]["name"], "Cart fix");
+    assert_eq!(crs[0]["source"]["laneId"], "ci-scope/fix-cart");
+    let desc = crs[0]["description"].as_str().unwrap();
+    assert!(desc.starts_with("Fixes the cart total.") && desc.contains("[#7](https://github.com/acme/shop/pull/7)"), "{desc}");
+    assert!(cloud.ops().iter().all(|o| o.auth == "Bearer fake-token"));
+    // no gitSource unless BITX_CR_GIT_SOURCE=1: bit.cloud's schema doesn't have it yet
+    let create = cloud.ops().into_iter().find(|o| o.name == "createChangeRequest").unwrap();
+    assert!(create.vars["changeReq"].get("gitSource").is_none() && create.vars["changeReq"].get("createdVia").is_none(), "{:?}", create.vars);
+
+    // the same event again: nothing new
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify --json");
+    // stdout's JSON document comes first (the run's own output went to stderr)
+    let v: Value = serde_json::Deserializer::from_str(&out).into_iter::<Value>().next().unwrap().unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!(v["command"], "ci run");
+    assert_eq!(v["event"], "pull_request.opened");
+    assert_eq!(v["changeRequest"]["result"], "unchanged", "{v}");
+    assert_eq!(cloud.count("createChangeRequest"), 1);
+    assert_eq!(cloud.count("editChangeRequest"), 0);
+
+    // a later push to the pull request, retitled: the lane gets the snap, the change request the title
+    change(&h, "more");
+    git(&h, &["commit", "-q", "-am", "fix: more"]);
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "synchronize", false, "Cart total fix"), "--no-verify");
+    assert!(out.contains("change request #1 updated") && out.contains("snapped 1 component"), "{out}");
+    assert_eq!(cloud.count("createChangeRequest"), 1);
+    assert_eq!(cloud.crs()[0]["name"], "Cart total fix");
+}
+
+#[test]
+fn git_source_is_sent_behind_its_switch() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let r = ci_run_with(&h, &cloud, None, Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--no-verify", &[("BITX_CR_GIT_SOURCE", "1")]);
+    assert!(r.ok, "{}", r.out);
+    let create = cloud.ops().into_iter().find(|o| o.name == "createChangeRequest").unwrap();
+    assert_eq!(create.vars["changeReq"]["createdVia"], "git");
+    assert_eq!(create.vars["changeReq"]["gitSource"], json!({ "provider": "github", "repo": "acme/shop", "prNumber": 7, "prUrl": "https://github.com/acme/shop/pull/7", "branch": "fix/cart", "baseBranch": "main" }));
+}
+
+#[test]
+fn pull_request_closed_unmerged_closes_the_change_request_and_archives_the_lane() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify");
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "closed", false, "Cart fix"), "");
+    assert!(out.contains("change request #1 closed") && out.contains("archived"), "{out}");
+    assert_eq!(cloud.crs()[0]["status"], "CLOSED");
+    assert!(remote_lanes(&h).is_empty(), "{out}");
+    // a rerun: already closed, the lane already gone
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "closed", false, "Cart fix"), "");
+    assert!(out.contains("already closed") && out.contains("isn't on the remote"), "{out}");
+    assert_eq!(cloud.count("closeChangeRequest"), 1);
+}
+
+#[test]
+fn pull_request_closed_merged_leaves_it_to_the_push() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify");
+    let before = cloud.ops().len();
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "closed", true, "Cart fix"), "");
+    assert!(out.contains("nothing to do") && out.contains("the push to main releases it"), "{out}");
+    assert!(out.contains("status      no-action"), "{out}");
+    assert_eq!(cloud.ops().len(), before, "{:?}", cloud.ops());
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+}
+
+#[test]
+fn push_to_the_default_branch_merges_and_closes_the_change_request_as_merged_once() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify");
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #7 from acme/fix/cart"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let gh = github(json!([{ "number": 7, "merged_at": "2026-11-01T00:00:00Z", "head": { "ref": "fix/cart" }, "base": { "ref": "main" } }]));
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let sha_env = [("GITHUB_SHA", sha.as_str())];
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &sha_env);
+    assert!(r.ok, "{}", r.out);
+    let out = r.out;
+    assert!(out.contains("push → merge") && out.contains("tagged 1 component"), "{out}");
+    assert!(out.contains("change request #1 closed as merged"), "{out}");
+    assert!(out.contains("archived") && remote_lanes(&h).is_empty(), "{out}");
+    let cr = &cloud.crs()[0];
+    assert_eq!(cr["status"], "CLOSED");
+    let desc = cr["description"].as_str().unwrap();
+    assert!(desc.contains("Merged in git (pull request #7") && desc.contains("released by `bitx ci merge`: ci-scope/comp1@0.0.2"), "{desc}");
+    assert!(h.bitmap().to_string().contains("0.0.2"));
+
+    // the same push again: nothing tagged twice, the change request not marked twice
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &sha_env);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("no components to tag") && r.out.contains("already closed"), "{}", r.out);
+    assert!(!h.bitmap().to_string().contains("0.0.3"), "{}", h.bitmap());
+    assert_eq!(cloud.count("closeChangeRequest"), 1);
+    assert_eq!(cloud.count("editChangeRequest"), 1);
+}
+
+#[test]
+fn delete_event_deletes_the_branch_lane() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "push", push("fix/cart"), "--no-verify");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+    let out = ci_run(&h, &cloud, "delete", json!({ "ref": "fix/cart", "ref_type": "branch", "repository": { "default_branch": "main" } }), "");
+    assert!(out.contains("delete → delete lane") && out.contains("archived"), "{out}");
+    assert!(remote_lanes(&h).is_empty());
+    // a tag's deletion: nothing
+    let out = ci_run(&h, &cloud, "delete", json!({ "ref": "v1", "ref_type": "tag" }), "");
+    assert!(out.contains("nothing to do"), "{out}");
+}
+
+#[test]
+fn other_events_do_nothing_and_no_ci_event_fails() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let out = ci_run(&h, &cloud, "workflow_dispatch", json!({}), "");
+    assert!(out.contains("the \"workflow_dispatch\" event has no Bit action") && out.contains("bitx ci pr"), "{out}");
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "labeled", false, "x"), "");
+    assert!(out.contains("pull request action \"labeled\""), "{out}");
+    let r = ci_run_with(&h, &cloud, None, None, "", &[]);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("found no CI event") && r.out.contains("bitx ci verify") && r.out.contains("bitx ci merge"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty() && cloud.ops().is_empty());
+}
+
+#[test]
+fn dry_run_exports_nothing_and_opens_no_change_request() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify --dry-run");
+    assert!(out.contains("dry-run"), "{out}");
+    assert!(remote_lanes(&h).is_empty() && cloud.ops().is_empty(), "{out}");
+}
+
+#[test]
+fn ci_pr_change_request_flag_opens_one_from_the_commit() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let mut c = Command::new(bin());
+    c.current_dir(&h.ws).args(["ci", "pr", "--change-request"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BITX_CR_GIT_SOURCE");
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GITHUB_")) {
+        c.env_remove(k);
+    }
+    let out = c.output().unwrap();
+    let text = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("change request #1 created"), "{text}");
+    assert_eq!(cloud.crs()[0]["name"], "fix: the cart total");
+    // without the flag: no change request
+    change(&h, "plain");
+    git(&h, &["commit", "-q", "-am", "plain"]);
+    h.bit("ci pr");
+    assert_eq!(cloud.count("createChangeRequest") + cloud.count("editChangeRequest"), 1);
+}
+
+#[test]
+fn a_fresh_ci_checkout_builds_on_the_branch_lane_of_new_components() {
+    // CI's checkout of the branch: new components in git's .bitmap (ci pr doesn't commit it), a lane on the remote
+    let h = repo(false);
+    git(&h, &["checkout", "-q", "-b", "feature/new"]);
+    change(&h, "one");
+    git(&h, &["commit", "-q", "-am", "one"]);
+    let fresh = h.root.join("fresh");
+    assert!(Command::new(posix_tool("cp")).arg("-R").arg(&h.ws).arg(&fresh).status().unwrap().success());
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "push", push("feature/new"), "--no-verify");
+    // the next push's job starts from that checkout again
+    fs::rename(&h.ws, h.root.join("first-job")).unwrap();
+    fs::rename(&fresh, &h.ws).unwrap();
+    change(&h, "two");
+    git(&h, &["commit", "-q", "-am", "two"]);
+    let out = ci_run(&h, &cloud, "push", push("feature/new"), "--no-verify");
+    assert!(out.contains("reusing it") && out.contains("status      success"), "{out}");
+    assert_eq!(remote_lanes(&h), vec!["feature-new"]);
+}
+
+// ---------------------------------------------------------------- the pull request's report: comment, check, --wait
+
+/// One request GitHub's mock got.
+#[derive(Clone, Debug)]
+struct GhReq {
+    method: String,
+    path: String,
+    body: Value,
+}
+
+/// GitHub's REST API on 127.0.0.1 with state: a pull request's issue comments (listed, created, edited) and check
+/// runs (created, updated), as acme/shop's.
+struct GitHubApi {
+    url: String,
+    reqs: Arc<Mutex<Vec<GhReq>>>,
+    comments: Arc<Mutex<Vec<Value>>>,
+    checks: Arc<Mutex<Vec<Value>>>,
+}
+
+fn github_answer(comments: &Mutex<Vec<Value>>, checks: &Mutex<Vec<Value>>, r: &GhReq) -> (u16, Value) {
+    let path = r.path.split('?').next().unwrap_or_default();
+    let Some(rest) = path.strip_prefix("/repos/acme/shop/") else { return (404, json!({ "message": "Not Found" })) };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match (r.method.as_str(), parts.as_slice()) {
+        ("GET", ["issues", _, "comments"]) => (200, Value::Array(comments.lock().unwrap().clone())),
+        ("POST", ["issues", _, "comments"]) => {
+            let mut c = comments.lock().unwrap();
+            let comment = json!({ "id": 100 + c.len() as u64, "body": r.body["body"] });
+            c.push(comment.clone());
+            (201, comment)
+        }
+        ("PATCH", ["issues", "comments", id]) => {
+            let mut c = comments.lock().unwrap();
+            match c.iter_mut().find(|x| x["id"].to_string() == *id) {
+                Some(x) => {
+                    x["body"] = r.body["body"].clone();
+                    (200, x.clone())
+                }
+                None => (404, json!({ "message": "Not Found" })),
+            }
+        }
+        ("POST", ["check-runs"]) => {
+            let mut c = checks.lock().unwrap();
+            let mut check = r.body.clone();
+            check["id"] = (500 + c.len() as u64).into();
+            c.push(check.clone());
+            (201, check)
+        }
+        ("PATCH", ["check-runs", id]) => {
+            let mut c = checks.lock().unwrap();
+            match c.iter_mut().find(|x| x["id"].to_string() == *id) {
+                Some(x) => {
+                    for (k, v) in r.body.as_object().unwrap() {
+                        x[k] = v.clone();
+                    }
+                    (200, x.clone())
+                }
+                None => (404, json!({ "message": "Not Found" })),
+            }
+        }
+        ("GET", ["commits", _, "pulls"]) => (200, json!([])),
+        _ => (404, json!({ "message": "Not Found" })),
+    }
+}
+
+impl GitHubApi {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (reqs, comments, checks) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (rec, cs, ks) = (reqs.clone(), comments.clone(), checks.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let mut parts = first.split_whitespace();
+                let req = GhReq { method: parts.next().unwrap_or_default().into(), path: parts.next().unwrap_or_default().into(), body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
+                rec.lock().unwrap().push(req.clone());
+                let (status, resp) = github_answer(&cs, &ks, &req);
+                let resp = resp.to_string();
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
+            }
+        });
+        GitHubApi { url, reqs, comments, checks }
+    }
+
+    fn reqs(&self) -> Vec<GhReq> {
+        self.reqs.lock().unwrap().clone()
+    }
+
+    /// The requests of a method to a path prefix (under the repository).
+    fn count(&self, method: &str, prefix: &str) -> usize {
+        self.reqs().iter().filter(|r| r.method == method && r.path.starts_with(&format!("/repos/acme/shop/{prefix}"))).count()
+    }
+
+    fn comments(&self) -> Vec<Value> {
+        self.comments.lock().unwrap().clone()
+    }
+
+    fn checks(&self) -> Vec<Value> {
+        self.checks.lock().unwrap().clone()
+    }
+}
+
+/// `ci run` of a pull request event against both mocks, polling Ripple CI every 50ms.
+fn pr_run(h: &Helper, cloud: &Cloud, gh: &GitHubApi, action: &str, args: &str) -> Run {
+    let args = format!("--no-verify --wait-interval 50ms {args}");
+    ci_run_with(h, cloud, Some(&gh.url), Some(("pull_request", pull_request(h, action, false, "Cart fix"))), &args, &[])
+}
+
+#[test]
+fn without_wait_the_pull_request_gets_the_links_and_a_running_build() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "");
+    assert!(r.ok, "{}", r.out);
+    let comments = gh.comments();
+    assert_eq!(comments.len(), 1, "{}", r.out);
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(body.starts_with("<!-- bitx-ci -->"), "{body}");
+    assert!(body.contains("⏳ running on Ripple CI") && body.contains("**Lane** `ci-scope/fix-cart`") && body.contains("**Change request** [#1]"), "{body}");
+    assert!(body.contains("| `ci-scope/comp1` |") && body.contains("⏳ building"), "{body}");
+    assert!(body.contains(&format!("[{JOB_SLUG}](https://bit.cloud/ci-scope/~lane/fix-cart/~ripple-ci/job/{JOB_SLUG})")), "{body}");
+    let checks = gh.checks();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "Bit");
+    assert_eq!(checks[0]["status"], "in_progress");
+    assert_eq!(checks[0]["head_sha"], git(&h, &["rev-parse", "HEAD"]));
+    assert!(checks[0]["details_url"].as_str().unwrap().ends_with(JOB_SLUG));
+    // not waited for: no job polled
+    assert_eq!(cloud.count("getJob"), 0);
+}
+
+#[test]
+fn wait_reports_success_and_updates_the_one_comment_in_place() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "RUNNING", "SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait --json");
+    assert!(r.ok, "{}", r.out);
+    let v: Value = serde_json::Deserializer::from_str(&r.out).into_iter::<Value>().next().unwrap().unwrap_or_else(|e| panic!("{e}: {}", r.out));
+    assert_eq!(v["ripple"]["build"]["result"], "success", "{v}");
+    // the comment: created while running, then edited with the result
+    assert_eq!(gh.count("POST", "issues/7/comments"), 1);
+    assert_eq!(gh.count("PATCH", "issues/comments/"), 1);
+    let comments = gh.comments();
+    assert_eq!(comments.len(), 1);
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(body.contains("✅ Ripple CI passed") && body.contains("| ✅ built |") && body.contains("1/1 built") && body.contains("took 3m 12s"), "{body}");
+    // the check: created in progress, then completed
+    assert_eq!(gh.count("POST", "check-runs"), 1);
+    assert_eq!(gh.count("PATCH", "check-runs/"), 1);
+    let check = &gh.checks()[0];
+    assert_eq!((check["status"].as_str(), check["conclusion"].as_str()), (Some("completed"), Some("success")), "{check}");
+    assert!(check["output"]["summary"].as_str().unwrap().contains("Ripple CI passed"), "{check}");
+
+    // the next push: the same comment, found by its marker, edited again; a new check run on the new commit
+    change(&h, "more");
+    git(&h, &["commit", "-q", "-am", "fix: more"]);
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--wait");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(gh.comments().len(), 1, "{}", r.out);
+    assert_eq!(gh.count("POST", "issues/7/comments"), 1);
+    assert_eq!(gh.count("PATCH", "issues/comments/"), 2);
+    let checks = gh.checks();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1]["head_sha"], git(&h, &["rev-parse", "HEAD"]));
+    assert_eq!(checks[1]["conclusion"], "success");
+}
+
+#[test]
+fn a_failed_build_is_reported_then_fails_the_run() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "FAILURE"], vec!["compiling comp1", "error TS2322: Type 'string' is not assignable to type 'number'.", "    at check (index.ts:3:7)"]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok, "a failed build fails the run:\n{}", r.out);
+    assert!(r.out.contains("the Ripple CI build failed: ci-scope/comp1"), "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("❌ Ripple CI failed") && body.contains("| ❌ failed: TypeScript |"), "{body}");
+    assert!(body.contains("<details><summary>❌ ci-scope/comp1 - error log</summary>") && body.contains("error TS2322"), "{body}");
+    assert!(!body.contains("at check (index.ts"), "stack frames are left out: {body}");
+    let check = &gh.checks()[0];
+    assert_eq!((check["status"].as_str(), check["conclusion"].as_str()), (Some("completed"), Some("failure")), "{check}");
+    // the export happened: the lane stays for the fix, nothing is rolled back
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+    assert!(!r.out.contains("Rolling Back"), "{}", r.out);
+}
+
+#[test]
+fn wait_times_out() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait --wait-timeout 1s");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("didn't finish within --wait-timeout"), "{}", r.out);
+    let check = &gh.checks()[0];
+    assert_eq!(check["conclusion"], "timed_out", "{check}");
+    assert!(gh.comments()[0]["body"].as_str().unwrap().contains("timed out"));
+}
+
+#[test]
+fn without_a_github_token_nothing_is_posted_and_the_summary_has_the_build() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let summary = h.root.join("step-summary.md");
+    let env = [("GITHUB_API_URL", gh.url.as_str()), ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())];
+    let r = ci_run_with(&h, &cloud, None, Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--no-verify --wait --wait-interval 50ms", &env);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("aren't posted: no GITHUB_TOKEN"), "{}", r.out);
+    assert!(gh.reqs().is_empty(), "{:?}", gh.reqs());
+    assert!(r.out.contains("build       success"), "{}", r.out);
+    let md = fs::read_to_string(&summary).unwrap();
+    assert!(md.contains("| Ripple build | [success"), "{md}");
+}
+
+#[test]
+fn dry_run_posts_nothing() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait --dry-run");
+    assert!(r.ok, "{}", r.out);
+    assert!(gh.reqs().is_empty() && cloud.ops().is_empty(), "{:?}", gh.reqs());
+}
+
+#[test]
+fn simulate_is_opt_in_and_reported() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(cloud.count("simulateLane"), 0, "no simulation unless asked for");
+    change(&h, "sim");
+    git(&h, &["commit", "-q", "-am", "fix: sim"]);
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--wait --simulate");
+    assert!(r.ok, "{}", r.out);
+    let sim = cloud.ops().into_iter().find(|o| o.name == "simulateLane").expect("a simulation");
+    assert_eq!(sim.vars["laneId"], "ci-scope/fix-cart");
+    assert_eq!(sim.vars["options"]["network"], json!({ "scopeIds": ["ci-scope"] }));
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("**Simulation** [sim-1-slug]") && body.contains("✅ Ripple CI passed"), "{body}");
+}
+
+// ---------------------------------------------------------------- --build: the build pipeline in the CI job
+
+const PASSING_SPEC: &str = "describe('comp1', () => {\n  it('should pass', () => {\n    expect(true).toBe(true);\n  });\n});\n";
+const FAILING_SPEC: &str = "describe('comp1', () => {\n  it('should fail', () => {\n    expect(true).toBe(false);\n  });\n});\n";
+
+/// A tagged workspace on the branch `feature/built` with one commit changing comp1 and adding `spec` as its test.
+fn built_branch(spec: &str) -> Helper {
+    let h = repo(true);
+    git(&h, &["checkout", "-q", "-b", "feature/built"]);
+    change(&h, "built");
+    h.write("comp1/comp1.spec.js", spec);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "feat: built in ci"]);
+    h
+}
+
+/// The `--json` document of a run (stdout's first JSON value).
+fn json_doc(out: &str) -> Value {
+    serde_json::Deserializer::from_str(&out[out.find('{').unwrap_or(0)..]).into_iter::<Value>().next().unwrap().unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
+/// A component's builder data at a version, from the workspace's local scope.
+fn builder_of(h: &Helper, id: &str, hash: &str) -> (Value, Value) {
+    let v = h.json(&format!("cat-component {id}@{hash}"));
+    let b = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").cloned().unwrap_or_else(|| panic!("no builder data: {v}"));
+    (v, b["data"].clone())
+}
+
+#[test]
+fn ci_pr_build_exports_the_built_versions_with_their_artifacts() {
+    let h = built_branch(PASSING_SPEC);
+    let r = h.run("ci pr --build --json");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("[Compiler: TSCompiler]") && r.out.contains("[Tester: JestTest]") && r.out.contains("[Pkg: PackComponents]"), "{}", r.out);
+    assert!(jest_has(&r.out, "✓ should pass"), "the tests ran: {}", r.out);
+    let doc = json_doc(&r.out);
+    assert_eq!(doc["status"], "success", "{doc}");
+    assert_eq!(doc["localBuild"]["result"], "success", "{doc}");
+    assert_eq!(remote_lanes(&h), vec!["feature-built"]);
+    let hash = doc["components"].as_array().unwrap().iter().find(|c| c["id"] == "ci-scope/comp1").unwrap()["hash"].as_str().unwrap().to_string();
+    let (v, data) = builder_of(&h, "ci-scope/comp1", &hash);
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    // legacy's report: the tasks that ran on the component, of the node env's build pipeline then its snap pipeline
+    assert_eq!(tasks, ["teambit.compilation/compiler:TSCompiler", "teambit.defender/tester:JestTest", "teambit.semantics/schema:ExtractSchema", "teambit.preview/preview:GeneratePreview", "teambit.pkg/pkg:PackComponents"], "{data}");
+    assert_eq!(data["aspectsData"][0]["data"]["tests"]["success"], true, "{data}");
+    // the export carried the artifacts: the package tarball's object is in the remote scope
+    let tar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "package tar file").unwrap_or_else(|| panic!("{data}"))["files"][0]["file"].as_str().unwrap().to_string();
+    assert!(h.root.join(R).join("objects").join(&tar[..2]).join(&tar[2..]).is_file(), "the remote lacks the tarball {tar}");
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "schema") && data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview-component"), "{data}");
+}
+
+#[test]
+fn ci_pr_build_with_a_failing_test_exports_nothing_and_rolls_back() {
+    let h = built_branch(FAILING_SPEC);
+    let r = h.run("ci pr --build");
+    assert!(!r.ok, "a failing test fails the run:\n{}", r.out);
+    assert!(r.out.contains("Failed task 1: \"teambit.defender/tester:JestTest\""), "{}", r.out);
+    assert!(jest_has(&r.out, "✕ should fail"), "{}", r.out);
+    assert!(r.out.contains("Rolling Back") && r.out.contains("workspace restored"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "nothing exported");
+    let bm = h.bitmap();
+    assert!(bm["_bit_lane"].is_null(), "back on main: {bm}");
+    assert!(h.json("status")["modifiedComponents"].to_string().contains("comp1"), "the snap was reset: comp1 is modified again");
+}
+
+#[test]
+fn ci_pr_build_loose_exports_despite_a_failing_test() {
+    let h = built_branch(FAILING_SPEC);
+    let r = h.run("ci pr --build --loose --json");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("allowed by --loose"), "{}", r.out);
+    let doc = json_doc(&r.out);
+    assert_eq!(remote_lanes(&h), vec!["feature-built"]);
+    let hash = doc["components"].as_array().unwrap().iter().find(|c| c["id"] == "ci-scope/comp1").unwrap()["hash"].as_str().unwrap().to_string();
+    let (v, data) = builder_of(&h, "ci-scope/comp1", &hash);
+    assert_eq!(v["buildStatus"], "succeed", "{v}");
+    let tester = data["pipeline"].as_array().unwrap().iter().find(|t| t["taskId"] == "teambit.defender/tester").cloned().unwrap();
+    assert!(!tester["errors"].as_array().unwrap().is_empty(), "the failure stays in the report: {tester}");
+    assert_eq!(data["aspectsData"][0]["data"]["tests"]["success"], false, "{data}");
+}
+
+#[test]
+fn ci_run_build_reports_the_jobs_build_on_the_pull_request() {
+    let h = built_branch(PASSING_SPEC);
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--build");
+    assert!(r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("### Bit · ✅ built in CI"), "{body}");
+    assert!(body.contains("**Build** ran in this CI job (`bitx ci run --build`), not on Ripple CI: success · 1/1 built"), "{body}");
+    assert!(body.contains("| `teambit.defender/tester:JestTest` (teambit.harmony/node) | ✅ 1/1 ·"), "{body}");
+    assert!(body.contains("| `teambit.pkg/pkg:PackComponents` (teambit.harmony/node) | ✅ 1/1 ·"), "{body}");
+    assert!(body.contains("| Component | Version | Built in CI |") && body.contains("| ✅ built |"), "{body}");
+    assert!(body.contains("**Ripple CI** not waited for"), "{body}");
+    let check = &gh.checks()[0];
+    assert_eq!((check["status"].as_str(), check["conclusion"].as_str(), check["output"]["title"].as_str()), (Some("completed"), Some("success"), Some("Built in CI: success")), "{check}");
+    // no Ripple CI wait without --wait
+    assert_eq!(cloud.count("getJob"), 0);
+
+    // a failing test: the run fails, nothing more is exported, the comment folds the failed task's log
+    h.write("comp1/comp1.spec.js", FAILING_SPEC);
+    git(&h, &["commit", "-q", "-am", "test: break it"]);
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--build");
+    assert!(!r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("❌ `bitx ci run` failed") && body.contains("| ❌ failed: JestTest |"), "{body}");
+    assert!(body.contains("<details><summary>❌ ci-scope/comp1 · teambit.defender/tester:JestTest - error log</summary>") && body.contains("● comp1 › should fail"), "{body}");
+    assert_eq!(gh.checks()[1]["conclusion"], "failure");
+}
+
+#[test]
+fn ci_pr_wait_reports_on_the_events_pull_request() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let event = h.root.join("pr-event.json");
+    fs::write(&event, pull_request(&h, "synchronize", false, "Cart fix").to_string()).unwrap();
+    let mut c = Command::new(bin());
+    c.current_dir(&h.ws).args(["ci", "pr", "--keep-lane", "--wait", "--wait-interval", "50ms"]).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN");
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GITHUB_")) {
+        c.env_remove(k);
+    }
+    c.env("GITHUB_ACTIONS", "true").env("GITHUB_EVENT_NAME", "pull_request").env("GITHUB_EVENT_PATH", &event).env("GITHUB_REPOSITORY", "acme/shop").env("GITHUB_HEAD_REF", "fix/cart").env("GITHUB_API_URL", &gh.url).env("GITHUB_TOKEN", "not-a-real-token");
+    let out = c.output().unwrap();
+    let text = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    assert!(out.status.success(), "{text}");
+    assert_eq!(gh.count("POST", "issues/7/comments"), 1, "{text}");
+    assert!(gh.comments()[0]["body"].as_str().unwrap().contains("✅ Ripple CI passed"));
+    let check = &gh.checks()[0];
+    assert_eq!((check["head_sha"].as_str().unwrap(), check["conclusion"].as_str()), (git(&h, &["rev-parse", "HEAD"]).as_str(), Some("success")));
+    // no change request without --change-request
+    assert_eq!(cloud.count("createChangeRequest"), 0);
+}
+
+// ---------------------------------------------------------------- GitLab, Azure DevOps, Bitbucket
+
+/// One request a git host's mock got.
+#[derive(Clone, Debug)]
+struct HostReq {
+    method: String,
+    path: String,
+    body: Value,
+    auth: String,
+}
+
+/// A git host's REST API on 127.0.0.1 (GitLab's, Azure DevOps' or Bitbucket's, by `kind`) with state: the pull
+/// request's comments (listed, created, edited) and the statuses set; the merged pull request of every commit is
+/// `merged`.
+struct HostApi {
+    url: String,
+    reqs: Arc<Mutex<Vec<HostReq>>>,
+    comments: Arc<Mutex<Vec<Value>>>,
+    statuses: Arc<Mutex<Vec<Value>>>,
+}
+
+fn gitlab_answer(comments: &mut Vec<Value>, statuses: &mut Vec<Value>, merged: &Value, method: &str, parts: &[&str], body: &Value) -> (u16, Value) {
+    match (method, parts) {
+        ("GET", ["api", "v4", "projects", "42"]) => (200, json!({ "default_branch": "main" })),
+        ("GET", ["api", "v4", "projects", "42", "merge_requests", "7", "notes"]) => (200, Value::Array(comments.clone())),
+        ("POST", ["api", "v4", "projects", "42", "merge_requests", "7", "notes"]) => {
+            let note = json!({ "id": 200 + comments.len() as u64, "body": body["body"], "system": false });
+            comments.push(note.clone());
+            (201, note)
+        }
+        ("PUT", ["api", "v4", "projects", "42", "merge_requests", "7", "notes", id]) => match comments.iter_mut().find(|n| n["id"].to_string() == *id) {
+            Some(n) => {
+                n["body"] = body["body"].clone();
+                (200, n.clone())
+            }
+            None => (404, json!({ "message": "404 Not found" })),
+        },
+        ("POST", ["api", "v4", "projects", "42", "statuses", sha]) => {
+            let mut s = body.clone();
+            s["sha"] = (*sha).into();
+            s["id"] = (300 + statuses.len() as u64).into();
+            statuses.push(s.clone());
+            (201, s)
+        }
+        ("GET", ["api", "v4", "projects", "42", "repository", "commits", _, "merge_requests"]) => (200, merged.clone()),
+        _ => (404, json!({ "message": "404 Not found" })),
+    }
+}
+
+fn azure_answer(comments: &mut Vec<Value>, statuses: &mut Vec<Value>, merged: &Value, method: &str, parts: &[&str], body: &Value) -> (u16, Value) {
+    let Some(rest) = parts.strip_prefix(&["acme", "Shop", "_apis", "git", "repositories", "repo-id"][..]) else { return (404, json!({ "message": "not found" })) };
+    match (method, rest) {
+        ("GET", []) => (200, json!({ "defaultBranch": "refs/heads/main" })),
+        ("GET", ["pullrequests", "17"]) => (200, json!({ "pullRequestId": 17, "title": "Cart fix", "description": "Fixes the cart total." })),
+        ("GET", ["pullRequests", "17", "threads"]) => (200, json!({ "value": comments.clone(), "count": comments.len() })),
+        ("POST", ["pullRequests", "17", "threads"]) => {
+            let thread = json!({ "id": 60 + comments.len() as u64, "status": body["status"], "comments": [{ "id": 1, "content": body["comments"][0]["content"] }] });
+            comments.push(thread.clone());
+            (200, thread)
+        }
+        ("PATCH", ["pullRequests", "17", "threads", t, "comments", "1"]) => match comments.iter_mut().find(|x| x["id"].to_string() == *t) {
+            Some(x) => {
+                x["comments"][0]["content"] = body["content"].clone();
+                (200, x["comments"][0].clone())
+            }
+            None => (404, json!({ "message": "thread not found" })),
+        },
+        ("POST", ["pullRequests", "17", "statuses"]) => {
+            let mut s = body.clone();
+            s["id"] = (statuses.len() as u64 + 1).into();
+            statuses.push(s.clone());
+            (200, s)
+        }
+        ("POST", ["pullrequestquery"]) => {
+            let sha = body["queries"][0]["items"][0].as_str().unwrap_or_default().to_string();
+            let found = if body["queries"][0]["type"] == "lastMergeCommit" { merged.clone() } else { json!([]) };
+            (200, json!({ "queries": body["queries"], "results": [{ sha: found }] }))
+        }
+        _ => (404, json!({ "message": "not found" })),
+    }
+}
+
+fn bitbucket_answer(comments: &mut Vec<Value>, statuses: &mut Vec<Value>, merged: &Value, method: &str, parts: &[&str], body: &Value) -> (u16, Value) {
+    let Some(rest) = parts.strip_prefix(&["2.0", "repositories", "acme", "shop"][..]) else { return (404, json!({ "error": { "message": "not found" } })) };
+    match (method, rest) {
+        ("GET", []) => (200, json!({ "full_name": "acme/shop", "mainbranch": { "name": "main" } })),
+        ("GET", ["pullrequests", "7"]) => (200, json!({ "id": 7, "title": "Cart fix", "description": "Fixes the cart total.", "links": { "html": { "href": "https://bitbucket.org/acme/shop/pull-requests/7" } } })),
+        ("GET", ["pullrequests", "7", "comments"]) => (200, json!({ "values": comments.clone(), "pagelen": 100 })),
+        ("POST", ["pullrequests", "7", "comments"]) => {
+            let c = json!({ "id": 900 + comments.len() as u64, "content": { "raw": body["content"]["raw"] } });
+            comments.push(c.clone());
+            (201, c)
+        }
+        ("PUT", ["pullrequests", "7", "comments", id]) => match comments.iter_mut().find(|c| c["id"].to_string() == *id) {
+            Some(c) => {
+                c["content"]["raw"] = body["content"]["raw"].clone();
+                (200, c.clone())
+            }
+            None => (404, json!({ "error": { "message": "no comment" } })),
+        },
+        ("POST", ["commit", sha, "statuses", "build"]) => {
+            let mut s = body.clone();
+            s["sha"] = (*sha).into();
+            statuses.push(s.clone());
+            (201, s)
+        }
+        ("GET", ["commit", _, "pullrequests"]) => (200, json!({ "values": merged })),
+        _ => (404, json!({ "error": { "message": "not found" } })),
+    }
+}
+
+impl HostApi {
+    fn start(kind: &'static str, merged: Value) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (reqs, comments, statuses) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (rec, cs, ss) = (reqs.clone(), comments.clone(), statuses.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let (mut len, mut auth) = (0usize, String::new());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization:") || lower.starts_with("private-token:") || lower.starts_with("job-token:") {
+                        auth = h.trim().to_string();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let mut parts = first.split_whitespace();
+                let req = HostReq { method: parts.next().unwrap_or_default().into(), path: parts.next().unwrap_or_default().into(), body: serde_json::from_slice(&body).unwrap_or(Value::Null), auth };
+                rec.lock().unwrap().push(req.clone());
+                let path = req.path.split('?').next().unwrap_or_default().to_string();
+                let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                let (mut c, mut s) = (cs.lock().unwrap(), ss.lock().unwrap());
+                let (status, resp) = match kind {
+                    "gitlab" => gitlab_answer(&mut c, &mut s, &merged, &req.method, &segs, &req.body),
+                    "azure" => azure_answer(&mut c, &mut s, &merged, &req.method, &segs, &req.body),
+                    _ => bitbucket_answer(&mut c, &mut s, &merged, &req.method, &segs, &req.body),
+                };
+                drop((c, s));
+                let resp = resp.to_string();
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
+            }
+        });
+        HostApi { url, reqs, comments, statuses }
+    }
+
+    fn reqs(&self) -> Vec<HostReq> {
+        self.reqs.lock().unwrap().clone()
+    }
+
+    fn count(&self, method: &str, contains: &str) -> usize {
+        self.reqs().iter().filter(|r| r.method == method && r.path.contains(contains)).count()
+    }
+
+    fn comments(&self) -> Vec<Value> {
+        self.comments.lock().unwrap().clone()
+    }
+
+    fn statuses(&self) -> Vec<Value> {
+        self.statuses.lock().unwrap().clone()
+    }
+}
+
+/// Every CI provider's variables are dropped from the inherited environment: a run sees only the job it's given.
+fn is_ci_var(k: &str) -> bool {
+    ["GITHUB_", "GITLAB_", "CI_", "BUILD_", "SYSTEM_", "BITBUCKET_", "BITX_GITLAB_", "BITX_AZURE_", "BITX_BITBUCKET_", "BITX_GIT_CONTEXT"].iter().any(|p| k.starts_with(p)) || k == "TF_BUILD"
+}
+
+/// `bitx ci run <args>` as a GitLab, Azure Pipelines or Bitbucket job with `vars`, against the mocks.
+fn provider_run(h: &Helper, cloud: &Cloud, vars: &[(&str, String)], args: &str) -> Run {
+    let mut c = Command::new(bin());
+    c.current_dir(&h.ws).args(["ci", "run"]).args(args.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN").env_remove("BITX_CR_GIT_SOURCE").env_remove("CIRCLE_BRANCH").env_remove("BITX_DEBUG");
+    for (k, _) in std::env::vars().filter(|(k, _)| is_ci_var(k)) {
+        c.env_remove(k);
+    }
+    c.envs(vars.iter().map(|(k, v)| (*k, v.as_str())));
+    let out = c.output().unwrap();
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))), ok: out.status.success() }
+}
+
+fn owned(vars: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    vars.iter().map(|(k, v)| (&*Box::leak(k.to_string().into_boxed_str()), v.to_string())).collect()
+}
+
+fn gitlab_job(api: &HostApi, extra: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let mut v = owned(&[("GITLAB_CI", "true"), ("CI_PROJECT_ID", "42"), ("CI_PROJECT_PATH", "acme/shop"), ("CI_SERVER_URL", "https://gitlab.com"), ("CI_SERVER_HOST", "gitlab.com"), ("CI_DEFAULT_BRANCH", "main"), ("CI_PIPELINE_URL", "https://gitlab.com/acme/shop/-/pipelines/9"), ("BITX_GITLAB_TOKEN", "not-a-real-token")]);
+    v.push(("BITX_GITLAB_API_URL", format!("{}/api/v4", api.url)));
+    v.extend(owned(extra));
+    v
+}
+
+fn gitlab_mr(h: &Helper, api: &HostApi) -> Vec<(&'static str, String)> {
+    let head = git(h, &["rev-parse", "HEAD"]);
+    gitlab_job(
+        api,
+        &[
+            ("CI_PIPELINE_SOURCE", "merge_request_event"),
+            ("CI_COMMIT_SHA", &head),
+            ("CI_MERGE_REQUEST_IID", "7"),
+            ("CI_MERGE_REQUEST_TITLE", "Cart fix"),
+            ("CI_MERGE_REQUEST_DESCRIPTION", "Fixes the cart total."),
+            ("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "fix/cart"),
+            ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main"),
+            ("CI_MERGE_REQUEST_PROJECT_URL", "https://gitlab.com/acme/shop"),
+        ],
+    )
+}
+
+fn azure_job(api: &HostApi, extra: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let mut v = owned(&[("TF_BUILD", "True"), ("SYSTEM_COLLECTIONURI", "https://dev.azure.com/acme/"), ("SYSTEM_TEAMPROJECT", "Shop"), ("BUILD_REPOSITORY_NAME", "shop"), ("BUILD_REPOSITORY_ID", "repo-id"), ("BUILD_REPOSITORY_PROVIDER", "TfsGit"), ("BUILD_BUILDID", "55"), ("SYSTEM_ACCESSTOKEN", "not-a-real-token")]);
+    v.push(("BITX_AZURE_API_URL", format!("{}/acme", api.url)));
+    v.extend(owned(extra));
+    v
+}
+
+fn azure_pr(h: &Helper, api: &HostApi) -> Vec<(&'static str, String)> {
+    let head = git(h, &["rev-parse", "HEAD"]);
+    azure_job(api, &[("BUILD_REASON", "PullRequest"), ("BUILD_SOURCEBRANCH", "refs/pull/17/merge"), ("SYSTEM_PULLREQUEST_PULLREQUESTID", "17"), ("SYSTEM_PULLREQUEST_SOURCEBRANCH", "refs/heads/fix/cart"), ("SYSTEM_PULLREQUEST_TARGETBRANCH", "refs/heads/main"), ("SYSTEM_PULLREQUEST_SOURCECOMMITID", &head)])
+}
+
+fn bitbucket_job(api: &HostApi, extra: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+    let mut v = owned(&[("BITBUCKET_BUILD_NUMBER", "42"), ("BITBUCKET_REPO_FULL_NAME", "acme/shop"), ("BITBUCKET_WORKSPACE", "acme"), ("BITBUCKET_GIT_HTTP_ORIGIN", "http://bitbucket.org/acme/shop"), ("BITX_BITBUCKET_TOKEN", "not-a-real-token")]);
+    v.push(("BITX_BITBUCKET_API_URL", format!("{}/2.0", api.url)));
+    v.extend(owned(extra));
+    v
+}
+
+fn bitbucket_pr(h: &Helper, api: &HostApi) -> Vec<(&'static str, String)> {
+    let head = git(h, &["rev-parse", "HEAD"]);
+    bitbucket_job(api, &[("BITBUCKET_BRANCH", "fix/cart"), ("BITBUCKET_COMMIT", &head), ("BITBUCKET_PR_ID", "7"), ("BITBUCKET_PR_DESTINATION_BRANCH", "main")])
+}
+
+/// The merged pull request of the default branch's push, as each host's API answers it.
+fn merged_answer(kind: &str) -> Value {
+    match kind {
+        "gitlab" => json!([{ "iid": 7, "state": "merged", "source_branch": "fix/cart", "target_branch": "main", "merged_at": "2026-11-01T00:00:00Z" }]),
+        "azure" => json!([{ "pullRequestId": 17, "status": "completed", "sourceRefName": "refs/heads/fix/cart", "targetRefName": "refs/heads/main", "closedDate": "2026-11-01T00:00:00Z" }]),
+        _ => json!([{ "id": 7, "state": "MERGED", "source": { "branch": { "name": "fix/cart" } }, "destination": { "branch": { "name": "main" } } }]),
+    }
+}
+
+/// A pull request's `ci run --wait` on a provider: the CR opened, the one comment created while running then edited
+/// with the result, the status set running then passed; the next push edits the same comment. Returns the comment.
+fn reports_on_the_pull_request(kind: &'static str, job: fn(&Helper, &HostApi) -> Vec<(&'static str, String)>) -> (Helper, Cloud, HostApi, String) {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "RUNNING", "SUCCESS"], vec![]);
+    let api = HostApi::start(kind, merged_answer(kind));
+    let r = provider_run(&h, &cloud, &job(&h, &api), "--no-verify --wait --wait-interval 50ms");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("→ lane + change request") && r.out.contains("change request #1 created"), "{}", r.out);
+    assert!(r.out.contains("runs no pipeline for") && r.out.contains("a deleted branch"), "{}", r.out);
+    let cr = &cloud.crs()[0];
+    assert_eq!(cr["name"], "Cart fix", "{}", r.out);
+    assert!(cr["description"].as_str().unwrap().starts_with("Fixes the cart total."), "{cr}");
+    let comments = api.comments();
+    assert_eq!(comments.len(), 1, "{}", r.out);
+    let statuses = api.statuses();
+    assert_eq!(statuses.len(), 2, "running, then the result: {}", r.out);
+    // the next push: the comment found by its marker and edited, not a second one
+    change(&h, "more");
+    git(&h, &["commit", "-q", "-am", "fix: more"]);
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let r = provider_run(&h, &cloud, &job(&h, &api), "--no-verify --wait --wait-interval 50ms");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("'s comment updated"), "{}", r.out);
+    assert_eq!(api.comments().len(), 1, "{}", r.out);
+    let body = match kind {
+        "azure" => api.comments()[0]["comments"][0]["content"].as_str().unwrap().to_string(),
+        "bitbucket" => api.comments()[0]["content"]["raw"].as_str().unwrap().to_string(),
+        _ => api.comments()[0]["body"].as_str().unwrap().to_string(),
+    };
+    assert!(body.contains("✅ Ripple CI passed") && body.contains("| `ci-scope/comp1` |"), "{body}");
+    assert!(api.reqs().iter().all(|r| r.auth.contains("not-a-real-token")), "{:?}", api.reqs());
+    (h, cloud, api, body)
+}
+
+/// After the pull request's run: merged into main with a message that doesn't name the branch, then the push to
+/// main's run - the merged pull request found through the host's API, its change request closed as merged, its lane
+/// archived.
+fn merges_on_the_push_to_main(h: &Helper, cloud: &Cloud, kind: &str, job: &dyn Fn(&str) -> Vec<(&'static str, String)>) -> String {
+    git(h, &["checkout", "-q", "main"]);
+    git(h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Cart fix (squashed)"]);
+    git(h, &["push", "-q", "origin", "main"]);
+    let sha = git(h, &["rev-parse", "HEAD"]);
+    let r = provider_run(h, cloud, &job(&sha), "");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("→ merge") && r.out.contains("tagged 1 component"), "{}", r.out);
+    let host = match kind {
+        "gitlab" => "GitLab",
+        "azure" => "Azure DevOps",
+        _ => "Bitbucket",
+    };
+    assert!(r.out.contains(&format!("found source branch from {host}: fix/cart")), "{}", r.out);
+    assert!(r.out.contains("change request #1 closed as merged"), "{}", r.out);
+    assert!(remote_lanes(h).is_empty(), "{}", r.out);
+    assert_eq!(cloud.crs()[0]["status"], "CLOSED");
+    r.out
+}
+
+#[test]
+fn gitlab_merge_request_reports_and_the_push_to_main_merges() {
+    let (h, cloud, api, body) = reports_on_the_pull_request("gitlab", gitlab_mr);
+    assert!(body.starts_with("<!-- bitx-ci -->"), "{body}");
+    let s = api.statuses();
+    let head = git(&h, &["rev-parse", "HEAD"]);
+    assert_eq!((s[0]["name"].as_str(), s[0]["state"].as_str()), (Some("Bit"), Some("running")), "{s:?}");
+    assert_eq!(s[1]["state"], "success");
+    assert_eq!(s.last().unwrap()["sha"], head.as_str());
+    assert!(s[0]["target_url"].as_str().unwrap().ends_with(JOB_SLUG), "{s:?}");
+    assert!(api.reqs().iter().all(|r| r.auth.to_lowercase().starts_with("private-token: not-a-real-token")), "{:?}", api.reqs());
+    let desc = cloud.crs()[0]["description"].as_str().unwrap().to_string();
+    assert!(desc.contains("GitLab merge request [!7](https://gitlab.com/acme/shop/-/merge_requests/7)"), "{desc}");
+
+    let job = |sha: &str| gitlab_job(&api, &[("CI_PIPELINE_SOURCE", "push"), ("CI_COMMIT_BRANCH", "main"), ("CI_COMMIT_SHA", sha), ("BITX_GIT_CONTEXT_PROVIDERS", "all"), ("BITX_DEBUG", "1")]);
+    let out = merges_on_the_push_to_main(&h, &cloud, "gitlab", &job);
+    assert!(api.count("GET", "/repository/commits/") >= 1, "{:?}", api.reqs());
+    // behind the switch, the export's git context is GitLab's, with the merged merge request
+    assert!(out.contains(r#""provider":"gitlab""#) && out.contains(r#""prNumber":7"#), "{out}");
+    let desc = cloud.crs()[0]["description"].as_str().unwrap().to_string();
+    assert!(desc.contains("Merged in git (pull request #7"), "{desc}");
+}
+
+#[test]
+fn gitlab_git_context_is_off_without_the_switch_and_job_token_posts_nothing() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let api = HostApi::start("gitlab", json!([]));
+    let mut vars: Vec<(&'static str, String)> = gitlab_mr(&h, &api).into_iter().filter(|(k, _)| *k != "BITX_GITLAB_TOKEN").collect();
+    vars.push(("CI_JOB_TOKEN", "job-token".into()));
+    vars.push(("BITX_DEBUG", "1".into()));
+    let r = provider_run(&h, &cloud, &vars, "--no-verify --wait --wait-interval 50ms");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains(r#"export push-options: {"origin":"export"}"#), "{}", r.out);
+    assert!(r.out.contains("aren't posted: no BITX_GITLAB_TOKEN: CI_JOB_TOKEN can't write"), "{}", r.out);
+    assert!(api.comments().is_empty() && api.statuses().is_empty(), "{:?}", api.reqs());
+}
+
+#[test]
+fn azure_pull_request_reports_and_the_push_to_main_merges() {
+    let (h, cloud, api, body) = reports_on_the_pull_request("azure", azure_pr);
+    assert!(body.starts_with("[//]: # (bitx-ci)"), "{body}");
+    assert_eq!(api.comments()[0]["status"], "closed");
+    let s = api.statuses();
+    assert_eq!((s[0]["state"].as_str(), s[1]["state"].as_str()), (Some("pending"), Some("succeeded")), "{s:?}");
+    assert_eq!(s[0]["context"], json!({ "name": "Bit", "genre": "bitx-ci" }));
+    assert!(api.reqs().iter().all(|r| r.auth.eq_ignore_ascii_case("Authorization: Bearer not-a-real-token") && r.path.contains("api-version=7.0")), "{:?}", api.reqs());
+    // the pull request's title and description came from the API (Azure's variables don't carry them)
+    assert_eq!(api.count("GET", "/pullrequests/17"), 2);
+    let desc = cloud.crs()[0]["description"].as_str().unwrap().to_string();
+    assert!(desc.contains("Azure DevOps pull request [#17](https://dev.azure.com/acme/Shop/_git/shop/pullrequest/17)"), "{desc}");
+    let job = |sha: &str| azure_job(&api, &[("BUILD_REASON", "IndividualCI"), ("BUILD_SOURCEBRANCH", "refs/heads/main"), ("BUILD_SOURCEBRANCHNAME", "main"), ("BUILD_SOURCEVERSION", sha)]);
+    merges_on_the_push_to_main(&h, &cloud, "azure", &job);
+    assert!(api.count("POST", "/pullrequestquery") >= 1, "{:?}", api.reqs());
+    // the default branch from the API: Azure's variables don't name it
+    assert!(api.reqs().iter().any(|r| r.method == "GET" && r.path.starts_with("/acme/Shop/_apis/git/repositories/repo-id?")), "{:?}", api.reqs());
+}
+
+#[test]
+fn bitbucket_pull_request_reports_and_the_push_to_main_merges() {
+    let (h, cloud, api, body) = reports_on_the_pull_request("bitbucket", bitbucket_pr);
+    assert!(body.starts_with("[//]: # (bitx-ci)") && !body.contains("<sub>"), "{body}");
+    let s = api.statuses();
+    let head = git(&h, &["rev-parse", "HEAD"]);
+    assert_eq!((s[0]["state"].as_str(), s[1]["state"].as_str()), (Some("INPROGRESS"), Some("SUCCESSFUL")), "{s:?}");
+    assert_eq!((s[0]["key"].as_str(), s[0]["name"].as_str()), (Some("bitx-ci"), Some("Bit")));
+    assert_eq!(s.last().unwrap()["sha"], head.as_str());
+    assert!(api.reqs().iter().all(|r| r.auth.eq_ignore_ascii_case("Authorization: Bearer not-a-real-token")), "{:?}", api.reqs());
+    let desc = cloud.crs()[0]["description"].as_str().unwrap().to_string();
+    assert!(desc.contains("Bitbucket pull request [#7](https://bitbucket.org/acme/shop/pull-requests/7)"), "{desc}");
+    let job = |sha: &str| bitbucket_job(&api, &[("BITBUCKET_BRANCH", "main"), ("BITBUCKET_COMMIT", sha)]);
+    merges_on_the_push_to_main(&h, &cloud, "bitbucket", &job);
+    assert!(api.count("GET", "/pullrequests") >= 1 && api.count("GET", "/commit/") >= 1, "{:?}", api.reqs());
+}

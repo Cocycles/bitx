@@ -1,0 +1,630 @@
+//! `bitx impact`: who uses what you're changing, broken down the way bit.cloud's lane impact panel does
+//! (dot-lanes/cloud-lanes/lane-impact.ts): the lane's own scope, the rest of its organization, other
+//! organizations, and per change. Dependents come from bit.cloud's dependency index (`componentsImpact`:
+//! every component that uses them, transitively, that you can see) and from the workspace itself, so new
+//! and unexported components count too.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::platform::Canonical;
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::models::ComponentId;
+use crate::workspace::Workspace;
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ImpactEntity {
+    pub id: String,
+    pub count: usize,
+    #[serde(rename = "componentIds")]
+    pub component_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ChangeImpact {
+    #[serde(rename = "componentId")]
+    pub component_id: String,
+    pub count: usize,
+    #[serde(rename = "scopeCount")]
+    pub scope_count: usize,
+    #[serde(rename = "componentIds")]
+    pub component_ids: Vec<String>,
+}
+
+/// bit.cloud's `LaneImpact`, plus what was asked and where the dependents came from.
+#[derive(Debug, Serialize)]
+pub struct Impact {
+    /// the changed components the impact is computed for
+    pub seeds: Vec<String>,
+    /// the scope "your scope" means: the lane's, else the workspace's default scope
+    #[serde(rename = "laneScope")]
+    pub lane_scope: String,
+    pub total: usize,
+    /// dependents in the lane's own scope
+    pub components: Vec<String>,
+    /// other scopes of the lane's organization
+    pub scopes: Vec<ImpactEntity>,
+    /// other organizations
+    pub accounts: Vec<ImpactEntity>,
+    /// per change, the dependents that use it
+    pub changes: Vec<ChangeImpact>,
+    /// bit.cloud was asked (false: workspace only)
+    pub remote: bool,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "remoteError")]
+    pub remote_error: Option<String>,
+    /// bit.cloud was asked without a login: dependents in private scopes aren't included
+    #[serde(rename = "publicOnly")]
+    pub public_only: bool,
+    /// per dependent, how it reaches a change: [dependent, …, change] (with `paths`)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub paths: BTreeMap<String, Vec<String>>,
+    /// per change, the other changes that use it (dependents inside the change set, which `total` leaves out)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", rename = "withinChanges")]
+    pub within: BTreeMap<String, Vec<String>>,
+    /// `--base`: the git revision the changes are measured from (seeds are the components whose files differ)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// `--base`: per changed component, what changed in its public API since `base` (main entry, then entry points
+    /// as `<subpath>:<export>`); a component whose API didn't change has none
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", rename = "apiChanges")]
+    pub api_changes: BTreeMap<String, Vec<crate::api::ApiChange>>,
+    /// `--base`: what the workspace's TypeScript judged of the type changes (or why it didn't)
+    #[serde(skip_serializing_if = "Option::is_none", rename = "typescript")]
+    pub types: Option<crate::api::TypesPass>,
+    /// `--repo`: what the API changes do to each repository named
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub consumers: Vec<crate::consumers::ConsumerReport>,
+}
+
+/// Per seed, the other seeds that depend on it: the dependents `compute` leaves out of the impact.
+pub fn within(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, seeds: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, uses) in dependents {
+        let id = id.to_string();
+        if !seeds.contains(&id) {
+            continue;
+        }
+        for u in uses.iter().filter(|u| **u != id && seeds.contains(*u)) {
+            out.entry(u.clone()).or_default().push(id.clone());
+        }
+    }
+    out
+}
+
+fn owner(scope: &str) -> &str {
+    scope.split_once('.').map(|(o, _)| o).unwrap_or(scope)
+}
+
+/// The partition of `computeLaneImpact`: dependents (each with the seeds it uses) outside the seeds,
+/// by the lane's scope, the rest of its organization, and other organizations.
+pub fn compute(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, lane_scope: &str, seeds: &BTreeSet<String>) -> (usize, Vec<String>, Vec<ImpactEntity>, Vec<ImpactEntity>, Vec<ChangeImpact>) {
+    let lane_owner = owner(lane_scope);
+    let mut components = Vec::new();
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_owner: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_change: BTreeMap<String, Vec<&ComponentId>> = BTreeMap::new();
+    let mut total = 0;
+    for (id, uses) in dependents {
+        if seeds.contains(&id.to_string()) {
+            continue;
+        }
+        total += 1;
+        if id.scope == lane_scope {
+            components.push(id.to_string());
+        } else if owner(&id.scope) == lane_owner {
+            by_scope.entry(id.scope.clone()).or_default().push(id.to_string());
+        } else {
+            by_owner.entry(owner(&id.scope).to_string()).or_default().push(id.to_string());
+        }
+        for u in uses {
+            if seeds.contains(u) {
+                by_change.entry(u.clone()).or_default().push(id);
+            }
+        }
+    }
+    let entity = |(id, ids): (String, Vec<String>)| ImpactEntity { id, count: ids.len(), component_ids: ids };
+    let mut scopes: Vec<ImpactEntity> = by_scope.into_iter().map(entity).collect();
+    let mut accounts: Vec<ImpactEntity> = by_owner.into_iter().map(entity).collect();
+    let mut changes: Vec<ChangeImpact> = by_change
+        .into_iter()
+        .map(|(c, ids)| ChangeImpact {
+            component_id: c,
+            count: ids.len(),
+            scope_count: ids.iter().map(|i| i.scope.as_str()).collect::<BTreeSet<_>>().len(),
+            component_ids: ids.iter().map(|i| i.to_string()).collect(),
+        })
+        .collect();
+    scopes.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
+    accounts.sort_by(|a, b| b.count.cmp(&a.count).then(a.id.cmp(&b.id)));
+    changes.sort_by(|a, b| b.count.cmp(&a.count).then(a.component_id.cmp(&b.component_id)));
+    (total, components, scopes, accounts, changes)
+}
+
+/// The components `bitx impact` starts from: the pattern's, else what you're changing (new, modified,
+/// snapped and not exported) and, on a lane, the lane's components.
+pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&str>) -> Result<(Vec<ComponentId>, Option<crate::heads::LaneId>)> {
+    if let Some(p) = pattern {
+        return Ok((crate::defender::select(ws, Some(p), false)?, st.lane.clone()));
+    }
+    let mut out: BTreeSet<ComponentId> = st.components.iter().filter(|c| c.is_new || c.is_modified()).map(|c| c.id.clone()).collect();
+    out.extend(st.staged.iter().map(|s| s.id.clone()));
+    if let Some(l) = &st.lane {
+        let repo = crate::repo::Repository::open(&ws.scope_path)?;
+        if let Some(lane) = crate::heads::Lane::load(&repo, l)? {
+            out.extend(lane.components.keys().cloned());
+        }
+    }
+    Ok((out.into_iter().collect(), st.lane.clone()))
+}
+
+/// Workspace dependents of each seed, transitively: dependent → the seeds it reaches.
+fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[ComponentId]) -> BTreeMap<ComponentId, BTreeSet<String>> {
+    // reverse edges: dependency → its workspace dependents (the component dependencies status works with)
+    let mut users: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
+    for c in &st.components {
+        for d in &c.fs_component_deps {
+            users.entry(d.clone()).or_default().push(c.id.clone());
+        }
+    }
+    let mut out: BTreeMap<ComponentId, BTreeSet<String>> = BTreeMap::new();
+    for seed in seeds {
+        let mut stack = vec![seed.clone()];
+        let mut seen: BTreeSet<ComponentId> = BTreeSet::new();
+        while let Some(n) = stack.pop() {
+            for u in users.get(&n).into_iter().flatten() {
+                if seen.insert(u.clone()) {
+                    out.entry(u.clone()).or_default().insert(seed.to_string());
+                    stack.push(u.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
+    let cfg = crate::remote::GlobalConfig::load();
+    let url = format!("{}/graphql", cfg.symphony_url());
+    let agent: ureq::Agent = crate::platform::http_config().build().into();
+    let mut req = agent.post(&url).header("content-type", "application/json");
+    if let Some(t) = cfg.token() {
+        req = crate::device::authorize(req, "POST", &url, &t);
+    }
+    let v: Value = req.send_json(&json!({ "query": query, "variables": variables })).map_err(|e| anyhow!("bit.cloud: {e}"))?.body_mut().read_json()?;
+    if let Some(e) = v["errors"].as_array().and_then(|e| e.first()) {
+        return Err(anyhow!("bit.cloud: {}", e["message"].as_str().unwrap_or("query failed")));
+    }
+    Ok(v["data"].clone())
+}
+
+/// bit.cloud's own lane impact panel (`laneImpact`), for an exported lane. `None` when the server
+/// doesn't have the query yet.
+fn remote_lane_impact(lane: &crate::heads::LaneId) -> Result<Option<Value>> {
+    let q = "query LANE_IMPACT($id: String!) { laneImpact(id: $id) { total components { id } scopes { id count componentIds } accounts { id count componentIds } changes { componentId count scopeCount componentIds } } }";
+    match symphony(q, json!({ "id": format!("{}/{}", lane.scope, lane.name) })) {
+        Ok(d) if d["laneImpact"].is_object() => Ok(Some(d["laneImpact"].clone())),
+        Ok(_) => Ok(None),
+        Err(e) if format!("{e}").contains("Cannot query field") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// bit.cloud's dependents of `ids` (transitive, those you can see), without versions.
+fn remote_dependents(ids: &[String]) -> Result<Vec<String>> {
+    let d = symphony("query IMPACT($s: [String]!) { componentsImpact(seeders: $s) { totalComponents } }", json!({ "s": ids }))?;
+    Ok(d["componentsImpact"]["totalComponents"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(|s| s.split('@').next().unwrap_or(s).to_string()).collect())
+}
+
+const REMOTE_CONCURRENCY: usize = 24;
+
+pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Impact> {
+    let st = crate::status::status(ws)?;
+    let (seed_ids, lane) = seeds(ws, &st, pattern)?;
+    // on an exported lane, the lane's impact as bit.cloud shows it, in one query
+    if let (false, None, Some(l)) = (offline, pattern, &lane) {
+        let exported = crate::repo::Repository::open(&ws.scope_path).ok().and_then(|r| crate::heads::Lane::load(&r, l).ok().flatten()).is_some_and(|x| !x.is_new);
+        if exported {
+            if let Ok(Some(v)) = remote_lane_impact(l) {
+                let strs = |x: &Value| x.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
+                let entities = |x: &Value| x.as_array().into_iter().flatten().map(|e| ImpactEntity { id: e["id"].as_str().unwrap_or_default().to_string(), count: e["count"].as_u64().unwrap_or(0) as usize, component_ids: strs(&e["componentIds"]) }).collect::<Vec<_>>();
+                return Ok(Impact {
+                    seeds: seed_ids.iter().map(|i| i.to_string()).collect(),
+                    lane_scope: l.scope.clone(),
+                    total: v["total"].as_u64().unwrap_or(0) as usize,
+                    components: v["components"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string())).collect(),
+                    scopes: entities(&v["scopes"]),
+                    accounts: entities(&v["accounts"]),
+                    changes: v["changes"].as_array().into_iter().flatten().map(|c| ChangeImpact { component_id: c["componentId"].as_str().unwrap_or_default().to_string(), count: c["count"].as_u64().unwrap_or(0) as usize, scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize, component_ids: strs(&c["componentIds"]) }).collect(),
+                    remote: true,
+                    remote_error: None,
+                    public_only: crate::remote::GlobalConfig::load().token().is_none(),
+                    paths: BTreeMap::new(),
+                    within: BTreeMap::new(),
+                    base: None,
+                    api_changes: BTreeMap::new(),
+                    types: None,
+                    consumers: Vec::new(),
+                });
+            }
+        }
+    }
+    // the API changes of the modified ones since their own last versions (no git revision needed), worked out
+    // while the dependents are: the TypeScript pass over types left to inference takes seconds
+    let (impact, (changes, types)) = std::thread::scope(|s| {
+        let api = s.spawn(|| crate::api::changed_components_with_pass(ws, true));
+        let impact = impact_for(ws, &st, &seed_ids, lane.as_ref(), offline);
+        (impact, api.join().unwrap_or_default())
+    });
+    let mut impact = impact?;
+    impact.api_changes = changes.into_iter().filter(|(id, _)| seed_ids.contains(id)).map(|(id, c)| (id.to_string(), c)).collect();
+    impact.types = Some(types);
+    Ok(impact)
+}
+
+/// Who uses `seed_ids`: the workspace's dependents and (unless offline) bit.cloud's, partitioned like bit.cloud's
+/// lane impact panel.
+fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[ComponentId], lane: Option<&crate::heads::LaneId>, offline: bool) -> Result<Impact> {
+    // "your scope": the lane's; on main the changed components' own scope (the one most of them are in) - the
+    // workspace's default scope is only where new components go, and can be another organization's entirely
+    let lane_scope = match lane {
+        Some(l) => l.scope.clone(),
+        None => {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for s in seed_ids.iter().map(|i| i.scope.as_str()).filter(|s| !s.is_empty()) {
+                *counts.entry(s).or_default() += 1;
+            }
+            match counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))) {
+                Some((s, _)) => s.to_string(),
+                None => ws.default_scope()?.unwrap_or_default(),
+            }
+        }
+    };
+    let seed_strs: BTreeSet<String> = seed_ids.iter().map(|i| i.to_string()).collect();
+    let mut dependents = workspace_dependents(st, seed_ids);
+    let mut remote_error = None;
+    // exported seeds only: bit.cloud doesn't know the rest
+    let exported: Vec<String> = seed_ids.iter().filter(|i| !i.scope.is_empty()).map(|i| i.to_string()).collect();
+    if !offline && !exported.is_empty() {
+        // one query per change (the per-change breakdown), a bounded number at a time: bit.cloud slows
+        // down a burst of hundreds
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: std::sync::Mutex<Vec<(String, Result<Vec<String>>)>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..REMOTE_CONCURRENCY.min(exported.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(id) = exported.get(i) else { break };
+                    let r = remote_dependents(&[format!("{id}@latest")]);
+                    results.lock().unwrap().push((id.clone(), r));
+                });
+            }
+        });
+        let results = results.into_inner().unwrap();
+        for (seed, r) in results {
+            match r {
+                Ok(ids) => {
+                    for d in ids {
+                        dependents.entry(ComponentId::parse(&d).0).or_default().insert(seed.clone());
+                    }
+                }
+                Err(e) => {
+                    remote_error.get_or_insert(format!("{e:#}"));
+                }
+            }
+        }
+    }
+    let (total, components, scopes, accounts, changes) = compute(&dependents, &lane_scope, &seed_strs);
+    let within = within(&dependents, &seed_strs);
+    let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
+    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new() })
+}
+
+/// `bitx impact --base <rev>`: what a branch (or a PR) changes compared with a git revision - no snap, no export.
+/// Seeds are the components with files that differ from `base` (committed, staged, modified or untracked); each one's
+/// public API is compared between `base` (read from the repo at that revision into a temporary directory - the
+/// repository and working tree are untouched) and the working tree, both read the same way (entry points, re-exports
+/// of the workspace's other packages followed); then who uses them, as `bitx impact`.
+/// The units whose files differ from the git revision `base` (a branch, tag or sha), and what changed in their public
+/// API since it: the repository at `base` extracted and compared unit by unit (`typescript`: the type changes syntax
+/// can't judge go to the workspace's TypeScript). `impact --base` and `api --diff` on units without a version.
+pub struct BaseApiChanges {
+    pub seeds: Vec<ComponentId>,
+    pub api_changes: BTreeMap<String, Vec<crate::api::ApiChange>>,
+    pub types: crate::api::TypesPass,
+}
+
+pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, typescript: bool) -> Result<BaseApiChanges> {
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        let o = std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).output().map_err(|e| anyhow!("git: {e}"))?;
+        Ok(o)
+    };
+    let rev = git(&["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")])?;
+    if !rev.status.success() {
+        return Err(anyhow!("--base {base}: not a commit in this repository (a branch, tag or sha: git rev-parse {base})"));
+    }
+    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    // the repo's root may be above the workspace's: paths from git are made relative to the workspace
+    let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
+    let prefix = std::path::Path::new(&ws.root).canonical().ok().and_then(|w| std::path::Path::new(&top).canonical().ok().and_then(|t| w.strip_prefix(&t).ok().map(|p| p.to_string_lossy().replace('\\', "/")))).unwrap_or_default();
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    for args in [vec!["diff", "--name-only", "--no-renames", commit.as_str(), "--"], vec!["ls-files", "--others", "--exclude-standard", "--full-name"]] {
+        let o = git(&args)?;
+        if !o.status.success() {
+            return Err(anyhow!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let rel = if prefix.is_empty() { Some(line) } else { line.strip_prefix(&format!("{prefix}/")) };
+            if let Some(r) = rel {
+                changed.insert(r.to_string());
+            }
+        }
+    }
+    let bitmap = ws.bitmap()?;
+    // each changed file to the component whose directory holds it (the deepest; a package root owns the rest of the
+    // repo but the workspace's own files; the workspace-root component - workspace config - isn't a seed)
+    let mut seed_set: BTreeSet<ComponentId> = BTreeSet::new();
+    for f in &changed {
+        let owner = bitmap
+            .entries
+            .iter()
+            .filter(|e| !e.is_workspace_root())
+            .filter(|e| e.is_package_root() || f.starts_with(&format!("{}/", e.root_dir())))
+            .max_by_key(|e| if e.is_package_root() { 0 } else { e.root_dir().len() });
+        let workspace_file = matches!(f.as_str(), "workspace.jsonc" | "bit.lock" | ".bitmap" | ".mcp.json");
+        if let Some(e) = owner.filter(|e| !(e.is_package_root() && workspace_file)) {
+            seed_set.insert(e.id());
+        }
+    }
+    if let Some(p) = pattern {
+        let wanted: BTreeSet<ComponentId> = crate::defender::select(ws, Some(p), false)?.into_iter().collect();
+        seed_set.retain(|id| wanted.contains(id));
+    }
+    let seed_ids: Vec<ComponentId> = seed_set.into_iter().collect();
+
+    // the repository at `base`, extracted into a temporary directory
+    // under node_modules when the workspace is installed: the base's imports resolve like the workspace's, for
+    // TypeScript to judge its types (this run's own directory)
+    let modules = ws.root.join("node_modules");
+    let tmp = if modules.is_dir() { modules.join(".cache").join("bitx-base") } else { std::env::temp_dir() }.join(format!("bitx-impact-base-{}-{}", std::process::id(), &commit[..commit.len().min(12)]));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let tree = if prefix.is_empty() { commit.clone() } else { format!("{commit}:{prefix}") };
+    let archive = git(&["archive", "--format=tar", &tree])?;
+    if !archive.status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(anyhow!("git archive {tree}: {}", String::from_utf8_lossy(&archive.stderr).trim()));
+    }
+    let unpacked = tar::Archive::new(std::io::Cursor::new(archive.stdout)).unpack(&tmp);
+    if let Err(e) = unpacked {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(anyhow!("extracting {base}: {e}"));
+    }
+    let before_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&tmp, &bitmap.entries));
+    let now_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
+    let mut api_changes: BTreeMap<String, Vec<crate::api::ApiChange>> = BTreeMap::new();
+    // the type changes syntax can't judge, for the workspace's TypeScript
+    let mut typescript_items = Vec::new();
+    // components whose API was read only in part (the extractor's budget ran out)
+    let mut partial: BTreeMap<String, String> = BTreeMap::new();
+    for id in &seed_ids {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
+        let read_pj = |dir: &std::path::Path| -> Value { std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) };
+        let (now_dir, before_dir) = (ws.root.join(e.root_dir()), tmp.join(e.root_dir()));
+        let now = crate::api::package_api_in(&id.to_string(), &now_dir, &crate::api::entry_file_at(&now_dir, e.main_file(), &read_pj(&now_dir)), &now_packages);
+        if let Some(why) = crate::api::partial_reason(&now) {
+            partial.insert(id.to_string(), why);
+        }
+        let changes = if before_dir.is_dir() {
+            let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_pj(&before_dir)), &before_packages);
+            if let Some(why) = crate::api::partial_reason(&before) {
+                partial.entry(id.to_string()).or_insert(why);
+            }
+            let mut changes = crate::api::package_diff(&before, &now);
+            // the exports left to inference: TypeScript compares what syntax can't see
+            changes.extend(crate::api::inferred_probes(&before, &now));
+            typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
+            changes
+        } else {
+            // new since base: its whole API is added
+            let empty = crate::api::PackageApi { id: id.to_string(), ..Default::default() };
+            crate::api::package_diff(&empty, &now)
+        };
+        if !changes.is_empty() {
+            api_changes.insert(id.to_string(), changes);
+        }
+    }
+    if !typescript {
+        typescript_items.clear();
+    }
+    let mut types = crate::api::judge_items(ws, typescript_items, &mut api_changes);
+    if !typescript {
+        types.skipped = Some("--syntax".into());
+    }
+    crate::api::settle_probes(&mut api_changes, &mut types);
+    types.partial = partial;
+    if !types.uncompared.is_empty() && !types.ran && types.skipped.is_none() {
+        types.skipped = Some("the workspace isn't installed (bitx install)".into());
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(BaseApiChanges { seeds: seed_ids, api_changes, types })
+}
+
+pub fn impact_base(ws: &Workspace, base: &str, pattern: Option<&str>, offline: bool) -> Result<Impact> {
+    let BaseApiChanges { seeds: seed_ids, api_changes, types } = api_changes_since(ws, base, pattern, true)?;
+    let st = crate::status::status(ws)?;
+    let mut impact = impact_for(ws, &st, &seed_ids, st.lane.as_ref(), offline)?;
+    impact.base = Some(base.to_string());
+    impact.api_changes = api_changes;
+    impact.types = Some(types);
+    Ok(impact)
+}
+
+/// How each dependent reaches a change: the shortest path through its head version's dependency graph
+/// (the flattened edges its snap recorded), [dependent, …, change]. Their objects are fetched in batches.
+pub fn paths(ws: &Workspace, impact: &mut Impact) -> Result<()> {
+    use rayon::prelude::*;
+    let repo = crate::repo::Repository::open(&ws.scope_path)?;
+    let remote = crate::remote::Remote::new();
+    let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
+    let seeds: BTreeSet<String> = impact.seeds.iter().map(|s| bare(s)).collect();
+    let mut dependents: BTreeSet<String> = impact.components.iter().map(|c| bare(c)).collect();
+    for e in impact.scopes.iter().chain(impact.accounts.iter()) {
+        dependents.extend(e.component_ids.iter().map(|c| bare(c)));
+    }
+    let batch: Vec<(ComponentId, String)> = dependents.iter().map(|d| (ComponentId::parse(d).0, String::new())).collect();
+    crate::comp_graph::prefetch(&repo, &remote, &batch);
+    let found: Vec<(String, Vec<String>)> = dependents
+        .par_iter()
+        .filter_map(|d| {
+            let id = ComponentId::parse(d).0;
+            let model = crate::models::ModelComponent::load(&repo, &id).ok().flatten()?;
+            let v = crate::models::Version::load(&repo, &model.resolve("")?).ok().flatten()?;
+            let edges = crate::comp_graph::flattened_edges(&repo, &remote, &id, &v).ok()?;
+            let mut next: HashMap<String, Vec<String>> = HashMap::new();
+            for (s, t, _) in &edges {
+                next.entry(bare(s)).or_default().push(bare(t));
+            }
+            // breadth first: the shortest path to any change
+            let mut prev: HashMap<String, String> = HashMap::new();
+            let mut queue = std::collections::VecDeque::from([d.clone()]);
+            while let Some(n) = queue.pop_front() {
+                if n != *d && seeds.contains(&n) {
+                    let mut path = vec![n.clone()];
+                    let mut cur = n;
+                    while let Some(p) = prev.get(&cur) {
+                        path.push(p.clone());
+                        cur = p.clone();
+                    }
+                    path.reverse();
+                    return Some((d.clone(), path));
+                }
+                for t in next.get(&n).into_iter().flatten() {
+                    if t != d && !prev.contains_key(t) {
+                        prev.insert(t.clone(), n.clone());
+                        queue.push_back(t.clone());
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+    impact.paths = found.into_iter().collect();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_like_the_lane_impact_panel() {
+        let mut deps: BTreeMap<ComponentId, BTreeSet<String>> = BTreeMap::new();
+        let add = |d: &mut BTreeMap<ComponentId, BTreeSet<String>>, id: &str, uses: &[&str]| {
+            d.insert(ComponentId::parse(id).0, uses.iter().map(|s| s.to_string()).collect());
+        };
+        add(&mut deps, "acme.billing/invoice", &["acme.billing/checkout"]);
+        add(&mut deps, "acme.store/cart", &["acme.billing/checkout"]);
+        add(&mut deps, "acme.store/page", &["acme.billing/checkout", "acme.billing/price"]);
+        add(&mut deps, "other.org/app", &["acme.billing/price"]);
+        add(&mut deps, "acme.billing/price", &["acme.billing/checkout"]); // a seed: not impact
+        let seeds: BTreeSet<String> = ["acme.billing/checkout", "acme.billing/price"].iter().map(|s| s.to_string()).collect();
+        let (total, components, scopes, accounts, changes) = compute(&deps, "acme.billing", &seeds);
+        assert_eq!(total, 4);
+        assert_eq!(components, vec!["acme.billing/invoice"]);
+        assert_eq!((scopes[0].id.as_str(), scopes[0].count), ("acme.store", 2));
+        assert_eq!((accounts[0].id.as_str(), accounts[0].count), ("other", 1));
+        assert_eq!((changes[0].component_id.as_str(), changes[0].count, changes[0].scope_count), ("acme.billing/checkout", 3, 2));
+        assert_eq!((changes[1].component_id.as_str(), changes[1].count), ("acme.billing/price", 2));
+        // the seed price uses the seed checkout: left out of the impact, kept as a dependent within the changes
+        assert_eq!(within(&deps, &seeds), BTreeMap::from([("acme.billing/checkout".to_string(), vec!["acme.billing/price".to_string()])]));
+    }
+}
+
+/// The git tag a package's release is marked with, for its manifest version: `<package>@<version>` (changesets,
+/// lerna), `<dir>@<version>`, `<package>-v<version>` (release-please, cargo-release), `v<version>`, `<version>`.
+pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
+    let d = ws.root.join(dir);
+    let name = std::fs::read_to_string(d.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|pj| pj["name"].as_str().map(String::from))
+        .or_else(|| {
+            let src = std::fs::read_to_string(d.join("Cargo.toml")).ok()?;
+            let v: toml::Value = toml::from_str(&src).ok()?;
+            v.get("package")?.get("name")?.as_str().map(String::from)
+        });
+    let leaf = std::path::Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).filter(|l| l != ".");
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(n) = &name {
+        candidates.push(format!("{n}@{version}"));
+        candidates.push(format!("{n}-v{version}"));
+    }
+    if let Some(l) = &leaf {
+        candidates.push(format!("{l}@{version}"));
+    }
+    candidates.push(format!("v{version}"));
+    candidates.push(version.to_string());
+    candidates.into_iter().find(|t| {
+        std::process::Command::new("git").arg("-C").arg(&ws.root).args(["rev-parse", "--verify", "--quiet", &format!("refs/tags/{t}^{{commit}}")]).output().is_ok_and(|o| o.status.success())
+    })
+}
+
+/// A package's first tag in manifest mode: its API changes since the release its manifest version names (the
+/// release's git tag), for `bitx tag` to bump from. Each id → (the tag compared with, its changes); the ids
+/// without a release tag aren't in it.
+pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> BTreeMap<ComponentId, (String, Vec<crate::api::ApiChange>)> {
+    let Ok(bitmap) = ws.bitmap() else { return BTreeMap::new() };
+    let mut by_tag: BTreeMap<String, Vec<ComponentId>> = BTreeMap::new();
+    for (id, version) in firsts {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
+        if let Some(t) = release_tag(ws, e.root_dir(), version) {
+            by_tag.entry(t).or_default().push(id.clone());
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (tag, ids) in by_tag {
+        let pattern = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+        match impact_base(ws, &tag, Some(&pattern), true) {
+            Ok(i) => {
+                for id in ids {
+                    let changes = i.api_changes.get(&id.to_string()).cloned().unwrap_or_default();
+                    out.insert(id, (tag.clone(), changes));
+                }
+            }
+            Err(e) => crate::progress::log(&format!("tag: comparing with {tag}: {e:#}")),
+        }
+    }
+    out
+}
+
+/// `api` (the changed components' API changes, what a tag bumps by) with the first tags of a manifest-mode
+/// workspace added: each new package with a manifest version, compared with that release's git tag. Returns
+/// the ones with no release tag to compare with (id, version): their first tag can't be judged by its API.
+pub fn add_first_tags(ws: &Workspace, api: &mut BTreeMap<ComponentId, Vec<crate::api::ApiChange>>) -> Vec<(String, String)> {
+    if !ws.is_manifest_mode() {
+        return Vec::new();
+    }
+    let zero = crate::semver::Semver { major: 0, minor: 0, patch: 0, pre: vec![] };
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    let firsts: Vec<(ComponentId, String)> = bitmap
+        .entries
+        .iter()
+        .filter(|e| e.is_new() && !e.is_workspace_root())
+        .filter_map(|e| Some((e.id(), crate::workspace::manifest_version::read(&ws.root, e.root_dir())?)))
+        .filter(|(_, v)| crate::semver::Semver::parse(v).is_some_and(|v| v != zero))
+        .collect();
+    let found = first_tag_changes(ws, &firsts);
+    let mut no_release = Vec::new();
+    for (id, v) in firsts {
+        match found.get(&id) {
+            Some((_, changes)) if !changes.is_empty() => {
+                api.insert(id, changes.clone());
+            }
+            Some(_) => {}
+            None => no_release.push((id.to_string(), v)),
+        }
+    }
+    no_release
+}

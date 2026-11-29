@@ -1,0 +1,219 @@
+//! `bitx sign` (legacy `teambit.scope/sign`, what Ripple CI runs): from a bare scope, the components snapped without
+//! a build are imported and built natively (never Bit's runtime), their Versions recorded as legacy records them: the
+//! builder data, `buildStatus`, and a `modified` entry `sign. buildStatus: <status>`. A pipeline with tasks bitx
+//! doesn't run yet is refused (`--partial` builds what it can and records a failed build, never to bit.cloud).
+//! Without `--save-locally` the scope keeps its Versions as they were; an already-built version is skipped unless
+//! `--rebuild`; a workspace is refused; `--save-exit-code-file` writes the exit code as Ripple reads it.
+
+mod common;
+
+use common::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const R: &str = "remote-scope";
+
+/// A component snapped without its build and exported: (the case, its `id@hash`).
+fn exported_unbuilt() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.bit("add comp1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/comp1"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/comp1@{head}"))
+}
+
+/// A fresh bare scope (Ripple's `/tmp/scope-fs`) connected to the remote.
+fn signer(h: &Helper, name: &str) -> PathBuf {
+    let dir = h.root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let out = bitx(h, &dir, &format!("init --bare {name}"));
+    assert!(out.0, "{}", out.1);
+    let p = dir.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    v["remotes"][R] = Value::String(format!("file://{}", h.root.join(R).display()));
+    fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    dir
+}
+
+/// `bitx <line>` in `dir` as the case's user: (succeeded, stdout and stderr).
+fn bitx(h: &Helper, dir: &Path, line: &str) -> (bool, String) {
+    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
+    (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+}
+
+/// `bitx <line>` in `dir` whose output is JSON.
+fn cat(h: &Helper, dir: &Path, line: &str) -> Value {
+    let (ok, out) = bitx(h, dir, line);
+    assert!(ok, "bitx {line}:\n{out}");
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap_or(0)..]).unwrap_or_else(|e| panic!("bitx {line}: {e}\n{out}"))
+}
+
+fn version(h: &Helper, scope: &Path, id: &str) -> Value {
+    cat(h, scope, &format!("cat-component {id} --scope {}", scope.display()))
+}
+
+fn builder_data(v: &Value) -> Value {
+    v["extensions"].as_array().into_iter().flatten().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].clone()).unwrap_or(Value::Null)
+}
+
+/// Until every task of a pipeline runs natively, a sign refuses: it names the tasks and records nothing.
+#[test]
+fn sign_refuses_a_pipeline_with_tasks_it_does_not_run() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let exit_file = h.root.join("exit-code.json");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --save-exit-code-file {}", exit_file.display()));
+    // (the schema is extracted natively now: the preview is what bitx doesn't build yet)
+    assert!(!ok && out.contains("can't build these components natively yet") && out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap(), json!({ "exitCode": 1 }));
+    let v = version(&h, &scope, &id);
+    assert_ne!(v["buildStatus"], "succeed", "{v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
+}
+
+/// `--partial` (benchmarks, tests): the tasks bitx runs natively, the rest named as skipped and the build recorded
+/// as failed - on the Version as legacy records a sign: the builder data, `buildStatus`, the `modified` entry.
+#[test]
+fn partial_sign_builds_what_it_can_and_records_a_failed_build() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-locally --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("--partial: these tasks were skipped") && out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
+    assert!(out.contains("the following 1 component(s) were signed with build-status \"failed\""), "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+    let modified = v["modified"].as_array().unwrap_or_else(|| panic!("no modified log: {v}"));
+    assert_eq!(modified.last().unwrap()["message"], "sign. buildStatus: failed");
+    let data = builder_data(&v);
+    let tasks: Vec<&str> = data["pipeline"].as_array().into_iter().flatten().filter_map(|t| t["taskName"].as_str()).collect();
+    assert!(tasks.contains(&"PackComponents"), "{data}");
+    // the build's workspace is gone
+    assert!(fs::read_dir(scope.join("tmp")).map(|d| d.flatten().all(|e| !{ let n = e.file_name().to_string_lossy().to_string(); n.starts_with("sign-") && !n.starts_with("sign-trash-") })).unwrap_or(true));
+}
+
+#[test]
+fn without_save_locally_the_scope_keeps_its_versions() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("build-status \"failed\""), "{out}");
+    let v = version(&h, &scope, &id);
+    assert!(v["modified"].as_array().is_none_or(|m| m.iter().all(|e| !e["message"].as_str().unwrap_or("").starts_with("sign."))), "{v}");
+    assert!(builder_data(&v)["pipeline"].as_array().is_none_or(|p| p.is_empty()), "{v}");
+}
+
+/// A version already built successfully (here: built on snap, a `file://` scope's default) is skipped; `--rebuild`
+/// signs it again.
+#[test]
+fn an_already_built_version_is_skipped_unless_rebuild() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.bit("add comp1");
+    h.bit("snap -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let id = format!("{R}/comp1@{head}");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial"));
+    assert!(ok, "{out}");
+    assert!(out.contains("already signed successfully or marked as skipped") && out.contains("no more components left to sign"), "{out}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("were signed with build-status"), "{out}");
+}
+
+#[test]
+fn sign_refuses_a_workspace() {
+    let (h, id) = exported_unbuilt();
+    let (ok, out) = bitx(&h, &h.ws, &format!("sign {id}"));
+    assert!(!ok && out.contains("not available from a workspace"), "{out}");
+}
+
+/// `--push`: the signed Version replaces the remote's copy (its build data only); the signer scope keeps its own.
+#[test]
+fn push_records_the_build_on_the_remote() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
+    assert!(ok, "{out}");
+    let remote = h.root.join(R);
+    let v = version(&h, &remote, &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: failed")));
+    assert!(builder_data(&v)["pipeline"].as_array().is_some_and(|p| !p.is_empty()), "{v}");
+    // the artifacts' files came with it: a workspace importing it gets the built version
+    let other = h.another_workspace("ws2", R);
+    other.bit(&format!("import {id}"));
+    // the signer scope keeps its Version as it was (no --save-locally)
+    assert_ne!(version(&h, &scope, &id)["buildStatus"], "failed");
+}
+
+/// The workspace that exported a snap imports it again after a remote build (Ripple) recorded the build on the
+/// remote's Version: the local Version is replaced by the remote's - newer by its `modified` log (legacy's
+/// ObjectsWritable.mergeVersionObject) - though a Version with that hash was already in the local scope.
+#[test]
+fn import_brings_the_remote_build_of_an_exported_snap() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
+    assert!(ok, "{out}");
+    assert_ne!(h.json(&format!("cat-component {id}"))["buildStatus"], "failed");
+    h.bit(&format!("import {R}/comp1"));
+    let v = h.json(&format!("cat-component {id}"));
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+    assert_eq!(v["modified"].as_array().and_then(|m| m.last()).map(|e| e["message"].clone()), Some(json!("sign. buildStatus: failed")));
+    assert!(builder_data(&v)["pipeline"].as_array().is_some_and(|p| !p.is_empty()), "{v}");
+}
+
+/// Bare `import` (all the workspace's components) brings the remote build too.
+#[test]
+fn bare_import_brings_the_remote_build_of_an_exported_snap() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
+    assert!(ok, "{out}");
+    h.bit("import");
+    assert_eq!(h.json(&format!("cat-component {id}"))["buildStatus"], "failed");
+}
+
+/// `--push` to a scope server (`bitx scope serve`): the put carries the sign, and the server replaces its Version.
+#[test]
+fn push_over_http_records_the_build_on_the_scope_server() {
+    let (h, id) = exported_unbuilt();
+    let server = start_scope_server(&h, &h.root.join(R), &[]);
+    let scope = signer(&h, "signer");
+    let p = scope.join("scope.json");
+    let mut sj: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    sj["remotes"][R] = Value::String(server.url.clone());
+    fs::write(&p, serde_json::to_string_pretty(&sj).unwrap()).unwrap();
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --push --partial --always-succeed"));
+    assert!(ok, "{out}");
+    let v = version(&h, &h.root.join(R), &id);
+    assert_eq!(v["buildStatus"], "failed", "{v}");
+}
+
+/// The default view: each env's steps (✓ native, ◐ ran but not legacy's yet, ○ skipped) and one verdict;
+/// `--save-report-file` writes every step and task as JSON; `--legacy-output` prints legacy's task lines.
+#[test]
+fn the_default_view_the_legacy_lines_and_the_report() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let report = h.root.join("report.json");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-report-file {}", report.display()));
+    assert!(ok, "{out}");
+    assert!(out.contains("bitx sign · 1 component · 1 env") && out.contains("✓ compile") && out.contains("✗ failed · 1 signed"), "{out}");
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(r["buildStatus"], "failed");
+    assert!(r["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "teambit.compilation/compiler:TSCompiler" && t["components"][0]["status"] == "succeed"), "{r}");
+    assert!(r["phases"].as_array().unwrap().iter().any(|p| p["name"] == "install"), "{r}");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --rebuild --partial --always-succeed --legacy-output"));
+    assert!(ok, "{out}");
+    assert!(out.contains("- (1/3) [Compiler: TSCompiler]") && out.contains("✔ (1/3) [Compiler: TSCompiler] Completed successfully in"), "{out}");
+    assert!(out.contains("✔ Running build pipeline using 1 environment(s), total 3 tasks."), "{out}");
+}

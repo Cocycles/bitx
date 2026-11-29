@@ -1,0 +1,45 @@
+#@ preamble: a new .gitlab-ci.yml starts with this, the pipeline's own settings (yours to change afterwards)
+# The pipeline's settings, written once by `bitx ci init --gitlab`: bitx manages only its marked block below.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # a branch with an open merge request runs the merge request's pipeline only
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+#@ job: the managed block, a top-level job (`stage:` added when the pipeline names its stages)
+# Bit CI, written by `bitx ci init --gitlab`. `bitx ci run` reads the pipeline's variables and runs the matching step:
+#   - a merge request's pipeline, or a push to a branch: the branch's lane snapped and exported; for a merge request,
+#     its bit.cloud change request opened or updated and the Ripple CI build reported on it (the "Bit" comment and
+#     commit status)
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci],
+#     the merged branch's lane archived
+# GitLab runs no pipeline for a merge request closed without merging or a deleted branch: archive such a lane with
+# `bitx lane remove --remote <lane>`.
+#
+# CI/CD variables (Settings → CI/CD → Variables, masked): BIT_CONFIG_USER_TOKEN (bit.cloud), BITX_GITLAB_TOKEN (a
+# project access token, api scope: the "Bit" comment and status), BIT_CI_PUSH_TOKEN (write_repository: the .bitmap
+# commit to {{default-branch}}).
+bit:
+  image: node:22
+  variables:
+    GIT_DEPTH: "0"
+    WORKSPACE_DIR: {{working-directory}}
+  # one run per branch at a time, never cancelled mid-export
+  resource_group: bit-$CI_COMMIT_REF_SLUG
+  cache:
+    key:
+      files: ['{{workspace-prefix}}bit.lock']
+    # GitLab caches paths inside the project only: ~/.bitx/store is linked to this directory
+    paths: [.bitx-store/]
+  before_script:
+    - mkdir -p .bitx-store ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store
+    - npm i -g @cocycles/bitx
+  script:
+    # GitLab checks out a detached commit: the branch by name, for the lane and the merge's .bitmap commit
+    - git checkout -B "${CI_MERGE_REQUEST_SOURCE_BRANCH_NAME:-$CI_COMMIT_BRANCH}"
+    # the job token can't push: BIT_CI_PUSH_TOKEN pushes the .bitmap commit to the default branch
+    - if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then git remote set-url origin "https://oauth2:${BIT_CI_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"; fi
+    - cd "$WORKSPACE_DIR"
+    # --wait: the "Bit" commit status waits for the Ripple CI build and fails with it
+    - bitx ci run --wait

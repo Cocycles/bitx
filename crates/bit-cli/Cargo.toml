@@ -1,0 +1,27 @@
+[package]
+name = "bit-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bit"
+path = "src/main.rs"
+
+# debug commands for developers working on bitx (debug-rebuild, importer-check): not in published builds
+[features]
+dev-tools = []
+# pnpm's engine for workspace.jsonc "installer": "pnpm" (off by default: +34 MB)
+pnpm = ["bit-core/pnpm"]
+
+[dependencies]
+ureq.workspace = true
+bit-core = { path = "../bit-core" }
+anyhow.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+rayon.workspace = true
+terminal_size.workspace = true
+globset.workspace = true
+yaml-rust2 = "0.13.0"
+libc = "0.2"

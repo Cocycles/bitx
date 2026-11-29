@@ -1,0 +1,384 @@
+//! `"lockfile": "pnpm"` (workspace.jsonc `teambit.dependencies/dependency-resolver`): bitx's installer writes the
+//! workspace's resolution as pnpm-lock.yaml too (bit.lock stays the source), in the form legacy Bit's install writes it
+//! (root components: legacy's settings and overrides, one importer per component with legacy's manifests, the
+//! components injected into each env root), so a legacy `bit install` keeps it as is. It reads it on `--frozen`
+//! installs, adopts edits made to it (pnpm, Renovate, a legacy install) on the next install, and leaves a lockfile whose
+//! versions it ends with byte for byte. Without the setting, an existing pnpm-lock.yaml gets a warning and nothing is
+//! written.
+//!
+//! Offline: a tiny in-process registry (plain HTTP on 127.0.0.1) serves the packages, the workspace's `.npmrc` points
+//! at it.
+
+mod common;
+
+use common::*;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+
+const DR: &str = "teambit.dependencies/dependency-resolver";
+const WARNING: &str = "pnpm-lock.yaml isn't updated by bitx: set \"lockfile\": \"pnpm\" in workspace.jsonc to keep it in sync, or delete it";
+
+// ---------------------------------------------------------------- mock registry
+
+struct Pkg {
+    name: &'static str,
+    version: &'static str,
+    extra: Value,
+}
+
+fn packages() -> Vec<Pkg> {
+    vec![
+        Pkg { name: "pl-dep-b", version: "1.0.0", extra: json!({}) },
+        Pkg { name: "pl-dep-b", version: "1.1.0", extra: json!({}) },
+        Pkg { name: "pl-dep-a", version: "1.0.0", extra: json!({ "dependencies": { "pl-dep-b": "^1.0.0" } }) },
+        Pkg { name: "@pl/peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-dep-b": "^1.0.0" } }) },
+    ]
+}
+
+/// The registry's URL, and each `name@version`'s integrity. Tarballs are packed with `tar`, digests by `openssl`.
+fn mock_registry(h: &Helper) -> (String, HashMap<String, String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let dir = h.root.join("registry");
+    let mut versions: HashMap<&str, serde_json::Map<String, Value>> = HashMap::new();
+    let mut tarballs = HashMap::new();
+    let mut integrities = HashMap::new();
+    for p in packages() {
+        let flat = format!("{}-{}", p.name.replace('/', "-").replace('@', ""), p.version);
+        let src = dir.join(&flat).join("package");
+        fs::create_dir_all(&src).unwrap();
+        let mut manifest = json!({ "name": p.name, "version": p.version, "main": "index.js" });
+        for (k, v) in p.extra.as_object().unwrap() {
+            manifest[k] = v.clone();
+        }
+        fs::write(src.join("package.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
+        fs::write(src.join("index.js"), format!("module.exports = '{}';\n", p.version)).unwrap();
+        let tgz = dir.join(format!("{flat}.tgz"));
+        assert!(Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(dir.join(&flat)).arg("package").status().unwrap().success());
+        let integrity = format!("sha512-{}", digest(&tgz, "-sha512", true));
+        let tarball_path = format!("/{}/-/{}-{}.tgz", p.name, p.name.rsplit('/').next().unwrap(), p.version);
+        manifest["dist"] = json!({ "tarball": format!("{url}{tarball_path}"), "integrity": integrity, "shasum": digest(&tgz, "-sha1", false) });
+        integrities.insert(format!("{}@{}", p.name, p.version), integrity);
+        versions.entry(p.name).or_default().insert(p.version.to_string(), manifest);
+        tarballs.insert(tarball_path, fs::read(&tgz).unwrap());
+    }
+    let mut packuments = HashMap::new();
+    for (name, vs) in versions {
+        let latest = vs.keys().max().unwrap().clone();
+        let mut time = json!({ "created": "2020-01-01T00:00:00.000Z", "modified": "2020-01-01T00:00:00.000Z" });
+        for v in vs.keys() {
+            time[v] = json!("2020-01-01T00:00:00.000Z");
+        }
+        let doc = json!({ "name": name, "dist-tags": { "latest": latest }, "versions": vs, "time": time });
+        packuments.insert(format!("/{name}"), serde_json::to_vec(&doc).unwrap());
+    }
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).map(|n| n == 0).unwrap_or(true) || header == "\r\n" {
+                    break;
+                }
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("/").replace("%2f", "/").replace("%2F", "/").replace("%40", "@");
+            let (status, body, kind) = match packuments.get(&path).or_else(|| tarballs.get(&path)) {
+                Some(b) if path.ends_with(".tgz") => ("200 OK", b.clone(), "application/octet-stream"),
+                Some(b) => ("200 OK", b.clone(), "application/json"),
+                None => ("404 Not Found", b"{}".to_vec(), "application/json"),
+            };
+            let mut s = stream;
+            let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        }
+    });
+    (url, integrities)
+}
+
+/// `openssl dgst <alg>` of a file: base64 of the binary digest, else hex.
+fn digest(file: &Path, alg: &str, base64: bool) -> String {
+    if base64 {
+        let b = Command::new(posix_tool("sh")).arg("-c").arg(format!("openssl dgst {alg} -binary '{}' | openssl base64 -A", file.display())).output().unwrap();
+        assert!(b.status.success());
+        return String::from_utf8(b.stdout).unwrap().trim().to_string();
+    }
+    let out = Command::new(posix_tool("openssl")).args(["dgst", alg, "-binary"]).arg(file).output().unwrap();
+    assert!(out.status.success());
+    out.stdout.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------- workspace
+
+fn workspace_jsonc(h: &Helper) -> Value {
+    let src: String = h.read("workspace.jsonc").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+    let src = strip_block_comments(&src);
+    serde_json::from_str(&src).unwrap()
+}
+
+fn strip_block_comments(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("/*") {
+        out.push_str(&rest[..i]);
+        rest = rest[i..].find("*/").map_or("", |j| &rest[i + j + 2..]);
+    }
+    out.push_str(rest);
+    out
+}
+
+fn set_dr(h: &Helper, key: &str, val: Value) {
+    let mut v = workspace_jsonc(h);
+    v[DR][key] = val;
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&v).unwrap());
+}
+
+/// comp1 uses pl-dep-a, @pl/peer-user and comp2; comp2 uses pl-dep-b. The policy declares the packages (pl-dep-b by
+/// an alias too); installing from the mock registry.
+fn workspace(lockfile_pnpm: bool) -> (Helper, HashMap<String, String>) {
+    let h = Helper::new();
+    let (url, integrities) = mock_registry(&h);
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("comp2/index.js", "const b = require('pl-dep-b');\nmodule.exports = () => b;\n");
+    h.write("comp1/index.js", "const a = require('pl-dep-a');\nconst p = require('@pl/peer-user');\nconst c2 = require('@my-scope/comp2');\nmodule.exports = () => a + p + c2();\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    set_dr(&h, "policy", json!({ "dependencies": { "pl-dep-a": "^1.0.0", "pl-dep-b": "^1.0.0", "@pl/peer-user": "^1.0.0", "pl-b-alias": "npm:pl-dep-b@1.0.0" } }));
+    if lockfile_pnpm {
+        set_dr(&h, "lockfile", json!("pnpm"));
+    }
+    (h, integrities)
+}
+
+fn bit_lock(h: &Helper) -> Value {
+    let src: String = h.read("bit.lock").lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+    serde_json::from_str(&src).unwrap()
+}
+
+fn installed_version(h: &Helper, pkg: &str) -> String {
+    let v: Value = serde_json::from_str(&h.read(&format!("node_modules/{pkg}/package.json"))).unwrap();
+    v["version"].as_str().unwrap().to_string()
+}
+
+/// The lines of one top-level section of the lockfile (`importers`, `packages`, `snapshots`).
+fn section<'a>(lock: &'a str, name: &str) -> Vec<&'a str> {
+    lock.lines().skip_while(|l| *l != format!("{name}:")).skip(1).take_while(|l| l.is_empty() || l.starts_with(' ')).collect()
+}
+
+/// The top-level keys of a section (`  key:`), unquoted.
+fn keys(lock: &str, name: &str) -> Vec<String> {
+    section(lock, name)
+        .into_iter()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   ") && l.ends_with(':') || l.starts_with("  ") && !l.starts_with("   ") && l.ends_with(": {}"))
+        .map(|l| l.trim().trim_end_matches(": {}").trim_end_matches(':').trim_matches('\'').to_string())
+        .collect()
+}
+
+// ---------------------------------------------------------------- setting on
+
+#[test]
+fn writes_pnpm_lock_as_legacy_writes_it() {
+    let (h, _) = workspace(true);
+    h.bit("install");
+    let lock = h.read("pnpm-lock.yaml");
+    // no line of bitx's own: legacy's settings and overrides first
+    assert!(
+        lock.starts_with("lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  dedupePeers: true\n  excludeLinksFromLockfile: true\n  injectWorkspacePackages: true\n\noverrides:\n  '@teambit/legacy@*': '-'\n  '@teambit/harmony@*': '-'\n\nimporters:\n"),
+        "{lock}"
+    );
+    // an importer per component, the root, and the env root every component is injected into
+    let importers = keys(&lock, "importers");
+    assert_eq!(&importers[..3], [".", "comp1", "comp2"], "{lock}");
+    let env_root = importers.iter().find(|i| i.starts_with("node_modules/.bit_roots/")).unwrap_or_else(|| panic!("no env root: {lock}"));
+    let section_text = section(&lock, "importers").join("\n");
+    // the root: the workspace policy (an alias at its package), a component: its packages, no workspace link
+    assert!(section_text.contains("      pl-b-alias:\n        specifier: npm:pl-dep-b@1.0.0\n        version: pl-dep-b@1.0.0"), "{section_text}");
+    assert!(section_text.contains("      pl-dep-b:\n        specifier: ^1.0.0\n        version: 1.1.0"), "{section_text}");
+    assert!(!lock.contains("link:"), "{lock}");
+    let comp1 = section_text.split("\n  comp1:\n").nth(1).unwrap().split("\n\n").next().unwrap();
+    assert!(comp1.contains("      pl-dep-a:\n") && !comp1.contains("@my-scope/comp2"), "{comp1}");
+    // injected: `file:<dir>` in the env root, a directory package, a snapshot with the component's own dependencies
+    let root_text = section_text.split(&format!("\n  {env_root}:\n")).nth(1).unwrap().split("\n\n").next().unwrap();
+    assert!(root_text.contains("      '@my-scope/comp2':\n        specifier: workspace:*\n        version: file:comp2"), "{root_text}");
+    assert!(lock.contains("  '@my-scope/comp2@file:comp2':\n    resolution: {directory: comp2, type: directory}\n"), "{lock}");
+    let snapshots = keys(&lock, "snapshots");
+    let comp1_snap = snapshots.iter().find(|k| k.starts_with("@my-scope/comp1@file:comp1")).unwrap_or_else(|| panic!("{snapshots:?}"));
+    let snapshots_text = format!("\n{}", section(&lock, "snapshots").join("\n"));
+    let snap_text = snapshots_text.split(&format!("\n  '{comp1_snap}':\n")).nth(1).unwrap().split("\n\n").next().unwrap();
+    assert!(snap_text.contains("      '@my-scope/comp2': file:comp2") && snap_text.contains("      pl-dep-a: 1.0.0"), "{snap_text}");
+    // packages: what bit.lock resolved, with integrities; peers recorded
+    assert!(lock.contains("  pl-dep-b@1.1.0:\n    resolution: {integrity: sha512-"), "{lock}");
+    assert!(lock.contains("  '@pl/peer-user@1.0.0':\n    resolution: {integrity: sha512-") && lock.contains("    peerDependencies:\n      pl-dep-b: ^1.0.0"), "{lock}");
+    assert!(lock.contains("  pl-dep-a@1.0.0:\n    dependencies:\n      pl-dep-b: 1.1.0"), "{lock}");
+    // the versions match bit.lock's
+    assert_eq!(bit_lock(&h)["packages"]["roots"]["pl-dep-b"], "pl-dep-b@1.1.0");
+    // every installed package is a snapshot, at the directory it's installed in
+    for dir in fs::read_dir(h.path("node_modules/.pnpm")).unwrap().flatten() {
+        let name = dir.file_name().to_string_lossy().to_string();
+        if name == "node_modules" || name.starts_with('.') || name.starts_with("lock") {
+            continue;
+        }
+        let as_key = |k: &String| k.replace('/', "+").replace(")(", "_").replace(['(', ')'], "_").trim_end_matches('_').to_string();
+        assert!(snapshots.iter().any(|k| as_key(k) == name), "{name} isn't a snapshot: {snapshots:?}");
+    }
+}
+
+#[test]
+fn reinstall_leaves_pnpm_lock_as_it_is() {
+    let (h, _) = workspace(true);
+    h.bit("install");
+    let first = h.read("pnpm-lock.yaml");
+    let mtime = fs::metadata(h.path("pnpm-lock.yaml")).unwrap().modified().unwrap();
+    let out = h.bit("install");
+    assert!(!out.contains("pnpm-lock"), "{out}");
+    let out = h.bit("install --force");
+    assert!(!out.contains("pnpm-lock"), "{out}");
+    assert_eq!(h.read("pnpm-lock.yaml"), first);
+    assert_eq!(fs::metadata(h.path("pnpm-lock.yaml")).unwrap().modified().unwrap(), mtime, "rewritten with the same content");
+}
+
+#[test]
+fn turning_the_setting_on_writes_it_on_the_next_install() {
+    let (h, _) = workspace(false);
+    h.bit("install");
+    assert!(!h.path("pnpm-lock.yaml").exists());
+    set_dr(&h, "lockfile", json!("pnpm"));
+    let out = h.bit("install");
+    assert!(h.path("pnpm-lock.yaml").is_file(), "{out}");
+}
+
+#[test]
+fn a_frozen_install_reads_pnpm_lock() {
+    let (h, _) = workspace(true);
+    h.bit("install");
+    // bit.lock without its packages section: the versions come from pnpm-lock.yaml
+    let mut lock = bit_lock(&h);
+    lock.as_object_mut().unwrap().remove("packages");
+    h.write("bit.lock", &serde_json::to_string_pretty(&lock).unwrap());
+    h.remove("node_modules");
+    h.bit("install --frozen");
+    assert_eq!(installed_version(&h, "pl-dep-b"), "1.1.0");
+    assert_eq!(installed_version(&h, "pl-dep-a"), "1.0.0");
+}
+
+#[test]
+fn a_frozen_install_fails_on_a_stale_pnpm_lock() {
+    let (h, _) = workspace(true);
+    h.bit("install");
+    // a lockfile bitx recorded as its own (node_modules keeps the sha1 of what it wrote), for other manifests
+    let lock = h.read("pnpm-lock.yaml");
+    let body = lock.replace("      pl-dep-b:\n        specifier: ^1.0.0\n", "      pl-dep-b:\n        specifier: ^1.1.0\n");
+    assert_ne!(body, lock);
+    h.write("pnpm-lock.yaml", &body);
+    h.write("node_modules/.bitx-pnpm-lock.sha1", &sha1(&body));
+    let out = h.fails("install --frozen --force");
+    assert!(out.contains("pnpm-lock.yaml is out of date"), "{out}");
+}
+
+fn sha1(s: &str) -> String {
+    let f = std::env::temp_dir().join(format!("bitx-e2e-sha1-{}-{}", std::process::id(), s.len()));
+    fs::write(&f, s).unwrap();
+    let out = Command::new(posix_tool("openssl")).args(["dgst", "-sha1", "-r"]).arg(&f).output().unwrap();
+    let _ = fs::remove_file(&f);
+    String::from_utf8(out.stdout).unwrap().split_whitespace().next().unwrap().to_string()
+}
+
+#[test]
+fn an_edit_to_pnpm_lock_is_adopted() {
+    let (h, integrities) = workspace(true);
+    h.bit("install");
+    assert_eq!(installed_version(&h, "pl-dep-b"), "1.1.0");
+    // a Renovate-style edit: pl-dep-b moved to another version its range allows, everywhere it's recorded
+    let lock = h.read("pnpm-lock.yaml");
+    // (1.1.0's entries go: 1.0.0 has its own already, for the alias)
+    assert!(lock.contains(&integrities["pl-dep-b@1.0.0"]));
+    let edited = drop_entry(&drop_entry(&lock, "  pl-dep-b@1.1.0:\n    resolution:"), "  pl-dep-b@1.1.0: {}")
+        .replace("pl-dep-b@1.1.0", "pl-dep-b@1.0.0")
+        .replace("pl-dep-b: 1.1.0", "pl-dep-b: 1.0.0")
+        .replace("      pl-dep-b:\n        specifier: ^1.0.0\n        version: 1.1.0", "      pl-dep-b:\n        specifier: ^1.0.0\n        version: 1.0.0");
+    assert_ne!(edited, lock);
+    h.write("pnpm-lock.yaml", &edited);
+    let out = h.bit("install");
+    assert!(out.contains("took the versions edited in pnpm-lock.yaml"), "{out}");
+    assert_eq!(bit_lock(&h)["packages"]["roots"]["pl-dep-b"], "pl-dep-b@1.0.0");
+    assert_eq!(installed_version(&h, "pl-dep-b"), "1.0.0");
+    // the install ended with the edited versions: the file stays as edited, and settled
+    let after = h.read("pnpm-lock.yaml");
+    assert_eq!(after, edited);
+    assert!(!after.contains("pl-dep-b@1.1.0"), "{after}");
+    let out = h.bit("install");
+    assert!(out.contains("already up to date"), "{out}");
+    assert_eq!(h.read("pnpm-lock.yaml"), after);
+}
+
+/// The lockfile without the entry starting with `start` (up to the blank line after it).
+fn drop_entry(lock: &str, start: &str) -> String {
+    let at = lock.find(start).unwrap_or_else(|| panic!("no {start:?} in {lock}"));
+    let end = lock[at..].find("\n\n").map_or(lock.len(), |i| at + i + 2);
+    format!("{}{}", &lock[..at], &lock[end..])
+}
+
+/// A lockfile bitx didn't write (a fresh clone has no record of it, legacy rewrote it in its own words): with no version
+/// changed, bit.lock stays as it is and so does pnpm-lock.yaml, byte for byte.
+#[test]
+fn a_lockfile_with_bitxs_versions_is_kept_as_it_is() {
+    let (h, _) = workspace(true);
+    h.bit("install");
+    let lock = h.read("pnpm-lock.yaml");
+    let bit_lock = h.read("bit.lock");
+    // another writer's form of the same versions: an entry legacy adds, and no record of bitx's
+    let theirs = lock.replace("  pl-dep-a@1.0.0:\n    dependencies:\n      pl-dep-b: 1.1.0\n", "  pl-dep-a@1.0.0:\n    dependencies:\n      pl-dep-b: 1.1.0\n    transitivePeerDependencies:\n      - supports-color\n");
+    assert_ne!(theirs, lock);
+    h.write("pnpm-lock.yaml", &theirs);
+    h.remove("node_modules");
+    let out = h.bit("install");
+    assert!(!out.contains("took the versions"), "{out}");
+    assert_eq!(h.read("bit.lock"), bit_lock);
+    assert_eq!(h.read("pnpm-lock.yaml"), theirs);
+    assert_eq!(installed_version(&h, "pl-dep-b"), "1.1.0");
+    // and it's bitx's now: the next install is up to date
+    let out = h.bit("install");
+    assert!(out.contains("already up to date"), "{out}");
+    assert_eq!(h.read("pnpm-lock.yaml"), theirs);
+}
+
+/// Without root components (dependency-resolver `rootComponents` off), the lockfile is pnpm's plain workspace form:
+/// workspace components as links.
+#[test]
+fn without_root_components_components_are_links() {
+    let (h, _) = workspace(true);
+    set_dr(&h, "rootComponents", json!(false));
+    h.bit("install");
+    let lock = h.read("pnpm-lock.yaml");
+    assert_eq!(keys(&lock, "importers"), vec![".", "comp1", "comp2"], "{lock}");
+    let importers = section(&lock, "importers").join("\n");
+    assert!(importers.contains("      '@my-scope/comp2':\n        specifier: workspace:*\n        version: link:../comp2"), "{importers}");
+}
+
+// ---------------------------------------------------------------- setting off
+
+#[test]
+fn without_the_setting_an_existing_pnpm_lock_gets_a_warning() {
+    let (h, _) = workspace(false);
+    h.bit("install");
+    h.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    let out = h.bit("install");
+    assert!(out.contains(WARNING), "{out}");
+    assert_eq!(h.read("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+}
+
+#[test]
+fn without_the_setting_no_pnpm_lock_is_written() {
+    let (h, _) = workspace(false);
+    let out = h.bit("install");
+    assert!(!h.path("pnpm-lock.yaml").exists());
+    assert!(!out.contains(WARNING), "{out}");
+    assert!(h.path("bit.lock").is_file());
+}

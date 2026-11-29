@@ -1,0 +1,244 @@
+# bitx migration reference
+
+This is the reference for the [migration guide](migration-guide.md).
+
+## Install
+
+| Method | Command name | Commands |
+| --- | --- | --- |
+| bvm | `bit` (replaces the legacy CLI) | `bvm install --next`, `bvm upgrade --next`, `bvm list --next`, `bvm use --next <version>` |
+| bvm, side by side | `bitx` | `bvm config set BITX_LINK bitx` before `bvm install --next` |
+| npm | `bitx` | `npm i -g @cocycles/bitx@next` (pre-releases are published under `next`) |
+
+This page writes commands as `bitx`, as the generated CI files do. With bvm's default, type `bit`.
+With bvm, `bvm link bit-legacy <legacy version>` keeps the legacy CLI available as `bit-legacy`.
+
+Binaries are published for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64). The npm package has no install
+scripts.
+
+| What | Needs |
+| --- | --- |
+| The npm launcher | Node.js 18 or newer |
+| Envs' tools, `start`, `run`, `check-types`, API type checks | `node` on `PATH`: 18.12 or later (Bit 2.2.164's runtime requires it), 22 recommended, as in the generated CI |
+
+### Bit's runtime
+
+| When | What happens |
+| --- | --- |
+| The envs or aspects need Bit's core aspects | `bitx install` downloads Bit 2.2.164's runtime (~1 GB) once into `~/.bitx/runtime` |
+| Only `teambit.harmony/node` or `teambit.react/react` envs | No download |
+| `BITX_RUNTIME=lazy` | The first `build`, `test`, `lint`, `format`, `check-types`, `env get` or `run` downloads it instead |
+| The download fails | The install still succeeds. The next install, build, test or lint retries. |
+| An older runtime exists | Updated in place, only when nothing is using it and a registry is reachable |
+
+## Files bitx adds or changes
+
+| Path | bitx | Legacy CLI |
+| --- | --- | --- |
+| `.bitmap`, `workspace.jsonc`, `.git/bit` / `.bit` | Same format, read and written | Shared |
+| `bit.lock` | The resolved packages. Commit it. | Ignored |
+| `pnpm-lock.yaml` | Seeds the first install, then goes stale (with a warning) unless `"lockfile": "pnpm"` is set | Used by the legacy install |
+| `node_modules` | A pnpm-style layout linked from `~/.bitx/store`, with `.bitx-*` state files and `.cache/bitx` | Rebuilt by the legacy install |
+| `node_modules/.bit_roots` | Only with `--legacy-roots` or `"legacyRoots": true` | Legacy's layout |
+| `build/` | `bitx build` output (`--dir` changes it) | n/a |
+| `~/.bitx/` | `store/`, `runtime/`, `cache/tasks/`, `logs/` | n/a |
+| Global config: `~/Library/Caches/Bitx` (macOS, Linux), `%LOCALAPPDATA%\Bitx` (Windows) | Copied once from legacy's config, including the login | Legacy's config is untouched |
+| `~/.npmrc` | `bitx login` adds bit.cloud's registry (`--skip-config-update` skips it) | Shared |
+| `AGENTS.md`, `.mcp.json`, editor rules | Only `bitx init`, `bitx new` and `bitx mcp setup` write them, and only when missing | n/a |
+
+To keep `pnpm-lock.yaml` up to date for Renovate or audits:
+
+```jsonc
+"teambit.dependencies/dependency-resolver": { "lockfile": "pnpm" }
+```
+
+**Using both CLIs.** After a legacy install, run `bitx install` (`--force` if anything looks wrong), and run the
+legacy install after `bitx install` the other way round. `BIT_GLOBALS_DIR` makes both CLIs use one config
+directory.
+
+## Command mapping
+
+The legacy aliases work: `s`, `a`, `e`, `t`, `at`, `d`, `E`, `U`, `i`, `c`. Every command accepts `--help`.
+
+### Commands that changed
+
+| Legacy | bitx | Difference |
+| --- | --- | --- |
+| `bit status` | `bitx status` | New layout (`--classic` gives legacy's), API verdicts, `--strict` and `--fail-on-error` for CI, `--updates` |
+| `bit install` | `bitx install` | Writes `bit.lock`, and repeat installs are no-ops. Adds `--frozen`, `--lockfile-only`, `--add-missing-deps`, `--accept-registry-integrity`. |
+| `bit outdated` | `bitx update` | Choose packages interactively, or `--yes` for all |
+| `bit tag` | `bitx tag` | The default bump comes from the API (`--from-api`). Builds locally only for `file://` scopes, or with `--build`. |
+| `bit export` | `bitx export` | Adds `--dry-run`. Runs no checks. |
+| `bit build` | `bitx build` | Into `build/`, with no capsules |
+| `bit test` | `bitx test` | Runs the package's `test` script if it has one, else the env's tester. `--junit <file>`. |
+| `bit start` | `bitx start` | Native UI, on the first free port from 3000 |
+| `bit run`, `bit app run` | `bitx run` | Loads only the app. `--watch` recompiles while it runs. |
+| `bit schema` | `bitx api` | `--diff`, `--base <rev>` |
+| `bit mcp-server` | `bitx mcp setup <editor>` | Configures Bit Cloud's hosted MCP. There's no local server. |
+| `bit lane switch` | `bitx switch` | |
+| `bit clone` | `bitx clone` | Also clones a single component, a scope, an org, or a lane (`--lane`). A git URL is refused: use `git clone`, then `bitx init` |
+| `bit fetch --lanes`, `bit remote` | Same | Treated as git's command when the arguments aren't Bit's |
+
+The other everyday commands (import, snap, checkout, merge, reset, lane, log, diff, show, deps, env, compile, lint,
+check-types, validate, login, doctor and more) keep their names and main flags.
+
+New in bitx: `impact`, `api --diff`, `audit`, `store prune`, `ci init`, `ci run` and `scope serve`.
+
+### Not available yet
+
+| Legacy | Status |
+| --- | --- |
+| `cloud`, `details`, `local-only`, `log-file`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
+| `completion`, `mini-status`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
+| `lane add-readme`, `lane remove-readme`, `lane remove-comp`, `lane eject` | Not yet |
+| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose`, `deps circular` | Not yet |
+| `bit git set-merge-driver` | There's no `.bitmap` merge driver yet |
+| `capsule`, `ui-build`, `preview` | Not needed (bitx says why) |
+
+Git's everyday commands (`commit`, `push`, `pull` and others) and `bitx git <anything>` run git. Any other command
+bitx doesn't know fails. It never falls back to the legacy CLI.
+
+## CI
+
+| Legacy | bitx | Note |
+| --- | --- | --- |
+| `bit ci verify` | `bitx ci verify` | Status, then build and test every component |
+| `bit ci pr` | `bitx ci pr` | Adds `--change-request`, `--wait`, `--keep-lane`, `--dry-run`, `--json` |
+| `bit ci merge` | `bitx ci merge` | Bump: flag, else commit keyword (`BIT-BUMP-MAJOR`/`MINOR`, conventional commits), else **API change** |
+| none | `bitx ci run` | Reads the git event and runs the matching step |
+| none | `bitx ci init` | Writes the GitHub, GitLab, Azure or Bitbucket file. `--migrate`, `--check`, `--dry-run`. |
+
+
+| Provider | Secrets |
+| --- | --- |
+| GitHub Actions | `BIT_CONFIG_USER_TOKEN` (`GITHUB_TOKEN` comes from the workflow) |
+| GitLab CI | `BIT_CONFIG_USER_TOKEN`, `BITX_GITLAB_TOKEN` (`api` scope), `BIT_CI_PUSH_TOKEN` |
+| Azure Pipelines | `BIT_CONFIG_USER_TOKEN`, `SYSTEM_ACCESSTOKEN` |
+| Bitbucket Pipelines | `BIT_CONFIG_USER_TOKEN`, `BITX_BITBUCKET_TOKEN` |
+
+**Output.** bitx detects GitHub Actions, GitLab, Azure Pipelines, TeamCity and Buildkite, and uses their groups,
+annotations and summaries. Other CIs get `==>` headers and `path:line:col: error CODE: message` lines.
+`BITX_CI_FORMAT` forces a format. JUnit: `bitx test --junit <file>`.
+
+**With `CI` set**, there's no live progress line, builds print every task's output, and the token comes from
+`BIT_CONFIG_USER_TOKEN`.
+
+**Git context.** `ci pr` and `ci merge` send the repository, branch, commit and pull request with the export.
+GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_GIT_CONTEXT_PROVIDERS=all`.
+
+**Caching.** Cache `~/.bitx/store`, keyed on `bit.lock`. `node_modules` is linked from the store.
+
+```yaml
+- uses: actions/cache@v4
+  with:
+    path: ~/.bitx/store
+    key: bitx-store-${{ runner.os }}-${{ hashFiles('bit.lock') }}
+    restore-keys: bitx-store-${{ runner.os }}-
+```
+
+`bitx install --frozen` fails instead of changing `bit.lock`. Jobs that only snap and export can set
+`BITX_RUNTIME=lazy`.
+
+<!-- TODO(maintainers): recommend whether to cache ~/.bitx/runtime in CI (the generated files don't). -->
+
+## Behaviour differences
+
+| Area | What changed |
+| --- | --- |
+| Aspects | One version per aspect per workspace: a workspace aspect is linked from the workspace, others get the policy's range, else their highest version. Off: `"aspectsAsPeers": false`. |
+| Install | Repeat installs are no-ops. Transient registry errors are retried. Versions only on bit.cloud resolve without an `.npmrc`. |
+| New versions | Versions published in the last 24 hours aren't picked unless `minimumReleaseAge` is set. Your own scopes are exempt. |
+| API verdicts | `status`, `api --diff`, `tag` and `ci merge` share them: breaking, feature, compatible, review. `@internal` exports are ignored, and `@beta` breaks are reviews. |
+| Lanes | `status` suggests snap and lists the dependents that will be auto-snapped. `lane import` and `switch` finish fetching in the background. |
+| Build caches | Preview and lint results are reused per component (`~/.bitx/cache/tasks`). `clear-cache` clears them, and `BITX_TASK_CACHE=0` turns them off. |
+| Store | Pruned daily at the end of an install: packages unused for 30 days and runtimes unused for 7. `bitx store prune [--dry-run] [--max-age-days N]`. |
+| Export | Runs no lint or type checks. |
+| Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
+| Keychain | Opt-in (`BITX_KEYCHAIN=1`) |
+| Silent builds | Stopped after 5 minutes without output (`BITX_BUILD_IDLE_TIMEOUT`) |
+
+## Configuration
+
+`teambit.dependencies/dependency-resolver` keys:
+
+| Key | Purpose |
+| --- | --- |
+| `aspectsAsPeers` | `false` turns off one version per aspect |
+| `lockfile` | `"pnpm"` keeps `pnpm-lock.yaml` in sync with `bit.lock`, in the legacy install's form (with `rootComponents`): a legacy `bit install` keeps it as is, and bitx keeps a legacy-written one. |
+| `legacyRoots` | Also write `.bit_roots` |
+| `minimumReleaseAge`, `minimumReleaseAgeExclude` | Release-age policy, in minutes (default 1440) |
+| `installFromBitDevRegistry` | `false` stops looking up packages on bit.cloud |
+| `allowScripts` | Install-script policy, as in legacy |
+
+`teambit.git/ci` keys: `useExplicitBumpKeywords`, `useConventionalCommitsForVersionBump`.
+
+### Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `BITX_RUNTIME` | `lazy`: don't download the runtime during install. `full`: install it into the workspace. |
+| `BITX_DEPS_GRAPH` | `1`: snaps record each component's dependency graph (off by default: Ripple resolves the versions, as before) |
+| `BITX_API_BUMP` | `0`: `tag` and `ci merge` without a release type bump by patch, as the legacy CLI (same as `bitx config set api_bump false`) |
+| `BITX_STORE` | Package store location (default `~/.bitx/store`) |
+| `BITX_STORE_PRUNE=0` | Turns off daily pruning |
+| `BITX_STORE_MAX_AGE_DAYS` | Pruning age (default 30) |
+| `BITX_TASK_CACHE=0` | Turns off the build and lint cache |
+| `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
+| `BITX_BUILD_OUTPUT` | `all` or `compact` |
+| `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
+| `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
+| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs) |
+| `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |
+| `BITX_CODEQUALITY_REPORT` | GitLab Code Quality report path |
+| `BITX_GIT_CONTEXT_PROVIDERS` | Send the git context from non-GitHub CIs |
+| `BITX_GITLAB_TOKEN`, `BITX_BITBUCKET_TOKEN` | Tokens for the pull request comment and status |
+| `BITX_KEYCHAIN=1`, `BITX_NO_KEYCHAIN=1` | Use, or never use, the OS keychain |
+| `BITX_IMPORTER` | `1` fetches through bit.cloud's importer |
+| `BITX_BINARY` | The binary the npm launcher runs |
+| `BIT_CONFIG_USER_TOKEN` | The bit.cloud token (CI). Same as `--token`. |
+| `BIT_CONFIG_<KEY>` | Overrides a global config key |
+| `BIT_GLOBALS_DIR` | One global directory for both CLIs |
+| `BIT_ALLOW_SCRIPTS` | A one-run `allowScripts` (JSON) |
+
+Debugging: `BITX_TRACE=1` (shows when a command is handed to git), `BITX_DEBUG=1`,
+`BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`, `BITX_INSTALL_FP=1` (why an install ran again) and
+`BITX_TASK_CACHE_DEBUG=1`.
+
+## Troubleshooting
+
+```sh
+bitx globals                                 # every directory bitx and Bit use
+tail -n 200 ~/.bitx/logs/bitx.log
+tail -n 200 ~/.bitx/logs/build-output.log
+bitx doctor
+```
+
+| Symptom | Fix |
+| --- | --- |
+| `Node.js is needed … (none found on PATH)` | Install Node.js 22, and put it on `PATH` in that shell or CI step |
+| `Bit's runtime couldn't be installed or updated` | Run `bitx install` again. Allow npm's registry and `node-registry.bit.cloud` through any proxy. |
+| "runtime … not updated while it's in use" | Stop `bitx start`, `bitx run` and running builds, then install again |
+| A package only on bit.cloud doesn't resolve | `bitx whoami`, or `bitx login --refresh-token`. Check `installFromBitDevRegistry` and `BITX_BIT_CLOUD`. |
+| "only versions published in the last 24 hours" | Use `minimumReleaseAgeExclude`, or lower `minimumReleaseAge` |
+| Integrity mismatch | `bitx install --accept-registry-integrity` |
+| Stale status or compile results | `bitx clear-cache` |
+| `pnpm-lock.yaml isn't updated by bitx` | Expected. Set `"lockfile": "pnpm"`, or delete pnpm-lock. |
+| A command ran git, or says "unknown command" | See [Not available yet](#not-available-yet) |
+
+**Windows.** Only x64 binaries are published. Hard links from the store don't cross drives, so bitx copies files
+instead. Set `BITX_STORE` to a directory on the workspace's drive to keep the links. Upgrade to the latest `next`
+before you report a Windows problem.
+
+### Reporting an issue
+
+Open an issue in the bitx GitHub repository with:
+
+- `bitx --version`, your OS and `node --version`;
+- the full output, rerun with `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`;
+- the relevant lines of `~/.bitx/logs/bitx.log` (it keeps each command's error, and a crash's backtrace), or the
+  archive `bitx doctor --archive` writes, which includes it;
+- `bitx doctor --json`;
+- for a status or install difference, the same command's output from the legacy CLI.
+
+Never paste tokens. Describe your workspace generically. Report issues at
+[github.com/Cocycles/bitx/issues](https://github.com/Cocycles/bitx/issues).

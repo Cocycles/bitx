@@ -1,0 +1,1066 @@
+//! What `bitx start` runs besides the workspace's own envs, found without making the workspace install it:
+//! the prebuilt UI and preview runtime (static files of pinned @teambit/ui and @teambit/preview versions - the
+//! ones bitx's GraphQL answers), and the default preview (an rspack React preview) for envs that run only on
+//! Bit's runtime. Each comes from the workspace when it has it, else from bitx's own cache in ~/.bitx: the
+//! bundles as tarballs in the package store, the default preview as a small project bitx installs once.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+
+use crate::install::registry::{Downloader, Registries, Store};
+use crate::platform::Canonical;
+
+pub const UI: (&str, &str) = ("@teambit/ui", "1.0.1257");
+pub const PREVIEW: (&str, &str) = ("@teambit/preview", "1.0.1259");
+pub const TYPESCRIPT: (&str, &str) = ("typescript", "5.9.3");
+pub const DEFAULT_PREVIEW: (&str, &str) = ("@teambit/rspack.dev-services.preview.react-preview", "1.0.10");
+/// what the default preview's components resolve as host dependencies. React 19: the prebuilt preview runtime
+/// (`PREVIEW`) is bundled with React 19's jsx-runtime inline (only react and react-dom are its externals, as
+/// legacy's preview rspack config has them), so the elements it creates - its render-context providers, which
+/// wrap the docs page - are React 19 elements, which react-dom 18 refuses ("Objects are not valid as a React
+/// child")
+const DEFAULT_PREVIEW_HOST: &[&str] = &["react@19.2.7", "react-dom@19.2.7", "@mdx-js/react@3", "@teambit/mdx.ui.mdx-scope-context@1"];
+/// the default preview's install in ~/.bitx, by its package version and a revision of its host dependencies (a
+/// new revision installs anew: an install made with older host dependencies is left alone)
+const DEFAULT_PREVIEW_PROJECT: &str = "default-preview-1.0.10-2";
+/// the component templates and workspace starters Bit 2.2.164's core aspects register, and what legacy's
+/// generator runs them with
+const GENERATORS: &[&str] = &[
+    "@bitdev/react.generators.react-templates@6.0.9",
+    "@bitdev/node.generators.node-templates@6.0.6",
+    "@bitdev/symphony.generators.symphony-templates@5.0.4",
+    "@teambit/mdx.generator.mdx-templates@1.0.14",
+    "@bitdev/react.generators.react-starters@2.0.2",
+    "@bitdev/node.generators.node-starters@1.0.2",
+    "@bitdev/symphony.generators.symphony-starters@1.0.2",
+    "@teambit/component-id@1.2.4",
+    "camelcase@6.2.0",
+    "comment-json@4.2.5",
+];
+const GENERATORS_VERSION: &str = "2.2.164-2";
+
+/// `name` at exactly `version` in the workspace's node_modules
+fn installed(root: &Path, name: &str, version: &str) -> Option<PathBuf> {
+    let at = |dir: PathBuf| -> Option<PathBuf> {
+        let pj: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+        (pj["version"].as_str() == Some(version)).then_some(dir)
+    };
+    if let Some(d) = at(root.join("node_modules").join(name)) {
+        return Some(d);
+    }
+    let prefix = format!("{}@{version}", name.replace('/', "+"));
+    std::fs::read_dir(root.join("node_modules/.pnpm")).ok()?.flatten().find_map(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        (n == prefix || n.starts_with(&format!("{prefix}_"))).then(|| at(e.path().join("node_modules").join(name))).flatten()
+    })
+}
+
+/// A package's files (no dependencies): the workspace's copy, else the package store's (downloaded once)
+pub fn package_files(root: &Path, (name, version): (&str, &str)) -> Result<PathBuf> {
+    if let Some(d) = installed(root, name, version) {
+        return Ok(d);
+    }
+    let token = crate::remote::GlobalConfig::load().token();
+    let regs = Registries::load(root, token);
+    let store = Store::open()?;
+    let dl = Downloader::new();
+    let integrity = dl.dist_integrity(&regs, name, version)?;
+    if !store.has_and_mark(&integrity) {
+        super::console::get().line(&format!(" {} {name}@{version} (once, into ~/.bitx)", super::console::get().dim("fetching")));
+        dl.fetch_into_store(&regs, &store, name, version, &integrity, true).with_context(|| format!("fetching {name}@{version}"))?;
+    }
+    store.path_for(&integrity)
+}
+
+/// The prebuilt workspace UI (workspace.html, static/…)
+pub fn ui_bundle(root: &Path) -> Result<PathBuf> {
+    let dir = package_files(root, UI)?.join("artifacts/ui-bundle/public/bit");
+    dir.join("workspace.html").exists().then_some(dir).ok_or_else(|| anyhow!("{}@{} has no prebuilt UI", UI.0, UI.1))
+}
+
+/// The prebuilt preview runtime (static/js/main.*.cjs, static/css/main.*.css)
+pub fn preview_bundle(root: &Path) -> Result<PathBuf> {
+    let dir = package_files(root, PREVIEW)?.join("artifacts/ui-bundle/static");
+    dir.is_dir().then_some(dir).ok_or_else(|| anyhow!("{}@{} has no prebuilt preview runtime", PREVIEW.0, PREVIEW.1))
+}
+
+/// The default preview package with its dependencies: the workspace's, else bitx's own install of it
+pub fn default_preview(root: &Path) -> Option<PathBuf> {
+    if let Some(d) = installed(root, DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1) {
+        return Some(d);
+    }
+    let project = runtime_dir().join(DEFAULT_PREVIEW_PROJECT);
+    let ready = |project: &Path| project.join("node_modules").join(DEFAULT_PREVIEW.0).join("package.json").exists();
+    let console = super::console::get();
+    let mut pkgs = vec![format!("{}@{}", DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1)];
+    pkgs.extend(DEFAULT_PREVIEW_HOST.iter().map(|s| s.to_string()));
+    let announce = || console.line(&format!(" {} the default preview (once, into ~/.bitx)", console.dim("installing")));
+    let project = ensure_project(&project, "the default preview", &ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
+        .map_err(|e| console.detail(&format!("{e:#}")))
+        .ok()?;
+    Some(project.join("node_modules").join(DEFAULT_PREVIEW.0))
+}
+
+/// The project with the core templates and starters (`bitx templates`, `create`, `new`), installed once
+/// into ~/.bitx: the directory their packages resolve from
+pub fn generators() -> Result<PathBuf> {
+    let project = runtime_dir().join(generators_project());
+    // every package it installs (one missing - an interrupted install - would fail every template listing)
+    let ready = |project: &Path| {
+        GENERATORS.iter().all(|spec| {
+            let name = spec.rsplit_once('@').map(|(n, _)| n).filter(|n| !n.is_empty()).unwrap_or(spec);
+            project.join("node_modules").join(name).join("package.json").exists()
+        })
+    };
+    let pkgs: Vec<String> = GENERATORS.iter().map(|s| s.to_string()).collect();
+    let announce = || crate::progress::phase("installing the core templates (once, into ~/.bitx)", 0);
+    ensure_project(&project, "the core templates", &ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
+}
+
+/// Bit's runtime's node_modules (bitx's own install, in ~/.bitx/runtime) when it's there already - never installing
+/// it (a compile doesn't start a download)
+pub fn bit_core_if_installed() -> Option<PathBuf> {
+    let nm = own_bit_core()?;
+    link_pending_core_aspects(&nm);
+    Some(nm)
+}
+
+/// bitx's own install of Bit's runtime (~/.bitx/runtime/bit-<version>) when it's complete
+fn own_bit_core() -> Option<PathBuf> {
+    let nm = runtime_dir().join(bit_core_project()).join("node_modules");
+    (bit_core_ready(&nm) && !install_in_progress(&runtime_dir().join(bit_core_project()))).then_some(nm)
+}
+
+/// A runtime's node_modules with Bit itself and the React env (what an install that finished has)
+fn bit_core_ready(nm: &Path) -> bool {
+    nm.join(crate::install::BIT_RUNTIME).join("package.json").exists() && nm.join("@teambit/react/package.json").exists()
+}
+
+/// Bit's own runtime (`@teambit/bit` at the pinned version, its core aspects at its root): where bitx loads Bit's code
+/// from when the workspace doesn't have it (builds, the core envs' testers, linters and formatters, apps on Bit's
+/// framework, `env get`). bitx's own install in ~/.bitx/runtime - nothing else on the machine is used - installed once:
+/// by `bitx install` / `bitx link` for a workspace that needs it ([`for_workspace`]), else by the first command that
+/// runs Bit's code (never by native commands: status, snap, export…). Workspaces get only links to its core aspects.
+pub fn bit_core() -> Result<PathBuf> {
+    let ver = crate::install::bit_runtime_version();
+    bit_core_titled(&format!("installing Bit's runtime (first time, ~1 GB, into ~/.bitx: Bit {ver})"))
+}
+
+/// [`bit_core`], `title` the line that stays above the install's progress when it's installed now
+fn bit_core_titled(title: &str) -> Result<PathBuf> {
+    let ver = crate::install::bit_runtime_version();
+    let project = runtime_dir().join(bit_core_project());
+    if let Some(nm) = own_bit_core() {
+        // (one installed before harmony was made a singleton heals here, once)
+        if let Err(e) = single_harmony(&project) {
+            crate::progress::log(&format!("Bit's runtime: one @teambit/harmony: {e:#}"));
+        }
+        mark_used(&project);
+        link_pending_core_aspects(&nm);
+        return Ok(nm);
+    }
+    let ready = |project: &Path| bit_core_ready(&project.join("node_modules"));
+    let announce = || announce_line(title);
+    let install = |dir: &Path| install_bit_runtime(dir, &ver, title);
+    let prepare = |dir: &Path| single_harmony(dir).context("Bit's runtime: one @teambit/harmony");
+    let what = format!("Bit {ver}'s runtime");
+    let nm = ensure_project(&project, &what, &ready, &announce, &install, &prepare)?.join("node_modules");
+    link_pending_core_aspects(&nm);
+    Ok(nm)
+}
+
+/// `title` as a line that stays (the live line below it shows the work's progress)
+fn announce_line(title: &str) {
+    use std::io::IsTerminal;
+    let clear = if std::io::stderr().is_terminal() { "\r\x1b[2K" } else { "" };
+    eprintln!("{clear}{title}…");
+    crate::progress::phase(title.trim_start_matches("· ").to_string(), 0);
+}
+
+/// Bit `ver`'s runtime installed into the project `dir` (a bitx project asking for `@teambit/bit` itself: its core
+/// aspects land at its root) from Bit's release lockfile when it can be ([`release_lock`]) - then recorded in it
+/// ([`RELEASE_LOCK_MARKER`]). The install's phases go to the live line under `title`.
+fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
+    let on_line = |line: &str| {
+        // the install's phases ("· install: fetching packages"), on the live line
+        if let Some(p) = line.trim().strip_prefix("· install: ") {
+            crate::progress::update(format!("{title} · {p}"));
+        }
+    };
+    let seeded = release_lock(ver);
+    install_project_with(dir, &[format!("{}@{ver}", crate::install::BIT_RUNTIME)], &on_line, &|dir| {
+        if let Some((lock, _)) = &seeded {
+            std::fs::write(dir.join(crate::install::pnpm_lock::PNPM_LOCK), lock)?;
+        }
+        Ok(())
+    })?;
+    // (its versions are in bit.lock now: the lockfile would only be reported as one bitx doesn't keep in sync)
+    let _ = std::fs::remove_file(dir.join(crate::install::pnpm_lock::PNPM_LOCK));
+    if let Some((_, id)) = &seeded {
+        std::fs::write(dir.join(RELEASE_LOCK_MARKER), id)?;
+    }
+    Ok(())
+}
+
+/// The lockfile of Bit's release bundle (`pnpm-lock.yaml` of the release legacy runs), gzipped, for the version it was
+/// taken from: a static file of bitx's, nothing on the machine is read for it. Bitx's install of the runtime starts
+/// from it (an install adopts a pnpm-lock.yaml's versions), so the runtime is the release's dependency tree - not
+/// one resolved again on the day it's installed (where `junit-report-builder ^3.0.1` became 3.0.1, not the release's
+/// 3.2.1, and newer patch versions came in).
+const RELEASE_LOCK: (&str, &[u8]) = ("2.2.164", include_bytes!("bit-2.2.164.pnpm-lock.yaml.gz"));
+
+/// Written in Bit's runtime project when it was installed from a release lockfile ([`release_lock`]): that lockfile's
+/// id. A runtime without it, or with another id, isn't the release's tree ([`outdated`]).
+pub const RELEASE_LOCK_MARKER: &str = ".bitx-release-lock";
+
+/// The lockfile Bit `version`'s runtime installs from, and its id (its sha1): [`RELEASE_LOCK`] when it's that version
+/// and bit.cloud's registry can be used - the release's `@teambit` packages are bit.cloud's tarballs (their integrities
+/// aren't npm's copies'); `BITX_RUNTIME_LOCK` names another (a pnpm-lock.yaml: a release candidate's, a test's - an
+/// explicit choice, used with `BITX_BIT_CLOUD=off` too). None otherwise - `BITX_BIT_CLOUD=off` (offline, or no
+/// bit.cloud) among them: the install resolves the runtime's dependencies itself, and an existing runtime is never
+/// updated ([`outdated`]).
+fn release_lock(version: &str) -> Option<(Vec<u8>, String)> {
+    if let Some(path) = std::env::var_os("BITX_RUNTIME_LOCK").filter(|p| !p.is_empty()) {
+        let lock = std::fs::read(path).ok()?;
+        let id = crate::hash::sha1_hex(&lock);
+        return Some((lock, id));
+    }
+    if version != RELEASE_LOCK.0 || std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+        return None;
+    }
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(RELEASE_LOCK.1), &mut out).ok()?;
+    let id = crate::hash::sha1_hex(&out);
+    Some((out, id))
+}
+
+/// Whether bitx's runtime is installed but isn't its release lockfile's tree: installed before bitx installed from it
+/// (resolved on the day: ~117 packages differ from the release), or from another lockfile. Never when no release
+/// lockfile applies ([`release_lock`]).
+pub fn outdated() -> bool {
+    own_bit_core().is_some() && release_lock(&crate::install::bit_runtime_version()).is_some_and(|(_, id)| !marked_with(&runtime_dir().join(bit_core_project()), &id))
+}
+
+fn marked_with(project: &Path, id: &str) -> bool {
+    std::fs::read_to_string(project.join(RELEASE_LOCK_MARKER)).is_ok_and(|m| m.trim() == id)
+}
+
+/// `BITX_RUNTIME=lazy`: a `bitx install` / `bitx link` never installs or updates Bit's runtime - the first command that
+/// runs Bit's code installs it. Anything else (the default): they do, in the foreground ([`for_workspace`]).
+pub fn lazy() -> bool {
+    std::env::var("BITX_RUNTIME").is_ok_and(|v| v.trim().eq_ignore_ascii_case("lazy"))
+}
+
+/// What [`for_workspace`] did about Bit's runtime
+#[derive(Debug)]
+pub enum RuntimeStep {
+    /// nothing to do: the workspace doesn't need it, it's there and current, or BITX_RUNTIME=lazy
+    Nothing,
+    /// installed now (first time)
+    Installed,
+    /// updated in place to the release lockfile's tree
+    Updated,
+    /// outdated, not updated now: something uses it (why)
+    Deferred(String),
+}
+
+/// After a `bitx install` or `bitx link` of the workspace whose node_modules is `nm`: when its envs and aspects need
+/// Bit's runtime (it links the core aspects from it, or waits for them: [`crate::install::core_aspects_wanted`]), the
+/// runtime is installed when it's missing and updated in place when it's outdated ([`outdated`], [`update_in_place`]),
+/// in the foreground, each with a line and its progress - unless `BITX_RUNTIME=lazy`. Never for bitx's own projects.
+pub fn for_workspace(nm: &Path) -> Result<RuntimeStep> {
+    if lazy() || within_runtime_dir(nm) || !crate::install::core_aspects_wanted(nm) {
+        return Ok(RuntimeStep::Nothing);
+    }
+    if own_bit_core().is_none() {
+        bit_core_titled("· getting Bit's runtime (first time, ~1 GB)")?;
+        return Ok(RuntimeStep::Installed);
+    }
+    if outdated() {
+        let step = update_in_place()?;
+        // (the workspace's links to the packages the update replaced point where they were: linked again - another
+        // workspace's are, by its next install or link)
+        if matches!(step, RuntimeStep::Updated) {
+            if let Some(rt) = own_bit_core() {
+                crate::install::link_missing_core_aspects(nm, &rt)?;
+            }
+        }
+        return Ok(step);
+    }
+    Ok(RuntimeStep::Nothing)
+}
+
+/// Whether `p` is in ~/.bitx/runtime (a project bitx installs for itself)
+fn within_runtime_dir(p: &Path) -> bool {
+    let rt = runtime_dir();
+    p.starts_with(&rt) || p.canonical().is_ok_and(|c| rt.canonical().is_ok_and(|r| c.starts_with(r)))
+}
+
+/// Bit's runtime, installed before bitx installed it from Bit's release lockfile ([`outdated`]), made the release's
+/// tree in place: its install run again in its project with the lockfile, under its lock - only the packages that
+/// differ are fetched (the store has the rest), the ones no longer used removed - while commands that need the runtime
+/// wait on the lock (it's marked as being installed: [`INSTALLING_MARKER`]). Not while something uses it (a running
+/// app, a build: [`crate::install::prune::in_use`]): deferred to a later install. A failed update leaves the runtime
+/// as it was, still used.
+pub fn update_in_place() -> Result<RuntimeStep> {
+    let ver = crate::install::bit_runtime_version();
+    let project = runtime_dir().join(bit_core_project());
+    let what = format!("Bit {ver}'s runtime");
+    let _lock = lock_project(&project, &what)?;
+    // (what an update that was cut off - a killed process - set aside: back first)
+    restore_set_aside(&project);
+    // (updated, or removed, by the process this one waited for)
+    let Some((_, id)) = release_lock(&ver) else { return Ok(RuntimeStep::Nothing) };
+    if !bit_core_ready(&project.join("node_modules")) || install_in_progress(&project) || marked_with(&project, &id) {
+        return Ok(RuntimeStep::Nothing);
+    }
+    if let Some(why) = crate::install::prune::in_use(&project) {
+        crate::progress::log(&format!("Bit's runtime: not updated to the release's tree now: {why}"));
+        return Ok(RuntimeStep::Deferred(why));
+    }
+    // (offline: the runtime stays as it is - an update that can't fetch would only fail)
+    if let Some(why) = registry_unreachable(&project) {
+        crate::progress::log(&format!("Bit's runtime: not updated to the release's tree now: {why}"));
+        return Ok(RuntimeStep::Nothing);
+    }
+    let title = format!("· updating Bit's runtime to Bit {ver}'s release");
+    announce_line(&title);
+    std::fs::write(project.join(INSTALLING_MARKER), "")?;
+    let _ = std::fs::remove_file(project.join(COMPLETE_MARKER));
+    // installed again from the lockfile: bit.lock's versions (and the resolved cache's) would win over it - set aside,
+    // never deleted, until the update succeeded (put back on any failure); one harmony checked again after
+    let set_aside = set_aside_for_update(&project);
+    let _ = std::fs::remove_file(project.join("node_modules").join(SINGLE_HARMONY_MARKER));
+    let made = set_aside
+        .and_then(|()| install_bit_runtime(&project, &ver, &title))
+        .and_then(|()| single_harmony(&project).context("Bit's runtime: one @teambit/harmony"))
+        .and_then(|()| if bit_core_ready(&project.join("node_modules")) { Ok(()) } else { Err(anyhow!("the update finished without Bit's package or the React env")) });
+    match &made {
+        Ok(()) => discard_set_aside(&project),
+        Err(_) => {
+            // (a failed install changes nothing it didn't finish - its fetches come before any link - and what it
+            // wrote of its own goes: the runtime is the one it was)
+            let _ = std::fs::remove_file(project.join(crate::install::pnpm_lock::PNPM_LOCK));
+            restore_set_aside(&project);
+        }
+    }
+    std::fs::write(project.join(COMPLETE_MARKER), "")?;
+    let _ = std::fs::remove_file(project.join(INSTALLING_MARKER));
+    match made {
+        Ok(()) => {
+            mark_used(&project);
+            crate::progress::log(&format!("Bit's runtime: updated to the release's tree ({id})"));
+            Ok(RuntimeStep::Updated)
+        }
+        Err(e) => Err(e.context(format!("updating {what} in {}", project.display()))),
+    }
+}
+
+/// The files an in-place update of Bit's runtime sets aside ([`update_in_place`]): its bit.lock and its resolved cache,
+/// each as `<file>.pre-update`.
+fn update_set_aside_files(project: &Path) -> [PathBuf; 2] {
+    [project.join("bit.lock"), project.join("node_modules").join(crate::install::RESOLVED_CACHE)]
+}
+
+fn pre_update(file: &Path) -> PathBuf {
+    file.with_file_name(format!("{}.pre-update", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
+
+/// Renames the files [`update_set_aside_files`] names aside (a missing one: nothing to set aside)
+fn set_aside_for_update(project: &Path) -> Result<()> {
+    for f in update_set_aside_files(project) {
+        if f.exists() {
+            std::fs::rename(&f, pre_update(&f)).with_context(|| format!("setting {} aside", f.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts back what [`set_aside_for_update`] set aside, over whatever an install wrote in its place
+fn restore_set_aside(project: &Path) {
+    for f in update_set_aside_files(project) {
+        let aside = pre_update(&f);
+        if aside.exists() {
+            if let Err(e) = std::fs::rename(&aside, &f) {
+                crate::progress::log(&format!("Bit's runtime: putting {} back: {e}", f.display()));
+            }
+        }
+    }
+}
+
+/// Removes what [`set_aside_for_update`] set aside: the update succeeded
+fn discard_set_aside(project: &Path) {
+    for f in update_set_aside_files(project) {
+        let _ = std::fs::remove_file(pre_update(&f));
+    }
+}
+
+/// Why the registries Bit's runtime installs from can't be reached now (None: they can) - each answering a TCP
+/// connection within a few seconds: an update isn't started offline.
+fn registry_unreachable(project: &Path) -> Option<String> {
+    let regs = Registries::load(project, crate::remote::GlobalConfig::load().token());
+    let mut urls = vec![regs.registry_for(crate::install::BIT_RUNTIME), regs.registry_for("typescript")];
+    urls.dedup();
+    urls.into_iter().find_map(|url| (!reachable(&url)).then(|| format!("{url} can't be reached (offline?)")))
+}
+
+/// Whether `url`'s host accepts a TCP connection within 3 s
+fn reachable(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let host_port = host_port.rsplit_once('@').map_or(host_port, |(_, h)| h);
+    let addr = if host_port.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { host_port.to_string() } else { format!("{host_port}:{}", if scheme == "http" { 80 } else { 443 }) };
+    addr.to_socket_addrs().ok().into_iter().flatten().any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok())
+}
+
+/// Written in a workspace's node_modules by an install that wanted Bit's core aspects linked (components on envs and
+/// aspects running on Bit's framework) while Bit's runtime wasn't on this machine: they're linked once it is.
+pub const CORE_ASPECTS_PENDING: &str = ".bitx-core-aspects-pending";
+
+/// The workspaces' node_modules waiting for Bit's core aspects ([`CORE_ASPECTS_PENDING`]), one per line
+fn pending_list() -> PathBuf {
+    runtime_dir().join(".core-aspects-pending")
+}
+
+/// Records that `nm` (a workspace's node_modules) wants Bit's core aspects linked, once Bit's runtime is installed:
+/// the marker in it, and its path in ~/.bitx's list the runtime's first use goes through.
+pub fn want_core_aspects(nm: &Path) -> Result<()> {
+    std::fs::create_dir_all(nm)?;
+    std::fs::write(nm.join(CORE_ASPECTS_PENDING), "")?;
+    let list = pending_list();
+    let line = nm.canonical().unwrap_or_else(|_| nm.to_path_buf()).to_string_lossy().into_owned();
+    let current = std::fs::read_to_string(&list).unwrap_or_default();
+    if !current.lines().any(|l| l == line) {
+        std::fs::create_dir_all(runtime_dir())?;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&list)?;
+        use std::io::Write;
+        writeln!(f, "{line}")?;
+    }
+    Ok(())
+}
+
+/// The workspaces an install left waiting for Bit's core aspects ([`want_core_aspects`]): linked from `rt` (a
+/// runtime's node_modules), each where nothing is in its place yet - an install put the workspace's own packages
+/// there. Once per process; a workspace whose links fail stays on the list.
+fn link_pending_core_aspects(rt: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let list = pending_list();
+    if !list.exists() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let Ok(text) = std::fs::read_to_string(&list) else { return };
+        let mut left = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let nm = PathBuf::from(line);
+            if !nm.join(CORE_ASPECTS_PENDING).exists() {
+                continue;
+            }
+            match crate::install::link_missing_core_aspects(&nm, rt) {
+                Ok(n) => {
+                    let _ = std::fs::remove_file(nm.join(CORE_ASPECTS_PENDING));
+                    crate::progress::log(&format!("Bit's runtime: linked {n} core aspects into {}", nm.display()));
+                }
+                Err(e) => {
+                    crate::progress::log(&format!("Bit's runtime: linking core aspects into {}: {e:#}", nm.display()));
+                    left.push(line.to_string());
+                }
+            }
+        }
+        let _ = if left.is_empty() { std::fs::remove_file(&list) } else { std::fs::write(&list, left.join("\n") + "\n") };
+    });
+}
+
+/// [`single_harmony`] for bitx's own install of Bit's runtime when it's installed (a workspace links its Bit from there:
+/// a build that runs it never asks [`bit_core`] for it). Failures are logged, the runtime stays as it is.
+pub fn heal_installed_bit_core() {
+    let project = runtime_dir().join(bit_core_project());
+    if project.join("node_modules").join(crate::install::BIT_RUNTIME).join("package.json").exists() {
+        if let Err(e) = single_harmony(&project) {
+            crate::progress::log(&format!("Bit's runtime: one @teambit/harmony: {e:#}"));
+        }
+    }
+}
+
+/// Written in Bit's runtime once its packages all use its own `@teambit/harmony` (that version): checked once.
+const SINGLE_HARMONY_MARKER: &str = ".bitx-single-harmony";
+
+/// One `@teambit/harmony` in Bit's runtime: the version `@teambit/bit` itself depends on, for every package in it.
+/// Bit's release bundle (what legacy runs) is installed with `"@teambit/harmony": "0.4.12"` overriding
+/// every copy (the release's `pnpm config set overrides`, .circleci/config.yml); without it, UI packages of the
+/// core aspects (`@teambit/ui-foundation.ui.menu`…) bring 0.4.6, and a component whose types reach both gets two
+/// `SlotRegistry` and `Aspect` classes ("Types have separate declarations of a private property"). The override
+/// goes into the runtime's workspace.jsonc for its future installs; packages an existing install linked to another
+/// copy are relinked to Bit's (each link replaced whole: a running build may be reading the runtime).
+fn single_harmony(project: &Path) -> Result<()> {
+    let nm = project.join("node_modules");
+    let own = nm.join("@teambit/harmony");
+    let version = std::fs::read(own.join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|p| p["version"].as_str().map(String::from));
+    let Some(version) = version else { return Ok(()) };
+    let marker = nm.join(SINGLE_HARMONY_MARKER);
+    if std::fs::read_to_string(&marker).is_ok_and(|v| v == version) {
+        return Ok(());
+    }
+    // the override, for the runtime's next install
+    let config = project.join(crate::workspace::WORKSPACE_JSONC);
+    if let Ok(src) = std::fs::read_to_string(&config) {
+        let current = crate::workspace::jsonc::parse(&src).ok().and_then(|c| c["teambit.dependencies/dependency-resolver"]["overrides"]["@teambit/harmony"].as_str().map(String::from));
+        if current.as_deref() != Some(version.as_str()) {
+            let updated = crate::workspace::jsonc::set_string(&src, &["teambit.dependencies/dependency-resolver", "overrides", "@teambit/harmony"], &version)?;
+            crate::workspace::jsonc::parse(&updated)?;
+            std::fs::write(&config, updated)?;
+        }
+    }
+    // the links an install made without it: each package's own, and the hidden hoist
+    let target = crate::platform::canonicalize(&own)?;
+    let pnpm = nm.join(".pnpm");
+    let mut links: Vec<PathBuf> = vec![pnpm.join("node_modules/@teambit/harmony")];
+    links.extend(std::fs::read_dir(&pnpm).into_iter().flatten().flatten().map(|e| e.path().join("node_modules/@teambit/harmony")));
+    for link in links {
+        let Ok(meta) = std::fs::symlink_metadata(&link) else { continue };
+        // (harmony's own directory, in its own node, is the package itself)
+        if !meta.file_type().is_symlink() || crate::platform::canonicalize(&link).is_ok_and(|t| t == target) {
+            continue;
+        }
+        let parent = link.parent().and_then(|p| crate::platform::canonicalize(p).ok()).unwrap_or_else(|| nm.clone());
+        relink_dir(&target, &parent, &link)?;
+    }
+    std::fs::write(marker, &version)?;
+    Ok(())
+}
+
+/// Replaces the link `link` (in the directory `parent`, canonical) with one to `target`: a new link renamed over it
+/// on Unix, so a reader never finds it missing.
+fn relink_dir(target: &Path, parent: &Path, link: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let tmp = link.with_file_name(format!(".harmony-{}", uuid::Uuid::new_v4().simple()));
+        std::os::unix::fs::symlink(crate::platform::relative(parent, target), &tmp)?;
+        std::fs::rename(&tmp, link)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        crate::platform::link_dir(target, link)?;
+    }
+    Ok(())
+}
+
+/// Bit's runtime node_modules when it's installed already ([`bit_core_if_installed`]): for what's only offered when
+/// it's there (the generator's own component-generator template).
+pub fn installed_bit_core() -> Option<PathBuf> {
+    bit_core_if_installed()
+}
+
+/// `~/.bitx/runtime`: the projects bitx installs for itself
+pub fn runtime_dir() -> PathBuf {
+    crate::platform::bitx_dir().join("runtime")
+}
+
+/// The directory names, under [`runtime_dir`], of the runtime projects this bitx uses: Bit's runtime (at the pinned
+/// or `BITX_BIT_RUNTIME` version), the default preview and the core templates. Any other project there is an
+/// earlier generation (an older default preview revision, another runtime version), which pruning removes.
+pub fn current_projects() -> Vec<String> {
+    vec![bit_core_project(), DEFAULT_PREVIEW_PROJECT.to_string(), generators_project()]
+}
+
+/// The kinds of project bitx installs into ~/.bitx/runtime, by name prefix (`bit-<version>`,
+/// `default-preview-<version>[-<revision>]`, `generators-<version>[-<revision>]`)
+pub const PROJECT_PREFIXES: &[&str] = &["bit-", "default-preview-", "generators-"];
+
+fn bit_core_project() -> String {
+    format!("bit-{}", crate::install::bit_runtime_version())
+}
+
+fn generators_project() -> String {
+    format!("generators-{GENERATORS_VERSION}")
+}
+
+/// Written in a runtime project when this bitx finds it in use (at most once a day): how pruning tells an
+/// earlier generation another bitx still uses from one nothing has used for days.
+pub const LAST_USED_MARKER: &str = ".bitx-last-used";
+
+/// How many times a runtime project's install is made when it fails on what can pass the next time (a registry
+/// that didn't answer, a rate limit, a connection cut off) - the first try included.
+const INSTALL_ATTEMPTS: u32 = 3;
+
+/// Written in a runtime project first thing when bitx installs it, removed once [`COMPLETE_MARKER`] is written: a
+/// project that has it and no completion marker is an install at work, or one that was interrupted.
+pub const INSTALLING_MARKER: &str = ".bitx-installing";
+/// Written in a runtime project last, once its install and its preparation finished and it's `ready`.
+pub const COMPLETE_MARKER: &str = ".bitx-complete";
+
+/// Whether `project` is complete: `ready`, and either marked complete or never marked as being installed (a project an
+/// earlier bitx installed, before the markers - its install made it whole or failed, and `ready` tells which).
+fn project_complete(project: &Path, ready: &dyn Fn(&Path) -> bool) -> bool {
+    ready(project) && (project.join(COMPLETE_MARKER).exists() || !project.join(INSTALLING_MARKER).exists())
+}
+
+/// Whether an install of `project` is at work or was interrupted (it never finished: not to be used).
+fn install_in_progress(project: &Path) -> bool {
+    project.join(INSTALLING_MARKER).exists() && !project.join(COMPLETE_MARKER).exists()
+}
+
+/// `project` (a runtime project, `ready` when complete), installed when it isn't: once per machine, by one process
+/// at a time, and never used half-installed.
+///
+/// - another bitx installing it at the same time (an IDE's and a terminal's, two workspaces' installs) is waited
+///   for - a lock next to it, `<name>.lock` - and its install is used;
+/// - the install is made in place, at its final path - the links it makes (absolute junctions on Windows, the
+///   runtime's links into itself) must resolve where the project stays, so it is never installed elsewhere and moved:
+///   [`INSTALLING_MARKER`] goes in first and [`COMPLETE_MARKER`] last, so an install that fails or is interrupted
+///   never leaves a project that counts as installed, and what one left is removed whole before installing again;
+/// - a failure that can pass on another try (the registry's: no answer in time, a rate limit, a server error) is
+///   tried again from scratch after a growing pause - the packages already downloaded stay in the store;
+/// - the error says what failed to install, where, and why (the install's own last lines).
+fn ensure_project(
+    project: &Path,
+    what: &str,
+    ready: &dyn Fn(&Path) -> bool,
+    announce: &dyn Fn(),
+    install: &dyn Fn(&Path) -> Result<()>,
+    prepare: &dyn Fn(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    if project_complete(project, ready) {
+        mark_used(project);
+        return Ok(project.to_path_buf());
+    }
+    let parent = project.parent().ok_or_else(|| anyhow!("{} has no parent directory", project.display()))?;
+    let name = project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    std::fs::create_dir_all(parent).with_context(|| format!("installing {what}: creating {}", parent.display()))?;
+    let _lock = lock_project(project, what)?;
+    // (installed by the process this one waited for)
+    if project_complete(project, ready) {
+        mark_used(project);
+        return Ok(project.to_path_buf());
+    }
+    announce();
+    let mut attempt = 1;
+    loop {
+        // what an interrupted or failed install left (or an earlier bitx's incomplete one): moved aside whole, then
+        // removed - the install starts from an empty directory
+        if project.symlink_metadata().is_ok() {
+            let aside = parent.join(format!("{name}.old-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(project, &aside).with_context(|| format!("installing {what}: moving the incomplete {} aside", project.display()))?;
+            // (a link to a project elsewhere: only the link goes)
+            if std::fs::symlink_metadata(&aside).is_ok_and(|m| m.file_type().is_symlink()) || std::fs::read_link(&aside).is_ok() {
+                crate::platform::remove_link(&aside);
+            } else {
+                let _ = std::fs::remove_dir_all(&aside);
+            }
+        }
+        let made = std::fs::create_dir_all(project)
+            .and_then(|()| std::fs::write(project.join(INSTALLING_MARKER), ""))
+            .with_context(|| format!("creating {}", project.display()))
+            .and_then(|()| install(project))
+            .and_then(|()| prepare(project))
+            .and_then(|()| if ready(project) { Ok(()) } else { Err(anyhow!("the install finished without every package {what} needs")) })
+            .and_then(|()| std::fs::write(project.join(COMPLETE_MARKER), "").with_context(|| format!("marking {} complete", project.display())));
+        match made {
+            Ok(()) => {
+                let _ = std::fs::remove_file(project.join(INSTALLING_MARKER));
+                mark_used(project);
+                // (still under its lock: the generations it replaces that nothing uses go now)
+                crate::install::prune::remove_earlier_generations(project);
+                return Ok(project.to_path_buf());
+            }
+            Err(e) => {
+                let text = format!("{e:#}");
+                if attempt < INSTALL_ATTEMPTS && crate::install::registry::transient(&text) {
+                    let wait = std::time::Duration::from_secs(2u64 << (attempt - 1));
+                    crate::progress::log(&format!("installing {what} failed (attempt {attempt} of {INSTALL_ATTEMPTS}), trying again in {} s: {text}", wait.as_secs()));
+                    std::thread::sleep(wait);
+                    attempt += 1;
+                    continue;
+                }
+                // (nothing left that looks installed: the next run starts over)
+                let _ = std::fs::remove_dir_all(project);
+                let tries = if attempt > 1 { format!(" ({attempt} attempts)") } else { String::new() };
+                return Err(anyhow!("installing {what} into {} failed{tries}: {text}", project.display()));
+            }
+        }
+    }
+}
+
+/// An exclusive lock on `<project>.lock` (flock on Unix, LockFileEx on Windows; released with the file, and by the
+/// OS when the process dies): another process installing the same project is waited for.
+fn lock_project(project: &Path, what: &str) -> Result<std::fs::File> {
+    let path = project.with_file_name(format!("{}.lock", project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("installing {what}: locking {}", path.display()))?;
+    if f.try_lock().is_err() {
+        // (one line that stays, the live line under it)
+        announce_line(&format!("waiting for another bitx installing {what}"));
+        f.lock().with_context(|| format!("installing {what}: locking {}", path.display()))?;
+    }
+    Ok(f)
+}
+
+/// [`LAST_USED_MARKER`] in `project`, rewritten when it's a day old (or missing).
+fn mark_used(project: &Path) {
+    let marker = project.join(LAST_USED_MARKER);
+    let fresh = std::fs::metadata(&marker).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() < 24 * 60 * 60);
+    if !fresh {
+        let _ = std::fs::write(&marker, "");
+    }
+}
+
+/// a bitx workspace with only `pkgs`, installed by this binary
+fn install_project(project: &Path, pkgs: &[String]) -> Result<()> {
+    install_project_with(project, pkgs, &|_| {}, &|_| Ok(()))
+}
+
+/// [`install_project`], each line the install prints to stderr (its phases among them) given to `on_line` as it comes,
+/// and `setup` run on the project once it's a workspace, before the install
+fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str) + Sync), setup: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
+    use std::io::BufRead;
+    std::fs::create_dir_all(project)?;
+    let exe = std::env::current_exe()?;
+    let log = super::console::get().log_path().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+    let run = |args: &[String]| -> Result<()> {
+        let mut child = std::process::Command::new(&exe)
+            .args(args)
+            .current_dir(project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (out, err) = std::thread::scope(|s| {
+            let out = s.spawn(move || {
+                let mut text = String::new();
+                if let Some(mut o) = stdout {
+                    let _ = std::io::Read::read_to_string(&mut o, &mut text);
+                }
+                text
+            });
+            let mut err = String::new();
+            for line in stderr.into_iter().flat_map(|e| std::io::BufReader::new(e).lines().map_while(|l| l.ok())) {
+                on_line(&line);
+                err.push_str(&line);
+                err.push('\n');
+            }
+            (out.join().unwrap_or_default(), err)
+        });
+        let status = child.wait()?;
+        let text = format!("{out}{err}");
+        if let Some(mut f) = log.as_ref() {
+            use std::io::Write;
+            let _ = f.write_all(text.as_bytes());
+        }
+        if status.success() {
+            return Ok(());
+        }
+        // why it failed (a registry that didn't answer, a package not found): its last lines, not only that it did
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = lines[lines.len().saturating_sub(12)..].join("\n");
+        Err(anyhow!("bitx {} failed:\n{tail}", args.join(" ")))
+    };
+    if !project.join(".bitmap").exists() {
+        run(&["init".to_string()])?;
+    }
+    setup(project)?;
+    let mut args = vec!["install".to_string()];
+    args.extend(pkgs.iter().cloned());
+    run(&args)
+}
+
+/// The preview modules registry the link files register with (what @teambit/preview.modules.preview-modules
+/// does, without importing it): a Map on window the preview runtime reads
+pub const PREVIEW_MODULES_JS: &str = r#"class PreviewModules extends Map {
+  constructor(...args) {
+    super(...args);
+    this.onSet = new Set();
+  }
+  set(id, preview) {
+    super.set(id, preview);
+    this.onSet.forEach((callback) => callback());
+    return this;
+  }
+  loadComponentPreviews(compId, previews) {
+    Object.entries(previews).forEach(([previewName, moduleFile]) => {
+      const preview = this.get(previewName);
+      if (!preview) return;
+      preview.componentMap[compId] = moduleFile;
+    });
+  }
+}
+function getPreviewModules() {
+  if (typeof window !== 'undefined') {
+    if (!window.__bit_preview_modules) window.__bit_preview_modules = new PreviewModules();
+    return window.__bit_preview_modules;
+  }
+  return new PreviewModules();
+}
+export const PREVIEW_MODULES = getPreviewModules();
+export function linkModules(previewName, previewModule) {
+  PREVIEW_MODULES.set(previewName, previewModule);
+}
+"#;
+
+/// TypeScript for the schema extractor: the workspace's (its newest 5.x), else a pinned one in the store
+pub fn typescript(root: &Path) -> Option<PathBuf> {
+    let direct = root.join("node_modules/typescript");
+    if direct.join("package.json").exists() {
+        return Some(direct);
+    }
+    let mut found: Vec<(Vec<u64>, PathBuf)> = std::fs::read_dir(root.join("node_modules/.pnpm"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let ver = n.strip_prefix("typescript@")?.split('_').next()?.to_string();
+            let parts: Vec<u64> = ver.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+            (parts.first() == Some(&5)).then(|| (parts, e.path().join("node_modules/typescript")))
+        })
+        .filter(|(_, p)| p.join("package.json").exists())
+        .collect();
+    found.sort();
+    found.pop().map(|(_, p)| p).or_else(|| package_files(root, TYPESCRIPT).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The default preview's React: one version for react and react-dom, at the major the prebuilt preview
+    /// runtime's inline jsx-runtime creates elements for; its ~/.bitx install named by the package version.
+    #[test]
+    fn default_preview_host() {
+        let pinned = |name: &str| DEFAULT_PREVIEW_HOST.iter().find_map(|s| s.strip_prefix(&format!("{name}@"))).unwrap_or_else(|| panic!("{name} is pinned"));
+        assert_eq!(pinned("react"), pinned("react-dom"));
+        assert!(pinned("react").starts_with("19."), "the preview runtime's elements are React 19's");
+        assert!(DEFAULT_PREVIEW_PROJECT.starts_with(&format!("default-preview-{}-", DEFAULT_PREVIEW.1)));
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bitx-runtime-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A stand-in install: the project's one package, after `delay` (an install takes a while)
+    fn fake_install(dir: &Path, delay: std::time::Duration) -> Result<()> {
+        std::thread::sleep(delay);
+        std::fs::create_dir_all(dir.join("node_modules/pkg"))?;
+        std::fs::write(dir.join("node_modules/pkg/package.json"), "{}")?;
+        Ok(())
+    }
+
+    fn pkg_ready(p: &Path) -> bool {
+        p.join("node_modules/pkg/package.json").exists()
+    }
+
+    /// The embedded release lockfile is Bit's release bundle's, for the pinned version: Bit itself at its root, the
+    /// release's own overrides (one harmony), and the versions it shipped.
+    #[test]
+    fn the_release_lock_is_the_pinned_bits() {
+        assert_eq!(RELEASE_LOCK.0, crate::install::bit_runtime_version());
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(RELEASE_LOCK.1), &mut text).unwrap();
+        assert!(text.contains(&format!("'@teambit/bit':\n        specifier: {0}\n        version: {0}", RELEASE_LOCK.0)), "Bit {} at the root", RELEASE_LOCK.0);
+        assert!(text.contains("'@teambit/harmony': 0.4.12"));
+        assert!(text.contains("junit-report-builder@3.2.1:"));
+        let dir = scratch("release-lock");
+        std::fs::write(dir.join(crate::install::pnpm_lock::PNPM_LOCK), &text).unwrap();
+        let seeded = crate::install::pnpm_lock::seed(&dir).unwrap();
+        assert!(seeded["resolved"].as_object().unwrap().len() > 3000);
+        assert!(seeded["resolved"].as_object().unwrap().contains_key("junit-report-builder@3.2.1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Bitx processes asking for the same runtime project at once (an IDE's and a terminal's): one installs it, the
+    /// others wait for it and use its install - never two installs into one directory, never a half-installed one
+    /// seen. (Threads stand in for processes: the lock is a file lock, held per open file.)
+    #[test]
+    fn concurrent_installers_install_once() {
+        let rt = scratch("concurrent");
+        let project = rt.join("default-preview-9.9.9");
+        let installs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let (project, installs) = (project.clone(), installs.clone());
+                std::thread::spawn(move || {
+                    let install = |tmp: &Path| {
+                        installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // (no other install sees the project before it's complete)
+                        assert!(!tmp.exists() || !pkg_ready(tmp));
+                        fake_install(tmp, std::time::Duration::from_millis(300))
+                    };
+                    ensure_project(&project, "the test project", &pkg_ready, &|| {}, &install, &|_| Ok(())).unwrap()
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), project);
+        }
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(pkg_ready(&project) && project.join(LAST_USED_MARKER).exists());
+        // nothing left next to it but its lock
+        let names: Vec<String> = std::fs::read_dir(&rt).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        std::fs::remove_dir_all(&rt).unwrap();
+    }
+
+    /// A first install that fails on the registry (a 503, a timeout) is tried again in a fresh directory and
+    /// succeeds; one that fails on what won't change (a package that doesn't exist) fails at once, saying what
+    /// didn't install, where, and why - and leaves nothing that looks installed.
+    #[test]
+    fn a_transient_failure_is_retried_and_a_lasting_one_explained() {
+        let rt = scratch("retry");
+        let project = rt.join("bit-9.9.9");
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let flaky = |tmp: &Path| {
+            if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                // part of it installed, then the registry gave out
+                std::fs::create_dir_all(tmp.join("node_modules/half")).unwrap();
+                return Err(anyhow!("bitx install @teambit/bit@9.9.9 failed:\nhttps://registry.npmjs.org/@teambit%2Fx responded with HTTP 503"));
+            }
+            fake_install(tmp, std::time::Duration::ZERO)
+        };
+        let started = std::time::Instant::now();
+        ensure_project(&project, "Bit 9.9.9's runtime", &pkg_ready, &|| {}, &flaky, &|_| Ok(())).unwrap();
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2), "a pause before the retry");
+        assert!(pkg_ready(&project) && !project.join("node_modules/half").exists());
+
+        let other = rt.join("generators-9.9.9");
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let missing = |_: &Path| {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(anyhow!("bitx install x failed:\n@bitdev/x@9: HTTP 404 Not Found"))
+        };
+        let err = format!("{:#}", ensure_project(&other, "the core templates", &pkg_ready, &|| {}, &missing, &|_| Ok(())).unwrap_err());
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(err.contains("installing the core templates into") && err.contains("generators-9.9.9") && err.contains("HTTP 404"), "{err}");
+        assert!(!other.exists());
+        assert!(std::fs::read_dir(&rt).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".tmp-")));
+        std::fs::remove_dir_all(&rt).unwrap();
+    }
+
+    /// Every link (symlink, junction) under `dir` that doesn't resolve to a path inside `within`
+    fn links_escaping(dir: &Path, within: &Path) -> Vec<PathBuf> {
+        let within = crate::platform::canonicalize(within).unwrap();
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) || std::fs::read_link(&p).is_ok();
+            if link {
+                if !crate::platform::canonicalize(&p).is_ok_and(|t| t.starts_with(&within)) {
+                    out.push(p);
+                }
+            } else if p.is_dir() {
+                out.extend(links_escaping(&p, &within));
+            }
+        }
+        out
+    }
+
+    /// The links an install makes inside the project - absolute ones too, as every directory link on Windows is (a
+    /// junction) - resolve inside the finished project: it's installed where it stays, never moved after (a project
+    /// installed in a temporary directory and renamed kept junctions into the gone directory: the core templates
+    /// didn't load on Windows, "Cannot find module").
+    #[test]
+    fn links_made_by_the_install_resolve_in_the_finished_project() {
+        let rt = scratch("links");
+        let project = rt.join("generators-9.9.9");
+        let install = |dir: &Path| {
+            let real = dir.join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+            std::fs::create_dir_all(&real)?;
+            std::fs::write(real.join("package.json"), "{}")?;
+            crate::platform::link_dir_absolute(&real, &dir.join("node_modules/pkg"))?;
+            crate::platform::link_dir(&real, &dir.join("node_modules/.pnpm/node_modules/pkg"))?;
+            Ok(())
+        };
+        ensure_project(&project, "the test project", &pkg_ready, &|| {}, &install, &|_| Ok(())).unwrap();
+        assert!(pkg_ready(&project), "the package resolves through its link");
+        assert_eq!(links_escaping(&project, &project), Vec::<PathBuf>::new());
+        std::fs::remove_dir_all(&rt).unwrap();
+    }
+
+    /// An install that was interrupted (marked as being installed, never marked complete) isn't used, even when what
+    /// `ready` checks is there: it's installed again. A project an earlier bitx installed (no markers at all) that is
+    /// ready is used as it is.
+    #[test]
+    fn an_interrupted_install_is_redone_and_an_earlier_one_kept() {
+        let rt = scratch("markers");
+        let interrupted = rt.join("bit-9.9.9");
+        fake_install(&interrupted, std::time::Duration::ZERO).unwrap();
+        std::fs::write(interrupted.join(INSTALLING_MARKER), "").unwrap();
+        std::fs::write(interrupted.join("leftover"), "").unwrap();
+        assert!(install_in_progress(&interrupted));
+        let installs = std::sync::atomic::AtomicUsize::new(0);
+        let install = |dir: &Path| {
+            installs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            fake_install(dir, std::time::Duration::ZERO)
+        };
+        ensure_project(&interrupted, "the test project", &pkg_ready, &|| {}, &install, &|_| Ok(())).unwrap();
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!interrupted.join("leftover").exists() && interrupted.join(COMPLETE_MARKER).exists() && !interrupted.join(INSTALLING_MARKER).exists());
+        assert!(!install_in_progress(&interrupted));
+
+        let earlier = rt.join("default-preview-9.9.9");
+        fake_install(&earlier, std::time::Duration::ZERO).unwrap();
+        ensure_project(&earlier, "the test project", &pkg_ready, &|| {}, &install, &|_| Ok(())).unwrap();
+        assert_eq!(installs.load(std::sync::atomic::Ordering::SeqCst), 1, "a complete earlier install isn't redone");
+        std::fs::remove_dir_all(&rt).unwrap();
+    }
+
+    /// What an earlier bitx left incomplete in the project's place (an install that was interrupted, made in place)
+    /// is replaced whole by a complete install.
+    #[test]
+    fn an_incomplete_project_is_replaced() {
+        let rt = scratch("incomplete");
+        let project = rt.join("default-preview-9.9.9");
+        std::fs::create_dir_all(project.join("node_modules/.pnpm/leftover")).unwrap();
+        ensure_project(&project, "the test project", &pkg_ready, &|| {}, &|tmp| fake_install(tmp, std::time::Duration::ZERO), &|_| Ok(())).unwrap();
+        assert!(pkg_ready(&project) && !project.join("node_modules/.pnpm/leftover").exists());
+        std::fs::remove_dir_all(&rt).unwrap();
+    }
+
+    /// A runtime installed without the harmony override: a UI package linked to harmony 0.4.6 next to Bit's 0.4.12
+    /// (two `SlotRegistry` classes in one type check). Healed once: every link goes to Bit's copy, the override is
+    /// recorded for the runtime's next install, and harmony's own directories stay.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_has_one_harmony() {
+        use std::os::unix::fs::symlink;
+        let project = std::env::temp_dir().join(format!("bitx-runtime-harmony-{}", uuid::Uuid::new_v4().simple()));
+        let pnpm = project.join("node_modules/.pnpm");
+        let harmony = |v: &str| {
+            let d = pnpm.join(format!("@teambit+harmony@{v}/node_modules/@teambit/harmony"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("package.json"), format!(r#"{{"name":"@teambit/harmony","version":"{v}"}}"#)).unwrap();
+        };
+        harmony("0.4.12");
+        harmony("0.4.6");
+        std::fs::create_dir_all(project.join("node_modules/@teambit")).unwrap();
+        symlink("../.pnpm/@teambit+harmony@0.4.12/node_modules/@teambit/harmony", project.join("node_modules/@teambit/harmony")).unwrap();
+        let menu = pnpm.join("@teambit+ui-foundation.ui.menu@0.0.502/node_modules/@teambit");
+        std::fs::create_dir_all(&menu).unwrap();
+        symlink("../../../@teambit+harmony@0.4.6/node_modules/@teambit/harmony", menu.join("harmony")).unwrap();
+        std::fs::write(project.join(crate::workspace::WORKSPACE_JSONC), "{\n  \"teambit.dependencies/dependency-resolver\": {}\n}\n").unwrap();
+
+        single_harmony(&project).unwrap();
+        let version = |p: &Path| -> String {
+            let pj: serde_json::Value = serde_json::from_slice(&std::fs::read(p.join("package.json")).unwrap()).unwrap();
+            pj["version"].as_str().unwrap().to_string()
+        };
+        assert_eq!(version(&menu.join("harmony")), "0.4.12");
+        assert!(std::fs::read_link(menu.join("harmony")).unwrap().is_relative());
+        assert_eq!(version(&pnpm.join("@teambit+harmony@0.4.6/node_modules/@teambit/harmony")), "0.4.6", "a package directory is never replaced");
+        let config = crate::workspace::jsonc::parse(&std::fs::read_to_string(project.join(crate::workspace::WORKSPACE_JSONC)).unwrap()).unwrap();
+        assert_eq!(config["teambit.dependencies/dependency-resolver"]["overrides"]["@teambit/harmony"], "0.4.12");
+        assert_eq!(std::fs::read_to_string(project.join("node_modules").join(SINGLE_HARMONY_MARKER)).unwrap(), "0.4.12");
+        // (healed once: a link changed after is left alone)
+        std::fs::remove_file(menu.join("harmony")).unwrap();
+        symlink("../../../@teambit+harmony@0.4.6/node_modules/@teambit/harmony", menu.join("harmony")).unwrap();
+        single_harmony(&project).unwrap();
+        assert_eq!(version(&menu.join("harmony")), "0.4.6");
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+}

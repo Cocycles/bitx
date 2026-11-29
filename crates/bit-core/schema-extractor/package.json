@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "name": "bitx-schema-extractor",
+  "description": "legacy's TypeScript schema extractor (teambit/bit, vendored), bundled for bitx without Bit's runtime",
+  "dependencies": {
+    "@teambit/semantics.entities.semantic-schema": "0.0.99",
+    "p-map-series": "2.1.0",
+    "lodash": "4.17.21",
+    "minimatch": "3.1.5",
+    "get-tsconfig": "4.2.0",
+    "tsutils": "3.21.0",
+    "normalize-path": "3.0.0",
+    "chalk": "4.1.2",
+    "@teambit/component-id": "1.2.5"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.0",
+    "typescript": "5.9.2"
+  }
+}

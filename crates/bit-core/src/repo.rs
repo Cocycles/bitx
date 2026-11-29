@@ -1,0 +1,380 @@
+//! The local scope: `<scope>/objects/xx/yyyy...` loose objects plus index.json and refs.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+
+use crate::hash::is_hash;
+use crate::object::{ObjectType, RawObject};
+
+pub struct Repository {
+    pub path: PathBuf,
+}
+
+static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl Repository {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if !path.join("objects").is_dir() && !path.join("scope.json").is_file() {
+            bail!("{} is not a bit scope (no objects dir or scope.json)", path.display());
+        }
+        let repo = Self { path };
+        repo.recover()?;
+        Ok(repo)
+    }
+
+    pub fn objects_dir(&self) -> PathBuf {
+        self.path.join("objects")
+    }
+
+    pub fn object_path(&self, hash: &str) -> PathBuf {
+        self.objects_dir().join(&hash[..2]).join(&hash[2..])
+    }
+
+    pub fn has(&self, hash: &str) -> bool {
+        self.object_path(hash).is_file()
+    }
+
+    pub fn read_compressed(&self, hash: &str) -> Result<Option<Vec<u8>>> {
+        match fs::read(self.object_path(hash)) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading object {hash}")),
+        }
+    }
+
+    pub fn load(&self, hash: &str) -> Result<Option<RawObject>> {
+        let Some(compressed) = self.read_compressed(hash)? else { return Ok(None) };
+        let obj = RawObject::decompress(&compressed).with_context(|| format!("object {hash}"))?;
+        Ok(Some(obj))
+    }
+
+    pub fn load_required(&self, hash: &str) -> Result<RawObject> {
+        self.load(hash)?.ok_or_else(|| anyhow!("object {hash} is missing from the local scope"))
+    }
+
+    pub fn load_json(&self, hash: &str) -> Result<Option<(ObjectType, Value)>> {
+        Ok(match self.load(hash)? {
+            Some(o) => Some((o.kind, o.json_value()?)),
+            None => None,
+        })
+    }
+
+    /// Atomic write: temp file in the same dir, then rename. Existing objects are left untouched.
+    pub fn write(&self, obj: &RawObject) -> Result<()> {
+        let path = self.object_path(&obj.hash);
+        if path.exists() {
+            return Ok(());
+        }
+        self.write_compressed(&obj.hash, &obj.compress()?)
+    }
+
+    pub fn write_compressed(&self, hash: &str, compressed: &[u8]) -> Result<()> {
+        let path = self.object_path(hash);
+        let dir = path.parent().unwrap();
+        // objects/ and its fan-out dir, never the scope itself: a write that outlives its scope (background work
+        // in a workspace just removed) fails instead of bringing the directory back
+        for d in [dir.parent().unwrap(), dir] {
+            match fs::create_dir(d) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e).with_context(|| format!("writing object {hash} into {}", self.path.display())),
+                _ => {}
+            }
+        }
+        let n = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{}.{}.{}", &hash[2..], std::process::id(), n));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(compressed)?;
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// All object hashes on disk (40-hex names only, like Bit).
+    pub fn list_hashes(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let dir = self.objects_dir();
+        if !dir.is_dir() {
+            return Ok(out);
+        }
+        for prefix in fs::read_dir(&dir)? {
+            let prefix = prefix?;
+            let p = prefix.file_name().to_string_lossy().to_string();
+            if p.len() != 2 || !prefix.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(prefix.path())? {
+                let name = entry?.file_name().to_string_lossy().to_string();
+                let hash = format!("{p}{name}");
+                if is_hash(&hash) {
+                    out.push(hash);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a full or short (3..39 chars) hash. Errors when ambiguous.
+    pub fn resolve_hash(&self, short: &str) -> Result<Option<String>> {
+        let short = short.to_ascii_lowercase();
+        if is_hash(&short) {
+            return Ok(self.has(&short).then_some(short));
+        }
+        if short.len() < 3 || !short.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let dir = self.objects_dir().join(&short[..2]);
+        let rest = &short[2..];
+        let mut found = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with(rest) && is_hash(&format!("{}{}", &short[..2], name)) {
+                    found.push(format!("{}{}", &short[..2], name));
+                }
+            }
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            n => bail!("hash prefix '{short}' is ambiguous ({n} objects match)"),
+        }
+    }
+
+    pub fn scope_json(&self) -> Result<Option<Value>> {
+        read_json_opt(&self.path.join("scope.json"))
+    }
+
+    pub fn read_index(&self) -> Result<ScopeIndex> {
+        let v = read_json_opt(&self.path.join("index.json"))?;
+        ScopeIndex::from_value(v.unwrap_or(Value::Null))
+    }
+
+    /// `refs/remotes/<scope>/<lane>`: `[{"id":{"scope","name"},"head"}]`
+    pub fn remote_lane_heads(&self, remote_scope: &str, lane: &str) -> Result<Vec<RemoteHead>> {
+        let v = read_json_opt(&self.path.join("refs").join("remotes").join(remote_scope).join(lane))?;
+        let mut out = Vec::new();
+        if let Some(Value::Array(items)) = v {
+            for item in items {
+                let scope = item["id"]["scope"].as_str().unwrap_or_default().to_string();
+                let name = item["id"]["name"].as_str().unwrap_or_default().to_string();
+                let head = item["head"].as_str().unwrap_or_default().to_string();
+                out.push(RemoteHead { scope, name, head });
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteHead {
+    pub scope: String,
+    pub name: String,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScopeIndex {
+    pub components: Vec<IndexItem>,
+    pub lanes: Vec<IndexItem>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexItem {
+    pub scope: Option<String>,
+    pub name: String,
+    pub hash: String,
+    pub is_symlink: bool,
+}
+
+impl IndexItem {
+    pub fn id(&self) -> String {
+        match &self.scope {
+            Some(s) if !s.is_empty() => format!("{s}/{}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+impl ScopeIndex {
+    fn from_value(v: Value) -> Result<Self> {
+        let parse = |items: &Value| -> Vec<IndexItem> {
+            items
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|i| IndexItem {
+                            scope: i["id"]["scope"].as_str().map(String::from),
+                            name: i["id"]["name"].as_str().unwrap_or_default().to_string(),
+                            hash: i["hash"].as_str().unwrap_or_default().to_string(),
+                            is_symlink: i["isSymlink"].as_bool().unwrap_or(false),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok(match &v {
+            // legacy: a bare array of component items
+            Value::Array(_) => ScopeIndex { components: parse(&v), lanes: vec![] },
+            Value::Object(_) => ScopeIndex { components: parse(&v["components"]), lanes: parse(&v["lanes"]) },
+            _ => ScopeIndex::default(),
+        })
+    }
+
+    pub fn find_component(&self, id: &str) -> Option<&IndexItem> {
+        self.components.iter().find(|c| !c.is_symlink && (c.id() == id || c.name == id))
+    }
+}
+
+pub fn read_json_opt(path: &Path) -> Result<Option<Value>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(serde_json::from_slice(&b).with_context(|| format!("parsing {}", path.display()))?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// An all-or-nothing change to the scope and workspace: immutable objects are written first (harmless
+/// if left behind), then every pointer file (`.bitmap`, `index.json`, `scope.json`, refs, mutable objects)
+/// is staged next to its target and swapped in by renames recorded in a journal. A crash mid-way is
+/// completed by `recover` on the next run.
+#[derive(Default)]
+pub struct Transaction {
+    objects: Vec<RawObject>,
+    /// objects that replace an existing one (Component, VersionHistory, Lane)
+    replace: Vec<RawObject>,
+    files: Vec<(PathBuf, Vec<u8>)>,
+    /// objects deleted once the transaction is committed (a reset component's Component)
+    remove: Vec<String>,
+}
+
+const JOURNAL: &str = "journal.json";
+
+impl Transaction {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn object(&mut self, o: RawObject) -> &mut Self {
+        self.objects.push(o);
+        self
+    }
+    pub fn replace_object(&mut self, o: RawObject) -> &mut Self {
+        self.replace.push(o);
+        self
+    }
+    pub fn file(&mut self, path: impl Into<PathBuf>, content: impl Into<Vec<u8>>) -> &mut Self {
+        self.files.push((path.into(), content.into()));
+        self
+    }
+    pub fn remove_object(&mut self, hash: impl Into<String>) -> &mut Self {
+        self.remove.push(hash.into());
+        self
+    }
+
+    pub fn commit(self, repo: &Repository) -> Result<()> {
+        // a scope removed meanwhile (background work in a workspace just deleted) isn't brought back
+        if !repo.path.is_dir() {
+            bail!("the scope at {} is gone", repo.path.display());
+        }
+        // 1. immutable objects (compressed in parallel: a snap of big components writes MBs of graphs)
+        {
+            use rayon::prelude::*;
+            self.objects.par_iter().try_for_each(|o| repo.write(o))?;
+        }
+        // 2. stage every pointer (files + replaced objects) next to its target
+        let tag = format!("{}.{}", std::process::id(), uuid::Uuid::new_v4().simple());
+        let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut stage = |target: PathBuf, bytes: &[u8]| -> Result<()> {
+            if let Some(dir) = target.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            let tmp = target.with_file_name(format!(
+                ".{}.txn-{tag}",
+                target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+            ));
+            fs::write(&tmp, bytes)?;
+            renames.push((tmp, target));
+            Ok(())
+        };
+        // (the same object or file replaced twice in one transaction: the last one wins - staging both under one
+        // temp name would leave the second rename without its file)
+        let mut staged = std::collections::HashSet::new();
+        for o in self.replace.iter().rev() {
+            let target = repo.object_path(&o.hash);
+            if staged.insert(target.clone()) {
+                stage(target, &o.compress()?)?;
+            }
+        }
+        for (path, bytes) in self.files.iter().rev() {
+            if staged.insert(path.clone()) {
+                stage(path.clone(), bytes)?;
+            }
+        }
+        // 3. the commit point: the journal lists the swaps; then apply and drop it
+        let journal = repo.path.join(JOURNAL);
+        let removes: Vec<PathBuf> = self.remove.iter().map(|h| repo.object_path(h)).collect();
+        let entries: Vec<Value> = renames
+            .iter()
+            .map(|(a, b)| serde_json::json!({ "from": a.to_string_lossy(), "to": b.to_string_lossy() }))
+            .chain(removes.iter().map(|p| serde_json::json!({ "remove": p.to_string_lossy() })))
+            .collect();
+        // held until the journal is gone: another process opening the scope meanwhile doesn't "recover" it
+        let _committing = repo.journal_lock(true);
+        fs::write(&journal, serde_json::to_vec(&entries)?)?;
+        for (from, to) in &renames {
+            fs::rename(from, to)?;
+        }
+        for p in &removes {
+            let _ = fs::remove_file(p);
+        }
+        fs::remove_file(&journal)?;
+        Ok(())
+    }
+}
+
+impl Repository {
+    /// Finish a transaction interrupted after its commit point.
+    pub fn recover(&self) -> Result<bool> {
+        let journal = self.path.join(JOURNAL);
+        if !journal.exists() {
+            return Ok(false);
+        }
+        // a live commit (another process) holds the lock: its journal isn't an interrupted one
+        let Some(_lock) = self.journal_lock(false) else { return Ok(false) };
+        let Ok(bytes) = fs::read(&journal) else { return Ok(false) };
+        let entries: Vec<Value> = serde_json::from_slice(&bytes).unwrap_or_default();
+        for e in entries {
+            if let Some(p) = e["remove"].as_str() {
+                let _ = fs::remove_file(p);
+                continue;
+            }
+            let (Some(from), Some(to)) = (e["from"].as_str(), e["to"].as_str()) else { continue };
+            if Path::new(from).exists() {
+                fs::rename(from, to)?;
+            }
+        }
+        fs::remove_file(&journal)?;
+        Ok(true)
+    }
+
+    /// An exclusive lock for a commit's journal phase, released with the process: on the scope directory itself
+    /// (Unix `flock`); on Windows, which can't open a directory as a file, on `<scope>/.bitx-journal.lock`
+    /// (`LockFileEx`). `wait: false`: None when another process holds it. None as well when it can't be opened.
+    fn journal_lock(&self, wait: bool) -> Option<fs::File> {
+        #[cfg(unix)]
+        let f = fs::File::open(&self.path).ok()?;
+        #[cfg(not(unix))]
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(".bitx-journal.lock")).ok()?;
+        if wait {
+            f.lock().ok()?;
+        } else {
+            f.try_lock().ok()?;
+        }
+        Some(f)
+    }
+}

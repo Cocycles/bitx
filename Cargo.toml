@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = ["crates/bit-core", "crates/bit-cli", "crates/bit-pnpm",
+    "crates/bitx-e2e"]
+
+[workspace.package]
+version = "0.1.0-alpha.3"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+sha1_smol = { version = "1", features = ["std"] }
+rayon = "1"
+ignore = "0.4"
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+globset = "0.4"
+terminal_size = "0.4"
+ureq = { version = "3", features = ["json", "platform-verifier"] }
+tar = "0.4"
+sha2 = "0.10"
+base64 = "0.22"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# pnpm's own patches (its workspace's [patch.crates-io]), needed by its crates (bit-pnpm): dashmap's
+# `nightly` feature, node-semver fixes, and its vendored tar (0.4.46, compatible with ours)
+[patch.crates-io]
+tar = { git = "https://github.com/pnpm/pnpm", rev = "6b5b8ac53a6120a644c3693ecac8aaed8af88174" }
+node-semver = { git = "https://github.com/pnpm/node-semver-rs", rev = "3d74d6b7f4de1de2006cf2f7663aac09de65b1f6" }
+dashmap = { git = "https://github.com/pnpm/dashmap", rev = "4401b5c0b2626266dd5d5a9202677bca8b53e57a" }
+# layout-rs 0.1.3 with a linear reachability check (vendor/layout-rs/src/adt/dag.rs): upstream's is exponential on
+# dense graphs - a large workspace's dependency graph image took minutes
+layout-rs = { path = "vendor/layout-rs" }

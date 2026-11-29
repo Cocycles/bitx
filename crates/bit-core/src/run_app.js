@@ -1,0 +1,164 @@
+// bitx run: start one app in the installed Bit runtime. bitx already found the app and compiled the
+// workspace, so this skips what legacy `bit run` does first (loading every workspace component to find
+// apps by file pattern): only the app's component is loaded as an aspect, then its app type runs it.
+// argv: <bit package dir> <workspace root> <app component id> <app name> [port]
+// (runtime_harness.js and deps_cache_guard.js are prepended: path, Module, redirectEnvRoots, redirectAspectCapsules,
+// guardDependenciesCache, skipCompileCascade)
+
+async function main() {
+  const [bitDir, wsRoot, appId, appName, port] = process.argv.slice(2);
+  process.chdir(wsRoot);
+  // Bit loads an env from node_modules/.bit_roots/<env>@<version>/node_modules/<package> (legacy install's
+  // per-env roots). bitx installs each env version once, in node_modules/.pnpm: those paths resolve there.
+  redirectEnvRoots(path.join(wsRoot, 'node_modules'));
+  redirectAspectCapsules(path.join(wsRoot, 'node_modules'));
+  guardDependenciesCache(bitDir);
+  skipCompileCascade(bitDir);
+  const t0 = Date.now();
+  process.stderr.write(`bitx: loading Bit's framework and ${appName}…\n`);
+  const took = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
+  logLine(`run: loading Bit's framework (${bitDir})`);
+  const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
+  const harmony = await loadBit(wsRoot);
+  logLine(`run: Bit's framework and the workspace loaded (${took()})`);
+  const workspace = harmony.get('teambit.workspace/workspace');
+  const application = harmony.get('teambit.harmony/application');
+  const id = await workspace.resolveComponentId(appId);
+  // only this app, not every component (ApplicationMain.listAppsComponents' poolIds)
+  const loaded = await application.loadAllAppsAsAspects([id]);
+  if (!loaded.length) throw new Error(`${appId} could not be loaded as an app (its env may not be installed: run bitx install)`);
+  logLine(`run: ${appName} and its aspects loaded (${took()})`);
+  process.stderr.write(`bitx: ${appName} loaded in ${((Date.now() - t0) / 1000).toFixed(1)}s, preparing its env…\n`);
+  // build the app context from the component we already know (ApplicationMain.runApp looks the app up
+  // through its slots, which picks the wrong component when only this app is loaded)
+  const app = application.listApps().find((a) => a.name === appName);
+  if (!app) throw new Error(await whyNotRegistered(workspace, application, id, appId, appName));
+  await workspace.setComponentPathsRegExps();
+  const component = await workspace.get(id);
+  const envs = harmony.get('teambit.envs/envs');
+  const env = await envs.createEnvironment([component]);
+  const res = await env.run(application.appService);
+  const envContext = res.results[0].data;
+  logLine(`run: ${appName}'s env ready (${took()})`);
+  const { AppContext } = require(path.join(path.dirname(require.resolve('@teambit/application', { paths: [bitDir] })), 'app-context.js'));
+  const context = new AppContext(
+    appName,
+    harmony,
+    true,
+    component,
+    workspace.path,
+    envContext,
+    await workspace.getComponentPackagePath(component),
+    // like legacy's `bit run` (port: +exactPort): NaN without --port, so the app type picks from its range
+    port ? Number(port) : NaN,
+    // `--args`: the arguments passed to the app
+    process.env.BITX_RUN_ARGS || undefined,
+    workspace.componentDir(component.id)
+  );
+  process.stderr.write(`bitx: ${appName} ready in ${((Date.now() - t0) / 1000).toFixed(1)}s, starting its dev server…\n`);
+  logLine(`run: starting ${appName}'s dev server (${took()})`);
+  const instance = await app.run(context);
+  const p = typeof instance === 'number' ? instance : instance && instance.port;
+  logLine(`run: ${appName} ${p ? `is running on port ${p}` : 'started'} (${took()})`);
+  if (p) process.stderr.write(`bitx: ${appName} is running on http://localhost:${p} (${((Date.now() - t0) / 1000).toFixed(1)}s)\n`);
+  // like legacy `bit run`: the browser opens on the app (unless --no-browser)
+  if (p && process.env.BITX_RUN_OPEN === '1') {
+    const url = `http://localhost:${p}`;
+    const [cmd, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+    try {
+      require('child_process').spawn(cmd, args, { stdio: 'ignore', detached: true }).unref();
+    } catch {}
+  }
+}
+
+/**
+ * why the app didn't register: Bit loads app plugins with throwOnError off and only logs a failure (a missing
+ * dist/x.bit-app.js, an import that throws), so the plugin is loaded again with errors on to get the real one. Else
+ * the names it does register (a name that isn't the one bitx found).
+ */
+async function whyNotRegistered(workspace, application, id, appId, appName) {
+  let cause = null;
+  try {
+    await workspace.loadAspects([id.toString()], true, 'bitx run');
+  } catch (e) {
+    cause = e;
+  }
+  // (Bit remembers a plugin that failed and doesn't load it again: its compiled app files are imported here instead)
+  if (!cause) {
+    try {
+      const component = await workspace.get(id);
+      const dist = path.join(await workspace.getComponentPackagePath(component), 'dist');
+      const fs = require('fs');
+      const plugins = fs.existsSync(dist) ? fs.readdirSync(dist).filter((f) => /\.[a-z0-9-]+-app\.[cm]?js$/.test(f)) : [];
+      if (!plugins.length) cause = new Error(`${path.relative(workspace.path, dist)} has no compiled app file (*.bit-app.js)`);
+      for (const f of plugins) {
+        if (cause) break;
+        try {
+          await import(require('url').pathToFileURL(path.join(dist, f)).href);
+        } catch (e) {
+          cause = e;
+        }
+      }
+    } catch (e) {
+      cause = e;
+    }
+  }
+  if (cause) {
+    const msg = String((cause && cause.message) || cause).trim();
+    const missing = (cause && /MODULE_NOT_FOUND/.test(String(cause.code))) || /Cannot find (module|package)|no compiled app file|dist[\\/]/.test(msg);
+    return `app ${appName} (${appId}) failed to load: ${msg}${missing ? `\n(compiled output is missing: run bitx compile, and fix what it reports)` : ''}`;
+  }
+  const names = application.listApps().map((a) => a.name).filter(Boolean);
+  const own = typeof application.listAppsById === 'function' ? (application.listAppsById(id) || []).map((a) => a.name) : [];
+  if (own.length) return `${appId} registers its app as ${own.map((n) => `"${n}"`).join(', ')}, not "${appName}"`;
+  return `app ${appName} isn't registered by ${appId}: its plugin loaded without registering an app${names.length ? ` (apps registered: ${names.join(', ')})` : ''} - run bitx compile ${appId} if its dist is stale`;
+}
+
+// whatever the app forked goes with it, however this process exits: an app type's own 'exit' hooks stop its server
+// runner, but not every one has them, and a dev server's workers would serve on, reparented. Its descendants get a
+// SIGTERM (Unix: ps lists them; synchronous, as 'exit' listeners must be)
+process.on('exit', () => {
+  if (process.platform === 'win32') return;
+  try {
+    const rows = require('child_process').execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const children = new Map();
+    for (const row of rows.split('\n')) {
+      const [pid, ppid] = row.trim().split(/\s+/).map(Number);
+      if (pid && ppid) children.set(ppid, [...(children.get(ppid) || []), pid]);
+    }
+    const all = [];
+    const walk = (pid) => (children.get(pid) || []).forEach((c) => { all.push(c); walk(c); });
+    walk(process.pid);
+    for (const pid of all) {
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+    }
+  } catch {}
+});
+
+// the process that started this one (bitx) gone - killed with SIGKILL, or its own parent died with it - and the
+// app would serve on its own, reparented: exit, so the app type's 'exit' hooks stop what it forked
+{
+  const parent = process.ppid;
+  const watchdog = setInterval(() => {
+    let gone = process.ppid !== parent;
+    if (!gone) {
+      try {
+        process.kill(parent, 0);
+      } catch (e) {
+        gone = !e || e.code !== 'EPERM';
+      }
+    }
+    if (gone) process.exit(129);
+  }, 1000);
+  watchdog.unref();
+}
+
+// stopped by a signal (bitx forwards a kill; a closed terminal): exit through process.exit, so the app type's 'exit'
+// hooks run - they stop the processes it forked (a node app's server runner), which a signal's default action skips
+for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) process.once(sig, () => process.exit(code));
+
+main().catch((err) => {
+  logLine(`run: failed: ${String((err && err.message) || err).split('\n')[0]}`);
+  process.stderr.write(`bitx run failed: ${(err && err.stack) || err}\n`);
+  process.exit(1);
+});

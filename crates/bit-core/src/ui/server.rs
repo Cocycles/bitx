@@ -1,0 +1,353 @@
+//! The UI's HTTP server: HTTP/1.1 with keep-alive on plain threads, and websocket upgrades handed to the
+//! app (GraphQL subscriptions). No async runtime: a local server with a handful of connections.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+
+pub struct Request {
+    pub method: String,
+    /// the path without the query string, percent-decoded
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn new(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Response {
+        Response { status, content_type: content_type.to_string(), headers: Vec::new(), body: body.into() }
+    }
+    pub fn json(v: &serde_json::Value) -> Response {
+        Response::new(200, "application/json; charset=utf-8", serde_json::to_vec(v).unwrap_or_default())
+    }
+    pub fn not_found() -> Response {
+        Response::new(404, "text/plain; charset=utf-8", "not found")
+    }
+    pub fn with_header(mut self, k: &str, v: &str) -> Response {
+        self.headers.push((k.to_string(), v.to_string()));
+        self
+    }
+}
+
+pub trait App: Send + Sync + 'static {
+    /// a request served by another local server (a dev server): its port; the request goes there unchanged
+    fn proxy(&self, _req: &Request) -> Option<u16> {
+        None
+    }
+    /// a websocket upgrade served by another local server (a dev server's HMR)
+    fn ws_proxy(&self, _path: &str) -> Option<u16> {
+        None
+    }
+    fn http(&self, req: &Request) -> Response;
+    /// a websocket upgrade on `path`; the call owns the connection until it returns
+    fn websocket(&self, path: &str, socket: tungstenite::WebSocket<TcpStream>);
+}
+
+/// A port nothing listens on, on any interface: `localhost` may resolve to IPv6 first, so a port another app
+/// holds on `::` or `::1` would send the browser there. Each loopback address is probed on its own: std sets
+/// SO_REUSEADDR, so a wildcard bind succeeds beside a dev server on `::1` alone (Vite's `localhost`). Only "in
+/// use" counts - an address the machine lacks (no IPv6) doesn't make the port busy.
+pub fn port_free(p: u16) -> bool {
+    ["::", "0.0.0.0", "::1", "127.0.0.1"]
+        .iter()
+        .all(|a| !matches!(TcpListener::bind((*a, p)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse))
+}
+
+/// The UI's port: the one asked for (an error when it's taken), else the first free one from 3000 (Bit's UI range).
+pub fn bind(port: Option<u16>) -> Result<TcpListener> {
+    match port {
+        Some(p) if !port_free(p) => Err(anyhow!("port {p} is in use (another app listens on it): pick another with -p, or leave -p out for the first free one")),
+        Some(p) => TcpListener::bind(("127.0.0.1", p)).map_err(|e| anyhow!("port {p}: {e}")),
+        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199")),
+    }
+}
+
+pub fn serve(listener: TcpListener, app: Arc<dyn App>) -> ! {
+    for stream in listener.incoming().flatten() {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let _ = connection(stream, app);
+        });
+    }
+    unreachable!("TcpListener::incoming never ends")
+}
+
+fn connection(stream: TcpStream, app: Arc<dyn App>) -> Result<()> {
+    stream.set_nodelay(true).ok();
+    // a websocket upgrade is read by tungstenite itself: look at the request without consuming it
+    if let Some(path) = upgrade_path(&stream) {
+        if let Some(port) = app.ws_proxy(&path) {
+            return pipe(stream, port);
+        }
+        // the client's GraphQL subprotocol is echoed back (a browser drops a socket that doesn't)
+        let pick_protocol = |req: &tungstenite::handshake::server::Request, mut res: tungstenite::handshake::server::Response| {
+            if let Some(first) = req.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok()).and_then(|v| v.split(',').next()).map(|p| p.trim().to_string()) {
+                if let Ok(v) = first.parse() {
+                    res.headers_mut().insert("Sec-WebSocket-Protocol", v);
+                }
+            }
+            Ok(res)
+        };
+        let socket = tungstenite::accept_hdr(stream, pick_protocol).map_err(|e| anyhow!("websocket handshake: {e}"))?;
+        app.websocket(&path, socket);
+        return Ok(());
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    loop {
+        let Some(req) = read_request(&mut reader)? else { return Ok(()) };
+        let close = req.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        if let Some(port) = app.proxy(&req) {
+            forward(&mut writer, &req, port)?;
+            return Ok(());
+        }
+        let res = app.http(&req);
+        write_response(&mut writer, &req, &res, close)?;
+        if close {
+            return Ok(());
+        }
+    }
+}
+
+/// `req` to localhost:`port` as it came (the full path), its response streamed back; the connection then closes
+fn forward(client: &mut TcpStream, req: &Request, port: u16) -> Result<()> {
+    let mut up = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("the preview server isn't reachable: {e}");
+            let head = format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len());
+            client.write_all(head.as_bytes())?;
+            client.write_all(msg.as_bytes())?;
+            return Ok(());
+        }
+    };
+    let target = if req.query.is_empty() { req.path.clone() } else { format!("{}?{}", req.path, req.query) };
+    let mut head = format!("{} {} HTTP/1.1\r\n", req.method, target);
+    for (k, v) in &req.headers {
+        if !k.eq_ignore_ascii_case("connection") && !k.eq_ignore_ascii_case("keep-alive") {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    up.write_all(head.as_bytes())?;
+    up.write_all(&req.body)?;
+    std::io::copy(&mut up, client)?;
+    client.flush()?;
+    Ok(())
+}
+
+/// a websocket connection piped both ways to localhost:`port` (the handshake included: it was only peeked)
+fn pipe(client: TcpStream, port: u16) -> Result<()> {
+    let up = TcpStream::connect(("127.0.0.1", port))?;
+    let (mut c_read, mut u_write) = (client.try_clone()?, up.try_clone()?);
+    let t = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut c_read, &mut u_write);
+        let _ = u_write.shutdown(std::net::Shutdown::Write);
+    });
+    let (mut u_read, mut c_write) = (up, client);
+    let _ = std::io::copy(&mut u_read, &mut c_write);
+    let _ = c_write.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
+    Ok(())
+}
+
+fn upgrade_path(stream: &TcpStream) -> Option<String> {
+    let mut buf = [0u8; 8192];
+    let n = stream.peek(&mut buf).ok()?;
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    req.parse(&buf[..n]).ok()?;
+    let upgrade = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("upgrade") && String::from_utf8_lossy(h.value).eq_ignore_ascii_case("websocket"));
+    upgrade.then(|| req.path.unwrap_or("/").split('?').next().unwrap_or("/").to_string())
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>) -> Result<Option<Request>> {
+    let mut head = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
+        }
+        let blank = line == b"\r\n" || line == b"\n";
+        head.extend_from_slice(&line);
+        if blank && head.len() > 2 {
+            break;
+        }
+        if head.len() > 64 * 1024 {
+            return Err(anyhow!("request head too large"));
+        }
+    }
+    let mut headers = [httparse::EMPTY_HEADER; 96];
+    let mut parsed = httparse::Request::new(&mut headers);
+    parsed.parse(&head).map_err(|e| anyhow!("bad request: {e}"))?;
+    let method = parsed.method.unwrap_or("GET").to_string();
+    let target = parsed.path.unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let headers: Vec<(String, String)> = parsed.headers.iter().map(|h| (h.name.to_string(), String::from_utf8_lossy(h.value).to_string())).collect();
+    let chunked = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
+    let body = if chunked {
+        read_chunked(reader)?
+    } else {
+        let len = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        if len > MAX_BODY {
+            return Err(anyhow!("request body too large ({len} bytes)"));
+        }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body)?;
+        body
+    };
+    Ok(Some(Request { method, path: percent_decode(path), query: query.to_string(), headers, body }))
+}
+
+/// The largest request body read (an export's objects, a publish's tarball): beyond it the connection is dropped.
+const MAX_BODY: usize = 2 << 30;
+
+/// A `Transfer-Encoding: chunked` body (a client streaming an upload, like Node's fetch with a stream body).
+fn read_chunked(reader: &mut impl BufRead) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(anyhow!("the chunked body ended early"));
+        }
+        let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("").trim(), 16).map_err(|_| anyhow!("bad chunk size {line:?}"))?;
+        if size == 0 {
+            // trailers, up to the blank line
+            loop {
+                let mut t = String::new();
+                if reader.read_line(&mut t)? == 0 || t == "\r\n" || t == "\n" {
+                    return Ok(body);
+                }
+            }
+        }
+        let start = body.len();
+        if start + size > MAX_BODY {
+            return Err(anyhow!("request body too large"));
+        }
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+}
+
+fn write_response(w: &mut TcpStream, req: &Request, res: &Response, close: bool) -> Result<()> {
+    let reason = match res.status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        _ => "",
+    };
+    let mut head = format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", res.status, res.content_type, res.body.len());
+    for (k, v) in &res.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(if close { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" });
+    w.write_all(head.as_bytes())?;
+    if req.method != "HEAD" {
+        w.write_all(&res.body)?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `key=value&…` of a query string, decoded
+pub fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (percent_decode(k) == key).then(|| percent_decode(&v.replace('+', " ")))
+    })
+}
+
+pub fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" | "cjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoding() {
+        assert_eq!(percent_decode("/a%20b/%E2%9C%93"), "/a b/✓");
+        assert_eq!(percent_decode("/50%"), "/50%");
+        assert_eq!(query_param("a=1&query=%7B%20x%20%7D&b", "query").as_deref(), Some("{ x }"));
+    }
+
+    #[test]
+    fn chunked_bodies() {
+        let mut input = &b"4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\n\r\n"[..];
+        assert_eq!(read_chunked(&mut input).unwrap(), b"Wikipedia");
+    }
+
+    #[test]
+    fn a_port_held_on_one_loopback_is_busy() {
+        for addr in ["::1", "127.0.0.1"] {
+            // an OS-picked port, held on that address alone (skipped where the address doesn't exist)
+            let Ok(held) = TcpListener::bind((addr, 0)) else { continue };
+            let port = held.local_addr().unwrap().port();
+            assert!(!port_free(port), "port {port} held on {addr} counted as free");
+        }
+    }
+}

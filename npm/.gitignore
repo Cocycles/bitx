@@ -1,0 +1,2 @@
+# the platform binaries are copied in by scripts/release-npm.sh, never committed
+bitx-*/bin/

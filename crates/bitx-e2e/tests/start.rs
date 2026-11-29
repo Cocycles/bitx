@@ -1,0 +1,356 @@
+//! `bitx start` follows the workspace live: a component added (`bitx add`, or a new package in a manifest
+//! workspace) shows up in the UI and a removed one leaves it, and a component on an env new since start gets a
+//! preview server without a restart. Offline: the prebuilt UI and preview runtime packages (at the versions
+//! bitx pins) and the envs are small stand-ins in the workspace's node_modules - a stand-in env's dev server is
+//! a plain http server.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::*;
+
+/// The versions bitx's runtime.rs pins (it takes the workspace's copy at exactly that version).
+const UI_VERSION: &str = "1.0.1257";
+const PREVIEW_VERSION: &str = "1.0.1259";
+
+/// A running `bitx start`, stopped when dropped.
+struct Start {
+    child: Child,
+    port: u16,
+    log: std::path::PathBuf,
+}
+
+impl Drop for Start {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Start {
+    /// An HTTP request to the UI server: the response's body (None: not answering).
+    fn request(&self, method: &str, path: &str, body: &str) -> Option<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        s.write_all(req.as_bytes()).ok()?;
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            return Some(dechunk(body));
+        }
+        Some(body.to_string())
+    }
+
+    fn graphql(&self, query: &str) -> Value {
+        let body = json!({ "query": query }).to_string();
+        let out = self.request("POST", "/graphql", &body).unwrap_or_default();
+        serde_json::from_str(&out).unwrap_or(Value::Null)
+    }
+
+    /// The workspace's components as the UI lists them: `scope/name` → the preview server's URL (None: none)
+    fn components(&self) -> Vec<(String, Option<String>)> {
+        let v = self.graphql("{ workspace { components { id { scope name } server { url } } } }");
+        v["data"]["workspace"]["components"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| (format!("{}/{}", c["id"]["scope"].as_str().unwrap_or(""), c["id"]["name"].as_str().unwrap_or("")), c["server"]["url"].as_str().map(String::from)))
+            .collect()
+    }
+
+    fn server_of(&self, id: &str) -> Option<String> {
+        self.components().into_iter().find(|(c, _)| c == id).and_then(|(_, url)| url)
+    }
+
+    fn console(&self) -> String {
+        strip_ansi(&std::fs::read_to_string(&self.log).unwrap_or_default())
+    }
+
+    /// Wait (up to `secs`) until `cond` holds.
+    fn wait_for(&self, secs: u64, what: &str, mut cond: impl FnMut(&Start) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if cond(self) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        panic!("timed out waiting for {what}\ncomponents: {:?}\nconsole:\n{}", self.components(), self.console());
+    }
+}
+
+/// A chunked HTTP body's content.
+fn dechunk(mut body: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = body.split_once("\r\n") {
+        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        if n == 0 || rest.len() < n {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        body = rest[n..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+/// `bitx start` on a free port; returns once its GraphQL API answers.
+fn start(h: &Helper) -> Start {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let log = h.root.join(format!("start-{port}.log"));
+    let child = Command::new(bin())
+        .current_dir(&h.ws)
+        .args(["start", "--port", &port.to_string(), "--no-browser", "--skip-compilation"])
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .env("CI", "1")
+        .env("BITX_BIT_CLOUD", "off")
+        .env_remove("BITX_DEBUG")
+        .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+        .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
+        .spawn()
+        .unwrap();
+    let s = Start { child, port, log };
+    s.wait_for(60, "the UI to answer", |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string());
+    s
+}
+
+/// Stand-ins for the prebuilt UI (@teambit/ui) and preview runtime (@teambit/preview) at bitx's pinned versions.
+fn ui_packages(h: &Helper) {
+    h.write("node_modules/@teambit/ui/package.json", &json!({ "name": "@teambit/ui", "version": UI_VERSION }).to_string());
+    h.write("node_modules/@teambit/ui/artifacts/ui-bundle/public/bit/workspace.html", "<!doctype html><title>workspace</title>");
+    h.write("node_modules/@teambit/preview/package.json", &json!({ "name": "@teambit/preview", "version": PREVIEW_VERSION }).to_string());
+    h.write("node_modules/@teambit/preview/artifacts/ui-bundle/static/js/main.stand-in.cjs", "exports.run = function () {};\n");
+}
+
+/// A stand-in env package `@acme/envs.<name>` (env id `acme.envs/<name>`): its preview's dev server answers every
+/// request with the env's name; `dev_env` is its dev env id (envs that share one share a server).
+fn stand_in_env(h: &Helper, name: &str, dev_env: &str) {
+    let dir = format!("node_modules/@acme/envs.{name}");
+    h.write(&format!("{dir}/package.json"), &json!({ "name": format!("@acme/envs.{name}"), "version": "1.0.0", "main": "dist/index.js" }).to_string());
+    h.write(&format!("{dir}/dist/index.js"), "module.exports = require('./env.bit-env.js');\n");
+    h.write(&format!("{dir}/dist/mounter.js"), "module.exports = {};\n");
+    h.write(&format!("{dir}/dist/docs.js"), "module.exports = {};\n");
+    h.write(
+        &format!("{dir}/dist/env.bit-env.js"),
+        &format!(
+            r#"const http = require('http');
+const path = require('path');
+module.exports = {{
+  preview: () => () => ({{
+    getDevEnvId: () => {dev_env:?},
+    getMounter: () => path.join(__dirname, 'mounter.js'),
+    getDocsTemplate: () => path.join(__dirname, 'docs.js'),
+    getHostDependencies: () => [],
+    getDevServer: () => () => ({{
+      listen: (port) => new Promise((resolve) => {{
+        const server = http.createServer((req, res) => res.end({name:?}));
+        server.listen(port, () => resolve(server));
+      }}),
+    }}),
+  }}),
+}};
+"#
+        ),
+    );
+}
+
+/// Previews run on Node: without it on PATH there's nothing to preview.
+fn node_missing() -> bool {
+    Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true)
+}
+
+/// `comp` (a directory with an index.js), added on `env`
+fn add_on_env(h: &Helper, comp: &str, env: &str) {
+    h.write(&format!("{comp}/index.js"), "module.exports = 1;\n");
+    h.bit(&format!("add {comp} --env {env}"));
+}
+
+/// `/__bitx/preview-status` for a preview URL: ready, starting or failed: …
+fn preview_status(s: &Start, url: &str) -> String {
+    s.request("GET", &format!("/__bitx/preview-status?path={}", url.replace('/', "%2F")), "").unwrap_or_default()
+}
+
+#[test]
+fn a_component_on_a_new_env_is_previewed_without_a_restart() {
+    if node_missing() {
+        return;
+    }
+    let h = Helper::new();
+    ui_packages(&h);
+    stand_in_env(&h, "env-a", "acme.dev/a");
+    stand_in_env(&h, "env-b", "acme.dev/b");
+    add_on_env(&h, "comp-a", "acme.envs/env-a");
+    let s = start(&h);
+    let url_a = s.server_of("my-scope/comp-a").expect("comp-a has a preview server");
+    assert!(url_a.contains("acme.envs/env-a"), "{url_a}");
+    s.wait_for(60, "env-a's preview server", |s| preview_status(s, &url_a) == "ready");
+
+    add_on_env(&h, "comp-b", "acme.envs/env-b");
+    s.wait_for(60, "comp-b in the UI, previewed by env-b's server", |s| s.server_of("my-scope/comp-b").is_some_and(|u| u.contains("acme.envs/env-b")));
+    let url_b = s.server_of("my-scope/comp-b").unwrap();
+    s.wait_for(60, "env-b's preview server", |s| preview_status(s, &url_b) == "ready");
+    assert_eq!(s.request("GET", &url_b, "").as_deref(), Some("env-b"), "the request reaches env-b's dev server");
+    // env-a's server kept running
+    assert_eq!(preview_status(&s, &url_a), "ready");
+    assert_eq!(s.request("GET", &url_a, "").as_deref(), Some("env-a"));
+    assert!(!s.console().contains("restart bitx start"), "{}", s.console());
+}
+
+#[test]
+fn a_new_env_with_a_known_dev_env_joins_its_server() {
+    if node_missing() {
+        return;
+    }
+    let h = Helper::new();
+    ui_packages(&h);
+    stand_in_env(&h, "env-a", "acme.dev/shared");
+    stand_in_env(&h, "env-c", "acme.dev/shared");
+    add_on_env(&h, "comp-a", "acme.envs/env-a");
+    let s = start(&h);
+    let url_a = s.server_of("my-scope/comp-a").expect("comp-a has a preview server");
+    add_on_env(&h, "comp-c", "acme.envs/env-c");
+    s.wait_for(60, "comp-c in the UI", |s| s.server_of("my-scope/comp-c").is_some());
+    // planned at runtime, it shares env-a's server (same dev env id)
+    s.wait_for(30, "env-c planned into env-a's server", |s| s.console().contains("new env"));
+    assert_eq!(s.server_of("my-scope/comp-c"), Some(url_a));
+}
+
+#[test]
+fn bitx_add_and_remove_show_in_the_ui() {
+    let h = Helper::new();
+    ui_packages(&h);
+    h.write("comp1/index.js", "module.exports = 1;\n");
+    h.bit("add comp1");
+    let s = start(&h);
+    assert!(s.components().iter().any(|(c, _)| c == "my-scope/comp1"));
+    h.write("comp2/index.js", "module.exports = 2;\n");
+    h.bit("add comp2");
+    s.wait_for(30, "comp2 in the UI", |s| s.components().iter().any(|(c, _)| c == "my-scope/comp2"));
+    h.bit("remove comp1 --silent");
+    s.wait_for(30, "comp1 gone from the UI", |s| !s.components().iter().any(|(c, _)| c == "my-scope/comp1"));
+}
+
+#[test]
+fn a_new_manifest_package_shows_in_the_ui() {
+    let h = Helper::new();
+    ui_packages(&h);
+    // manifest mode: no .bitmap, components are the root package.json's workspaces
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/one/package.json", &json!({ "name": "one", "version": "1.0.0" }).to_string());
+    h.write("packages/one/index.js", "module.exports = 1;\n");
+    let s = start(&h);
+    let names = |s: &Start| s.components().into_iter().map(|(c, _)| c.rsplit('/').next().unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert!(names(&s).contains(&"one".to_string()), "{:?}", s.components());
+    h.write("packages/two/package.json", &json!({ "name": "two", "version": "1.0.0" }).to_string());
+    h.write("packages/two/index.js", "module.exports = 2;\n");
+    s.wait_for(30, "packages/two in the UI", |s| names(s).contains(&"two".to_string()));
+    h.remove("packages/two");
+    s.wait_for(30, "packages/two gone from the UI", |s| !names(s).contains(&"two".to_string()));
+}
+
+/// A stand-in env `@acme/envs.refresh` whose dev server builds with webpack (a stand-in that returns the config it
+/// is given, after bitx's dev adjustments) and a React Refresh plugin whose overlay module (CommonJS, like
+/// @bitdev/react.webpack.refresh-overlay 0.0.6) predates `clearRuntimeErrors`; the server answers with the overlay
+/// module the bundler would get.
+fn refresh_env(h: &Helper) {
+    h.write("node_modules/webpack/package.json", &json!({ "name": "webpack", "version": "5.0.0", "main": "lib/index.js" }).to_string());
+    h.write("node_modules/webpack/lib/index.js", "module.exports = function webpack(config) { return config; };\n");
+    let dir = "node_modules/@acme/envs.refresh";
+    h.write(&format!("{dir}/package.json"), &json!({ "name": "@acme/envs.refresh", "version": "1.0.0", "main": "dist/index.js" }).to_string());
+    h.write(&format!("{dir}/dist/index.js"), "module.exports = require('./env.bit-env.js');\n");
+    h.write(&format!("{dir}/dist/mounter.js"), "module.exports = {};\n");
+    h.write(&format!("{dir}/dist/docs.js"), "module.exports = {};\n");
+    h.write(&format!("{dir}/dist/overlay.js"), "module.exports = { showCompileError: () => 'own', handleRuntimeError: () => 'own' };\n");
+    h.write(
+        &format!("{dir}/dist/env.bit-env.js"),
+        r#"const http = require('http');
+const path = require('path');
+class ReactRefreshPlugin {
+  constructor() { this.options = { overlay: { module: path.join(__dirname, 'overlay.js') } }; }
+}
+module.exports = {
+  preview: () => () => ({
+    getDevEnvId: () => 'acme.dev/refresh',
+    getMounter: () => path.join(__dirname, 'mounter.js'),
+    getDocsTemplate: () => path.join(__dirname, 'docs.js'),
+    getHostDependencies: () => [],
+    getDevServer: () => () => {
+      const config = require('webpack')({ plugins: [new ReactRefreshPlugin()] });
+      return {
+        listen: (port) => new Promise((resolve) => {
+          const server = http.createServer((req, res) => res.end(config.plugins[0].options.overlay.module));
+          server.listen(port, () => resolve(server));
+        }),
+      };
+    },
+  }),
+};
+"#,
+    );
+}
+
+#[test]
+fn an_old_refresh_overlay_gets_an_es_module_shim_the_bundler_can_load() {
+    if node_missing() {
+        return;
+    }
+    let h = Helper::new();
+    ui_packages(&h);
+    refresh_env(&h);
+    add_on_env(&h, "comp-r", "acme.envs/refresh");
+    let s = start(&h);
+    let url = s.server_of("my-scope/comp-r").expect("comp-r has a preview server");
+    s.wait_for(60, "the env's preview server", |s| preview_status(s, &url) == "ready");
+    let shim = s.request("GET", &url, "").expect("the dev server answers");
+    // an ES module in a node_modules dir: rspack bundled the CommonJS shim as an ES module, `require` left as is
+    // ("require is not defined" in the browser: no preview rendered), and outside node_modules the refresh loader
+    // and the env's Babel rule processed it
+    assert!(shim.contains("bitx-refresh-overlay") && shim.replace('\\', "/").contains("/node_modules/") && shim.ends_with(".mjs"), "{shim}");
+    // the env's own functions, and what the old overlay lacks as no-ops
+    let check = format!(
+        "import {{ pathToFileURL }} from 'url'; const o = await import(pathToFileURL({shim:?}).href); console.log([o.showCompileError(), o.handleRuntimeError(), typeof o.clearRuntimeErrors, typeof o.clearCompileError, typeof o.default.clearRuntimeErrors].join(' '));"
+    );
+    let out = Command::new("node").args(["--input-type=module", "-e", &check]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "own own function function function", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The default preview (an rspack React preview, for envs that run only on Bit's runtime) is installed into ~/.bitx by
+/// the first `bitx start` that previews such a component - never by install, status or build planning before it. Its
+/// packages come from a local registry (small stand-ins); the case's HOME has no default preview of its own.
+#[test]
+fn the_default_preview_is_installed_by_start() {
+    if node_missing() {
+        return;
+    }
+    let h = Helper::new();
+    let runtime = h.root.join("home/.bitx/runtime");
+    for e in std::fs::read_dir(&runtime).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("default-preview-") {
+            unlink(&e.path());
+        }
+    }
+    let default_previews = || -> Vec<String> {
+        std::fs::read_dir(&runtime).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("default-preview-") && !n.ends_with(".lock")).collect()
+    };
+    let reg = h.npm_registry(&[]);
+    reg.route_all(&h);
+    for (name, version) in [("@teambit/rspack.dev-services.preview.react-preview", "1.0.10"), ("react", "19.2.7"), ("react-dom", "19.2.7"), ("@mdx-js/react", "3.0.0"), ("@teambit/mdx.ui.mdx-scope-context", "1.0.0")] {
+        reg.publish(&h, &Package::new(name, version));
+    }
+    ui_packages(&h);
+    add_on_env(&h, "comp1", "teambit.react/react");
+    h.bit("status");
+    h.bit("install");
+    assert!(default_previews().is_empty(), "{:?}", default_previews());
+    let s = start(&h);
+    s.wait_for(120, "the default preview's install into ~/.bitx", |_| {
+        default_previews().iter().any(|d| runtime.join(d).join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists())
+    });
+}

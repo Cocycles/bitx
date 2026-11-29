@@ -1,0 +1,13 @@
+[package]
+name = "bitx-e2e"
+description = "bitx end-to-end cases: run against a built bitx (BITX_E2E_BIN), one test file per area"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+serde_json.workspace = true
+# (to write a scope object as an older bitx did)
+flate2.workspace = true
+yaml-rust2 = "0.13.0"

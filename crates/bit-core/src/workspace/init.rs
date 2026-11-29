@@ -1,0 +1,304 @@
+//! `bitx init`: manifest mode when the directory's manifests declare packages (see `manifest`), else a
+//! workspace exactly as legacy `bit init` creates it (compat mode).
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{bail, Result};
+use serde_json::json;
+
+use super::bitmap::BitMap;
+use super::{scope_path_for, Workspace, BITMAP, WORKSPACE_JSONC};
+
+const WORKSPACE_TEMPLATE: &str = include_str!("../../templates/workspace.jsonc");
+/// The legacy release this layout mirrors (recorded in scope.json, like legacy does).
+pub const LEGACY_VERSION: &str = "2.2.147";
+
+/// The env each package gets when it doesn't set one: bitdev's envs for plain JavaScript, TypeScript
+/// and React packages (their versions when this bitx was released).
+const DEFAULT_ENVS_BLOCK: &str = r#"  /**
+   * the env a package gets when it doesn't set one ("bit": { "env": "…" } in its package.json), by its
+   * source: plain JavaScript, TypeScript, or React (it uses react or has .tsx/.jsx files).
+   **/
+  "teambit.envs/envs": {
+    "defaultEnvs": {
+      "javascript": "bitdev.general/envs/js-env@0.0.8",
+      "typescript": "bitdev.node/node-env@6.0.27",
+      "react": "bitdev.react/react-env@6.0.34"
+    }
+  }
+}
+"#;
+
+#[derive(Default)]
+pub struct InitOptions {
+    pub default_scope: Option<String>,
+    pub name: Option<String>,
+    /// write a legacy `.bitmap` (for teams mixing `bit` and `bitx`) instead of manifest mode
+    pub bitmap: bool,
+    /// manifest mode even when the directory has no packages yet: components are whatever its manifests declare,
+    /// found again on every command (a package created later shows on the next status), and nothing of the user's is
+    /// written - no package.json, no postinstall
+    pub manifest: bool,
+    /// the local scope in `.bit`, never inside `.git`
+    pub standalone: bool,
+    /// an invalid .bitmap written anew (a valid one is kept)
+    pub reset: bool,
+    /// .bitmap and the local scope written anew (the user's files kept)
+    pub reset_hard: bool,
+    /// .bitmap entries reset as if the components were newly added, the local scope's objects removed
+    pub reset_new: bool,
+    /// another package manager installs: Bit links and compiles after it (legacy --external-package-manager)
+    pub external_package_manager: bool,
+    /// a bitmap workspace whose .bitmap is gone while its local scope has objects: initialized anyway, with an empty
+    /// .bitmap (legacy --force; without it, ObjectsWithoutConsumer)
+    pub force: bool,
+}
+
+/// The test external package managers run after installing (legacy's postinstall).
+pub const EXTERNAL_PM_POSTINSTALL: &str = "bit link && bit compile && bit ws-config write";
+
+/// Whether a local scope holds any object.
+fn scope_has_objects(scope_path: &Path) -> bool {
+    fs::read_dir(scope_path.join("objects")).into_iter().flatten().flatten().any(|d| fs::read_dir(d.path()).is_ok_and(|mut x| x.next().is_some()))
+}
+
+/// `.bit/index.json` written anew from the scope's Component and Lane objects (every object read once).
+fn rebuild_index(scope_path: &Path) -> Result<()> {
+    let repo = crate::repo::Repository::open(scope_path)?;
+    let mut components = Vec::new();
+    let mut lanes = Vec::new();
+    for dir in fs::read_dir(scope_path.join("objects")).into_iter().flatten().flatten() {
+        let prefix = dir.file_name().to_string_lossy().to_string();
+        for f in fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+            let hash = format!("{prefix}{}", f.file_name().to_string_lossy());
+            let Ok(Some(obj)) = repo.load(&hash) else { continue };
+            let entry = |v: &serde_json::Value| json!({ "id": { "scope": v["scope"], "name": v["name"] }, "isSymlink": false, "hash": hash });
+            match obj.kind {
+                crate::object::ObjectType::Component => components.extend(obj.json_value().ok().map(|v| entry(&v))),
+                crate::object::ObjectType::Lane => lanes.extend(obj.json_value().ok().map(|v| json!({ "id": { "scope": v["scope"], "name": v["name"] }, "hash": hash }))),
+                _ => {}
+            }
+        }
+    }
+    let index = json!({ "components": components, "lanes": lanes });
+    fs::write(scope_path.join("index.json"), format!("{}\n", crate::json::stringify_indent(&index, 2)?))?;
+    Ok(())
+}
+
+/// A local scope at `scope_path` (objects, tmp, scope.json) where it's missing, as legacy rebuilds a deleted `.bit`
+/// (or one whose objects directory was deleted).
+pub fn ensure_scope(root: &Path, scope_path: &Path) -> Result<()> {
+    // its objects deleted: every index.json entry is stale (legacy's next scope listing throws OutdatedIndexJson
+    // once, pruning them); the import that follows writes the index anew
+    if !scope_path.join("objects").is_dir() {
+        let _ = fs::remove_file(scope_path.join("index.json"));
+    }
+    for sub in ["objects", "tmp"] {
+        fs::create_dir_all(scope_path.join(sub))?;
+    }
+    if scope_path.join("scope.json").exists() {
+        return Ok(());
+    }
+    let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into());
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let v = json!({ "name": format!("{name}-local-{suffix}"), "remotes": {}, "version": LEGACY_VERSION, "lanes": { "current": "main", "tracking": [], "new": [] } });
+    fs::write(scope_path.join("scope.json"), crate::json::stringify_indent(&v, 4)?)?;
+    Ok(())
+}
+
+pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
+    if dir.join(WORKSPACE_JSONC).exists() || (dir.join(BITMAP).exists() && opts.reset_hard) {
+        let scope_path = scope_path_for(dir);
+        if opts.reset_hard {
+            // .bitmap and the local scope from scratch (legacy --reset-hard): the rest of init below writes them
+            let _ = fs::remove_file(dir.join(BITMAP));
+            let _ = fs::remove_dir_all(&scope_path);
+            let _ = fs::remove_file(dir.join(WORKSPACE_JSONC));
+        } else {
+            if opts.reset_new {
+                reset_new(dir, &scope_path)?;
+            }
+            // re-initialized (legacy): a missing local scope is created again, an invalid .bitmap with --reset
+            // written anew; the rest is kept
+            // .bitmap deleted from a bitmap workspace (no bit.lock either: not manifest mode) whose scope has objects
+            if !dir.join(BITMAP).exists() && !dir.join(super::manifest::LOCK).exists() && scope_has_objects(&scope_path) {
+                if !opts.force {
+                    bail!(
+                        "error: unable to initialize a bit workspace. bit has found undeleted local objects at {}.\n1. use the --reset-hard flag to clear all data and initialize an empty workspace.\n2. if deleted by mistake, please restore .bitmap and workspace.jsonc.\n3. force workspace initialization without clearing data use the --force flag.",
+                        scope_path.display()
+                    );
+                }
+                fs::write(dir.join(BITMAP), BitMap::default().to_string()?)?;
+            }
+            ensure_scope(dir, &scope_path)?;
+            if opts.reset && dir.join(BITMAP).exists() && BitMap::load(&dir.join(BITMAP)).is_err() {
+                fs::write(dir.join(BITMAP), BitMap::default().to_string()?)?;
+            }
+            // --reset: index.json rebuilt from the scope's objects (legacy's scope index rebuild)
+            if opts.reset {
+                rebuild_index(&scope_path)?;
+            }
+            if opts.external_package_manager {
+                set_external_package_manager(dir)?;
+            }
+            let ws = Workspace { root: dir.to_path_buf(), scope_path };
+            recreate_new_lane(&ws)?;
+            return Ok(ws);
+        }
+    }
+    fs::create_dir_all(dir)?;
+    let name = opts
+        .name
+        .clone()
+        .unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into()));
+    let default_scope = opts.default_scope.clone().unwrap_or_else(|| "my-scope".into());
+
+    if opts.manifest && opts.bitmap {
+        anyhow::bail!("--manifest and --bitmap ask for opposite modes: pick one");
+    }
+    // manifest mode when the directory's manifests already declare packages, or when asked for (and no .bitmap is)
+    let manifest_mode = !opts.bitmap && !dir.join(BITMAP).exists() && (opts.manifest || super::manifest::declares_workspace(dir) || !super::manifest::discover(dir, None)?.is_empty());
+    let mut ws_jsonc = WORKSPACE_TEMPLATE.replace("{{NAME}}", &name).replace("{{DEFAULT_SCOPE}}", &default_scope);
+    if manifest_mode {
+        // packages that don't set an env get one by their source, pinned here
+        let end = ws_jsonc.rfind('}').unwrap_or(ws_jsonc.len());
+        ws_jsonc = format!("{},\n{DEFAULT_ENVS_BLOCK}", ws_jsonc[..end].trim_end());
+    }
+    fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
+    if !manifest_mode {
+        if !dir.join(BITMAP).exists() {
+            fs::write(dir.join(BITMAP), BitMap::default().to_string()?)?;
+        }
+        if !dir.join("package.json").exists() && !opts.external_package_manager {
+            fs::write(dir.join("package.json"), "{\n  \"type\": \"module\"\n}\n")?;
+        }
+    }
+    // (not with --manifest: its postinstall runs the legacy CLI's link and compile, and --manifest writes none of the
+    // user's files)
+    if opts.external_package_manager && !opts.manifest {
+        set_external_package_manager(dir)?;
+    }
+
+    // --standalone: `.bit`, even in a git repository
+    let scope_path = if opts.standalone { dir.join(".bit") } else { scope_path_for(dir) };
+    ensure_scope(dir, &scope_path)?;
+    let ws = Workspace { root: dir.to_path_buf(), scope_path };
+    if manifest_mode {
+        // bit.lock lists the discovered components right away (new until their first snap)
+        ws.write_bitmap(&ws.bitmap()?)?;
+    }
+    Ok(ws)
+}
+
+/// `init --reset-new` (legacy Consumer.resetNew): every .bitmap entry as a newly added component (no version, no
+/// scope, its scope as the default one) and the local scope emptied (written anew by init, like Scope.reset).
+fn reset_new(dir: &Path, scope_path: &Path) -> Result<()> {
+    let path = dir.join(BITMAP);
+    let mut bitmap = BitMap::load(&path)?;
+    for e in &mut bitmap.entries {
+        let default_scope = if e.scope().is_empty() { e.default_scope().to_string() } else { e.scope().to_string() };
+        e.value = json!({ "name": e.name(), "scope": "", "version": "", "defaultScope": default_scope, "mainFile": e.main_file(), "rootDir": e.root_dir() });
+    }
+    fs::write(&path, bitmap.to_string()?)?;
+    if scope_path.is_dir() {
+        fs::remove_dir_all(scope_path)?;
+    }
+    Ok(())
+}
+
+/// External package manager mode (legacy): dependency-resolver's `externalPackageManager` (and no root component),
+/// workspace config files written to their default directory, and a postinstall that links and compiles after the
+/// other package manager installs (a new package.json is a module; an existing one keeps everything else).
+fn set_external_package_manager(dir: &Path) -> Result<()> {
+    let path = dir.join(WORKSPACE_JSONC);
+    let mut src = fs::read_to_string(&path)?;
+    for (keys, value) in [
+        (["teambit.dependencies/dependency-resolver", "externalPackageManager"], json!(true)),
+        (["teambit.dependencies/dependency-resolver", "rootComponent"], json!(false)),
+        (["teambit.workspace/workspace-config-files", "enableWorkspaceConfigWrite"], json!(true)),
+        (["teambit.workspace/workspace-config-files", "useDefaultDirectory"], json!(true)),
+    ] {
+        src = super::jsonc::set_value(&src, &keys, &value)?;
+    }
+    fs::write(&path, src)?;
+    let pj = dir.join("package.json");
+    let (mut v, indent) = match fs::read_to_string(&pj) {
+        Ok(s) => (serde_json::from_str::<serde_json::Value>(&s).unwrap_or_else(|_| json!({})), detect_indent(&s)),
+        Err(_) => (json!({ "type": "module" }), 2),
+    };
+    if !v["scripts"].is_object() {
+        v["scripts"] = json!({});
+    }
+    v["scripts"]["postinstall"] = json!(EXTERNAL_PM_POSTINSTALL);
+    fs::write(&pj, format!("{}\n", crate::json::stringify_indent(&v, indent)?))?;
+    Ok(())
+}
+
+fn detect_indent(s: &str) -> usize {
+    s.lines().nth(1).map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| *n > 0).unwrap_or(2)
+}
+
+/// Back to Bit's package manager from external package manager mode (legacy install's "yes"): Bit installs and
+/// owns the root component again; the postinstall it added is dropped.
+pub fn unset_external_package_manager(dir: &Path) -> Result<()> {
+    let path = dir.join(WORKSPACE_JSONC);
+    let src = fs::read_to_string(&path)?;
+    let (src, _) = super::jsonc::remove_key(&src, &["teambit.dependencies/dependency-resolver", "externalPackageManager"])?;
+    let src = super::jsonc::set_value(&src, &["teambit.dependencies/dependency-resolver", "rootComponent"], &json!(true))?;
+    fs::write(&path, src)?;
+    let pj = dir.join("package.json");
+    if let Ok(s) = fs::read_to_string(&pj) {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&s) {
+            if v["scripts"]["postinstall"] == EXTERNAL_PM_POSTINSTALL {
+                v["scripts"].as_object_mut().map(|o| o.shift_remove("postinstall"));
+                fs::write(&pj, format!("{}\n", crate::json::stringify_indent(&v, detect_indent(&s))?))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `bitx init --bare [name]` (legacy): an empty bare scope in `dir` - objects/, components/, tmp/ and scope.json,
+/// named `name` or after the directory. A scope already there is kept (re-initialized, like legacy).
+/// `shared`: a group whose members share the scope (legacy `--shared <group>`): recorded in scope.json, an export
+/// into the scope gives the group its objects.
+pub fn init_bare(dir: &Path, name: Option<&str>, shared: Option<&str>) -> Result<()> {
+    if dir.join(WORKSPACE_JSONC).exists() || dir.join(BITMAP).exists() {
+        bail!("{} is a bit workspace; a bare scope goes in a directory of its own", dir.display());
+    }
+    for sub in ["objects", "components", "tmp"] {
+        fs::create_dir_all(dir.join(sub))?;
+    }
+    let scope_json = dir.join("scope.json");
+    if !scope_json.exists() {
+        let name = name.filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "scope".into()));
+        let mut v = json!({ "name": name, "remotes": {}, "version": LEGACY_VERSION, "lanes": { "current": "main", "tracking": [], "new": [] } });
+        if let Some(group) = shared {
+            v["groupName"] = group.into();
+        }
+        fs::write(scope_json, crate::json::stringify_indent(&v, 4)?)?;
+    }
+    Ok(())
+}
+
+/// A new (unexported) lane .bitmap is on that the local scope doesn't have (its scope deleted, re-initialized):
+/// created again, empty - legacy re-creates it rather than leave the workspace on a lane that doesn't exist.
+fn recreate_new_lane(ws: &Workspace) -> Result<()> {
+    if !ws.root.join(BITMAP).exists() {
+        return Ok(());
+    }
+    let mut bitmap = ws.bitmap()?;
+    let Some(id) = bitmap.lane_id().and_then(|l| crate::heads::LaneId::parse(&l)) else { return Ok(()) };
+    if bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false) {
+        return Ok(());
+    }
+    let repo = crate::repo::Repository::open(&ws.scope_path)?;
+    if crate::heads::Lane::load(&repo, &id)?.is_some() {
+        return Ok(());
+    }
+    bitmap.lane = None;
+    ws.write_bitmap(&bitmap)?;
+    crate::lane::create(ws, &id.name, Some(&id.scope))?;
+    Ok(())
+}

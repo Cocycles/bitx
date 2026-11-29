@@ -1,0 +1,28 @@
+{
+  "name": "@cocycles/bitx",
+  "version": "0.0.0-dev",
+  "description": "bitx: Bit's native CLI, one binary. Keep Git, turn your software into a graph.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cocycles/bitx.git"
+  },
+  "bin": {
+    "bitx": "bin/bitx.js"
+  },
+  "files": [
+    "bin",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@cocycles/bitx-darwin-arm64": "0.0.0-dev",
+    "@cocycles/bitx-darwin-x64": "0.0.0-dev",
+    "@cocycles/bitx-linux-x64": "0.0.0-dev",
+    "@cocycles/bitx-linux-arm64": "0.0.0-dev",
+    "@cocycles/bitx-win32-x64": "0.0.0-dev"
+  }
+}

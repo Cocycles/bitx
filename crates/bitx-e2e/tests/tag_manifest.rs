@@ -1,0 +1,178 @@
+//! `bitx tag` in a manifest-mode workspace (no .bitmap; packages from package.json workspaces / Cargo): the
+//! versions are the manifests'. A package's first tag continues its manifest version (its API compared with the
+//! release's git tag), every tag is written back into package.json / Cargo.toml, and the ranges other packages
+//! of the workspace have on it follow.
+
+mod common;
+
+use common::Helper;
+use serde_json::{json, Value};
+use std::process::Command;
+
+fn git(h: &Helper, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(&h.ws)
+        .env("GIT_AUTHOR_NAME", "dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap() + "\n"
+}
+
+/// `a` 1.4.2 (exports `PaymentError` and `retry`), `b` 2.0.0 depending on `a` by `^1.4.2`, `c` 2.0.0 by
+/// `workspace:*`; committed, with `a`'s 1.4.2 release tagged `a@1.4.2` when `release_tag`
+fn npm_workspace(release_tag: bool) -> Helper {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+    h.write("packages/a/package.json", &pretty(&json!({ "name": "a", "version": "1.4.2", "description": "keeps its formatting", "main": "index.ts" })));
+    h.write("packages/a/index.ts", "export interface PaymentError { code: string }\nexport function retry(id: string): boolean { return id.length > 0; }\n");
+    h.write("packages/b/package.json", &pretty(&json!({ "name": "b", "version": "2.0.0", "main": "index.ts", "dependencies": { "a": "^1.4.2" } })));
+    h.write("packages/b/index.ts", "import { retry } from 'a';\nexport const b = () => retry('b');\n");
+    h.write("packages/c/package.json", &pretty(&json!({ "name": "c", "version": "2.0.0", "main": "index.ts", "dependencies": { "a": "workspace:*" } })));
+    h.write("packages/c/index.ts", "import type { PaymentError } from 'a';\nexport const c = (e: PaymentError) => e.code;\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    if release_tag {
+        git(&h, &["tag", "a@1.4.2"]);
+    }
+    h
+}
+
+fn pj(h: &Helper, dir: &str) -> Value {
+    serde_json::from_str(&h.read(&format!("{dir}/package.json"))).unwrap()
+}
+
+fn lock_version(h: &Helper, dir: &str) -> String {
+    let lock = h.read("bit.lock");
+    let v: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    v["components"][dir]["version"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_first_tag_continues_the_package_json_version_and_bumps_by_the_api_since_the_release() {
+    let h = npm_workspace(true);
+    // a breaking change since 1.4.2: PaymentError removed
+    h.write("packages/a/index.ts", "export function retry(id: string, attempts = 3): boolean { return id.length > 0 && attempts > 0; }\n");
+    let out = h.bit("tag -m retry");
+    assert!(out.contains("1.4.2 → 2.0.0"), "{out}");
+    assert_eq!(pj(&h, "packages/a")["version"], "2.0.0");
+    assert_eq!(lock_version(&h, "packages/a"), "2.0.0");
+    // the range that 2.0.0 leaves follows it; workspace:* follows on its own
+    assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^2.0.0");
+    assert_eq!(pj(&h, "packages/c")["dependencies"]["a"], "workspace:*");
+    // the dependents' own versions continue theirs too
+    assert_eq!(pj(&h, "packages/b")["version"], "2.0.1");
+    assert_eq!(lock_version(&h, "packages/b"), "2.0.1");
+    // only the version changed: the file is as it was written otherwise
+    let a = h.read("packages/a/package.json");
+    assert_eq!(a, pretty(&json!({ "name": "a", "version": "2.0.0", "description": "keeps its formatting", "main": "index.ts" })));
+    assert!(out.contains("versions written to"), "{out}");
+}
+
+/// `api_bump` off (`bitx config set api_bump false`): a tag with no release type asked for is a patch, as in the
+/// classic CLI, even for a breaking change; an explicit release type still wins
+#[test]
+fn with_api_bump_off_a_tag_without_a_release_type_is_a_patch() {
+    let h = npm_workspace(true);
+    h.bit("config set api_bump false");
+    h.write("packages/a/index.ts", "export function retry(id: string, attempts = 3): boolean { return id.length > 0 && attempts > 0; }\n");
+    let out = h.bit("tag -m retry");
+    assert!(out.contains("1.4.2 → 1.4.3"), "{out}");
+    assert_eq!(pj(&h, "packages/a")["version"], "1.4.3");
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    let out = h.bit("tag -m retry --major");
+    assert!(out.contains("1.4.3 → 2.0.0"), "{out}");
+}
+
+#[test]
+fn the_next_tag_bumps_from_the_last_one_and_writes_it_too() {
+    let h = npm_workspace(true);
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    h.bit("tag -m first");
+    assert_eq!(pj(&h, "packages/a")["version"], "2.0.0");
+    // a feature: an export added
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\nexport const MAX = 3;\n");
+    let out = h.bit("tag -m feature");
+    assert!(out.contains("2.0.0 → 2.1.0"), "{out}");
+    assert_eq!(pj(&h, "packages/a")["version"], "2.1.0");
+    assert_eq!(lock_version(&h, "packages/a"), "2.1.0");
+    // ^2.0.0 still takes 2.1.0: left as it is
+    assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^2.0.0");
+}
+
+#[test]
+fn without_a_release_tag_the_first_tag_is_a_patch_and_says_why() {
+    let h = npm_workspace(false);
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    let out = h.bit("tag -m retry");
+    assert!(out.contains("1.4.2 → 1.4.3"), "{out}");
+    assert!(out.contains("no release to compare the API with"), "{out}");
+    assert_eq!(pj(&h, "packages/a")["version"], "1.4.3");
+    // ^1.4.2 takes 1.4.3
+    assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^1.4.2");
+}
+
+#[test]
+fn an_explicit_release_type_wins_and_is_written() {
+    let h = npm_workspace(false);
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    let out = h.bit("tag a --major -m retry");
+    assert!(out.contains("1.4.2 → 2.0.0"), "{out}");
+    assert!(!out.contains("no release to compare"), "a release type was given: {out}");
+    assert_eq!(pj(&h, "packages/a")["version"], "2.0.0");
+    assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^2.0.0");
+}
+
+#[test]
+fn a_package_without_a_version_stays_without_one() {
+    let h = npm_workspace(true);
+    h.write("packages/app/package.json", &pretty(&json!({ "name": "app", "private": true, "main": "index.ts", "dependencies": { "a": "workspace:*" } })));
+    h.write("packages/app/index.ts", "export const app = 1;\n");
+    h.bit("tag -m app");
+    assert!(pj(&h, "packages/app").get("version").is_none(), "{}", h.read("packages/app/package.json"));
+    assert_eq!(lock_version(&h, "packages/app"), "0.0.1");
+}
+
+#[test]
+fn a_snap_leaves_the_manifests_alone() {
+    let h = npm_workspace(true);
+    h.write("packages/a/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    h.bit("snap -m wip");
+    assert_eq!(pj(&h, "packages/a")["version"], "1.4.2");
+    assert_eq!(pj(&h, "packages/b")["dependencies"]["a"], "^1.4.2");
+}
+
+#[test]
+fn cargo_crates_get_their_versions_and_the_requirements_on_them_follow() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/x/Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.3.1\" # the release\nedition = \"2021\"\n");
+    h.write("crates/x/src/lib.rs", "pub fn parse(s: &str) -> usize { s.len() }\npub fn old() {}\n");
+    h.write("crates/y/Cargo.toml", "[package]\nname = \"y\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nx = { path = \"../x\", version = \"0.3\" }\n");
+    h.write("crates/y/src/lib.rs", "pub fn y() -> usize { x::parse(\"y\") }\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    git(&h, &["tag", "x-v0.3.1"]);
+    // breaking below 1.0: a minor
+    h.write("crates/x/src/lib.rs", "pub fn parse(s: &str) -> usize { s.len() }\n");
+    let out = h.bit("tag -m parse");
+    assert!(out.contains("0.3.1 → 0.4.0"), "{out}");
+    let x = h.read("crates/x/Cargo.toml");
+    assert!(x.contains("version = \"0.4.0\" # the release"), "{x}");
+    let y = h.read("crates/y/Cargo.toml");
+    assert!(y.contains("x = { path = \"../x\", version = \"0.4\" }"), "{y}");
+    assert!(y.contains("version = \"1.0.1\""), "{y}");
+    assert_eq!(lock_version(&h, "crates/x"), "0.4.0");
+}

@@ -1,0 +1,396 @@
+//! Dependency detection: extract imports per file, then classify them.
+
+pub mod core_aspects;
+pub mod detect;
+pub mod scan_js;
+
+/// Which scanner handles a file, by extension.
+pub fn scan_file(path: &str, src: &str) -> Option<Vec<String>> {
+    // a file opting out of dependency detection (legacy precinct: the content starts with the comment)
+    if src.starts_with("// @bit-no-check") || src.starts_with("/* @bit-no-check") {
+        return Some(Vec::new());
+    }
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Some(scan_js::scan_js(&without_bit_ignored(src))),
+        // the detectors the frameworks' envs register (detectors()): a file's code blocks, not its template
+        "vue" => Some(vue_deps(src)),
+        "svelte" => Some(svelte_deps(src)),
+        "astro" => Some(astro_deps(src)),
+        // legacy's MDX detector (registered for .md and .mdx) takes the document's ESM statements only
+        "mdx" | "md" => Some(scan_js::scan_js(&mdx_esm(src))),
+        "css" | "scss" | "sass" | "less" | "styl" => Some(scan_js::scan_css(src)),
+        _ => None,
+    }
+}
+
+/// The source with each statement a `@bit-ignore` comment precedes blanked out (legacy's detectives skip the
+/// dependency it names): as legacy's TypeScript detective reads it, a comment starting on the line right above the
+/// statement whose text has `@bit-ignore` anywhere (`// @ts-ignore @bit-ignore`, `/* @bit-ignore */`, a comment after
+/// code); the statement's continuation lines go with it, until it ends.
+fn without_bit_ignored(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("@bit-ignore") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    // a comment on `line` holding @bit-ignore: the marker preceded on the line by a comment opener
+    let ignores_next = |line: &str| line.match_indices("@bit-ignore").any(|(k, _)| line[..k].contains("//") || line[..k].contains("/*"));
+    let mut out = String::with_capacity(src.len());
+    let mut skipping = false;
+    let mut armed = false;
+    for line in src.split_inclusive('\n') {
+        let t = line.trim();
+        if armed && !t.is_empty() && !skipping {
+            skipping = true;
+        }
+        armed = false;
+        if skipping {
+            // the statement ends with a semicolon, or with its module specifier's closing quote / paren
+            let end = t.trim_end_matches(';');
+            if t.ends_with(';') || end.ends_with('\'') || end.ends_with('"') || end.ends_with(')') {
+                skipping = false;
+            }
+            out.push_str(if line.ends_with('\n') { "\n" } else { "" });
+            continue;
+        }
+        armed = ignores_next(line);
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The top-level `import`/`export` statements of an MDX/markdown document (MDX's ESM blocks, which legacy's MDX
+/// detector takes): lines starting with them outside code fences and outside JSX expressions (`{…}`, which may hold
+/// a template literal of code over many lines), with their continuation lines (multi-line imports).
+fn mdx_esm(src: &str) -> String {
+    let mut out = String::new();
+    // an open fence: its character and length (CommonMark: closed by a line of only that character, at least
+    // as many - a ```` fence can hold ``` examples)
+    let mut fence: Option<(char, usize)> = None;
+    let mut in_stmt = false;
+    let mut expr = MdxExpr::default();
+    for line in src.lines() {
+        let t = line.trim_start();
+        let run = |c: char| t.chars().take_while(|x| *x == c).count();
+        if let Some((c, n)) = fence {
+            if run(c) >= n && t.trim_end().chars().all(|x| x == c) {
+                fence = None;
+            }
+            continue;
+        }
+        if !expr.open() && !in_stmt {
+            if let Some(c) = ['`', '~'].into_iter().find(|c| run(*c) >= 3) {
+                fence = Some((c, run(c)));
+                continue;
+            }
+        }
+        if !in_stmt && !expr.open() && (line.starts_with("import ") || line.starts_with("import{") || line.starts_with("export ")) {
+            in_stmt = true;
+        }
+        if !in_stmt {
+            // (a blank line outside a template literal or comment ends what's open: JSX text in an expression - `Don't`
+            // - may look like an unclosed string, and imports after it must still be found)
+            if t.is_empty() && !expr.in_template && !expr.in_comment {
+                expr.stack.clear();
+            }
+            expr.feed(line);
+            continue;
+        }
+        if in_stmt {
+            out.push_str(line);
+            out.push('\n');
+            // a statement ends with its module specifier (or a semicolon)
+            let end = line.trim_end();
+            if end.ends_with(';') || end.ends_with('\'') || end.ends_with('"') || end.is_empty() {
+                in_stmt = false;
+            }
+        }
+    }
+    out
+}
+
+/// Where an MDX document's text stands in its JSX expressions (`{…}`, JavaScript): their depth, and an open string,
+/// template literal or comment in one, carried from line to line.
+#[derive(Default)]
+struct MdxExpr {
+    /// `{` depths, each a JSX expression or a `${` in a template literal (`true`)
+    stack: Vec<bool>,
+    in_template: bool,
+    in_comment: bool,
+}
+
+impl MdxExpr {
+    fn open(&self) -> bool {
+        !self.stack.is_empty() || self.in_template || self.in_comment
+    }
+
+    fn feed(&mut self, line: &str) {
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let c = b[i];
+            if self.in_comment {
+                if c == b'*' && b.get(i + 1) == Some(&b'/') {
+                    self.in_comment = false;
+                    i += 1;
+                }
+            } else if self.in_template {
+                match c {
+                    b'\\' => i += 1,
+                    b'`' => self.in_template = false,
+                    b'$' if b.get(i + 1) == Some(&b'{') => {
+                        self.in_template = false;
+                        self.stack.push(true);
+                        i += 1;
+                    }
+                    _ => {}
+                }
+            } else if self.stack.is_empty() {
+                // markdown: an inline code span is text, `{` opens an expression
+                match c {
+                    b'`' => i = b[i + 1..].iter().position(|x| *x == b'`').map(|p| i + 1 + p).unwrap_or(i),
+                    b'\\' => i += 1,
+                    b'{' => self.stack.push(false),
+                    _ => {}
+                }
+            } else {
+                match c {
+                    b'\'' | b'"' => {
+                        // a string ends on its line
+                        let mut j = i + 1;
+                        while j < b.len() && b[j] != c {
+                            j += if b[j] == b'\\' { 2 } else { 1 };
+                        }
+                        i = j;
+                    }
+                    b'`' => self.in_template = true,
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        self.in_comment = true;
+                        i += 1;
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'/') => break,
+                    b'{' => self.stack.push(false),
+                    b'}' => {
+                        if self.stack.pop() == Some(true) {
+                            self.in_template = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// The contents of a document's `<tag …>…</tag>` elements (HTML comments skipped), with each opening tag's
+/// attributes.
+fn tag_blocks<'a>(src: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+    let lower = src.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(p) = lower[i..].find(['<']) {
+        let at = i + p;
+        if lower[at..].starts_with("<!--") {
+            i = lower[at..].find("-->").map(|e| at + e + 3).unwrap_or(src.len());
+            continue;
+        }
+        i = at + 1;
+        if !lower[at..].starts_with(&open) || !lower[at + open.len()..].starts_with(|c: char| c == '>' || c == '/' || c.is_whitespace()) {
+            continue;
+        }
+        // the opening tag's end, past quoted attribute values
+        let mut j = at + open.len();
+        let b = src.as_bytes();
+        let mut quote = None;
+        while j < b.len() {
+            match (quote, b[j]) {
+                (None, b'"' | b'\'') => quote = Some(b[j]),
+                (Some(q), c) if c == q => quote = None,
+                (None, b'>') => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if j >= b.len() {
+            break;
+        }
+        let attrs = &src[at + open.len()..j];
+        if attrs.trim_end().ends_with('/') {
+            i = j + 1;
+            continue;
+        }
+        let Some(end) = lower[j + 1..].find(&close).map(|e| j + 1 + e) else { break };
+        out.push((attrs, &src[j + 1..end]));
+        i = end + close.len();
+    }
+    out
+}
+
+fn push_new(out: &mut Vec<String>, found: Vec<String>) {
+    for d in found {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+}
+
+/// A Vue single-file component as its env's vue-detector reads it: the `<script>` and `<script setup>` blocks, and
+/// the `<style>` blocks' imports.
+fn vue_deps(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, code) in tag_blocks(src, "script") {
+        push_new(&mut out, scan_js::scan_js(&without_bit_ignored(code)));
+    }
+    for (_, css) in tag_blocks(src, "style") {
+        push_new(&mut out, scan_js::scan_css(css));
+    }
+    out
+}
+
+/// A Svelte component as its env's svelte-detector reads it: its `<script>` tags and, when it has one, its `<style>`
+/// tags' imports.
+fn svelte_deps(src: &str) -> Vec<String> {
+    let scripts = tag_blocks(src, "script");
+    let mut out = Vec::new();
+    if scripts.is_empty() {
+        return out;
+    }
+    for (_, code) in scripts {
+        push_new(&mut out, scan_js::scan_js(&without_bit_ignored(code)));
+    }
+    for (_, css) in tag_blocks(src, "style") {
+        push_new(&mut out, scan_js::scan_css(css));
+    }
+    out
+}
+
+/// An Astro component as the astro env's detective-astro reads it: the frontmatter (the code between the `---`
+/// fences that open the file) and the `<script>` tags; Astro's virtual modules (`astro:content`) aren't packages.
+fn astro_deps(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut body = src;
+    let rest = src.trim_start();
+    if let Some(after) = rest.strip_prefix("---") {
+        // the closing fence: the next line that is `---`
+        let mut offset = 0;
+        let mut end = None;
+        for line in after.split_inclusive('\n') {
+            if offset > 0 && line.trim_end() == "---" {
+                end = Some(offset);
+                break;
+            }
+            offset += line.len();
+        }
+        if let Some(e) = end {
+            push_new(&mut out, scan_js::scan_js(&without_bit_ignored(&after[..e])));
+            body = &after[e..];
+            body = body.split_once('\n').map(|(_, b)| b).unwrap_or("");
+        }
+    }
+    for (_, code) in tag_blocks(body, "script") {
+        push_new(&mut out, scan_js::scan_js(&without_bit_ignored(code)));
+    }
+    out.retain(|d| !d.starts_with("astro:"));
+    out
+}
+
+/// `@scope/name/sub/path` → `@scope/name`; `name/sub` → `name`; empty for what can't be a package name (a scope
+/// alone, `@scope`).
+pub fn package_name(spec: &str) -> &str {
+    let mut parts = spec.splitn(3, '/');
+    let first = parts.next().unwrap_or_default();
+    if first.starts_with('@') {
+        match parts.next().filter(|s| !s.is_empty()) {
+            Some(second) => &spec[..first.len() + 1 + second.len()],
+            None => "",
+        }
+    } else {
+        first
+    }
+}
+
+pub fn is_relative(spec: &str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".."
+}
+
+/// Node built-ins never count as package dependencies.
+pub fn is_builtin(spec: &str) -> bool {
+    if spec.starts_with("node:") {
+        return true;
+    }
+    const BUILTINS: &[&str] = &[
+        "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+        "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+        "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder",
+        "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+    ];
+    // exact, like node's module.isBuiltin: `buffer/` and `process/browser` are the polyfill packages
+    const SUBPATHS: &[&str] = &[
+        "assert/strict", "dns/promises", "fs/promises", "inspector/promises", "path/posix", "path/win32",
+        "readline/promises", "stream/consumers", "stream/promises", "stream/web", "timers/promises", "util/types",
+    ];
+    BUILTINS.contains(&spec) || SUBPATHS.contains(&spec)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mdx_export_inside_a_jsx_expression_is_not_esm() {
+        let src = "import a from 'a';\n\n<code>\n  {\n`// ...\nexport class X extends Y {\n  mounter: require.resolve('./preview/mounter'),\n}\n  }`\n  }\n</code>\n\n<p>{`${b}`}</p>\nexport { c } from 'c';\n";
+        assert_eq!(super::mdx_esm(src), "import a from 'a';\nexport { c } from 'c';\n");
+        assert_eq!(super::scan_file("x.mdx", src).unwrap(), vec!["a".to_string(), "c".to_string()]);
+        // an inline code span's brace isn't an expression
+        let src = "Use `{` to open.\nimport d from 'd';\n";
+        assert_eq!(super::mdx_esm(src), "import d from 'd';\n");
+    }
+
+    #[test]
+    fn astro_frontmatter_and_scripts() {
+        let src = "---\nimport Button from '@acme/ui.button';\nimport { getCollection } from 'astro:content';\nconst x = 1;\n---\n<html><body>import nope from 'nope';\n<Button />\n<!-- <script>import gone from 'gone';</script> -->\n<script>\n  import { track } from '@acme/analytics';\n</script>\n<script is:inline src=\"/x.js\"></script>\n</body></html>\n";
+        assert_eq!(super::scan_file("Welcome.astro", src).unwrap(), vec!["@acme/ui.button".to_string(), "@acme/analytics".to_string()]);
+        // no frontmatter
+        assert_eq!(super::scan_file("a.astro", "<div/>\n<script>import 'side';</script>").unwrap(), vec!["side".to_string()]);
+    }
+
+    #[test]
+    fn vue_and_svelte_blocks() {
+        let vue = "<template><div>import fake from 'fake'</div></template>\n<script setup lang=\"ts\">\nimport { ref } from 'vue';\n</script>\n<script>\nexport default {};\nimport b from './b';\n</script>\n<style lang=\"scss\">\n@import './theme.scss';\n</style>\n";
+        assert_eq!(super::scan_file("x.vue", vue).unwrap(), vec!["vue".to_string(), "./b".to_string(), "./theme.scss".to_string()]);
+        let svelte = "<script lang=\"ts\">\nimport { onMount } from 'svelte';\n</script>\n<p>import x from 'x'</p>\n<style>@import './s.css';</style>\n";
+        assert_eq!(super::scan_file("x.svelte", svelte).unwrap(), vec!["svelte".to_string(), "./s.css".to_string()]);
+        // styles alone aren't read (the detector looks at a component with a script)
+        assert!(super::scan_file("y.svelte", "<style>@import './s.css';</style>").unwrap().is_empty());
+    }
+
+    #[test]
+    fn mdx_nested_fences() {
+        let src = "import a from 'a';\n````md\n```vue\nimport b from 'b';\n```\nimport c from 'c';\n````\nimport d from 'd';\n";
+        assert_eq!(super::mdx_esm(src), "import a from 'a';\nimport d from 'd';\n");
+    }
+
+    use super::*;
+    #[test]
+    fn package_names() {
+        assert_eq!(package_name("@acme/ui/button"), "@acme/ui");
+        assert_eq!(package_name("lodash/get"), "lodash");
+        assert_eq!(package_name("react"), "react");
+        assert!(is_builtin("fs/promises"));
+        assert!(is_builtin("events"));
+        assert!(!is_builtin("process/browser"));
+        assert!(!is_builtin("buffer/"));
+        assert!(is_builtin("node:path"));
+        assert!(!is_builtin("react"));
+        let md = "# Babel\nimport JSONFormatter from 'json-formatter-js';\nimport {\n  A,\n} from '@acme/a';\n\n```ts\nimport { Example } from '@acme/example';\n```\nyou can import x from 'y' in prose\n";
+        assert!(scan_file("f.js", "// @bit-no-check\nvar c = require('filing-cabinet');").unwrap().is_empty());
+        assert_eq!(scan_file("f.ts", "// @bit-ignore\nimport lodash from 'lodash';\nimport r from 'ramda';").unwrap(), vec!["ramda".to_string()]);
+        // after another directive, in a block comment; only the line right below (legacy's TypeScript detective)
+        assert_eq!(scan_file("f.tsx", "// @ts-ignore @bit-ignore\nimport { Button } from 'producer/button';\nimport r from 'ramda';").unwrap(), vec!["ramda".to_string()]);
+        assert_eq!(scan_file("f.ts", "/* @bit-ignore */\nconst x = require('a');\nrequire('b');").unwrap(), vec!["b".to_string()]);
+        assert_eq!(scan_file("f.ts", "// @bit-ignore\n\nimport a from 'a';").unwrap(), vec!["a".to_string()]);
+        let deps = scan_file("x.docs.md", md).unwrap();
+        assert!(deps.contains(&"json-formatter-js".to_string()) && deps.contains(&"@acme/a".to_string()));
+        assert!(!deps.contains(&"@acme/example".to_string()) && !deps.contains(&"y".to_string()));
+    }
+}
