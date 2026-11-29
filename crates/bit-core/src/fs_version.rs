@@ -1233,8 +1233,11 @@ pub fn from_filesystem(
     // files in the order legacy's dependency loader walks them (its async glob of the component dir): a
     // directory's own files before its subdirectories' (which legacy visits as their reads finish)
     // the workspace-root component's files aren't parsed for dependencies (legacy): it isn't a package (a package
-    // root - a single-package repo's own package - is, and is parsed like any component)
-    let mut walk: Vec<_> = if entry.is_workspace_root() { Vec::new() } else { files.iter().collect() };
+    // root - a single-package repo's own package - is, and is parsed like any component). Nor are a crate's, a Python
+    // project's or a Java module's: their manifests say what they depend on, and a script or web asset they carry
+    // (a bundled UI, a minified app.js) isn't an npm package's code
+    let core_env_component = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some();
+    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
     for f in walk {
         let Ok(src) = std::fs::read_to_string(&f.abs) else { continue };

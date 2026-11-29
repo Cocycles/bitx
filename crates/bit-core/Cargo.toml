@@ -37,6 +37,8 @@ swc_ecma_visit = "29.0.0"
 swc_ecma_codegen = "32.0.5"
 swc_ecma_transforms_base = { version = "50.0.3", features = ["inline-helpers"] }
 toml = "1.1.8"
+# pom.xml (already in the build through usvg)
+roxmltree = "0.21"
 yaml-rust2 = "0.13.0"
 diffy = "0.5.2"
 notify = "8"

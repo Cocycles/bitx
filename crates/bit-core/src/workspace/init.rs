@@ -165,6 +165,11 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
         let end = ws_jsonc.rfind('}').unwrap_or(ws_jsonc.len());
         ws_jsonc = format!("{},\n{DEFAULT_ENVS_BLOCK}", ws_jsonc[..end].trim_end());
     }
+    if manifest_mode {
+        // the languages beyond npm packages and crates this workspace takes components in (an existing workspace,
+        // without the setting, takes none of them: see toolchain::languages)
+        ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace", "languages"], &json!(crate::toolchain::INIT_LANGUAGES))?;
+    }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
     if !manifest_mode {
         if !dir.join(BITMAP).exists() {

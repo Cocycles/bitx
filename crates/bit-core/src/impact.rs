@@ -550,11 +550,8 @@ pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
         .and_then(|pj| pj["name"].as_str().map(String::from))
-        .or_else(|| {
-            let src = std::fs::read_to_string(d.join("Cargo.toml")).ok()?;
-            let v: toml::Value = toml::from_str(&src).ok()?;
-            v.get("package")?.get("name")?.as_str().map(String::from)
-        });
+        // a crate's, a Python project's, a Java module's published name
+        .or_else(|| crate::toolchain::Toolchain::of_dir(&d).and_then(|t| crate::core_envs::of(t).package_name(&d)));
     let leaf = std::path::Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).filter(|l| l != ".");
     let mut candidates: Vec<String> = Vec::new();
     if let Some(n) = &name {

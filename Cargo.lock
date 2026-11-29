@@ -438,6 +438,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rayon",
  "resvg",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "sha1_smol",

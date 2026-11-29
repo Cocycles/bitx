@@ -1,0 +1,856 @@
+//! Python projects as components: until a Python env exists, their install and build are Python's own. A project is
+//! a directory whose `pyproject.toml` declares one (`[project]`, or Poetry's `[tool.poetry]`); a uv workspace
+//! (`[tool.uv.workspace] members`) declares several. Install puts every project, editable, into the workspace's
+//! `.venv` (`uv sync` in a uv workspace, else `uv pip` or pip); compile byte-compiles their sources (syntax errors
+//! fail it); an isolated build is a wheel. Bit's own settings for a project go in `[tool.bit]` (`name`, `scope`,
+//! `kind`), as a crate's go in `[package.metadata.bit]`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result};
+
+use crate::toolchain::Installed;
+
+pub const PYPROJECT: &str = "pyproject.toml";
+/// the workspace's virtual environment, as uv and Poetry create it
+pub const VENV: &str = ".venv";
+/// what the last install put into the venv (skips the next one when nothing changed)
+const INSTALL_STAMP: &str = ".bitx-install";
+
+/// Directories Python and its tools generate (never a project's files): bytecode, venvs, tool caches, the
+/// metadata an editable install writes.
+pub fn generated_dir(name: &str) -> bool {
+    matches!(name, "__pycache__" | ".venv" | "venv" | ".tox" | ".nox" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".pytype" | ".hypothesis" | ".eggs")
+        || name.ends_with(".egg-info")
+        || name.ends_with(".dist-info")
+}
+
+/// A file (relative to its project) Python or its build generated: bytecode, and the build output at the project's
+/// root (`build/`, `dist/`).
+pub fn generated_file(rel: &str) -> bool {
+    rel.ends_with(".pyc") || rel.ends_with(".pyo") || rel.starts_with("build/") || rel.starts_with("dist/") || rel.split('/').any(generated_dir)
+}
+
+pub fn read_pyproject(dir: &Path) -> Option<toml::Value> {
+    toml::from_str(&std::fs::read_to_string(dir.join(PYPROJECT)).ok()?).ok()
+}
+
+/// The project's table: PEP 621's `[project]`, else Poetry's `[tool.poetry]`.
+fn project_table(v: &toml::Value) -> Option<&toml::Value> {
+    v.get("project").or_else(|| v.get("tool")?.get("poetry")).filter(|p| p.get("name").and_then(|n| n.as_str()).is_some_and(|n| !n.is_empty()))
+}
+
+/// `dir` holds a Python project (a pyproject.toml that declares one: a uv workspace's virtual root, or a file of
+/// tool settings only, isn't).
+pub fn is_project(dir: &Path) -> bool {
+    read_pyproject(dir).as_ref().and_then(project_table).is_some()
+}
+
+/// The project's name (its distribution name, as published).
+pub fn project_name(v: &toml::Value) -> Option<String> {
+    project_table(v)?.get("name")?.as_str().map(String::from)
+}
+
+/// The version the project declares (`[project] version`, `[tool.poetry] version`); None when it's dynamic (set by
+/// its build backend from git or a file) or missing.
+pub fn project_version(v: &toml::Value) -> Option<String> {
+    project_table(v)?.get("version")?.as_str().filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// PEP 503: `Acme_Money.core` → `acme-money-core`
+pub fn normalize_name(n: &str) -> String {
+    let mut out = String::new();
+    for c in n.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// The distributions a project requires, normalized: its `[project]` dependencies, optional dependencies and
+/// dependency groups (PEP 508 requirements), and Poetry's dependency tables.
+pub fn requirement_names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = requirements(dir).into_iter().map(|(n, _)| n).collect();
+    out.dedup();
+    out
+}
+
+/// The project's requirements by normalized name, sorted, and whether optional - only for development (a dependency
+/// group, Poetry's dev dependencies and groups other than `main`) or an extra.
+pub fn requirements(dir: &Path) -> Vec<(String, bool)> {
+    let Some(v) = read_pyproject(dir) else { return Vec::new() };
+    let pep508 = |r: &str| normalize_name(r.trim().split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))).next().unwrap_or(""));
+    let strings = |a: Option<&toml::Value>| -> Vec<String> { a.and_then(|a| a.as_array()).into_iter().flatten().filter_map(|r| r.as_str()).map(pep508).collect() };
+    let project = v.get("project");
+    let mut out: Vec<(String, bool)> = strings(project.and_then(|p| p.get("dependencies"))).into_iter().map(|n| (n, false)).collect();
+    // (an extra installs only when asked for: `pydantic-ai-slim[evals]` on a project that depends back on it is
+    // pip's allowed cycle)
+    for list in project.and_then(|p| p.get("optional-dependencies")).and_then(|o| o.as_table()).into_iter().flat_map(|t| t.values()) {
+        out.extend(strings(Some(list)).into_iter().map(|n| (n, true)));
+    }
+    for list in v.get("dependency-groups").and_then(|g| g.as_table()).into_iter().flat_map(|t| t.values()) {
+        out.extend(strings(Some(list)).into_iter().map(|n| (n, true)));
+    }
+    let poetry = v.get("tool").and_then(|t| t.get("poetry"));
+    let mut poetry_tables: Vec<(&toml::Value, bool)> = ["dependencies", "dev-dependencies"].iter().filter_map(|k| poetry?.get(*k).map(|t| (t, *k != "dependencies"))).collect();
+    poetry_tables.extend(poetry.and_then(|p| p.get("group")).and_then(|g| g.as_table()).into_iter().flatten().filter_map(|(name, g)| g.get("dependencies").map(|d| (d, name != "main"))));
+    out.extend(poetry_tables.iter().filter_map(|(t, dev)| t.as_table().map(|t| (t, *dev))).flat_map(|(t, dev)| t.keys().filter(|k| *k != "python").map(move |k| (normalize_name(k), dev))));
+    out.retain(|(n, _)| !n.is_empty());
+    // a name both a runtime and a dev requirement is a runtime one
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    out.dedup_by(|b, a| a.0 == b.0);
+    out
+}
+
+/// `[tool.bit]`: Bit's settings for the project (`name`, `scope`, `kind`).
+pub fn bit_settings(v: &toml::Value) -> Option<&toml::Value> {
+    v.get("tool")?.get("bit")
+}
+
+/// The name a distribution is imported by: `my-pkg.core` → `my_pkg_core` (PEP 503 normalized, as `_`).
+pub fn import_name(dist: &str) -> String {
+    dist.to_ascii_lowercase().chars().map(|c| if c == '-' || c == '.' { '_' } else { c }).collect()
+}
+
+/// The project's entry file: its import package's `__init__.py` (src layout, then flat), its single module, else
+/// the first package or module it has, a script last.
+pub fn main_file(dir: &Path, v: &toml::Value) -> String {
+    let imp = project_name(v).map(|n| import_name(&n));
+    let is_file = |rel: &str| dir.join(rel).is_file();
+    let (roots, packages) = source_layout(v);
+    // the packages its build backend names (hatch's `packages`, Poetry's), then its import name under each source
+    // root (maturin's `python-source`, setuptools' `package-dir`, `src/`, the project's own directory)
+    let mut cands: Vec<String> = packages.iter().flat_map(|p| [format!("{p}/__init__.py"), format!("{p}/__main__.py")]).collect();
+    if let Some(imp) = &imp {
+        for r in &roots {
+            let pre = if r.is_empty() { String::new() } else { format!("{r}/") };
+            cands.extend([format!("{pre}{imp}/__init__.py"), format!("{pre}{imp}.py"), format!("{pre}{imp}/__main__.py")]);
+        }
+    }
+    if let Some(c) = cands.into_iter().find(|c| is_file(c)) {
+        return c;
+    }
+    const SKIP: &[&str] = &["tests", "test", "docs", "examples", "scripts", "build", "dist", "venv", "node_modules"];
+    let sorted = |d: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| !n.starts_with('.')).collect();
+        names.sort();
+        names
+    };
+    // a namespace package (no __init__.py) named for it, or one its backend names: its first module
+    let named: Vec<String> = packages.iter().cloned().chain(imp.iter().flat_map(|i| roots.iter().map(move |r| if r.is_empty() { i.clone() } else { format!("{r}/{i}") }))).collect();
+    for p in named {
+        if let Some(m) = sorted(&dir.join(&p)).into_iter().find(|n| n.ends_with(".py")) {
+            return format!("{p}/{m}");
+        }
+    }
+    // the first package (a directory with an __init__.py), under the source roots
+    for base in &roots {
+        let d = if base.is_empty() { dir.to_path_buf() } else { dir.join(base) };
+        for n in sorted(&d) {
+            if SKIP.contains(&n.as_str()) {
+                continue;
+            }
+            let rel = if base.is_empty() { format!("{n}/__init__.py") } else { format!("{base}/{n}/__init__.py") };
+            if is_file(&rel) {
+                return rel;
+            }
+        }
+    }
+    for cand in ["main.py", "app.py", "__main__.py", "src/main.py", "src/app.py"] {
+        if is_file(cand) {
+            return cand.to_string();
+        }
+    }
+    for base in &roots {
+        let d = if base.is_empty() { dir.to_path_buf() } else { dir.join(base) };
+        let module = sorted(&d).into_iter().find(|n| n.ends_with(".py") && n != "setup.py" && n != "conftest.py" && !n.starts_with("test_"));
+        if let Some(m) = module {
+            return if base.is_empty() { m } else { format!("{base}/{m}") };
+        }
+    }
+    // no Python code of its own (a uv workspace's virtual root): its manifest
+    PYPROJECT.to_string()
+}
+
+/// What uv.lock says the workspace project `name` (normalized) requires, by normalized name, and whether optional
+/// (its extras and dev dependency groups): a project whose dependencies are dynamic (a build hook computes them)
+/// declares them nowhere else. Parsed once per lock and change.
+pub fn lock_requirements(root: &Path, name: &str) -> Vec<(String, bool)> {
+    type Reqs = std::collections::HashMap<String, Vec<(String, bool)>>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, std::sync::Arc<Reqs>)>>> = std::sync::OnceLock::new();
+    let file = root.join("uv.lock");
+    let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    if mtime.is_none() {
+        return Vec::new();
+    }
+    let reqs = {
+        let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+        match cache.get(root).filter(|(t, _)| *t == mtime) {
+            Some((_, r)) => r.clone(),
+            None => {
+                let mut r: Reqs = Default::default();
+                let lock: Option<toml::Value> = std::fs::read_to_string(&file).ok().and_then(|s| toml::from_str(&s).ok());
+                for p in lock.as_ref().and_then(|l| l.get("package")?.as_array()).into_iter().flatten() {
+                    let Some(n) = p.get("name").and_then(|x| x.as_str()) else { continue };
+                    let names = |list: &toml::Value| -> Vec<String> { list.as_array().into_iter().flatten().filter_map(|d| d.get("name")?.as_str().map(normalize_name)).collect() };
+                    let mut out: Vec<(String, bool)> = p.get("dependencies").map(names).unwrap_or_default().into_iter().map(|d| (d, false)).collect();
+                    for (_, list) in p.get("optional-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
+                        out.extend(names(list).into_iter().map(|d| (d, true)));
+                    }
+                    for (_, list) in p.get("dev-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
+                        out.extend(names(list).into_iter().map(|d| (d, true)));
+                    }
+                    r.insert(normalize_name(n), out);
+                }
+                let r = std::sync::Arc::new(r);
+                cache.insert(root.to_path_buf(), (mtime, r.clone()));
+                r
+            }
+        }
+    };
+    reqs.get(name).cloned().unwrap_or_default()
+}
+
+/// Where a project keeps its code, from its build backend's settings: (source roots, most specific first - maturin's
+/// `python-source`, setuptools' `package-dir` root and `packages.find.where`, Poetry's `from`, then `src` and the
+/// project's own directory ""; the package directories hatch's wheel `packages` and Poetry's `packages` name).
+pub fn source_layout(v: &toml::Value) -> (Vec<String>, Vec<String>) {
+    let tool = v.get("tool");
+    let get = |path: &[&str]| path.iter().try_fold(tool?, |t, k| t.get(*k));
+    let strs = |x: Option<&toml::Value>| -> Vec<String> { x.and_then(|a| a.as_array()).into_iter().flatten().filter_map(|s| s.as_str()).map(|s| s.trim_matches('/').to_string()).collect() };
+    let mut roots: Vec<String> = Vec::new();
+    roots.extend(get(&["maturin", "python-source"]).and_then(|s| s.as_str()).map(|s| s.trim_matches('/').to_string()));
+    roots.extend(get(&["setuptools", "package-dir"]).and_then(|t| t.get("")).and_then(|s| s.as_str()).map(|s| s.trim_matches('/').to_string()));
+    roots.extend(strs(get(&["setuptools", "packages", "find", "where"])));
+    let mut packages = strs(get(&["hatch", "build", "targets", "wheel", "packages"]));
+    for p in get(&["poetry", "packages"]).and_then(|a| a.as_array()).into_iter().flatten() {
+        let Some(include) = p.get("include").and_then(|i| i.as_str()).filter(|i| !i.contains('*')) else { continue };
+        match p.get("from").and_then(|f| f.as_str()) {
+            Some(from) => packages.push(format!("{}/{include}", from.trim_matches('/'))),
+            None => packages.push(include.to_string()),
+        }
+    }
+    roots.extend(["src".to_string(), String::new()]);
+    roots.retain(|r| r != ".");
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| seen.insert(r.clone()));
+    (roots, packages)
+}
+
+/// The top-level modules a project provides for import: its packages (directories with an `__init__.py`) and
+/// modules, under `src/` (src layout) else at its root - not its tests, docs or scripts.
+pub fn top_level_modules(dir: &Path) -> Vec<String> {
+    const SKIP: &[&str] = &["tests", "test", "docs", "examples", "scripts", "build", "dist", "venv", ".venv", "node_modules"];
+    let v = read_pyproject(dir);
+    let (roots, packages) = v.as_ref().map(source_layout).unwrap_or_else(|| (vec!["src".into(), String::new()], Vec::new()));
+    let imp = v.as_ref().and_then(project_name).map(|n| import_name(&n));
+    // the packages its backend names; else the first source root that exists (a declared one, `src/`, its directory)
+    let mut out: Vec<String> = packages.iter().filter_map(|p| p.rsplit('/').next().map(String::from)).collect();
+    let base = roots.iter().map(|r| if r.is_empty() { dir.to_path_buf() } else { dir.join(r) }).find(|d| d.is_dir()).unwrap_or_else(|| dir.to_path_buf());
+    for e in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.starts_with('_') || SKIP.contains(&name.as_str()) {
+            continue;
+        }
+        let p = e.path();
+        // (a namespace package - no __init__.py - when it's the project's import name)
+        if p.is_dir() && (p.join("__init__.py").is_file() || imp.as_deref() == Some(name.as_str())) {
+            out.push(name);
+        } else if let Some(m) = name.strip_suffix(".py").filter(|m| !matches!(*m, "setup" | "conftest" | "noxfile" | "manage") && !m.starts_with("test_")) {
+            out.push(m.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The top-level modules a Python file imports (`import a.b, c as d` → a, c; `from a.b import x` → a), not its
+/// relative imports (`from . import x`).
+pub fn imported_modules(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |m: &str| {
+        let top = m.trim().split('.').next().unwrap_or("").trim();
+        if !top.is_empty() && top.chars().all(|c| c.is_alphanumeric() || c == '_') && !out.iter().any(|x| x == top) {
+            out.push(top.to_string());
+        }
+    };
+    // (not in a docstring or other triple-quoted string: an example's `from x import y` isn't an import)
+    let mut in_string: Option<&str> = None;
+    for line in src.lines() {
+        let t = line.trim_start();
+        let started_in_string = in_string.is_some();
+        let mut rest = line;
+        loop {
+            let next = match in_string {
+                Some(q) => rest.find(q).map(|i| (i, q)),
+                None => [r#"""""#, "'''"].iter().filter_map(|q| rest.find(q).map(|i| (i, *q))).min_by_key(|(i, _)| *i),
+            };
+            let Some((i, q)) = next else { break };
+            in_string = if in_string.is_some() { None } else { Some(q) };
+            rest = &rest[i + 3..];
+        }
+        if started_in_string {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("import ") {
+            for part in rest.split('#').next().unwrap_or("").split(',') {
+                add(part.split(" as ").next().unwrap_or(""));
+            }
+        } else if let Some(rest) = t.strip_prefix("from ") {
+            let module = rest.split(" import").next().unwrap_or("").trim();
+            if !module.starts_with('.') {
+                add(module);
+            }
+        }
+    }
+    out
+}
+
+/// A uv workspace's `members` and `exclude` globs (the root pyproject.toml's `[tool.uv.workspace]`).
+pub fn uv_workspace(root: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    let v = read_pyproject(root)?;
+    let ws = v.get("tool")?.get("uv")?.get("workspace")?;
+    let list = |k: &str| ws.get(k).and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    Some((list("members"), list("exclude")))
+}
+
+// ---- the toolchain ---------------------------------------------------------------------------------------------
+
+fn uv() -> Option<PathBuf> {
+    crate::platform::which("uv")
+}
+
+/// The workspace venv's interpreter, when the venv exists.
+fn venv_python(root: &Path) -> Option<PathBuf> {
+    let p = if cfg!(windows) { root.join(VENV).join("Scripts").join("python.exe") } else { root.join(VENV).join("bin").join("python") };
+    p.is_file().then_some(p)
+}
+
+/// The machine's Python (to create the venv, or when there's none). On Windows `python` first: a Python install
+/// puts python.exe on PATH, and `python3` there is often only the Microsoft Store's stub.
+fn system_python() -> Result<PathBuf> {
+    let order = if cfg!(windows) { ["python", "python3"] } else { ["python3", "python"] };
+    order.iter().find_map(|n| crate::platform::which(n)).context("Python isn't installed (no python3 or python on PATH)")
+}
+
+/// The interpreter a project's commands run with: the workspace venv's, else the machine's.
+pub fn python(root: &Path) -> Result<PathBuf> {
+    venv_python(root).map(Ok).unwrap_or_else(system_python)
+}
+
+/// Run a command in `cwd`, its output on the terminal (stderr: bitx's stdout stays its own); `Ok(false)` when it
+/// failed.
+fn run(cmd: &mut Command, cwd: &Path, what: &str) -> Result<bool> {
+    let status = cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::from(std::io::stderr())).stderr(Stdio::inherit()).status().with_context(|| format!("running {what}"))?;
+    Ok(status.success())
+}
+
+/// What decides the venv's contents: the projects, their manifests, the workspace's root manifest and lock, and
+/// which installer.
+fn install_fingerprint(root: &Path, dirs: &[String], with_uv: bool) -> String {
+    let mut dirs = dirs.to_vec();
+    dirs.sort();
+    let mut buf = format!("v1 uv={with_uv}\n");
+    for f in [PYPROJECT, "uv.lock"].iter().map(|f| root.join(f)).chain(dirs.iter().map(|d| root.join(d).join(PYPROJECT))) {
+        buf.push_str(&f.to_string_lossy());
+        buf.push('\n');
+        buf.push_str(&std::fs::read_to_string(&f).unwrap_or_default());
+    }
+    crate::hash::sha1_hex(buf.as_bytes())
+}
+
+/// What a project develops with, as `uv sync` installs it: its `dev` dependency group, and its `dev` / `test` /
+/// `tests` extras (optional dependencies).
+fn dev_dependencies(dir: &Path) -> (Vec<&'static str>, bool) {
+    let Some(v) = read_pyproject(dir) else { return (Vec::new(), false) };
+    let extras = v.get("project").and_then(|p| p.get("optional-dependencies")).and_then(|o| o.as_table());
+    let extras: Vec<&'static str> = ["dev", "test", "tests"].into_iter().filter(|e| extras.is_some_and(|t| t.contains_key(*e))).collect();
+    let group = v.get("dependency-groups").and_then(|g| g.get("dev")).is_some();
+    (extras, group)
+}
+
+/// pip installs dependency groups (`--group`) from 25.1
+fn pip_has_groups(python: &Path) -> bool {
+    let Ok(out) = Command::new(python).args(["-m", "pip", "--version"]).output() else { return false };
+    let v = String::from_utf8_lossy(&out.stdout);
+    let mut parts = v.split_whitespace().nth(1).unwrap_or("").split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    (major, minor) >= (25, 1)
+}
+
+/// Install the projects at `dirs` (workspace-relative) and their dependencies into the workspace's `.venv`, each
+/// editable (an edit is live, no reinstall), with what it develops with (its `dev` group, `dev`/`test` extras):
+/// `uv sync --all-packages` in a uv workspace (its uv.lock), else `uv pip install -e …`, else pip. `force`
+/// installs even when nothing changed.
+pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
+    let uv = uv();
+    let stamp = root.join(VENV).join(INSTALL_STAMP);
+    let fingerprint = install_fingerprint(root, dirs, uv.is_some());
+    if !force && venv_python(root).is_some() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == fingerprint) {
+        return Ok(Installed::UpToDate);
+    }
+    let editables = |cmd: &mut Command, groups: bool| {
+        for d in dirs {
+            let path = if d == "." { ".".to_string() } else { format!("./{d}") };
+            let (extras, group) = dev_dependencies(&root.join(d));
+            cmd.arg("-e").arg(if extras.is_empty() { path.clone() } else { format!("{path}[{}]", extras.join(",")) });
+            if group && groups {
+                cmd.arg("--group").arg(format!("{path}/{PYPROJECT}:dev"));
+            }
+        }
+    };
+    let ok = match &uv {
+        Some(uv) if uv_workspace(root).is_some() => run(Command::new(uv).args(["sync", "--all-packages"]), root, "uv sync")?,
+        Some(uv) => {
+            let created = venv_python(root).is_some() || run(Command::new(uv).args(["venv", "--quiet", VENV]), root, "uv venv")?;
+            let mut cmd = Command::new(uv);
+            cmd.args(["pip", "install", "--quiet", "--python"]).arg(python(root)?);
+            editables(&mut cmd, true);
+            created && run(&mut cmd, root, "uv pip install")?
+        }
+        None => {
+            let created = venv_python(root).is_some() || run(Command::new(system_python()?).args(["-m", "venv", VENV]), root, "python -m venv")?;
+            if !created {
+                false
+            } else {
+                let python = python(root)?;
+                let mut cmd = Command::new(&python);
+                cmd.args(["-m", "pip", "install", "--quiet", "--disable-pip-version-check"]);
+                editables(&mut cmd, pip_has_groups(&python));
+                run(&mut cmd, root, "pip install")?
+            }
+        }
+    };
+    if !ok {
+        return Ok(Installed::Failed);
+    }
+    let _ = std::fs::write(&stamp, &fingerprint);
+    Ok(Installed::Done)
+}
+
+/// What a fresh `.venv` gets from recorded dependency graphs (a version's `dependenciesGraphRef`, bitx's schema):
+/// every third-party package they reach, pinned with all its hashes (pip's `--require-hashes`) and installed without
+/// resolving anything else (`--no-deps`), its markers kept (a package only some edges reach under a marker gets their
+/// markers, or-ed), indexes other than PyPI's added; packages from git, a path or a URL apart (no hashes for those);
+/// then `local` (the workspace projects of this build and those it depends on: folders, editable) and `wheels` (the
+/// wheels of workspace dependencies built before), none resolving. Exactly what the snaps recorded.
+pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[String], wheels: &[PathBuf]) -> Result<Installed> {
+    use std::collections::BTreeMap;
+    // purl → (name, version, hashes, source); purl → the markers of the edges reaching it (None: one without)
+    let mut packages: BTreeMap<String, (String, String, Vec<String>, serde_json::Value)> = BTreeMap::new();
+    let mut markers: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+    for g in graphs {
+        for (id, node) in g["packages"].as_object().into_iter().flatten() {
+            for e in node["dependencies"].as_array().into_iter().flatten() {
+                let Some(dep) = e["id"].as_str() else { continue };
+                let entry = markers.entry(dep.to_string()).or_insert_with(|| Some(Vec::new()));
+                match (entry.as_mut(), e["markers"].as_str()) {
+                    (Some(list), Some(m)) => {
+                        if !list.iter().any(|x| x == m) {
+                            list.push(m.to_string());
+                        }
+                    }
+                    (Some(_), None) => *entry = None,
+                    (None, _) => {}
+                }
+            }
+            // a workspace component (installed from its folder or wheel), or the graph's own root
+            if node.get("component").is_some() || !id.contains('@') {
+                continue;
+            }
+            let Some((name, version)) = id.strip_prefix("pkg:pypi/").and_then(|r| r.rsplit_once('@')) else { continue };
+            let hashes: Vec<String> = node["hashes"].as_array().into_iter().flatten().filter_map(|h| h.as_str().map(String::from)).collect();
+            packages.insert(id.clone(), (name.to_string(), version.to_string(), hashes, node["source"].clone()));
+        }
+    }
+    let mut hashed = String::new();
+    let mut unhashed = String::new();
+    let mut indexes: Vec<String> = Vec::new();
+    for (id, (name, version, hashes, source)) in &packages {
+        let marker = match markers.get(id) {
+            Some(Some(list)) if !list.is_empty() => format!(" ; {}", if list.len() == 1 { list[0].clone() } else { list.iter().map(|m| format!("({m})")).collect::<Vec<_>>().join(" or ") }),
+            _ => String::new(),
+        };
+        match source["type"].as_str() {
+            Some("git") => unhashed.push_str(&format!("{name} @ git+{}{marker}\n", source["url"].as_str().unwrap_or_default())),
+            Some("path") | Some("url") => unhashed.push_str(&format!("{name} @ {}{marker}\n", source["url"].as_str().unwrap_or_default())),
+            Some("registry") => {
+                if let Some(u) = source["url"].as_str().filter(|u| !indexes.iter().any(|x| x == u)) {
+                    indexes.push(u.to_string());
+                }
+                hashed.push_str(&requirement_line(name, version, hashes, &marker));
+            }
+            _ => hashed.push_str(&requirement_line(name, version, hashes, &marker)),
+        }
+    }
+    // a fresh venv: nothing from an earlier install
+    let venv = root.join(VENV);
+    if venv.exists() {
+        let _ = std::fs::remove_dir_all(&venv);
+    }
+    let uv = uv();
+    let created = match &uv {
+        Some(uv) => run(Command::new(uv).args(["venv", "--quiet", VENV]), root, "uv venv")?,
+        None => run(Command::new(system_python()?).args(["-m", "venv", VENV]), root, "python -m venv")?,
+    };
+    if !created {
+        return Ok(Installed::Failed);
+    }
+    let python = python(root)?;
+    let pip = |args: &[&str], extra: &[std::ffi::OsString]| -> Result<bool> {
+        let mut cmd = match &uv {
+            Some(uv) => {
+                let mut c = Command::new(uv);
+                c.args(["pip", "install", "--quiet", "--python"]).arg(&python);
+                c
+            }
+            None => {
+                let mut c = Command::new(&python);
+                c.args(["-m", "pip", "install", "--quiet", "--disable-pip-version-check"]);
+                c
+            }
+        };
+        cmd.args(args).args(extra);
+        run(&mut cmd, root, "pip install")
+    };
+    let index_args: Vec<std::ffi::OsString> = indexes.iter().flat_map(|u| ["--extra-index-url".into(), u.into()]).collect();
+    let tmp = root.join(".bitx-requirements");
+    std::fs::create_dir_all(&tmp)?;
+    if !hashed.is_empty() {
+        let f = tmp.join("hashed.txt");
+        std::fs::write(&f, &hashed)?;
+        if !pip(&["--no-deps", "--require-hashes", "-r"], &[&[f.into_os_string()][..], &index_args[..]].concat())? {
+            return Ok(Installed::Failed);
+        }
+    }
+    if !unhashed.is_empty() {
+        let f = tmp.join("unhashed.txt");
+        std::fs::write(&f, &unhashed)?;
+        if !pip(&["--no-deps", "-r"], &[f.into_os_string()])? {
+            return Ok(Installed::Failed);
+        }
+    }
+    let mut locals: Vec<std::ffi::OsString> = Vec::new();
+    for d in local {
+        locals.push("-e".into());
+        locals.push(if d == "." { ".".into() } else { format!("./{d}").into() });
+    }
+    locals.extend(wheels.iter().map(|w| w.clone().into_os_string()));
+    if !locals.is_empty() && !pip(&["--no-deps"], &locals)? {
+        return Ok(Installed::Failed);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(Installed::Done)
+}
+
+/// `fastapi==0.115.6 --hash=sha256:… ; marker`
+fn requirement_line(name: &str, version: &str, hashes: &[String], marker: &str) -> String {
+    // (pip reads the marker before the options)
+    let mut line = format!("{name}=={version}{marker}");
+    for h in hashes {
+        line.push_str(&format!(" --hash={h}"));
+    }
+    line.push('\n');
+    line
+}
+
+/// Byte-compile the projects' sources (`python -m compileall`, one run for all of them): the projects with a file
+/// that doesn't compile (a syntax error), its output shown. The bytecode goes to `cache` (`PYTHONPYCACHEPREFIX`),
+/// never into the sources.
+pub fn compile(root: &Path, dirs: &[String], cache: &Path) -> Result<Vec<String>> {
+    let mut cmd = Command::new(python(root)?);
+    cmd.args(["-m", "compileall", "-q", "-x", r"[/\\](\.venv|venv|\.tox|\.nox|node_modules|build|dist)[/\\]"]);
+    cmd.args(dirs.iter().map(|d| if d == "." { ".".to_string() } else { d.clone() }));
+    cmd.env("PYTHONPYCACHEPREFIX", cache);
+    let out = cmd.current_dir(root).stdin(Stdio::null()).output().context("running python -m compileall")?;
+    // (its report is on stdout: shown on stderr, bitx's stdout stays its own)
+    eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(failed_projects(&String::from_utf8_lossy(&out.stdout), dirs))
+}
+
+/// The projects (of `dirs`) compileall's report names a file of (`*** Error compiling 'py/money/x.py'...`): the
+/// deepest directory holding it. All of them when the report names none (it failed before compiling).
+fn failed_projects(report: &str, dirs: &[String]) -> Vec<String> {
+    let mut failed: Vec<String> = Vec::new();
+    for line in report.lines() {
+        let Some(rest) = line.strip_prefix("*** Error compiling '") else { continue };
+        let file = rest.split('\'').next().unwrap_or(rest).replace('\\', "/");
+        let file = file.trim_start_matches("./");
+        let owner = dirs.iter().filter(|d| d.as_str() == "." || file.starts_with(&format!("{d}/"))).max_by_key(|d| if d.as_str() == "." { 0 } else { d.len() + 1 });
+        if let Some(d) = owner.filter(|d| !failed.contains(d)) {
+            failed.push(d.clone());
+        }
+    }
+    if failed.is_empty() {
+        return dirs.to_vec();
+    }
+    failed
+}
+
+/// pytest's test files (its default `python_files`)
+pub const TEST_PATTERNS: &[&str] = &["**/test_*.py", "**/*_test.py"];
+
+/// The interpreter that runs the projects' tests, once pytest is installed there.
+pub fn pytest(root: &Path) -> Result<PathBuf> {
+    let python = python(root)?;
+    let ok = Command::new(&python).args(["-c", "import pytest"]).current_dir(root).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    if !ok {
+        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev` dependency group, or optional dependencies), then bitx install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
+    }
+    Ok(python)
+}
+
+/// An isolated build: the project's wheel into `out`, built from its own directory by its own build backend (`uv
+/// build`, else `pip wheel`), its dependencies not bundled.
+pub fn wheel(root: &Path, dir: &str, out: &Path) -> Result<bool> {
+    std::fs::create_dir_all(out)?;
+    let src = root.join(dir);
+    match uv() {
+        Some(uv) => run(Command::new(uv).args(["build", "--wheel", "--quiet", "--out-dir"]).arg(out).arg(&src), root, "uv build"),
+        None => run(Command::new(python(root)?).args(["-m", "pip", "wheel", "--no-deps", "--quiet", "--disable-pip-version-check", "--wheel-dir"]).arg(out).arg(&src), root, "pip wheel"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bitx-python-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_project_is_a_pyproject_that_declares_one() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[tool.ruff]\nline-length = 100\n").unwrap();
+        assert!(!is_project(&d));
+        std::fs::write(d.join(PYPROJECT), "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n").unwrap();
+        assert!(!is_project(&d));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"billing\"\nversion = \"1.0.0\"\n").unwrap();
+        assert!(is_project(&d));
+        std::fs::write(d.join(PYPROJECT), "[tool.poetry]\nname = \"billing\"\nversion = \"2.0.0\"\n").unwrap();
+        assert!(is_project(&d));
+        assert_eq!(project_version(&read_pyproject(&d).unwrap()).as_deref(), Some("2.0.0"));
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"billing\"\ndynamic = [\"version\"]\n").unwrap();
+        assert_eq!(project_version(&read_pyproject(&d).unwrap()), None);
+    }
+
+    #[test]
+    fn uv_lock_becomes_the_graph() {
+        let d = tmp();
+        std::fs::write(d.join("uv.lock"), r#"version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "acme-money"
+version = "1.2.0"
+source = { editable = "libs/money" }
+
+[[package]]
+name = "billing"
+version = "0.4.0"
+source = { editable = "services/billing" }
+dependencies = [
+    { name = "acme-money" },
+    { name = "fastapi" },
+    { name = "uvloop", marker = "sys_platform != 'win32'" },
+]
+
+[package.optional-dependencies]
+cli = [{ name = "fastapi", extra = ["standard"] }]
+
+[package.dev-dependencies]
+dev = [{ name = "pytest" }]
+
+[[package]]
+name = "fastapi"
+version = "0.115.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/fastapi-0.115.6.tar.gz", hash = "sha256:aaaa", size = 1 }
+wheels = [{ url = "https://files.pythonhosted.org/fastapi-0.115.6-py3-none-any.whl", hash = "sha256:bbbb", size = 1 }]
+
+[[package]]
+name = "pytest"
+version = "8.3.4"
+source = { registry = "https://pypi.acme.internal/simple" }
+wheels = [{ url = "https://pypi.acme.internal/pytest-8.3.4-py3-none-any.whl", hash = "sha256:cccc", size = 1 }]
+
+[[package]]
+name = "uvloop"
+version = "0.21.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dddd", size = 1 }]
+"#).unwrap();
+        let g = lock_graph(&d).unwrap();
+        assert_eq!(g["roots"], serde_json::json!({ "acme-money": "pkg:pypi/acme-money@1.2.0", "billing": "pkg:pypi/billing@0.4.0" }));
+        assert_eq!(
+            g["packages"]["pkg:pypi/billing@0.4.0"],
+            serde_json::json!({ "workspace": true, "dependencies": [
+                { "id": "pkg:pypi/acme-money@1.2.0" },
+                { "extras": ["standard"], "id": "pkg:pypi/fastapi@0.115.6", "optional": true },
+                { "id": "pkg:pypi/fastapi@0.115.6" },
+                { "id": "pkg:pypi/pytest@8.3.4", "kind": "dev" },
+                { "id": "pkg:pypi/uvloop@0.21.0", "markers": "sys_platform != 'win32'" },
+            ] })
+        );
+        assert_eq!(g["packages"]["pkg:pypi/fastapi@0.115.6"], serde_json::json!({ "hashes": ["sha256:aaaa", "sha256:bbbb"] }));
+        assert_eq!(g["packages"]["pkg:pypi/pytest@8.3.4"]["source"], serde_json::json!({ "type": "registry", "url": "https://pypi.acme.internal/simple" }));
+    }
+
+    #[test]
+    fn imports_are_read_by_their_top_level_module() {
+        let src = "import os, acme_money.fx as fx\nfrom billing.core import invoice  # comment\nfrom . import local\nfrom .sub import x\n    import json\nx = 'import nope'\n";
+        assert_eq!(imported_modules(src), vec!["os", "acme_money", "billing", "json"]);
+    }
+
+    #[test]
+    fn a_compile_error_fails_its_own_project() {
+        let dirs: Vec<String> = ["py/money", "py/billing", "py/money-extra"].iter().map(|s| s.to_string()).collect();
+        let report = "*** Error compiling 'py/money/src/acme_money/__init__.py'...\n  File \"py/money/src/acme_money/__init__.py\", line 1\nSyntaxError: expected ':'\n";
+        assert_eq!(failed_projects(report, &dirs), vec!["py/money".to_string()]);
+        assert_eq!(failed_projects("Traceback (most recent call last):\n", &dirs), dirs);
+    }
+
+    #[test]
+    fn the_entry_is_the_import_package() {
+        let d = tmp();
+        std::fs::write(d.join(PYPROJECT), "[project]\nname = \"Acme-Money.Core\"\n").unwrap();
+        let v = read_pyproject(&d).unwrap();
+        // no code yet: its manifest
+        assert_eq!(main_file(&d, &v), "pyproject.toml");
+        std::fs::create_dir_all(d.join("tests")).unwrap();
+        std::fs::write(d.join("tests/__init__.py"), "").unwrap();
+        std::fs::write(d.join("cli.py"), "").unwrap();
+        assert_eq!(main_file(&d, &v), "cli.py");
+        std::fs::create_dir_all(d.join("other")).unwrap();
+        std::fs::write(d.join("other/__init__.py"), "").unwrap();
+        assert_eq!(main_file(&d, &v), "other/__init__.py");
+        std::fs::write(d.join("acme_money_core.py"), "").unwrap();
+        assert_eq!(main_file(&d, &v), "acme_money_core.py");
+        std::fs::create_dir_all(d.join("src/acme_money_core")).unwrap();
+        std::fs::write(d.join("src/acme_money_core/__init__.py"), "").unwrap();
+        assert_eq!(main_file(&d, &v), "src/acme_money_core/__init__.py");
+    }
+}
+
+/// The workspace's resolved packages from its `uv.lock`, by package URL: `roots` (each workspace project's normalized
+/// name → its purl) and `packages` (purl → `hashes` (the sdist's and every wheel's), `source` (an index other than
+/// PyPI's, git, a path or URL), `workspace: true` for the workspace's own projects, `dependencies`: `{ id, markers?,
+/// extras?, optional?, kind? }` - optional dependencies' edges `optional`, dependency groups' `kind: "dev"` (with
+/// `group` when it isn't `dev`)). None without a uv.lock.
+pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let lock: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("uv.lock")).ok()?).ok()?;
+    let packages = lock.get("package")?.as_array()?;
+    let purl = |n: &str, v: &str| format!("pkg:pypi/{}@{v}", normalize_name(n));
+    // name → its versions (a dependency names its version only when several are locked)
+    let mut versions: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for p in packages {
+        if let (Some(n), Some(v)) = (p.get("name").and_then(|x| x.as_str()), p.get("version").and_then(|x| x.as_str())) {
+            versions.entry(normalize_name(n)).or_default().push(v.to_string());
+        }
+    }
+    // the workspace's own projects (a dynamic version locks none: "0", as their nodes)
+    let workspace: std::collections::HashSet<String> = packages
+        .iter()
+        .filter(|p| p.get("source").and_then(|s| s.as_table()).is_some_and(|s| s.contains_key("editable") || s.contains_key("virtual") || s.contains_key("workspace")))
+        .filter_map(|p| p.get("name")?.as_str().map(normalize_name))
+        .collect();
+    let edge = |d: &toml::Value, extra: serde_json::Map<String, serde_json::Value>| -> Option<serde_json::Value> {
+        let n = normalize_name(d.get("name")?.as_str()?);
+        let v = d
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| versions.get(&n).and_then(|vs| (vs.len() == 1).then(|| vs[0].clone())))
+            .or_else(|| (workspace.contains(&n) && !versions.contains_key(&n)).then(|| "0".to_string()))?;
+        let mut e = serde_json::Map::new();
+        e.insert("id".into(), json!(format!("pkg:pypi/{n}@{v}")));
+        if let Some(m) = d.get("marker").and_then(|m| m.as_str()) {
+            e.insert("markers".into(), json!(m));
+        }
+        if let Some(x) = d.get("extra").and_then(|x| x.as_array()).filter(|x| !x.is_empty()) {
+            let mut x: Vec<&str> = x.iter().filter_map(|v| v.as_str()).collect();
+            x.sort();
+            e.insert("extras".into(), json!(x));
+        }
+        e.extend(extra);
+        Some(serde_json::Value::Object(e))
+    };
+    let mut out = serde_json::Map::new();
+    let mut roots = serde_json::Map::new();
+    for p in packages {
+        let Some(name) = p.get("name").and_then(|x| x.as_str()) else { continue };
+        let version = p.get("version").and_then(|x| x.as_str()).unwrap_or("0");
+        let id = purl(name, version);
+        let mut node = serde_json::Map::new();
+        let source = p.get("source").and_then(|s| s.as_table());
+        if source.is_some_and(|s| s.contains_key("editable") || s.contains_key("virtual") || s.contains_key("workspace")) {
+            node.insert("workspace".into(), json!(true));
+            roots.insert(normalize_name(name), json!(id));
+        } else if let Some(s) = source {
+            let kind = ["git", "path", "directory", "url"].into_iter().find(|k| s.contains_key(*k));
+            match (kind, s.get("registry").and_then(|r| r.as_str())) {
+                (Some(k), _) => {
+                    node.insert("source".into(), json!({ "type": if k == "directory" { "path" } else { k }, "url": s.get(k).and_then(|u| u.as_str()).unwrap_or_default() }));
+                }
+                (None, Some(r)) if !r.starts_with("https://pypi.org/simple") => {
+                    node.insert("source".into(), json!({ "type": "registry", "url": r }));
+                }
+                _ => {}
+            }
+        }
+        let mut hashes: Vec<String> = p.get("sdist").and_then(|s| s.get("hash")).and_then(|h| h.as_str()).map(String::from).into_iter().collect();
+        hashes.extend(p.get("wheels").and_then(|w| w.as_array()).into_iter().flatten().filter_map(|w| w.get("hash")?.as_str().map(String::from)));
+        hashes.sort();
+        hashes.dedup();
+        if !hashes.is_empty() {
+            node.insert("hashes".into(), json!(hashes));
+        }
+        let mut deps: Vec<serde_json::Value> = p.get("dependencies").and_then(|d| d.as_array()).into_iter().flatten().filter_map(|d| edge(d, Default::default())).collect();
+        for (_, list) in p.get("optional-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
+            deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, [("optional".to_string(), json!(true))].into_iter().collect())));
+        }
+        for (group, list) in p.get("dev-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
+            let mut extra: serde_json::Map<String, serde_json::Value> = [("kind".to_string(), json!("dev"))].into_iter().collect();
+            if group != "dev" {
+                extra.insert("group".into(), json!(group));
+            }
+            deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, extra.clone())));
+        }
+        crate::toolchain::sort_edges(&mut deps);
+        deps.dedup();
+        if !deps.is_empty() {
+            node.insert("dependencies".into(), json!(deps));
+        }
+        out.insert(id, serde_json::Value::Object(node));
+    }
+    Some(json!({ "roots": roots, "packages": out }))
+}
+
+/// The interpreter the workspace uses (`3.13.7`), when it runs.
+pub fn python_version(root: &Path) -> Option<String> {
+    // (asked once per workspace a run: every project's graph records it)
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    cache
+        .entry(root.to_path_buf())
+        .or_insert_with(|| {
+            let out = Command::new(python(root).ok()?).arg("--version").output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            text.split_whitespace().nth(1).map(String::from)
+        })
+        .clone()
+}

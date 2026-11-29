@@ -115,14 +115,19 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
     };
     let base = if is_root { ws.root.clone() } else { ws.root.join(root_dir) };
     let own_ignore = own_ignore_file(&base)?;
+    // a core env's component: never what its toolchain generates - a venv, caches, build output (whatever its
+    // .gitignore says)
+    let core = crate::core_envs::for_dir(&ws.root, &base);
     let mut out = Vec::new();
     let walker = ignore::WalkBuilder::new(&base)
         .standard_filters(false)
         .hidden(false)
         .follow_links(true)
-        .filter_entry(|e| {
+        .filter_entry(move |e| {
             let name = e.file_name().to_string_lossy();
-            !(e.file_type().is_some_and(|t| t.is_dir()) && SCAN_SKIP_DIRS.contains(&name.as_ref()))
+            let dir = e.file_type().is_some_and(|t| t.is_dir());
+            // (and never an npm project inside it - a bundled web UI with its own package.json is that project's)
+            !(dir && (SCAN_SKIP_DIRS.contains(&name.as_ref()) || core.is_some_and(|c| c.generated_dir(&name, e.depth()) || (e.depth() > 0 && e.path().join("package.json").is_file()))))
         })
         .build();
     for entry in walker {
@@ -149,6 +154,9 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
             continue;
         }
         if ws.ignored(&ws_rel) {
+            continue;
+        }
+        if core.is_some_and(|c| c.generated_file(&rel)) {
             continue;
         }
         if !ws.track_all_files && IGNORE_ROOT_ONLY.contains(&rel.as_str()) {

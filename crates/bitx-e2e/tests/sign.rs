@@ -217,3 +217,106 @@ fn the_default_view_the_legacy_lines_and_the_report() {
     assert!(out.contains("- (1/3) [Compiler: TSCompiler]") && out.contains("✔ (1/3) [Compiler: TSCompiler] Completed successfully in"), "{out}");
     assert!(out.contains("✔ Running build pipeline using 1 environment(s), total 3 tasks."), "{out}");
 }
+
+/// A Python project snapped without its build and exported: (the case, its `id@hash`). The workspace takes Python
+/// components (as `bitx init` writes it).
+fn exported_unbuilt_python() -> (Helper, String) {
+    exported_unbuilt_python_with("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n")
+}
+
+fn exported_unbuilt_python_with(source: &str) -> (Helper, String) {
+    exported_unbuilt_python_locked(source, None)
+}
+
+/// … with a uv.lock at the workspace root (`lock`): its snap records the dependency graph read from it.
+fn exported_unbuilt_python_locked(source: &str, lock: Option<&str>) -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", source);
+    if let Some(lock) = lock {
+        h.write("uv.lock", lock);
+    }
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/money@{head}"))
+}
+
+#[test]
+fn sign_builds_a_python_project_with_its_own_toolchain() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_python();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
+    assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+}
+
+#[test]
+fn a_python_project_that_doesnt_compile_records_a_failed_build() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_python_with("def fmt(amount: int) -> str\n    return 1\n");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
+    let compile = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "compile").cloned().unwrap();
+    assert!(!compile["errors"].as_array().unwrap().is_empty(), "{compile}");
+}
+
+/// money requiring six 1.16.0, locked with six's real hashes (`six_hash`: its wheel's)
+fn six_lock(six_hash: &str) -> String {
+    format!("version = 1\nrequires-python = \">=3.9\"\n\n[[package]]\nname = \"acme-money\"\nversion = \"1.2.0\"\nsource = {{ editable = \"money\" }}\ndependencies = [{{ name = \"six\" }}]\n\n[[package]]\nname = \"six\"\nversion = \"1.16.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\nwheels = [{{ url = \"https://files.pythonhosted.org/packages/d9/5a/e7c31adbe875f2abbb91bd84cf2dc52d792b5a01506781dbcf25c91daf11/six-1.16.0-py2.py3-none-any.whl\", hash = \"sha256:{six_hash}\", size = 11053 }}]\n")
+}
+
+const SIX_WHEEL_SHA256: &str = "8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254";
+
+#[test]
+fn sign_installs_exactly_what_the_python_projects_version_recorded() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let src = "import six\n\ndef fmt(amount: int) -> str:\n    return six.text_type(amount)\n";
+    let (h, id) = exported_unbuilt_python_locked(src, Some(&six_lock(SIX_WHEEL_SHA256)));
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap_or_else(|| panic!("no install task: {v}"));
+    assert_eq!(install["errors"], serde_json::json!([]), "{install}");
+}
+
+#[test]
+fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    // the recorded hash isn't six's: pip's --require-hashes refuses the download
+    let (h, id) = exported_unbuilt_python_locked("import six\n", Some(&six_lock(&"0".repeat(64))));
+    let scope = signer(&h, "signer");
+    let (_, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
+    let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap();
+    assert!(!install["errors"].as_array().unwrap().is_empty(), "{install}");
+}

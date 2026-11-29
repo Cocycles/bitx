@@ -378,6 +378,7 @@ pub(crate) fn issue_text(t: &str) -> (&'static str, &'static str) {
     match t {
         "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
         "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
+        "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),
         "SelfReference" => ("a component has an import statement that points to itself", "edit the file and change the import statement to a relative path"),
         "PinnedDependencies" => ("dependencies on workspace components with a version set by config (\"bit deps set\", variants or env), not the workspace version", "to use the workspace version, remove the version from the config, e.g. \"bitx deps unset <component> <package>\""),
         "DeprecatedDependencies" => ("dependencies used in the code were deprecated", "replace them with alternative dependencies. or remove them if not needed anymore"),
@@ -842,12 +843,12 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
-    // previews load the components' compiled output: whatever changed since the last compile first. Cargo crates
-    // aside - no preview reads a crate's build, and a `cargo build` of the workspace could take minutes
+    // previews load the components' compiled output: whatever changed since the last compile first. Crates and
+    // Python projects aside - no preview reads their build, and a `cargo build` of the workspace could take minutes
     // (all of them - no filter - in a workspace without crates: a long id list makes compile's selection slow)
     let bitmap = ws.bitmap()?;
     let (crates, previewed): (Vec<_>, Vec<_>) =
-        bitmap.available_on_lane().filter(|e| e.root_dir() != ".").partition(|e| ws.root.join(e.root_dir()).join("Cargo.toml").is_file());
+        bitmap.available_on_lane().filter(|e| e.root_dir() != ".").partition(|e| bit_core::toolchain::Toolchain::of(&ws.root, &ws.root.join(e.root_dir())).is_some());
     let only: Vec<String> = if crates.is_empty() { Vec::new() } else { previewed.iter().map(|e| e.id().to_string()).collect() };
     // (a progress line until the UI prints: compiling and loading a big workspace take a while)
     let prog = crate::progress_view::Progress::start("bitx start");

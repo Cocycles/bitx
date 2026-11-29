@@ -182,7 +182,11 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // the versions the snap recorded (its dependency graph): the build is the one the developer built and tested, and
     // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
     // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
-    let mut installed = crate::install::install(&ws, remote, false, false, false, false).context("installing the components' dependencies")?;
+    // (core env components aren't installed here: their build installs them from each version's graph)
+    crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let installed = crate::install::install(&ws, remote, false, false, false, false);
+    crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut installed = installed.context("installing the components' dependencies")?;
     // the envs' peers installed for their components, as legacy's sign installs its capsules (installPeersFromEnvs):
     // an env's test runner's types (`@types/jest`) and the like, which the components' own dependencies don't name
     let mut peers = env_peers(&ws, repo, &versions)?;
@@ -197,7 +201,10 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     if !peers.is_empty() {
         add_root_policy(&ws, &peers)?;
         // forced: this process read workspace.jsonc already, the policy it just changed isn't in that read
-        installed = crate::install::install(&ws, remote, true, false, false, false).context("installing the envs' peers")?;
+        crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let again = crate::install::install(&ws, remote, true, false, false, false);
+        crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
+        installed = again.context("installing the envs' peers")?;
     }
     // an install that couldn't fetch a package laid nothing out: the build would run against an empty node_modules
     if installed.fetch_failed {
@@ -205,9 +212,15 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     let thousands = |n: usize| n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",");
     phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the cache", thousands(installed.packages), thousands(installed.packages_cached))));
+    // crates, Python projects, Java modules: built by their core env (compile, tests, the isolated build), not the
+    // JavaScript pipeline
+    let bitmap = ws.bitmap()?;
+    let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let (core_versions, js_versions): (Vec<_>, Vec<_>) =
+        versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
     // the components' whole pipelines: a task bitx doesn't run fails the sign before anything is built (a build that
     // skipped one is never recorded as one)
-    let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &versions)?;
+    let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
     if !unsupported.is_empty() && !opts.partial {
         let lines: Vec<String> = unsupported.iter().map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
         bail!("bitx sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
@@ -222,10 +235,17 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     for (_, _, hash) in &versions {
         clear_build_data(repo, hash)?;
     }
-    let pairs: Vec<(ComponentId, String)> = versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
+    let pairs: Vec<(ComponentId, String)> = js_versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
     let t_build = std::time::Instant::now();
     let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().collect();
-    let build = crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })?;
+    let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })? };
+    if !core_versions.is_empty() {
+        let items: Vec<(ComponentId, String, String)> = core_versions.iter().filter_map(|(id, _, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+        let core = crate::local_build::build_core(&ws, &items)?;
+        build.built.extend(core.built);
+        build.failed.extend(core.failed);
+        build.tasks.extend(core.tasks);
+    }
     report.build_ms = t_build.elapsed().as_millis();
     report.tasks = build.tasks.clone();
     report.phases = phases;
@@ -481,7 +501,8 @@ fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace> {
     crate::platform::link_dir_absolute(&scope_real, &dir.join(".bit"))?;
     // the scope's dependency-resolver config (Ripple writes its overrides and allowScripts into scope.jsonc)
     // (nothing new is created in it: its default scope is only there to make it a workspace)
-    let mut config = json!({ "teambit.workspace/workspace": { "name": "sign", "defaultScope": "bitx-sign" } });
+    // (it takes every core env's components: a Python project or a Java module checked out here builds as one)
+    let mut config = json!({ "teambit.workspace/workspace": { "name": "sign", "defaultScope": "bitx-sign", "languages": crate::toolchain::INIT_LANGUAGES } });
     if let Some(dr) = scope_jsonc(scope_dir).and_then(|c| c.get("teambit.dependencies/dependency-resolver").cloned()) {
         config["teambit.dependencies/dependency-resolver"] = dr;
     }

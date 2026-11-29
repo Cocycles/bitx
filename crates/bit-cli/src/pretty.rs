@@ -552,6 +552,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
     match t {
         "MissingPackagesDependenciesOnFs" => "missing packages",
         "RelativeComponentsAuthored" => "relative import into",
+        "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
         "MergeConfigHasConflict" => "config conflicts in merge-conflict",
         "PinnedDependencies" => "workspace dependency pinned by config",

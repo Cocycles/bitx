@@ -21,6 +21,8 @@ pub const SERVICE: &str = "service";
 const NPM_SERVERS: &[&str] = &["express", "fastify", "koa", "hono", "@nestjs/core", "@apollo/server", "apollo-server", "@grpc/grpc-js"];
 /// crates that make a crate a server
 const RUST_SERVERS: &[&str] = &["axum", "actix-web", "rocket", "tonic", "warp"];
+/// Python distributions that make a project a server
+const PYTHON_SERVERS: &[&str] = &["fastapi", "flask", "django", "starlette", "litestar", "aiohttp", "tornado", "sanic", "grpcio", "quart", "falcon"];
 /// npm packages that alone make a package a runnable app
 const NPM_APPS: &[&str] = &["next", "expo", "react-native", "electron", "astro", "nuxt", "@sveltejs/kit"];
 
@@ -29,7 +31,7 @@ const NPM_APPS: &[&str] = &["next", "expo", "react-native", "electron", "astro",
 pub struct KindInfo {
     pub kind: Option<&'static str>,
     pub reason: String,
-    /// `package` (npm, pnpm, Yarn, Bun) or `crate` (Cargo)
+    /// `package` (npm, pnpm, Yarn, Bun), `crate` (Cargo) or `project` (Python)
     pub manifest_type: &'static str,
 }
 
@@ -75,10 +77,9 @@ pub fn detect_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
         let pj: Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).unwrap_or(Value::Null);
         return npm_kind(&pj, rel, importers);
     }
-    if let Ok(src) = std::fs::read_to_string(dir.join("Cargo.toml")) {
-        let toml: toml::Value = toml::from_str(&src).unwrap_or(toml::Value::Table(Default::default()));
-        let has = |f: &str| dir.join(f).is_file();
-        return cargo_kind(&toml, rel, importers, has("src/lib.rs"), has("src/main.rs") || dir.join("src/bin").is_dir());
+    // a crate, a Python project, a Java module: its core env's
+    if let Some(t) = crate::toolchain::Toolchain::of_dir(dir) {
+        return crate::core_envs::of(t).kind(dir, rel, importers);
     }
     KindInfo { kind: None, reason: "no manifest".into(), manifest_type: "package" }
 }
@@ -153,13 +154,67 @@ pub fn cargo_kind(toml: &toml::Value, rel: &str, importers: usize, has_lib: bool
     info(None, "no signal".into())
 }
 
+/// A Python project's kind. `importable`: it has a package or module to import (not just a script).
+pub fn python_kind(v: &toml::Value, rel: &str, importers: usize, importable: bool) -> KindInfo {
+    let info = |kind: Option<&'static str>, reason: String| KindInfo { kind, reason, manifest_type: "project" };
+    if let Some(k) = declared(crate::python::bit_settings(v).and_then(|b| b.get("kind")).and_then(|k| k.as_str())) {
+        return info(Some(k), "declared in pyproject.toml (tool.bit.kind)".into());
+    }
+    // the distributions it depends on: PEP 508 requirements' names, Poetry's keys
+    let requirement_name = |r: &str| -> String { r.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))).next().unwrap_or("").to_ascii_lowercase().replace('_', "-") };
+    let mut deps: Vec<String> = v.get("project").and_then(|p| p.get("dependencies")).and_then(|d| d.as_array()).into_iter().flatten().filter_map(|d| d.as_str()).map(requirement_name).collect();
+    deps.extend(v.get("tool").and_then(|t| t.get("poetry")).and_then(|p| p.get("dependencies")).and_then(|d| d.as_table()).into_iter().flatten().map(|(k, _)| k.to_ascii_lowercase().replace('_', "-")));
+    if let Some(s) = deps.iter().find(|d| PYTHON_SERVERS.contains(&d.as_str())) {
+        return info(Some(SERVICE), format!("depends on {s}"));
+    }
+    let scripts = v.get("project").and_then(|p| p.get("scripts")).or_else(|| v.get("tool")?.get("poetry")?.get("scripts")).and_then(|s| s.as_table()).is_some_and(|t| !t.is_empty());
+    if importable && importers > 0 {
+        return info(Some(LIBRARY), importers_reason(importers));
+    }
+    if scripts {
+        return info(Some(APP), "has scripts (project.scripts)".into());
+    }
+    if let Some((k, folder)) = folder_kind(rel) {
+        return info(Some(k), format!("in {folder}"));
+    }
+    if importable {
+        return info(Some(LIBRARY), "an importable package".into());
+    }
+    info(None, "no signal".into())
+}
+
+/// A Java module's kind.
+pub fn java_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
+    let info = |kind: Option<&'static str>, reason: String| KindInfo { kind, reason, manifest_type: "module" };
+    if let Some(k) = declared(crate::java::bit_setting(dir, "kind").as_deref()) {
+        let file = if dir.join(crate::java::POM).is_file() { "pom.xml (bit.kind property)" } else { "gradle.properties (bit.kind)" };
+        return info(Some(k), format!("declared in {file}"));
+    }
+    if let Some((k, why)) = crate::java::kind_signal(dir).filter(|(k, _)| *k == SERVICE) {
+        return info(Some(k), why);
+    }
+    if importers > 0 {
+        return info(Some(LIBRARY), importers_reason(importers));
+    }
+    if let Some((k, why)) = crate::java::kind_signal(dir) {
+        return info(Some(k), why);
+    }
+    if let Some((k, folder)) = folder_kind(rel) {
+        return info(Some(k), format!("in {folder}"));
+    }
+    if dir.join("src/main").is_dir() {
+        return info(Some(LIBRARY), "a library module (src/main)".into());
+    }
+    info(None, "no signal".into())
+}
+
 /// One unit of a manifest-mode workspace, as `bitx status` lists it.
 #[derive(Debug, Clone)]
 pub struct Unit {
     pub id: ComponentId,
     pub path: String,
     pub kind: KindInfo,
-    /// its manifest version (package.json / Cargo.toml)
+    /// its manifest version (package.json / Cargo.toml / pyproject.toml)
     pub version: Option<String>,
     /// how many exports its public API has (None: not read - no entry, or it failed)
     pub exports: Option<usize>,
@@ -250,8 +305,9 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 let dir = ws.root.join(e.root_dir());
                 let dependents = users.get(&id).map_or(0, |u| u.len());
                 let kind = detect_kind(&dir, e.root_dir(), dependents);
-                // syntax only (no TypeScript checker): the exports of its entry points
-                let exports = (dir.is_dir() && dir.join(e.main_file()).is_file()).then(|| {
+                // syntax only (no TypeScript checker): the exports of its entry points (not for a core env whose API
+                // reader is too slow for every status)
+                let exports = (dir.is_dir() && dir.join(e.main_file()).is_file() && crate::core_envs::for_dir(&ws.root, &dir).is_none_or(|c| c.api_in_status())).then(|| {
                     let api = crate::api::package_api_in(&id.to_string(), &dir, e.main_file(), &packages);
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });

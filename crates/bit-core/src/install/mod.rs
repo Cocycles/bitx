@@ -23,6 +23,10 @@ use crate::platform::Canonical;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Set by `bitx sign`: install leaves core env components (crates, Python projects, Java modules) alone - sign
+/// installs them from each version's recorded dependency graph, so the build gets exactly what the snap recorded.
+pub static SKIP_CORE_ENV_INSTALLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -36,6 +40,16 @@ use crate::repo::Repository;
 use crate::workspace::files::{component_files, WorkspaceIgnore};
 use crate::workspace::Workspace;
 use registry::{Downloader, Registries, Store};
+
+/// What a language toolchain installed for its components.
+#[derive(Debug, Clone)]
+pub struct ToolchainInstall {
+    pub toolchain: crate::toolchain::Toolchain,
+    pub components: usize,
+    pub ok: bool,
+    /// nothing changed since its last install: nothing ran
+    pub up_to_date: bool,
+}
 
 #[derive(Debug, Default)]
 pub struct InstallReport {
@@ -70,8 +84,9 @@ pub struct InstallReport {
     /// Bit's core aspects weren't linked: the workspace's envs and aspects need them, and Bit's runtime isn't on this
     /// machine - an install never downloads it. They're linked once it is (the first build, test or lint, or `bitx link`).
     pub core_aspects_pending: bool,
-    /// Cargo crates whose dependencies `cargo fetch` got (count, whether it succeeded)
-    pub cargo: Option<(usize, bool)>,
+    /// what the language toolchains installed for their components (Cargo crates: `cargo fetch`; Python
+    /// projects: into the workspace's .venv)
+    pub toolchains: Vec<ToolchainInstall>,
     /// packages resolved from the registry (not in any stored graph)
     pub resolved: usize,
     pub resolve_ms: u128,
@@ -215,6 +230,8 @@ fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: b
         second.resolved += first.resolved;
         second.lock_written |= first.lock_written;
         second.up_to_date = false;
+        // (the toolchains installed in the first pass; the second found them up to date)
+        second.toolchains = first.toolchains;
         for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared)] {
             let later = std::mem::replace(all, mine);
             all.extend(later.into_iter().filter(|a| !all.contains(a)).collect::<Vec<_>>());
@@ -236,6 +253,7 @@ fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: b
         all.extend(later.into_iter().filter(|a| !all.contains(a)).collect::<Vec<_>>());
     }
     second.up_to_date = false;
+    second.toolchains = first.toolchains;
     second.lock_written |= first.lock_written;
     second.packages_downloaded += first.packages_downloaded;
     second.bytes_downloaded += first.bytes_downloaded;
@@ -312,17 +330,29 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // "lockfile": "pnpm": bitx's installer writes pnpm-lock.yaml too; without it, one in the workspace goes stale
     let pnpm_lockfile = !pnpm_mode && pnpm_lock::configured(ws.config()?.as_ref());
     report.pnpm_lock_unsynced = !pnpm_mode && !pnpm_lockfile && ws.root.join(pnpm_lock::PNPM_LOCK).is_file();
-    let crates = bitmap.entries.iter().filter(|e| e.root_dir() != "." && ws.root.join(e.root_dir()).join("Cargo.toml").is_file()).count();
-    if crates > 0 {
-        // a missing toolchain fails the crates, not the npm install
-        let ok = match crate::cargo::run(&ws.root, &["fetch".to_string()]) {
-            Ok(ok) => ok,
-            Err(e) => {
-                report.failures.push(format!("cargo fetch: {e:#}"));
-                false
-            }
-        };
-        report.cargo = Some((crates, ok));
+    // components their own toolchain installs; a missing toolchain fails them, not the npm install
+    let mut by_toolchain: std::collections::BTreeMap<crate::toolchain::Toolchain, Vec<String>> = Default::default();
+    for e in bitmap.entries.iter().filter(|e| e.is_available_on_current_lane() && !e.is_soft_removed()) {
+        let dir = e.root_dir();
+        if let Some(env) = crate::core_envs::for_dir(&ws.root, &ws.root.join(dir)).filter(|env| env.installs(ws, dir)) {
+            by_toolchain.entry(env.toolchain()).or_default().push(dir.to_string());
+        }
+    }
+    // (sign installs core env components itself, from each version's recorded dependency graph)
+    if SKIP_CORE_ENV_INSTALLS.load(std::sync::atomic::Ordering::Relaxed) {
+        by_toolchain.clear();
+    }
+    for (t, dirs) in by_toolchain {
+        let env = crate::core_envs::of(t);
+        // (planning only, or writing the lockfile: nothing installed)
+        if (plan_only || lockfile_only) && !env.installs_when_planning() {
+            continue;
+        }
+        let outcome = env.install(ws, &dirs, force == Force::Repair).unwrap_or_else(|e| {
+            report.failures.push(format!("{}: {e:#}", env.install_command()));
+            crate::toolchain::Installed::Failed
+        });
+        report.toolchains.push(ToolchainInstall { toolchain: t, components: dirs.len(), ok: outcome != crate::toolchain::Installed::Failed, up_to_date: outcome == crate::toolchain::Installed::UpToDate });
     }
     // nothing for node_modules (e.g. a Cargo-only workspace) - unless the workspace policy declares packages
     // (they're the root's, components or not, as legacy installs them)
@@ -5489,14 +5519,15 @@ pub fn relink_installed_package(nm: &Path, name: &str) -> Result<Option<PathBuf>
     Ok(Some(target))
 }
 
-/// The workspace's npm components (not Cargo crates: cargo fetches them) with their stored versions.
+/// The workspace's npm components (not crates or Python projects: their toolchains install them) with their
+/// stored versions.
 /// (each component's stored Version read in parallel: a big workspace has hundreds)
 fn workspace_components(ws: &Workspace, repo: &Repository, bitmap: &crate::workspace::BitMap) -> Vec<WsComponent> {
     bitmap
         .entries
         .par_iter()
         .filter(|e| e.root_dir() != "." && e.is_available_on_current_lane())
-        .filter(|e| !ws.root.join(e.root_dir()).join("Cargo.toml").is_file())
+        .filter(|e| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(e.root_dir())).is_none())
         // a component deleted locally (until it's snapped) isn't the workspace's: its package comes from its scope
         .filter(|e| !e.is_soft_removed())
         .map(|e| {

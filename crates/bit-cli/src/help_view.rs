@@ -67,8 +67,8 @@ pub enum Here {
     /// in a repository that isn't a Bit workspace but declares packages (what `bitx init` would discover)
     Repo {
         packages: usize,
-        /// its packages come from a package.json (else Cargo)
-        npm: bool,
+        /// its root manifest: package.json, Cargo.toml or pyproject.toml
+        manifest: &'static str,
         ci: Ci,
     },
     /// neither
@@ -84,7 +84,7 @@ impl Here {
         match bit_core::workspace::Workspace::unmanaged_root(cwd) {
             Some(root) => Here::Repo {
                 packages: bit_core::workspace::manifest::discover(&root, None).map(|d| d.len()).unwrap_or(0),
-                npm: root.join("package.json").is_file(),
+                manifest: bit_core::toolchain::root_manifest(&root),
                 ci: Ci::detect(&root),
             },
             None => Here::Nothing,
@@ -236,7 +236,7 @@ fn render(name: &str, here: &Here, st: &crate::pretty::Style) -> String {
                 rows.push(("Ship", vec![Cell::Cmd("push and open a pull request".into()), note("CI snaps it to a lane; merging tags it")]));
                 rows.push(("Stay in sync", vec![cmd("checkout head")]));
             } else if ws.manifest_mode {
-                let manifest = if ws.root.join("package.json").is_file() { "package.json" } else { "Cargo.toml" };
+                let manifest = bit_core::toolchain::root_manifest(&ws.root);
                 rows.push(("Ship", vec![cmd("tag"), cmd("export"), Cell::Cmd(format!("(versions written to your {manifest})"))]));
                 rows.push(("Stay in sync", vec![cmd("checkout head")]));
             } else {
@@ -249,7 +249,7 @@ fn render(name: &str, here: &Here, st: &crate::pretty::Style) -> String {
             .chain(ci.row(name, false))
             .collect()
         }
-        Here::Repo { packages, npm, ci } => {
+        Here::Repo { packages, manifest, ci } => {
             let found = match packages {
                 0 => String::new(),
                 1 => format!(" {name} found 1 package."),
@@ -258,7 +258,7 @@ fn render(name: &str, here: &Here, st: &crate::pretty::Style) -> String {
             out += &format!("This repo isn't a Bit workspace yet.{found}\n\n");
             vec![
                 ("See what your changes break", vec![cmd("impact"), note("(no setup needed)")]),
-                ("Make it a Bit workspace", vec![cmd("init"), note(if *npm { "keeps your package.json" } else { "keeps your Cargo.toml" })]),
+                ("Make it a Bit workspace", vec![cmd("init"), note(&format!("keeps your {manifest}"))]),
             ]
             .into_iter()
             .chain(ci.row(name, true))

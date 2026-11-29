@@ -789,6 +789,45 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
         crate::progress::log(&format!("snap: {n} dependencies graphs in {:?}", t.elapsed()));
     }
+    // crates, Python projects: each version's dependency graph, read from its language's own lock (uv.lock,
+    // Cargo.lock - the tool's source of truth) - in bitx's own schema, which legacy Bit skips
+    {
+        let version_of: HashMap<ComponentId, String> = preps.iter().map(|p| (p.s.id.clone(), p.name.clone())).collect();
+        let mut locks: HashMap<crate::toolchain::Toolchain, Option<Value>> = HashMap::new();
+        // per env: a workspace package's lock purl → (`id@version`, its purl at that version)
+        let mut components: HashMap<crate::toolchain::Toolchain, HashMap<String, (String, String)>> = HashMap::new();
+        for e in bitmap.entries.iter().filter(|e| e.is_available_on_current_lane()) {
+            let dir = ws.root.join(e.root_dir());
+            let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
+            let t = env.toolchain();
+            let lock = locks.entry(t).or_insert_with(|| env.lock_graph(&ws.root).map(|(_, g)| g));
+            let (Some(lock), Some(name)) = (lock.as_ref(), env.lock_name(&dir)) else { continue };
+            let Some(old) = lock["roots"][name.as_str()].as_str() else { continue };
+            let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
+            if version.is_empty() {
+                continue;
+            }
+            let renamed = format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old));
+            components.entry(t).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
+        }
+        for (b, p) in built.iter_mut().zip(preps.iter()) {
+            if p.s.pending_delete {
+                continue;
+            }
+            let dir = ws.root.join(p.entry.root_dir());
+            let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
+            let t = env.toolchain();
+            let (Some(Some(lock)), Some(name)) = (locks.get(&t), env.lock_name(&dir)) else { continue };
+            let Some(root) = lock["roots"][name.as_str()].as_str() else { continue };
+            // (the toolchain's version, asked once per workspace; the requirement, the component's own)
+            let tools = env.toolchains(&ws.root, &dir);
+            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&t).unwrap_or(&HashMap::new()), &tools) {
+                let src = RawObject::source(bytes);
+                b.v["dependenciesGraphRef"] = src.hash.clone().into();
+                b.sources.push(src);
+            }
+        }
+    }
     {
         let bit_dir = ws.root.join("node_modules").join(crate::install::BIT_RUNTIME);
         // (each component's file contents read in parallel)

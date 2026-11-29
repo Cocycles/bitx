@@ -185,7 +185,7 @@ fn check_aspect_keys(config: &serde_json::Value) -> Result<()> {
 pub fn not_a_workspace(start: &Path) -> String {
     match Workspace::unmanaged_root(start) {
         Some(root) => {
-            let manifest = if root.join("package.json").is_file() { "package.json" } else { "Cargo.toml" };
+            let manifest = crate::toolchain::root_manifest(&root);
             format!("This repo isn't a Bit workspace yet: run `bitx init` (keeps your {manifest}). To see what your changes break first: `bitx impact`.")
         }
         None => "No Bit workspace here: `bitx init` to start one, or `bitx clone <workspace|component|scope|org>`.".to_string(),

@@ -145,10 +145,12 @@ pub fn package_api(id: &str, dir: &Path, main_file: &str) -> PackageApi {
 
 /// `package_api`, following re-exports of the workspace's other packages (`packages`) into their exports.
 pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::sync::Arc<WorkspacePackages>) -> PackageApi {
-    // a Rust crate: its public items, parsed
-    if main_file.ends_with(".rs") {
+    // a Python project: read by Python's own parser; a Java module: its public types (Kotlin's not read yet)
+    // a crate, a Python project, a Java module: its core env's reader (by its entry file: a JavaScript package
+    // with a Cargo.toml, napi-rs's, is read as JavaScript)
+    if let Some(env) = crate::core_envs::all().into_iter().find(|e| e.reads_api_of(main_file)) {
         let mut problems = Vec::new();
-        let mut items = crate::api_rust::crate_api(dir, main_file, &mut problems);
+        let mut items = env.api(dir, main_file, &mut problems);
         items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
         return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false };
     }
@@ -3916,6 +3918,9 @@ fn inferred(kind: &str, sig: &str) -> bool {
 /// syntax can't see a change behind them, so each goes to TypeScript as a change to review (`probe`).
 pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     let mut out = Vec::new();
+    if !typescript_api(now) {
+        return out;
+    }
     let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
         for n in new {
             let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
@@ -3944,7 +3949,17 @@ pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> 
 
 /// The names of `api`'s exports whose types are left to inference (what can't be compared without TypeScript)
 pub fn inferred_names(api: &PackageApi) -> Vec<String> {
+    if !typescript_api(api) {
+        return Vec::new();
+    }
     api.items.iter().filter(|i| inferred(&i.kind, &i.signature) || i.members.iter().any(|m| !m.internal && inferred(&m.kind, &m.signature))).map(|i| i.name.clone()).collect()
+}
+
+/// A JavaScript or TypeScript package's API (no core env reads it): only there does TypeScript compare what the
+/// source leaves to inference. A crate's, a Python project's or a Java/Kotlin module's missing return type is
+/// unit/void, or not comparable by anything.
+fn typescript_api(api: &PackageApi) -> bool {
+    !crate::core_envs::all().iter().any(|e| e.reads_api_of(&api.main_file))
 }
 
 const PROBE_REASON: &str = "type left to inference";
@@ -4516,7 +4531,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v12";
+const API_CACHE_VERSION: &str = "v14";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

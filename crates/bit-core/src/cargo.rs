@@ -13,6 +13,11 @@ pub fn crate_name(dir: &Path) -> Option<String> {
     v.get("package")?.get("name")?.as_str().map(String::from)
 }
 
+/// Whether `dir`'s Cargo.toml declares a package (a `[package]` table) - not only a workspace.
+pub fn is_package(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("[package]")))
+}
+
 /// Run `cargo <args>` in `root`, output to the terminal (stderr); `Ok(false)` when cargo failed.
 pub fn run(root: &Path, args: &[String]) -> Result<bool> {
     let status = Command::new("cargo")
@@ -253,4 +258,161 @@ fn copy_package(src: &Path, dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The workspace's resolved crates from its `Cargo.lock`, by package URL: `roots` (each workspace crate's name → its
+/// purl) and `packages` (purl → `hashes` (the registry checksum), `source` (git or a registry other than crates.io),
+/// `workspace: true` for the workspace's own crates, `dependencies`: `{ id, kind?, target? }` - a workspace crate's
+/// dev and build dependencies and platform-specific ones annotated from its Cargo.toml). None without a Cargo.lock.
+pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let lock: toml::Value = toml::from_str(&std::fs::read_to_string(root.join("Cargo.lock")).ok()?).ok()?;
+    let packages = lock.get("package")?.as_array()?;
+    let mut versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in packages {
+        if let (Some(n), Some(v)) = (p.get("name").and_then(|x| x.as_str()), p.get("version").and_then(|x| x.as_str())) {
+            versions.entry(n.to_string()).or_default().push(v.to_string());
+        }
+    }
+    // workspace crates' own manifests: dependency name → (kind, target), from their dev-/build-/target tables
+    let mut annotations: BTreeMap<String, BTreeMap<String, (Option<&'static str>, Option<String>)>> = BTreeMap::new();
+    for d in crate::workspace::manifest::discover(root, None).unwrap_or_default().into_iter().filter(|d| d.source == "cargo") {
+        let Some(m) = std::fs::read_to_string(root.join(&d.path).join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else { continue };
+        let Some(name) = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()) else { continue };
+        let mut a = BTreeMap::new();
+        let mut note = |table: Option<&toml::Value>, kind: Option<&'static str>, target: Option<String>| {
+            for (dep, spec) in table.and_then(|t| t.as_table()).into_iter().flatten() {
+                // (a renamed dependency's crate: `package = "…"`)
+                let krate = spec.get("package").and_then(|p| p.as_str()).unwrap_or(dep).to_string();
+                a.entry(krate).or_insert((kind, target.clone()));
+            }
+        };
+        note(m.get("dev-dependencies"), Some("dev"), None);
+        note(m.get("build-dependencies"), Some("build"), None);
+        for (cfg, t) in m.get("target").and_then(|t| t.as_table()).into_iter().flatten() {
+            note(t.get("dependencies"), None, Some(cfg.clone()));
+            note(t.get("dev-dependencies"), Some("dev"), Some(cfg.clone()));
+            note(t.get("build-dependencies"), Some("build"), Some(cfg.clone()));
+        }
+        annotations.insert(name.to_string(), a);
+    }
+    let mut out = serde_json::Map::new();
+    let mut roots = serde_json::Map::new();
+    for p in packages {
+        let (Some(name), Some(version)) = (p.get("name").and_then(|x| x.as_str()), p.get("version").and_then(|x| x.as_str())) else { continue };
+        let id = format!("pkg:cargo/{name}@{version}");
+        let source = p.get("source").and_then(|s| s.as_str());
+        let mut node = serde_json::Map::new();
+        match source {
+            None => {
+                node.insert("workspace".into(), json!(true));
+                roots.insert(name.to_string(), json!(id));
+            }
+            Some(s) if s.starts_with("git+") => {
+                node.insert("source".into(), json!({ "type": "git", "url": s.trim_start_matches("git+") }));
+            }
+            Some(s) if !s.starts_with("registry+https://github.com/rust-lang/crates.io-index") && !s.starts_with("sparse+https://index.crates.io") => {
+                node.insert("source".into(), json!({ "type": "registry", "url": s.trim_start_matches("registry+").trim_start_matches("sparse+") }));
+            }
+            Some(_) => {}
+        }
+        if let Some(c) = p.get("checksum").and_then(|c| c.as_str()) {
+            node.insert("hashes".into(), json!([format!("sha256:{c}")]));
+        }
+        let own = annotations.get(name);
+        // `dependencies = ["serde", "syn 2.0.90", "foo 0.1.0 (git+…)"]`: a version only when several are locked
+        let mut deps: Vec<serde_json::Value> = p
+            .get("dependencies")
+            .and_then(|d| d.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                let mut parts = d.as_str()?.split_whitespace();
+                let n = parts.next()?.to_string();
+                let v = parts.next().map(String::from).or_else(|| versions.get(&n).and_then(|vs| (vs.len() == 1).then(|| vs[0].clone())))?;
+                let mut e = serde_json::Map::new();
+                e.insert("id".into(), json!(format!("pkg:cargo/{n}@{v}")));
+                if let Some((kind, target)) = own.and_then(|a| a.get(&n)) {
+                    if let Some(k) = kind {
+                        e.insert("kind".into(), json!(k));
+                    }
+                    if let Some(t) = target {
+                        e.insert("target".into(), json!(t));
+                    }
+                }
+                Some(serde_json::Value::Object(e))
+            })
+            .collect();
+        crate::toolchain::sort_edges(&mut deps);
+        if !deps.is_empty() {
+            node.insert("dependencies".into(), json!(deps));
+        }
+        out.insert(id, serde_json::Value::Object(node));
+    }
+    Some(json!({ "roots": roots, "packages": out }))
+}
+
+/// The Rust compiler the workspace builds with (`1.83.0`), when it runs.
+pub fn rustc_version(root: &Path) -> Option<String> {
+    // (asked once per workspace a run: every crate's graph records it)
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    cache
+        .entry(root.to_path_buf())
+        .or_insert_with(|| {
+            let out = Command::new("rustc").arg("--version").current_dir(root).output().ok()?;
+            String::from_utf8_lossy(&out.stdout).split_whitespace().nth(1).map(String::from)
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cargo_lock_becomes_the_graph() {
+        let d = std::env::temp_dir().join(format!("bitx-cargo-lock-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(d.join("crates/cli")).unwrap();
+        std::fs::write(d.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(d.join("crates/cli/Cargo.toml"), "[package]\nname = \"cli\"\nversion = \"1.0.0\"\n\n[dependencies]\nserde = \"1\"\n\n[dev-dependencies]\nforked = { git = \"https://github.com/acme/forked\" }\n\n[target.'cfg(windows)'.dependencies]\nwinapi = \"0.3\"\n").unwrap();
+        std::fs::write(d.join("Cargo.lock"), r#"version = 4
+
+[[package]]
+name = "cli"
+version = "1.0.0"
+dependencies = [
+ "forked",
+ "serde",
+ "winapi",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.215"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6513c1ad0b11a9376da888e3e0baa0077f1aed55c17f50e7b2397136129fb88f"
+
+[[package]]
+name = "forked"
+version = "0.1.0"
+source = "git+https://github.com/acme/forked?rev=abc#abc"
+
+[[package]]
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
+"#).unwrap();
+        let g = super::lock_graph(&d).unwrap();
+        assert_eq!(g["roots"], serde_json::json!({ "cli": "pkg:cargo/cli@1.0.0" }));
+        assert_eq!(
+            g["packages"]["pkg:cargo/cli@1.0.0"],
+            serde_json::json!({ "workspace": true, "dependencies": [
+                { "id": "pkg:cargo/forked@0.1.0", "kind": "dev" },
+                { "id": "pkg:cargo/serde@1.0.215" },
+                { "id": "pkg:cargo/winapi@0.3.9", "target": "cfg(windows)" },
+            ] })
+        );
+        assert_eq!(g["packages"]["pkg:cargo/serde@1.0.215"]["hashes"], serde_json::json!(["sha256:6513c1ad0b11a9376da888e3e0baa0077f1aed55c17f50e7b2397136129fb88f"]));
+        assert_eq!(g["packages"]["pkg:cargo/forked@0.1.0"]["source"], serde_json::json!({ "type": "git", "url": "https://github.com/acme/forked?rev=abc#abc" }));
+    }
 }

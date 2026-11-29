@@ -45,7 +45,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
     let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
     out.push_str(&format!("{left}{}{right}\n", " ".repeat(pad)));
     if units.is_empty() {
-        out.push_str(&format!("   {}\n", st.dim("no units: none of the workspace's manifests declares a package (package.json workspaces, pnpm-workspace.yaml, Cargo.toml members)")));
+        out.push_str(&format!("   {}\n", st.dim("no units: none of the workspace's manifests declares a package (package.json workspaces, pnpm-workspace.yaml, Cargo.toml members, a uv workspace's members)")));
         return out;
     }
 
