@@ -4,16 +4,19 @@
 
 Your code lives in repositories. Your software doesn't.
 
-Applications, services and libraries form connected systems, each with its own API, version and
-dependencies. Yet the software we build stays fragmented across repositories, tools and teams.
+AI can generate code faster than ever. But understanding what already exists, how everything connects,
+and what a change might break is a different problem.
+
+Applications, services and libraries form connected systems, yet their APIs, versions and dependencies
+remain fragmented across repositories, tools and teams.
 
 **bitx makes software units and their relationships first-class.** It discovers the software in your existing
-Git repositories and gives each unit an identity, a public contract, a version and a place in a connected
-graph. Use that graph to understand, version and reuse software, and connect it to Bit Cloud to make it
-available across repositories, teams and AI agents.
+Git repositories, giving each unit an identity, a public API, a version and a place in a connected graph.
+Developers and AI agents can use that graph to understand existing software, see what changes affect, and
+build on what's already there.
 
-It works on your existing repositories, alongside the tools you already use. No migration, and no cloud
-account needed to understand your local workspace.
+Works alongside your existing tools. No migration or cloud account needed to get started. Connect to
+[Bit Cloud](https://bit.cloud) to extend the graph across repositories and teams.
 
 > **Alpha.** Commands and output may change between releases.
 
