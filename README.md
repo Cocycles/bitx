@@ -4,18 +4,16 @@
 
 Your code lives in repositories. Your software doesn't.
 
-AI can generate code faster than ever. But understanding what already exists, how everything connects,
-and what changes will affect is a different problem.
+Applications, services and libraries connect within monorepos and across repositories. AI can generate
+code faster than ever, but understanding what exists, how it connects, and what changes might break
+remains hard.
 
-Applications, services and libraries form connected systems, yet their APIs, versions and dependencies
-remain fragmented across repositories, tools and teams.
+**bitx makes software units and their relationships first-class.** It discovers them in your existing Git
+repositories, giving each its own identity, public API and version in a connected graph. Developers and
+AI agents can use that graph to understand software, see what changes affect, and build on what's
+already there.
 
-**bitx makes software units and their relationships first-class.** It discovers the software in your existing
-Git repositories, connecting each unit's identity, public API, version and dependencies into a software graph.
-Developers and AI agents can use that graph to understand existing software, see what changes affect, and
-build on what's already there.
-
-Works alongside your existing tools. No migration, no account needed.
+Works alongside Git and your existing tools. No migration, no account needed.
 
 > **Alpha.** Commands and output may change between releases.
 
