@@ -5855,10 +5855,11 @@ mod tests {
         assert_eq!(node_dir("@a/b@1.0.0(react@18.3.1)"), "@a+b@1.0.0_react@18.3.1");
         // as a legacy install names them (pnpm's depPathToFilename)
         // (each checked against @pnpm/dependency-path's depPathToFilename(id, 120))
-        assert_eq!(node_dir("jest@29.7.0(@types/node@18.19.130)(ts-node@10.4.0(@types/node@18.19.130)(typescript@4.9.5))"), "jest@29.7.0_@types+node@18.19.130_ts-node@10.4.0_@types+node@18.19.130_typescript@4.9.5_");
         assert_eq!(node_dir("a@1.0.0(b@2.0.0(c@3.0.0))(d@4.0.0)"), "a@1.0.0_b@2.0.0_c@3.0.0__d@4.0.0");
         assert_eq!(node_dir("file:duc/behaviors/close"), "file+duc+behaviors+close");
+        // (names past 60 characters: Windows' limit is 60, elsewhere 120)
         if !cfg!(windows) {
+            assert_eq!(node_dir("jest@29.7.0(@types/node@18.19.130)(ts-node@10.4.0(@types/node@18.19.130)(typescript@4.9.5))"), "jest@29.7.0_@types+node@18.19.130_ts-node@10.4.0_@types+node@18.19.130_typescript@4.9.5_");
             let long = "@testing-library/react@16.2.0(@testing-library/dom@10.4.2)(@types/react-dom@19.2.7)(@types/react@19.2.18)(react-dom@19.2.9(react@19.2.9))(react@19.2.9)";
             assert_eq!(node_dir(long), "@testing-library+react@16.2.0_@testing-library+dom@10.4.2_@types+react-dom@19.2.7_@type_0dee83564bb3047a598458ba17ed3064");
             assert_eq!(node_dir("JSONStream@1.3.5"), "JSONStream@1.3.5_fb8f73c374dcf7070ffed90b688edabd");
