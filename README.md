@@ -22,7 +22,7 @@ Works alongside your existing tools. No migration, no account needed.
 ## Quick start
 
 ```sh
-npm i -g @cocycles/bitx@next
+npm i -g @cocycles/bitx
 bitx init       # discover the software units in your repo
 ```
 

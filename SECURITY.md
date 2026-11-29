@@ -27,8 +27,8 @@ channels. We'll forward them to the right team.
 
 ## Supported versions
 
-bitx is in alpha. Security fixes go into the **latest alpha release** only (the `next` tag on npm,
-`@cocycles/bitx@next`), so please upgrade before you report. Older alphas don't get fixes.
+bitx is in alpha. Security fixes go into the **latest alpha release** only (the `latest` tag on npm,
+`@cocycles/bitx`), so please upgrade before you report. Older alphas don't get fixes.
 
 | Version | Supported |
 | --- | --- |

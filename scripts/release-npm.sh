@@ -64,8 +64,8 @@ publish() {
     [ -f "$t" ] || { echo "missing $t: all six packages of $VERSION are needed (build every platform first)" >&2; exit 1; }
   done
   shasum -a 256 -c SHA256SUMS >/dev/null || { echo "SHA256SUMS doesn't match dist/npm: repack" >&2; exit 1; }
-  local tag=latest; case $VERSION in *-*) tag=next ;; esac
-  # BITX_NPM_TAG: latest or next instead (CI's trusted publishing can't move a tag after publishing)
+  local tag=latest
+  # BITX_NPM_TAG: next instead (CI's trusted publishing can't move a tag after publishing)
   case ${BITX_NPM_TAG:-auto} in latest|next) tag=$BITX_NPM_TAG ;; esac
   echo "to publish: $NAME $VERSION (dist-tag $tag)"
   printf '  %s\n' "${tarballs[@]}"

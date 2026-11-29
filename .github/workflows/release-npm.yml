@@ -17,7 +17,7 @@ on:
         type: string
         required: false
       npm-tag:
-        description: "npm dist-tag: auto (a pre-release goes to next, else latest), latest or next"
+        description: "npm dist-tag: auto (latest), latest or next"
         type: choice
         options: [auto, latest, next]
         default: auto
@@ -169,6 +169,6 @@ jobs:
             exit 0
           fi
           pre=$([ "${v#*-}" != "$v" ] && echo --prerelease || true)
-          tag=$([ "${{ inputs.npm-tag }}" = auto ] && { [ -n "$pre" ] && echo next || echo latest; } || echo "${{ inputs.npm-tag }}")
-          notes=$(printf 'Install: `npm i -g @cocycles/bitx@%s` or `bvm install --next`. Binaries for each platform are below (SHA256SUMS to verify).\n\nnpm dist-tag: `%s`' "$v" "$tag")
+          tag=$([ "${{ inputs.npm-tag }}" = auto ] && echo latest || echo "${{ inputs.npm-tag }}")
+          notes=$(printf 'Install: `npm i -g @cocycles/bitx@%s`. Binaries for each platform are below (SHA256SUMS to verify).\n\nnpm dist-tag: `%s`' "$v" "$tag")
           gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $pre --generate-notes --notes "$notes"
