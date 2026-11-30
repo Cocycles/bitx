@@ -15,7 +15,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   "all objects were persisted successfully!", which hid why the export failed.
 - `bitx ci run` installs the workspace's dependencies before its first status, so a fresh CI runner (no
   `node_modules`) passes status and builds: before, status failed with "missing packages". `--skip-install` leaves
-  it to the pipeline.
+  it to the pipeline. A `--dry-run` installs too, so it checks what the real run would.
 - `snap` / `tag` of a component last versioned by an older Bit (Version schema `1.0.0`) records what Bit 2.x
   records: the current schema (`2.0.0`), the schema aspect's data, and the env's full preview settings. bitx copied
   the old version's schema and env data forward, so the new version differed from what Bit would make.
