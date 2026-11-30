@@ -8,9 +8,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- `bitx ci init`: the CI templates (GitHub Actions, GitLab, Azure Pipelines, Bitbucket) run `bitx install` before
-  `bitx ci run`, so status and the build see the workspace's dependencies on a fresh runner. The managed block moves
-  to template v2; `bitx ci init --check` reports older blocks as outdated, and `bitx ci init` upgrades them.
+- Package workspaces: a dependency on another workspace package written with pnpm's workspace protocol
+  (`"@acme/dough": "workspace:^"`) is recorded as a version (`^1.2.1`, resolved as `pnpm publish` does). bit.cloud
+  validates every recorded policy version as semver, and refused the whole export with `workspace:^` in it.
+- `export`: when bit.cloud fails a scope, bitx shows that scope's error. It printed only bit.cloud's closing
+  "all objects were persisted successfully!", which hid why the export failed.
+- `bitx ci run` installs the workspace's dependencies before its first status, so a fresh CI runner (no
+  `node_modules`) passes status and builds: before, status failed with "missing packages". `--skip-install` leaves
+  it to the pipeline.
 
 ## [0.1.0-alpha.5] - 2026-11-30
 
