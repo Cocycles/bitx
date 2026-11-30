@@ -803,12 +803,12 @@ impl Remote {
         let data = end["data"].clone();
         if data["isError"].as_bool() == Some(true) || data["failedScopes"].as_array().is_some_and(|f| !f.is_empty()) {
             let failed: Vec<String> = data["failedScopes"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
-            let errors: Vec<String> = data["errors"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|e| e["message"].as_str().or(e["error"].as_str()).or(e.as_str()).map(String::from).unwrap_or_else(|| e.to_string()))
-                .collect();
+            // a list of errors, or bit.cloud's exporter's map of scope → the scope's error (persistRemotes)
+            let message = |e: &Value| e["message"].as_str().or(e["error"].as_str()).or(e.as_str()).map(String::from).unwrap_or_else(|| e.to_string());
+            let errors: Vec<String> = match &data["errors"] {
+                Value::Object(by_scope) => by_scope.iter().map(|(scope, e)| format!("{scope}: {}", message(e))).collect(),
+                other => other.as_array().into_iter().flatten().map(message).collect(),
+            };
             let stored = data["successIds"].as_array().map_or(0, |a| a.len());
             // queued behind another export of the same scope (legacy's ServerIsBusy): stored and pending, not refused -
             // exporting again only joins the queue
@@ -1399,6 +1399,23 @@ mod push_retry_tests {
         let remote = remote_at(format!("http://{addr}"));
         let data = remote.push_hub(&[("s/abc".into(), b"obj".to_vec())], None).unwrap();
         assert_eq!(data["successIds"][0], "s/a@1");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_scope_says_why() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // bit.cloud's exporter: the closing message as always, the scope's error in a map by scope
+            let end = r#"{"end":true,"message":"all objects were persisted successfully!","data":{"successIds":[],"failedScopes":["org.s"],"errors":{"org.s":"unable to save Version object: the policy version is not a valid semver"}}}"#;
+            let body = format!("{end}\n");
+            answer(&mut s, &format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()));
+        });
+        let remote = remote_at(format!("http://{addr}"));
+        let err = remote.push_hub(&[("org.s/abc".into(), b"obj".to_vec())], None).unwrap_err().to_string();
+        assert!(err.contains("failed scopes: org.s") && err.contains("org.s: unable to save Version object: the policy version is not a valid semver"), "{err}");
         server.join().unwrap();
     }
 }
