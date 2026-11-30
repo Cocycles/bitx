@@ -39,5 +39,7 @@ bitx-store:
       # get it.
       - npm i -g @cocycles/bitx
       - cd {{working-directory}}
+      # the workspace's dependencies (status and the build need them)
+      - bitx install
       # --wait: the "Bit" build status waits for the Ripple CI build and fails with it
       - bitx ci run --wait

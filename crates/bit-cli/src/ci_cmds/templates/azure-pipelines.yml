@@ -62,6 +62,8 @@ jobs:
     # Azure checks out a detached commit: a pushed branch by name, for the merge's .bitmap commit
     if [ "$BUILD_REASON" != "PullRequest" ]; then git checkout -B "${BUILD_SOURCEBRANCH#refs/heads/}"; fi
     cd "$WORKSPACE_DIR"
+    # the workspace's dependencies (status and the build need them)
+    bitx install
     # --wait: the "Bit" status waits for the Ripple CI build and fails with it
     bitx ci run --wait
   displayName: bitx ci run
