@@ -203,7 +203,7 @@ pub fn build(
                         p => p.clone(),
                     };
                     let deps = dr_dependencies(&issues, env_dependency(ctx, &issues, env_bare.as_deref()));
-                    let policy = issues.ordered.policy.iter().map(|p| p.to_recorded()).collect();
+                    let policy = record_policy(&issues.ordered.policy, &deps);
                     e["data"] = dep_resolver_data(&e["data"], pkg_name, deps, policy);
                 }
                 DEV_FILES_ASPECT => {
@@ -324,6 +324,32 @@ fn ordered_overrides(overrides: &BTreeMap<String, BTreeMap<String, String>>, ord
 
 /// The dependency-resolver data: legacy assigns its new data over the loaded component's (upsertExtensionData:
 /// Object.assign), so the keys the previous data had keep their place and the rest follow.
+/// The policy as recorded. A pnpm workspace protocol (`workspace:^` from a package workspace's package.json) isn't a
+/// version a scope accepts (it validates each policy version as semver and refuses the Version): it's resolved as
+/// `pnpm publish` resolves it, against the version recorded for that component dependency - `workspace:^` →
+/// `^<version>`, `workspace:~` → `~<version>`, `workspace:*` → `<version>`, `workspace:<range>` → `<range>`. One with no
+/// component dependency to resolve against is left out.
+fn record_policy(policy: &[crate::env_policy::PolicyEntry], deps: &[Value]) -> Vec<Value> {
+    policy
+        .iter()
+        .filter_map(|p| {
+            let Some(spec) = p.version.strip_prefix("workspace:") else { return Some(p.to_recorded()) };
+            let version = deps.iter().find(|d| d["__type"] == "component" && d["packageName"] == p.name.as_str()).and_then(|d| d["version"].as_str())?;
+            let resolved = match spec {
+                "^" | "~" => format!("{spec}{version}"),
+                "*" | "" => version.to_string(),
+                range => range.to_string(),
+            };
+            let mut entry = p.clone();
+            entry.version = resolved.clone();
+            if let Some(Value::Object(v)) = entry.value.as_mut() {
+                v.insert("version".into(), resolved.into());
+            }
+            Some(entry.to_recorded())
+        })
+        .collect()
+}
+
 fn dep_resolver_data(old: &Value, package_name: Value, dependencies: Vec<Value>, policy: Vec<Value>) -> Value {
     let mut data = Map::new();
     for (k, v) in old.as_object().into_iter().flatten() {
@@ -718,6 +744,28 @@ mod dependency_resolver_tests {
 
     /// toLegacyDepsOverrides fills each lifecycle's object in policy order (config first, then the env's own peers
     /// reversed), not sorted.
+    #[test]
+    fn workspace_protocol_policy_is_recorded_as_a_version() {
+        let entry = |name: &str, version: &str| crate::env_policy::PolicyEntry {
+            name: name.into(),
+            version: version.into(),
+            lifecycle: "runtime".into(),
+            force: false,
+            source: "config".into(),
+            optional: None,
+            value: None,
+            hidden: None,
+            force_first: false,
+        };
+        let deps = vec![
+            json!({ "__type": "component", "packageName": "@acme/dough", "version": "1.2.1" }),
+            json!({ "__type": "component", "packageName": "@acme/oven", "version": "0.0.0-abc" }),
+        ];
+        let policy = [entry("@acme/dough", "workspace:^"), entry("@acme/oven", "workspace:*"), entry("@acme/dough", "workspace:~"), entry("@acme/gone", "workspace:^"), entry("react", "^19.0.0")];
+        let versions: Vec<String> = record_policy(&policy, &deps).iter().map(|p| p["value"]["version"].as_str().unwrap().to_string()).collect();
+        assert_eq!(versions, ["^1.2.1", "0.0.0-abc", "~1.2.1", "^19.0.0"]);
+    }
+
     #[test]
     fn overrides_follow_the_policy_order() {
         let mut ov: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();

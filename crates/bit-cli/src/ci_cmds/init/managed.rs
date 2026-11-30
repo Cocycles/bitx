@@ -9,7 +9,7 @@ use std::ops::RangeInclusive;
 use anyhow::{bail, Result};
 
 /// The templates' version, in the marker: bump it when a template changes, so `--check` calls older blocks outdated.
-pub const TEMPLATE_VERSION: u32 = 2;
+pub const TEMPLATE_VERSION: u32 = 1;
 const START: &str = "# >>> bitx ci (managed, template v";
 const END: &str = "# <<< bitx ci";
 
@@ -172,12 +172,12 @@ mod tests {
     #[test]
     fn a_block_round_trips_and_tells_edits() {
         let block = render("job:\n  script: x\n\n  more: y\n", 2, "\n");
-        assert!(block.starts_with("  # >>> bitx ci (managed, template v2) sha1:") && block.ends_with("  # <<< bitx ci\n"), "{block}");
+        assert!(block.starts_with("  # >>> bitx ci (managed, template v1) sha1:") && block.ends_with("  # <<< bitx ci\n"), "{block}");
         assert!(block.contains("\n\n    more: y\n"), "blank lines stay blank: {block}");
         let text = format!("a:\n{block}b: 1\n");
         let found = blocks(&text).unwrap();
         assert_eq!(found.len(), 1);
-        assert!(!found[0].edited && found[0].version == TEMPLATE_VERSION && found[0].indent == 2 && found[0].start == 1, "{found:?}");
+        assert!(!found[0].edited && found[0].version == 1 && found[0].indent == 2 && found[0].start == 1, "{found:?}");
         let s = strip(&text, &found);
         assert_eq!(s.text, "a:\nb: 1\n");
         assert_eq!(s.removed[0].0, 1);

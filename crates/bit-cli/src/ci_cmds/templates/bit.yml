@@ -47,8 +47,6 @@ jobs:
           restore-keys: bitx-store-${{ runner.os }}-
       - name: Install bitx
         run: npm i -g @cocycles/bitx
-      - name: Install the workspace's dependencies
-        run: bitx install
       - name: bitx ci run
         # --wait: the pull request's "Bit" check waits for the Ripple CI build and fails with it
         run: bitx ci run --wait

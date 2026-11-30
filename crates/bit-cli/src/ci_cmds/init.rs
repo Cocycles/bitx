@@ -671,7 +671,7 @@ mod tests {
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v2) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v1) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

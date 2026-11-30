@@ -50,7 +50,7 @@ fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
     include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix)
 }
 
-const START: &str = "# >>> bitx ci (managed, template v2) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v1) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -218,7 +218,7 @@ fn bitbucket_writes_a_pipeline_running_ci_run() {
         assert_eq!(step["clone"]["depth"].as_str(), Some("full"));
         assert_eq!(step["image"].as_str(), Some("node:22"));
         let script = strs(&step["script"]);
-        assert_eq!(script[1..], ["npm i -g @cocycles/bitx", "cd ws", "bitx install", "bitx ci run --wait"], "{trigger}: {text}");
+        assert_eq!(script[1..], ["npm i -g @cocycles/bitx", "cd ws", "bitx ci run --wait"], "{trigger}: {text}");
         assert!(script[0].contains("BITBUCKET_BRANCH") && script[0].contains("exit 0"), "a tag's pipeline: {text}");
     }
     assert!(out.contains("BITX_BITBUCKET_TOKEN") && out.contains("repository access token") && out.contains("Enable Pipelines"), "{out}");
@@ -486,12 +486,12 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     assert!(out.contains(".gitlab-ci.yml is up to date"), "{out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v2)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v1)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
     let out = h.fails("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v2") && out.contains("1 problem"), "{out}");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v1") && out.contains("1 problem"), "{out}");
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v2)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v2)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v1)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v1)"), "{out}");
     let upgraded = h.read(".gitlab-ci.yml");
     assert_eq!(upgraded, current.clone() + "late:\n  script: [make late]\n", "upgraded where it is, the rest untouched");
     h.bit("ci init --check");
