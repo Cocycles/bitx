@@ -385,6 +385,8 @@ pub(crate) fn issue_text(t: &str) -> (&'static str, &'static str) {
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
         "MissingDists" => ("missing dists", "run \"bit compile\""),
         "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
+        "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),
+        "RemovedEnv" => ("the env of this component is deleted", "use \"bit env set/replace\" to set a new env or a different version of this env. to undo the delete, run \"bit recover\""),
         _ => ("issue", ""),
     }
 }

@@ -1294,6 +1294,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         obj.insert("log".into(), Value::Object(log));
         obj.insert("parents".into(), json!(p.parent.iter().collect::<Vec<_>>()));
         obj.insert("bitVersion".into(), version_bit_version().into());
+        // legacy's VersionMaker.setCurrentSchema: every version it makes is of the current schema, whatever its parent's
+        obj.insert("schema".into(), CURRENT_VERSION_SCHEMA.into());
         // a version recording the component's deletion is never built (legacy addBuildStatus: skipped)
         let removes = obj.get("extensions").and_then(|e| e.as_array()).is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true));
         obj.insert("buildStatus".into(), if removes { "skipped" } else { "pending" }.into());
@@ -1491,6 +1493,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 o.shift_remove("unrelated");
                 o.insert("parents".into(), json!([hh.clone()]));
                 o.insert("bitVersion".into(), version_bit_version().into());
+                o.insert("schema".into(), CURRENT_VERSION_SCHEMA.into());
                 let mut log = Map::new();
                 if let Some(u) = &who.username {
                     log.insert("username".into(), u.clone().into());
@@ -2555,20 +2558,33 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
 
 /// Env aspects a stored version lacks (its first snap was made without them, e.g. preview, compositions
 /// and docs by an older bitx) are added in legacy's order, before the builder, so the snap computes them.
+/// A version an older Bit made (Version schema "1.0.0") lacks what Bit records now: legacy 2.2.x recomputes the
+/// env's aspect data on load, so the schema aspect's data (appended after the stored aspects, where legacy's
+/// upsert puts a new one) and the env's current preview settings are recorded.
 pub(crate) fn fill_env_aspects(base: &mut Version, repo: &Repository, ctx: &crate::fs_version::WorkspaceContext, id: &ComponentId, main_file: &str) {
-    use crate::env_aspects::{COMPOSITIONS_ASPECT, DOCS_ASPECT, PREVIEW_ASPECT};
+    use crate::env_aspects::{COMPOSITIONS_ASPECT, DOCS_ASPECT, PREVIEW_ASPECT, SCHEMA_ASPECT};
     let has = |v: &Version, name: &str| v.value["extensions"].as_array().is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some(name)));
-    if [PREVIEW_ASPECT, COMPOSITIONS_ASPECT, DOCS_ASPECT].iter().all(|n| has(base, n)) {
+    let lacks_env_aspects = ![PREVIEW_ASPECT, COMPOSITIONS_ASPECT, DOCS_ASPECT].iter().all(|n| has(base, n));
+    let older_bit = base.value["schema"].as_str().is_some_and(|s| s != CURRENT_VERSION_SCHEMA);
+    if !lacks_env_aspects && !older_bit {
         return;
     }
     let Some(env) = base.env() else { return };
     let wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
     let Some(exts) = base.value["extensions"].as_array_mut() else { return };
     for (name, data) in wanted {
-        if exts.iter().any(|e| ext_id(e).as_deref() == Some(name)) {
+        if let Some(e) = exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(name)) {
+            // the preview settings as the env gives them now (legacy's preview data replaces the stored one on load)
+            if older_bit && name == PREVIEW_ASPECT && data.as_object().is_some_and(|d| d.keys().any(|k| e["data"].get(k).is_none())) {
+                e["data"] = data;
+            }
             continue;
         }
-        let at = exts.iter().position(|e| ext_id(e).as_deref() == Some(crate::env_aspects::BUILDER_ASPECT)).unwrap_or(exts.len());
+        let at = if name == SCHEMA_ASPECT && older_bit {
+            exts.len()
+        } else {
+            exts.iter().position(|e| ext_id(e).as_deref() == Some(crate::env_aspects::BUILDER_ASPECT)).unwrap_or(exts.len())
+        };
         exts.insert(at, json!({ "name": name, "config": {}, "data": data }));
     }
 }
@@ -2694,6 +2710,9 @@ pub(crate) fn component_order(v: Value) -> Value {
 /// records as its own version), with bitx's version as semver build metadata (`2.2.164+bitx.0.1.0-alpha.2`) - a
 /// snap made by bitx is told from a classic CLI's, while legacy's semver checks of it (version-validator's lt/gt)
 /// ignore build metadata and still compare the runtime version.
+/// The Version schema legacy 2.2.x writes (CURRENT_SCHEMA, SchemaName.Harmony2).
+pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
+
 fn version_bit_version() -> String {
     format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::remote::CLIENT_VERSION.replace('+', "."))
 }

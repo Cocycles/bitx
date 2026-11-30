@@ -272,3 +272,36 @@ fn aspect_unset_without_a_version() {
     h.bit(&format!("aspect unset comp1 {REMOTE}/my-aspect"));
     assert!(aspect_config(&h, "comp1", &format!("{REMOTE}/my-aspect@0.0.1")).is_none());
 }
+
+// ---------- a configured aspect is a dependency of the component ----------
+
+/// legacy's ComponentDependencyFactory records every component aspect of a component (each extension with an
+/// extensionId, not only its env) as its dev dependency: isExtension, source auto, after its component dependencies.
+#[test]
+fn tag_records_a_configured_aspect_as_an_extension_dependency() {
+    let h = Helper::with_remote(REMOTE);
+    create_aspect(&h, REMOTE, "my-aspect");
+    h.bit("compile");
+    h.bit("install");
+    h.bit("tag");
+    h.populate_in(REMOTE, 1);
+    h.bit(&format!("aspect set comp1 {REMOTE}/my-aspect"));
+    h.bit("tag comp1");
+    let v: Value = serde_json::from_str(&h.bit(&format!("cat-component {REMOTE}/comp1@latest"))).unwrap();
+    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").cloned().unwrap_or_else(|| panic!("{v}"));
+    let deps = dr["data"]["dependencies"].as_array().unwrap();
+    let aspect = deps.iter().find(|d| d["componentId"]["name"] == "my-aspect").unwrap_or_else(|| panic!("no extension dependency: {dr}"));
+    assert_eq!(
+        *aspect,
+        json!({
+            "id": format!("{REMOTE}/my-aspect@0.0.1"),
+            "version": "0.0.1",
+            "__type": "component",
+            "lifecycle": "dev",
+            "source": "auto",
+            "componentId": { "scope": REMOTE, "name": "my-aspect", "version": "0.0.1" },
+            "isExtension": true,
+            "packageName": format!("@{REMOTE}/my-aspect"),
+        })
+    );
+}

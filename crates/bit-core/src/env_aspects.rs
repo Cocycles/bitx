@@ -707,6 +707,10 @@ fn siblings(repo: &Repository, components: &std::collections::HashMap<ComponentI
         let Ok(Some(model)) = crate::models::ModelComponent::load(repo, id) else { continue };
         let Some(hash) = model.resolve(version) else { continue };
         let Ok(Some(v)) = Version::load(repo, &hash) else { continue };
+        // a version an older Bit made (schema "1.0.0") records what that Bit did, not what the env records now
+        if v.value["schema"].as_str().is_some_and(|s| s != crate::snap::CURRENT_VERSION_SCHEMA) {
+            continue;
+        }
         let exts = v.value["extensions"].as_array().cloned().unwrap_or_default();
         let Some(envs) = exts.iter().find(|e| ext_id(e).as_deref() == Some(ENVS_ASPECT)) else { continue };
         // env components carry their own env data (`self`), not their users'

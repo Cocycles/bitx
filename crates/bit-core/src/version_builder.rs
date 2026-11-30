@@ -265,9 +265,62 @@ pub fn build(
         // a component aspect the merged config no longer has (removed with "-", left out of a component.json that
         // doesn't propagate) leaves the Version too; core aspects stay, they're re-added on every load
         exts.retain(|e| !e.get("extensionId").is_some_and(|x| x.is_object()) || ext_id(e).is_some_and(|n| issues.extensions.iter().any(|(k, _, _)| *k == n)));
+        add_extension_dependencies(exts, &issues);
     }
     let _ = (ENVS_ASPECT, id);
     Ok(Built { value: v, issues })
+}
+
+/// Every component aspect the Version records is a dev dependency of the component, not only its env (legacy's
+/// ComponentDependencyFactory.fromLegacyComponent: transformLegacyComponentExtensionToSerializedDependency for each
+/// extension with an extensionId, in the extensions' order, after the runtime, dev and peer components). The env's
+/// entry ([`env_dependency`]) keeps its place among them; the others are added around it.
+fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
+    let aspects: Vec<(ComponentId, String)> = exts
+        .iter()
+        .filter_map(|e| {
+            let x = e.get("extensionId").filter(|x| x.is_object())?;
+            let id = ComponentId::new(x["scope"].as_str()?, x["name"].as_str()?);
+            Some((id, x["version"].as_str().unwrap_or_default().to_string()))
+        })
+        .collect();
+    if aspects.is_empty() {
+        return;
+    }
+    let Some(dr) = exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT)) else { return };
+    let Some(deps) = dr["data"]["dependencies"].as_array_mut() else { return };
+    let is_ext = |d: &Value| d["__type"] == "component" && d["isExtension"] == true;
+    let recorded: Vec<Value> = deps.iter().filter(|d| is_ext(d)).cloned().collect();
+    let at = deps.iter().position(|d| is_ext(d)).unwrap_or_else(|| deps.iter().rposition(|d| d["__type"] == "component").map_or(0, |i| i + 1));
+    deps.retain(|d| !is_ext(d));
+    let mut list: Vec<Value> = Vec::new();
+    for (id, version) in &aspects {
+        let same = |d: &&Value| d["componentId"]["scope"] == id.scope.as_str() && d["componentId"]["name"] == id.name.as_str();
+        if let Some(d) = recorded.iter().find(same) {
+            list.push(d.clone());
+            continue;
+        }
+        let pkg = crate::deps::detect::component_package_name(id);
+        let (id_str, ver_str, cid_val) = comp_dep_fields(id, version);
+        let mut m = Map::new();
+        m.insert("id".into(), json!(id_str));
+        m.insert("version".into(), json!(ver_str));
+        m.insert("__type".into(), json!("component"));
+        m.insert("lifecycle".into(), json!("dev"));
+        m.insert("source".into(), json!(source_of(&issues.ordered.policy, &pkg, "auto")));
+        m.insert("componentId".into(), cid_val);
+        m.insert("isExtension".into(), json!(true));
+        m.insert("packageName".into(), json!(pkg));
+        list.push(Value::Object(m));
+    }
+    // an extension entry no aspect stands for (an env recorded without its extension entry) keeps its place
+    for d in recorded {
+        if !list.iter().any(|l| l["componentId"]["scope"] == d["componentId"]["scope"] && l["componentId"]["name"] == d["componentId"]["name"]) {
+            list.push(d);
+        }
+    }
+    let at = at.min(deps.len());
+    deps.splice(at..at, list);
 }
 
 /// JavaScript's falsiness for a JSON value (null, false, 0, ""; arrays and objects are truthy).

@@ -16,6 +16,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx ci run` installs the workspace's dependencies before its first status, so a fresh CI runner (no
   `node_modules`) passes status and builds: before, status failed with "missing packages". `--skip-install` leaves
   it to the pipeline.
+- `snap` / `tag` of a component last versioned by an older Bit (Version schema `1.0.0`) records what Bit 2.x
+  records: the current schema (`2.0.0`), the schema aspect's data, and the env's full preview settings. bitx copied
+  the old version's schema and env data forward, so the new version differed from what Bit would make.
+- `snap` / `tag` record every component aspect configured on a component as its dev dependency (an extension
+  dependency), as Bit does, not only its env. An aspect set on a component in addition to its env was left out of
+  the dependency-resolver data.
+- `status` reports `RemovedDependencies` for a dependency deleted in its scope (deleted and exported from another
+  workspace), and `RemovedEnv` when that dependency is the component's env, as Bit does. Both block `snap` and `tag`
+  (`--ignore-issues` lifts them). Before, only dependencies deleted in the same workspace were reported.
 
 ### Changed
 

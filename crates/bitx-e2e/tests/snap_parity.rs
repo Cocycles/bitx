@@ -629,3 +629,84 @@ fn a_snap_records_no_graph_unless_asked() {
     assert!(r.ok, "{}", r.out);
     assert!(version_of(&h, "comp1").get("dependenciesGraphRef").is_none(), "{}", version_of(&h, "comp1"));
 }
+
+// ---- a parent Version an older Bit made ----
+
+/// The local scope's objects directory.
+fn objects_dir(h: &Helper) -> std::path::PathBuf {
+    [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).expect("local scope objects")
+}
+
+/// Rewrite the Version `.bitmap` points `name` at (in place, under its hash) with `edit`.
+fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
+    use std::io::{Read, Write};
+    let comp = plain(h, &format!("cat-component {name}"));
+    let text = h.read(".bitmap");
+    let bitmap: Value = serde_json::from_str(&text[text.find("{\n").unwrap()..]).unwrap();
+    let v = bitmap[name]["version"].as_str().unwrap().to_string();
+    let hash = comp["versions"][&v].as_str().map(String::from).unwrap_or(v);
+    let path = objects_dir(h).join(&hash[..2]).join(&hash[2..]);
+    let mut plain_bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(fs::File::open(&path).unwrap()).read_to_end(&mut plain_bytes).unwrap();
+    let nul = plain_bytes.iter().position(|b| *b == 0).unwrap();
+    let header = String::from_utf8(plain_bytes[..nul].to_vec()).unwrap();
+    let mut value: Value = serde_json::from_slice(&plain_bytes[nul + 1..]).unwrap();
+    edit(&mut value);
+    let body = serde_json::to_string(&value).unwrap();
+    let kind = header.split(' ').next().unwrap();
+    let mut out = format!("{kind} {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&out).unwrap();
+    fs::write(&path, enc.finish().unwrap()).unwrap();
+}
+
+/// comp1 snapped, its Version then made to look like an older Bit's (schema "1.0.0": no schema aspect, the preview
+/// data without onlyOverview/useNameParam).
+fn older_bit_parent() -> Helper {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 1);
+    let r = h.run("snap --skip-build -m first");
+    assert!(r.ok, "{}", r.out);
+    edit_current_version(&h, "comp1", |v| {
+        v["schema"] = "1.0.0".into();
+        let exts = v["extensions"].as_array_mut().unwrap();
+        exts.retain(|e| e["name"] != "teambit.semantics/schema");
+        let preview = exts.iter_mut().find(|e| e["name"] == "teambit.preview/preview").expect("preview aspect");
+        let data = preview["data"].as_object_mut().unwrap();
+        data.shift_remove("onlyOverview");
+        data.shift_remove("useNameParam");
+    });
+    let parent = version_of(&h, "comp1");
+    assert_eq!(parent["schema"], "1.0.0");
+    assert!(ext(&parent, "teambit.semantics/schema").is_null(), "{parent}");
+    h
+}
+
+/// legacy's VersionMaker writes every version with the current schema and the env's aspect data as it's recomputed on
+/// load: the schema aspect (appended after the stored aspects) and the env's full preview settings.
+fn assert_current_schema_and_env_data(v: &Value) {
+    assert_eq!(v["schema"], "2.0.0", "{v}");
+    let exts = v["extensions"].as_array().unwrap();
+    let last = exts.last().unwrap();
+    assert_eq!(last["name"], "teambit.semantics/schema", "{v}");
+    assert_eq!(last["data"], serde_json::json!({ "disabled": false }), "{v}");
+    let keys: Vec<&String> = ext(v, "teambit.preview/preview")["data"].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["doesScaling", "onlyOverview", "useNameParam", "strategyName", "splitComponentBundle"], "{v}");
+}
+
+#[test]
+fn a_snap_over_an_older_bits_version_records_the_current_schema_and_env_data() {
+    let h = older_bit_parent();
+    let r = h.run("snap --unmodified --skip-build -m second");
+    assert!(r.ok, "{}", r.out);
+    assert_current_schema_and_env_data(&version_of(&h, "comp1"));
+}
+
+#[test]
+fn a_tag_over_an_older_bits_version_records_the_current_schema_and_env_data() {
+    let h = older_bit_parent();
+    let r = h.run("tag --unmodified --skip-build -m second");
+    assert!(r.ok, "{}", r.out);
+    assert_current_schema_and_env_data(&version_of(&h, "comp1"));
+}
