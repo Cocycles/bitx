@@ -6,6 +6,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2026-12-01
+
 ### Fixed
 
 - Package workspaces: a dependency on another workspace package written with pnpm's workspace protocol
@@ -82,7 +84,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.5...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.6...HEAD
+[0.1.0-alpha.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
 [0.1.0-alpha.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
 [0.1.0-alpha.4]: https://github.com/Cocycles/bitx/releases/tag/v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://www.npmjs.com/package/@cocycles/bitx/v/0.1.0-alpha.3
