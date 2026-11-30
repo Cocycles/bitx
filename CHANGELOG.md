@@ -1,0 +1,70 @@
+# Changelog
+
+All notable changes to bitx. Versions follow [semver](https://semver.org); while bitx is in alpha, any release may
+change commands or output. Every release has a section here before it's published: the release workflow refuses a
+version this file doesn't describe, and the section becomes the GitHub release's notes.
+
+## [Unreleased]
+
+### Fixed
+
+- `bitx ci init`: the CI templates (GitHub Actions, GitLab, Azure Pipelines, Bitbucket) run `bitx install` before
+  `bitx ci run`, so status and the build see the workspace's dependencies on a fresh runner. The managed block moves
+  to template v2; `bitx ci init --check` reports older blocks as outdated, and `bitx ci init` upgrades them.
+
+## [0.1.0-alpha.5] - 2026-11-30
+
+### Fixed
+
+- Package workspaces: a package with an owner-less npm scope (`@acme/payments`) belongs to the workspace's
+  `defaultScope` when that scope has an owner (`my-org.acme`), keeping its package name. Before, it was read as a
+  scope named `acme`, which bit.cloud doesn't have, and the export failed.
+
+### Changed
+
+- Releases publish to npm's `latest` tag: `npm i -g @cocycles/bitx` installs the newest release, no `@next` needed.
+
+## [0.1.0-alpha.4] - 2026-11-29
+
+### Added
+
+- Versions bitx makes record it in `bitVersion` (`2.2.164+bitx.<version>` build metadata).
+- `*.preview.{ts,tsx,js,jsx}` files are compositions, and a component's `README.md` is its docs when it has no
+  `*.docs.*` file.
+- `reset -a` (`--all`) and `-f` (`--force`), the classic CLI's short flags across commands, and the missing flags
+  that were cheap to add (`reset --never-exported`, `list --ids`, `log --one-line`, …).
+- `export`: on a lane, ids with `--all` / `--all-versions` re-send only those lane components.
+- `checkout` merges the local config with the checked-out version; `show` reports the configured env.
+
+### Changed
+
+- Snap and tag write objects byte-identical to the classic CLI's (flattened edges and dependencies in its form and
+  order, the env's own policy, key order).
+- Envs' own compilers and testers run through the env, as the classic CLI runs them; an env's workspace
+  dependencies compile before the components that use it.
+- The install writes `pnpm-lock.yaml` in the classic install's exact form, and lays every package's dependencies out
+  as pnpm does (npm aliases, peer variants, a component's own version with the variants that peer on it).
+- The env probe: one directory per env version, the scope's index copied in, two probes in parallel; a failed probe
+  warns and keeps the previous build plan instead of failing the snap.
+
+### Fixed
+
+- `bitx run`: React Fast Refresh decides ESM or CommonJS per package, not once per process.
+- `compile` recompiles a component whose dist output is missing.
+- `status` on a lane skips components that aren't available on it.
+- `snap`: a dependency deleted on the lane and pinned to main resolves to its installed main version.
+- `export`: a lane forked to a new scope exports the original lane's snaps too.
+- `switch` fetches the target when the local state looks stale.
+- Windows: the env probe leaves its directory before removing it; `.pnpm` directory names follow pnpm's 60-character
+  limit.
+- `doctor`'s archive includes `bitx.log`.
+
+## [0.1.0-alpha.3] - 2026-11-24
+
+First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
+(`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
+
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.5...HEAD
+[0.1.0-alpha.5]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.4...v0.1.0-alpha.5
+[0.1.0-alpha.4]: https://github.com/Cocycles/bitx/releases/tag/v0.1.0-alpha.4
+[0.1.0-alpha.3]: https://www.npmjs.com/package/@cocycles/bitx/v/0.1.0-alpha.3
