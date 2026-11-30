@@ -1,6 +1,8 @@
 //! `bitx ci run`: one CI entry point. It reads the CI event (bit_core::ci_event: GitHub Actions' event name and
 //! payload, GitLab CI's, Azure Pipelines' or Bitbucket Pipelines' variables), plans the action and runs it with `ci pr` / `ci merge`'s own steps, rollback and summary:
 //!
+//! Before its first status, the run installs the workspace's dependencies (`--skip-install` when the pipeline does).
+//!
 //! - a push to a branch, or a pull request opened / reopened / synchronized: `ci verify`, then the branch's lane
 //!   snapped and exported with `--keep-lane` semantics (one lane per branch, its history kept); for a pull request,
 //!   then its bit.cloud change request opened, or updated from the pull request's title and description, and the
@@ -29,6 +31,8 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub json: bool,
     pub no_verify: bool,
+    /// the workspace's dependencies aren't installed first (`--skip-install`: the pipeline installs them)
+    pub skip_install: bool,
     /// a pull request's run: wait for the Ripple CI build and report its result (else report it running)
     pub wait: bool,
     pub wait_timeout: std::time::Duration,
@@ -45,6 +49,9 @@ const MERGED_NOTE: &str = "released by `bitx ci merge`";
 pub fn run(opts: RunOptions) -> Result<()> {
     let redirect = if opts.json { StdoutToStderr::start() } else { None };
     let st = Style::detect();
+    // a fresh CI runner has no node_modules: status and the build need the workspace's dependencies, so the run
+    // installs them before its first status (an up-to-date install takes under a second)
+    INSTALL_FIRST.store(!opts.skip_install && !opts.dry_run, std::sync::atomic::Ordering::Relaxed);
     let mut sum = Summary::new("run");
     let mut guard = None;
     let env = |k: &str| std::env::var(k).ok();

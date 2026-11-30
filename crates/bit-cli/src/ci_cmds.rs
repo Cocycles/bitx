@@ -910,8 +910,16 @@ fn default_branch(st: &Style) -> String {
     "master".into()
 }
 
-/// The workspace status, printed; an error when it has snap/tag blockers (`strict`: any issue or warning).
+/// `bitx ci run` installs the workspace's dependencies before its first status (unless `--skip-install`)
+pub(crate) static INSTALL_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The workspace status, printed; an error when it has snap/tag blockers (`strict`: any issue or warning). In a
+/// `bitx ci run`, the dependencies are installed first (once).
 fn verify_status(st: &Style, strict: bool) -> Result<()> {
+    if INSTALL_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        section(st, "📦 Installing dependencies");
+        crate::remote_cmds::install_prefetching(false, false, false, false, false, false, &[])?;
+    }
     section(st, "📊 Workspace Status");
     let ws = ws()?;
     let started = Instant::now();
