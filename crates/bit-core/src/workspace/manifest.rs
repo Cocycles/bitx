@@ -35,7 +35,9 @@ pub struct Discovered {
 /// The component id a package name stands for, by Bit's package naming (`@owner/scope.name` for an owned
 /// scope, `@scope/name` for one without an owner; the name's `/` as `.` - component names can't contain dots):
 /// `@my-org/billing.ui.button` → (`my-org.billing`, `ui/button`). `@a/b.c` reads as owner a, scope b unless the
-/// workspace's default scope is `a`. None for names that don't follow it.
+/// workspace's default scope is `a`. `@a/b` (no dot) names an owner-less scope `a`, which bit.cloud doesn't have:
+/// with a workspace default scope that has an owner (`my-org.billing`), the component goes there instead, its
+/// package name kept. None for names that don't follow it.
 pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, String)> {
     let (owner, rest) = pkg.strip_prefix('@')?.split_once('/')?;
     let chunk = |c: &str| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
@@ -46,7 +48,7 @@ pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, 
         // an owner-less scope (the workspace's default one says so), or a package with no dot at all
         _ if default_scope == Some(owner) => Some((owner.to_string(), rest.replace('.', "/"))),
         Some((scope, name)) => Some((format!("{owner}.{scope}"), name.replace('.', "/"))),
-        None => Some((owner.to_string(), rest.to_string())),
+        None => Some((default_scope.filter(|d| d.contains('.')).unwrap_or(owner).to_string(), rest.to_string())),
     }
 }
 
@@ -1159,6 +1161,9 @@ mod tests {
         assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("my-scope")), Some(("my-scope".into(), "ui/demo-button".into())));
         assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("other.scope")), Some(("my-scope.ui".into(), "demo-button".into())));
         assert_eq!(package_to_id("@acme/hello", None), Some(("acme".into(), "hello".into())));
+        // an owner-less package scope: the workspace's owned default scope (bit.cloud scopes have owners)
+        assert_eq!(package_to_id("@acme/hello", Some("my-org.billing")), Some(("my-org.billing".into(), "hello".into())));
+        assert_eq!(package_to_id("@acme/hello", Some("acme")), Some(("acme".into(), "hello".into())));
         assert_eq!(package_to_id("lodash-utils", None), None);
         assert_eq!(package_to_id("@Acme/Hello", None), None);
         assert_eq!(split_bit_name("my-org.billing/ui/button"), (Some("my-org.billing".into()), "ui/button".into()));
