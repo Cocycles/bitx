@@ -270,7 +270,7 @@ fn clone_into(target: &Path, what: &Target, opts: &CloneOptions) -> Result<Clone
             }
             per_scope.retain(|(_, ids)| !ids.is_empty());
             if ids.is_empty() {
-                bail!("unable to clone org \"{org}\", its {} scope{} have no components{}", scopes.len(), if scopes.len() == 1 { "" } else { "s" }, pattern_note(opts.pattern.as_deref()));
+                bail!("unable to clone org \"{org}\", its {} scope{} have no components{}: {}", scopes.len(), if scopes.len() == 1 { "" } else { "s" }, pattern_note(opts.pattern.as_deref()), scopes.join(", "));
             }
             let plan = OrgPlan { org: org.clone(), scopes: per_scope.iter().map(|(s, ids)| (s.clone(), ids.len())).collect(), components: ids.len(), failed: result.failed_scopes.clone() };
             if let Some(confirm) = &opts.confirm {

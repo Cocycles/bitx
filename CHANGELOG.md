@@ -17,6 +17,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `node_modules`) passes status and builds: before, status failed with "missing packages". `--skip-install` leaves
   it to the pipeline.
 
+### Changed
+
+- `clone <org> --pattern …` that matches nothing names the org's scopes it searched.
+
 ## [0.1.0-alpha.5] - 2026-11-30
 
 ### Fixed
