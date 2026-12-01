@@ -127,6 +127,16 @@ impl Drop for Previews {
     }
 }
 
+/// Node running the preview host (preview_host.js), with Bit's installed runtime for the core aspects an env's code
+/// imports without declaring them (`@teambit/typescript`...): what a pnpm install doesn't give it.
+pub(crate) fn host_command(node: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = crate::env_host::node_command(node);
+    if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
+        cmd.env("BITX_BIT_RUNTIME_NM", nm);
+    }
+    cmd
+}
+
 /// An installed env's package: the workspace's link for a workspace env, else its version in node_modules/.pnpm.
 fn env_dir(root: &Path, snap: &Snapshot, env: &str) -> Option<PathBuf> {
     let (id, version) = env.rsplit_once('@').filter(|(b, _)| !b.is_empty()).unwrap_or((env, ""));
@@ -514,7 +524,7 @@ impl Previews {
                     Some(f) => Stdio::from(f),
                     None => Stdio::null(),
                 };
-                crate::env_host::node_command(&node)
+                host_command(&node)
                     .arg("--max-old-space-size=4096")
                     .arg(&script)
                     .arg("serve")
@@ -776,7 +786,7 @@ fn probe(node: &Path, script: &Path, root: &Path, jobs: Vec<(String, PathBuf)>) 
     if std::fs::write(&file, serde_json::to_vec(&job).unwrap_or_default()).is_err() {
         return vec![];
     }
-    let out = crate::env_host::node_command(node).arg(script).arg("probe").arg(root).arg(&file).current_dir(root).stderr(Stdio::null()).output();
+    let out = host_command(node).arg(script).arg("probe").arg(root).arg(&file).current_dir(root).stderr(Stdio::null()).output();
     let _ = std::fs::remove_file(&file);
     out.map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default()
 }
@@ -886,7 +896,7 @@ fn env_info(dir: PathBuf, answer: &Value) -> EnvInfo {
 fn probe_default(node: &Path, script: &Path, root: &Path, pkg: &Path) -> Option<Value> {
     let file = std::env::temp_dir().join(format!("bitx-preview-probe-default-{}.json", std::process::id()));
     std::fs::write(&file, serde_json::to_vec(&json!([{ "id": "default", "dir": pkg, "isDefault": true }])).ok()?).ok()?;
-    let out = crate::env_host::node_command(node).arg(script).arg("probe").arg(root).arg(&file).current_dir(root).stderr(Stdio::null()).output().ok()?;
+    let out = host_command(node).arg(script).arg("probe").arg(root).arg(&file).current_dir(root).stderr(Stdio::null()).output().ok()?;
     let _ = std::fs::remove_file(&file);
     String::from_utf8_lossy(&out.stdout).lines().find_map(|l| serde_json::from_str(l).ok())
 }
