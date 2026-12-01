@@ -578,6 +578,24 @@ pub fn env_pkg_modification(root: &Path, env: &str, workspace: bool) -> Option<V
 
 /// What an env component records about itself (`self`: its descriptor and services, envs'
 /// getEnvSelfDescriptor), from the warmed env cache.
+/// The env's descriptor as a snap records it in the envs aspect's data (legacy getEnvDescriptorFromEnvDef: the type
+/// the env's `__getDescriptor` gives, its id without a version, name, icon): Bit's core envs' values or the env's cached
+/// answer. Only the descriptor's fields - an env component's own `self` is [`env_self`].
+pub fn env_descriptor(root: &Path, env: &str, workspace: bool) -> Option<Value> {
+    let bare = env.split('@').next().unwrap_or(env);
+    let data = match core_defaults(bare) {
+        Some(core) => core.into_iter().find(|(n, _)| *n == ENVS_ASPECT).map(|(_, d)| d)?,
+        None => cached(root, &env_key(root, env, workspace)?)?["aspects"][ENVS_ASPECT].clone(),
+    };
+    let mut out = Map::new();
+    for k in ["type", "id", "name", "icon", "description"] {
+        if let Some(v) = data.get(k).filter(|v| !v.is_null()) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    (out.contains_key("type") && out.contains_key("id")).then_some(Value::Object(out))
+}
+
 pub fn env_self(root: &Path, env: &str, workspace: bool) -> Option<Value> {
     let data = cached(root, &env_key(root, env, workspace)?)?;
     data.get("self").filter(|s| s.is_object()).cloned()
