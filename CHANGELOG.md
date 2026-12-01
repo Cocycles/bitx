@@ -6,6 +6,26 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `snap` / `tag` build each component's flattened dependencies and edges from one graph of every source, as Bit
+  does: the components' own dependencies, every previous version's flattened edges and the stored edges of the
+  dependencies none of those covers. A dependency an older Bit versioned (its stored graph without some edges) got
+  only the edges its dependent's own previous version had.
+- `snap` / `tag` record the env's descriptor in the envs aspect (type, name, icon) as the env gives it now, as Bit
+  computes it on load: a component last versioned by Bit 1.x kept the env's type that Bit recorded (the env's name).
+  An env component that its last version didn't record as an env gets its own descriptor and the env's preview
+  support data.
+- `install` on a fresh machine (a CI runner) gets Bit's runtime before its compile and config steps, which load
+  the envs from it. The config step ran first, found no runtime and wrote no config files, so tests then failed on
+  the missing `node_modules/.cache/tsconfig.bit.*.json` that the workspace's `tsconfig.json` extends.
+
+### Changed
+
+- `bitx ci run` leaves bit.cloud change requests alone unless `--change-request` is passed: a pull request's run
+  exports its lane and posts its comment and check, a merge releases, a closed pull request archives its lane.
+  (bit.cloud's change request API doesn't accept access tokens yet.)
+
 ## [0.1.0-alpha.9] - 2026-12-01
 
 ### Fixed
