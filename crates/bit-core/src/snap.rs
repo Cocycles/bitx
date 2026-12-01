@@ -481,8 +481,6 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let entries_before: HashMap<ComponentId, Value> = bitmap.entries.iter().map(|e| (e.id(), e.value.clone())).collect();
     let who = Identity::load(&ws.root);
     let mut ctx = crate::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
-    // flattened deps + edges of components snapped in this batch, by (id, new hash)
-    let mut batch_flat: HashMap<(ComponentId, String), Graph> = HashMap::new();
     // every graph node of this snap, interned: big components have tens of thousands of edges, and the same
     // nodes appear in every component's graph
     let mut nodes = Nodes::default();
@@ -490,16 +488,10 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // dependencies' objects fetched from their scopes (in memory, like legacy) and their flattened data,
     // shared by every component of this snap
     let mut fetched: HashMap<String, RawObject> = HashMap::new();
-    let mut flattened_memo: HashMap<(ComponentId, String), Graph> = HashMap::new();
-    // the flattened dependencies each dependency records, read once per snap (what its subgraphs are checked against)
-    let mut stored_flat_memo: HashMap<(ComponentId, String), IdSet<u32>> = HashMap::new();
     // dependency versions found present (local or fetched) by `prefetch_versions`
     let mut present_versions: std::collections::HashSet<(ComponentId, String)> = std::collections::HashSet::new();
     // scopes this snap couldn't reach and versions no scope had: not asked again by the next dependent's round
     let mut fetch_memo = FetchMemo::default();
-    // a dependency's node → its flattened dependencies (the cycle closure reaches a dependency outside the run by its
-    // edge, and its own subgraph by this)
-    let mut sub_flat_of: IdMap<u32, Vec<u32>> = IdMap::default();
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let batch_id = uuid::Uuid::new_v4().to_string();
@@ -915,15 +907,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 // (and when the env's answer isn't cached: with a cold cache, the plan would fall back to the
                 // parent's executed pipeline, which lacks the tasks the env skipped there - a test task for a
                 // component without specs, a custom env task)
+                // (a parent an older major of Bit made recorded the env's descriptor as that Bit computed it - the
+                // env's name as its type, before the env's own type: the env is asked, as legacy computes it on load)
+                let older_major = p.parent.is_some() && older_bit_major(&b.base.value);
                 if let Some(env) = env_of(&b.v) {
                     let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
-                    if !same_code(&env, parent_env.as_deref()) || !crate::env_aspects::is_cached(&ws.root, &env, workspace) {
+                    if older_major || !same_code(&env, parent_env.as_deref()) || !crate::env_aspects::is_cached(&ws.root, &env, workspace) {
                         out.push((env, workspace, p.entry.main_file().to_string()));
                     }
                 }
-                // an env component being snapped with changes of its own: it's asked about itself too (its self
-                // descriptor); one snapped only for its dependencies keeps the parent's
-                if is_env_component(&b.v) && (p.parent.is_none() || p.s.has_own_changes()) {
+                // an env component being snapped with changes of its own, one its parent didn't record as an env (no
+                // `self`), or one an older Bit recorded: it's asked about itself too (its self descriptor); one
+                // snapped only for its dependencies keeps the parent's
+                let env_component = is_env_component(&b.v) || ctx.is_env_id(&p.s.id.to_string());
+                if env_component && (p.parent.is_none() || p.s.has_own_changes() || !is_env_component(&b.v) || older_major) {
                     out.push((p.s.id.to_string(), true, p.entry.main_file().to_string()));
                 }
                 out
@@ -940,11 +937,10 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let t_versions = t_all.elapsed();
     let file_counts: Vec<usize> = built.iter().map(|b| b.files).collect();
 
-    // 3. flattened data (get-flattened-dependencies.ts): the direct dependencies (runtime → prod, dev → dev,
-    //    extensions → ext) plus each one's own flattened dependencies and edges. A dependency the previous
-    //    version already had keeps its subgraph from that version's graph (parsed in parallel); components
-    //    snapped in this batch contribute their fresh graphs; only new or bumped dependencies are looked up
-    //    (local scope, or fetched in one request per scope, like importExternalDependenciesInBulk)
+    // 3. flattened data (get-flattened-dependencies.ts, FlattenedEdgesGetter): the direct dependencies (runtime → prod,
+    //    dev → dev, extensions → ext), merged into one graph with the previous versions' flattened edges and, for the
+    //    dependencies those don't cover, the dependencies' own stored edges (local scope, or fetched in one request per
+    //    scope, like importExternalDependenciesInBulk); each component's flattened data is its subgraph in it
     let parent_graphs: Vec<Option<ParentGraph>> = {
         use rayon::prelude::*;
         let no_fetched: HashMap<String, RawObject> = HashMap::new();
@@ -986,73 +982,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
         }
         prefetch_versions(&repo, &mut remote, &mut fetched, &all, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
-        // what each of them records as its flattened dependencies, read in parallel (each Version is read and
-        // parsed whole): what the previous versions' subgraphs are checked against
-        use rayon::prelude::*;
-        let read: Vec<Option<(Nodes, Vec<u32>)>> = all
-            .par_iter()
-            .map(|(id, version)| {
-                let mut local = Nodes::default();
-                stored_flat(&repo, &fetched, id, version, &mut local).map(|flat| (local, flat))
-            })
-            .collect();
-        for (key, r) in all.into_iter().zip(read) {
-            if let Some((local, flat)) = r {
-                let g = nodes.import(&local, Graph { flat, edges: Vec::new() });
-                stored_flat_memo.insert(key, g.flat.into_iter().collect());
-            }
-        }
     }
-    // the components versioned in this run: a dependency among them is never fetched (in a cycle, one is built
-    // before the other: its direct edge is recorded, and the cycle closes when the other is built)
-    let batch_ids: std::collections::HashSet<(ComponentId, String)> = preps.iter().map(|p| (p.s.id.clone(), p.name.clone())).collect();
-    // the dependencies whose own stored graph some component below takes - its previous version's graph lacks the
-    // dependency, or has it with other flattened dependencies than the dependency records - read in parallel up
-    // front (they are the big parses); what's taken from here is exactly what `stored_flattened` returns there
-    let mut stored_graphs: HashMap<(ComponentId, String), Graph> = {
-        use rayon::prelude::*;
-        let nodes_ref = &nodes;
-        let wanted: std::collections::BTreeSet<(ComponentId, String)> = built
-            .par_iter()
-            .zip(parent_graphs.par_iter())
-            .flat_map_iter(|(b, pg)| {
-                let ids = ["dependencies", "devDependencies"].into_iter().flat_map(|k| b.v[k].as_array().into_iter().flatten().map(|d| &d["id"]));
-                let exts = b.v["extensions"].as_array().into_iter().flatten().filter_map(|e| e.get("extensionId").filter(|x| x.is_object() && x["version"].is_string()));
-                let mut out = Vec::new();
-                for d in ids.chain(exts) {
-                    let (scope, name, version) = (d["scope"].as_str().unwrap_or(""), d["name"].as_str().unwrap_or(""), d["version"].as_str().unwrap_or(""));
-                    let key = (ComponentId::new(scope, name), version.to_string());
-                    if version.is_empty() || batch_ids.contains(&key) {
-                        continue;
-                    }
-                    let in_parent = pg.as_ref().zip(nodes_ref.ids.get(&format!("{scope}/{name}@{version}"))).and_then(|(g, id)| g.subgraph(*id));
-                    let matches = in_parent.is_some_and(|sub| stored_flat_memo.get(&key).is_none_or(|stored| stored.len() == sub.flat.len() && sub.flat.iter().all(|n| stored.contains(n))));
-                    if !matches {
-                        out.push(key);
-                    }
-                }
-                out
-            })
-            .collect();
-        let wanted: Vec<(ComponentId, String)> = wanted.into_iter().collect();
-        let read: Vec<Option<(Nodes, Graph)>> = wanted
-            .par_iter()
-            .map(|(id, version)| {
-                let mut local = Nodes::default();
-                stored_flattened(&repo, &fetched, id, version, &mut local).ok().map(|g| (local, g))
-            })
-            .collect();
-        wanted.into_iter().zip(read).filter_map(|(key, r)| r.map(|(local, g)| (key, nodes.import(&local, g)))).collect()
-    };
     let mut graphs: Vec<Graph> = Vec::with_capacity(preps.len());
     let mut self_nodes: Vec<u32> = Vec::with_capacity(preps.len());
     let mut versions: Vec<Value> = Vec::with_capacity(preps.len());
-    // each component's own edges, and the stored graphs read below in the order they're read: with the previous
-    // versions' graphs, the order legacy's FlattenedEdgesGetter adds edges to its graph in (see `legacy_order`)
+    // each component's own edges: the first edges of legacy's FlattenedEdgesGetter graph (see `MergedGraph`)
     let mut first_level: Vec<Vec<(u32, u32, u16)>> = Vec::with_capacity(preps.len());
-    let mut stored_order: Vec<(ComponentId, String)> = Vec::new();
-    for ((p, b), parent_graph) in preps.iter().zip(built).zip(parent_graphs.iter()) {
-        let mut v = b.v;
+    for (p, b) in preps.iter().zip(built) {
+        let v = b.v;
         for src in b.sources {
             txn.object(src);
         }
@@ -1092,189 +1029,82 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             edge_seen.insert(*e);
         }
         first_level.push(graph.edges.clone());
-        let dep_key = |d: &Value| (ComponentId::new(d["scope"].as_str().unwrap_or(""), d["name"].as_str().unwrap_or("")), d["version"].as_str().unwrap_or("").to_string());
-        let deps: Vec<(ComponentId, String)> = direct
-            .iter()
-            // a dependency the previous graph has too: fetched when not local, its stored graph is what that
-            // subgraph is checked against
-            .filter(|(d, _, _)| {
-                let k = dep_key(d);
-                !batch_flat.contains_key(&k) && !flattened_memo.contains_key(&k) && !batch_ids.contains(&k)
-            })
-            .map(|(d, _, _)| dep_key(d))
-            .collect();
-        prefetch_versions(&repo, &mut remote, &mut fetched, &deps, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
-        // nodes already reached through an earlier dependency's subgraph: their own subgraph is in it too
-        let mut covered: IdSet<u32> = IdSet::default();
-        let no_graph = Graph::default();
-        for (d, id, _) in &direct {
-            if covered.contains(id) {
-                continue;
-            }
-            let key = dep_key(d);
-            // a graph of this run, or one read already, is used in place (not copied)
-            let known = batch_flat.contains_key(&key) || flattened_memo.contains_key(&key) || batch_ids.contains(&key);
-            let own: Option<Graph> = if known {
-                None
-            } else {
-                // the previous version's subgraph, when it is the dependency's own graph (one an older Bit made
-                // may lack edges legacy records now, e.g. a dependency's env): else the dependency's stored graph
-                match parent_graph.as_ref().and_then(|g| g.subgraph(*id)).filter(|x| stored_flat_matches(&repo, &fetched, &key.0, &key.1, x, &mut nodes, &mut stored_flat_memo)) {
-                    Some(x) => Some(x),
-                    None => {
-                        let x = match stored_graphs.remove(&key) {
-                            Some(x) => x,
-                            None => stored_flattened(&repo, &fetched, &key.0, &key.1, &mut nodes)?,
-                        };
-                        flattened_memo.insert(key.clone(), x);
-                        stored_order.push(key.clone());
-                        None
-                    }
-                }
-            };
-            // (a cycle member versioned later in this run: its own graph comes when it's built)
-            let sub: &Graph = match &own {
-                Some(x) => x,
-                None => batch_flat.get(&key).or_else(|| flattened_memo.get(&key)).unwrap_or(&no_graph),
-            };
-            covered.extend(sub.flat.iter().copied());
-            sub_flat_of.entry(*id).or_insert_with(|| sub.flat.clone());
-            for &n in &sub.flat {
-                // a cycle leads back to this component: not its own dependency
-                if n == self_node {
-                    continue;
-                }
-                if flat_seen.insert(n) {
-                    graph.flat.push(n);
-                }
-            }
-            for &e in &sub.edges {
-                if edge_seen.insert(e) {
-                    graph.edges.push(e);
-                }
-            }
-        }
-        v["flattenedDependencies"] = Value::Array(graph.flat.iter().map(|n| nodes.json[*n as usize].clone()).collect());
-        batch_flat.insert((p.s.id.clone(), p.name.clone()), graph.clone());
         graphs.push(graph);
         versions.push(v);
         self_nodes.push(self_node);
     }
-    // a cycle among the components versioned here: the ones built first lacked the later members' graphs - each
-    // member's flattened dependencies are what it reaches over every edge of the run (itself excluded)
+    // legacy's FlattenedEdgesGetter: one graph of every source - each component's own dependencies (buildTheFirstLevel),
+    // then the previous versions' flattened edges (addPreviousGraphs), then the stored edges of the dependencies none of
+    // those covers (importMissingAndAddToGraph), and for one with no stored edges the direct edges of it and its
+    // flattened dependencies (addComponentsWithMissingFlattenedEdges). An edge is set once per pair (setEdge on an
+    // existing pair relabels it in place), a node's successors in the order their edges were set. Each component's
+    // flattened dependencies and edges are then its successors' subgraph in it (populateFlattenedAndEdgesForComp) -
+    // a dependency's edges from every source, a cycle closed whatever order the components were built in.
     {
-        // (each edge once, in first-seen order: the graphs share most of theirs)
-        let mut adj: IdMap<u32, Vec<(u32, u32, u16)>> = IdMap::default();
-        let mut in_adj: IdSet<(u32, u32, u16)> = IdSet::default();
-        for g in &graphs {
-            for e in &g.edges {
-                if in_adj.insert(*e) {
-                    adj.entry(e.0).or_default().push(*e);
-                }
+        let mut merged = MergedGraph::default();
+        for (root, edges) in self_nodes.iter().zip(&first_level) {
+            merged.node(*root);
+            for e in edges {
+                merged.edge(*e);
             }
         }
-        // whether a node leads back to itself, over the same steps as below; most snaps have no cycle, and
-        // collecting every member's whole reach only to drop it was most of the graph phase
-        let mut visited: Vec<usize> = vec![usize::MAX; nodes.json.len()];
-        let mut in_cycle = |i: usize, start: u32| -> bool {
-            let mut stack = vec![start];
-            while let Some(n) = stack.pop() {
-                let next = sub_flat_of.get(&n).into_iter().flatten().copied().chain(adj.get(&n).into_iter().flatten().map(|e| e.1));
-                for m in next {
-                    if m == start {
-                        return true;
-                    }
-                    if visited[m as usize] != i {
-                        visited[m as usize] = i;
-                        stack.push(m);
-                    }
-                }
+        // populateMissingFromGraph: the graph's nodes but the components versioned here
+        let batch_nodes: IdSet<u32> = self_nodes.iter().copied().collect();
+        let mut missing: Vec<u32> = merged.order.iter().copied().filter(|n| !batch_nodes.contains(n)).collect();
+        let mut covered: IdSet<u32> = IdSet::default();
+        for pg in parent_graphs.iter().flatten() {
+            for e in &pg.edges {
+                merged.edge(*e);
             }
-            false
-        };
-        let cycle: IdSet<u32> = self_nodes.iter().enumerate().filter(|(i, start)| in_cycle(*i, **start)).map(|(_, s)| *s).collect();
-        // a component depending on a cycle member (directly or not) took that member's graph before it was complete:
-        // its closure is recomputed too (legacy flattens over the whole graph)
-        let reaches_cycle = |start: u32| -> bool {
-            let mut seen: IdSet<u32> = IdSet::default();
-            let mut stack = vec![start];
-            while let Some(n) = stack.pop() {
-                let next = sub_flat_of.get(&n).into_iter().flatten().copied().chain(adj.get(&n).into_iter().flatten().map(|e| e.1));
-                for m in next {
-                    if m != start && cycle.contains(&m) {
-                        return true;
-                    }
-                    if seen.insert(m) {
-                        stack.push(m);
-                    }
-                }
+            // (a previous version's flattened dependencies count only when it has edges)
+            if !pg.edges.is_empty() {
+                covered.extend(pg.nodes.iter().copied());
             }
-            false
+        }
+        missing.retain(|n| !covered.contains(n));
+        let key_of = |nodes: &Nodes, n: u32| -> (ComponentId, String) {
+            let j = &nodes.json[n as usize];
+            (ComponentId::new(j["scope"].as_str().unwrap_or(""), j["name"].as_str().unwrap_or("")), j["version"].as_str().unwrap_or("").to_string())
         };
-        for (i, start) in self_nodes.iter().enumerate() {
-            if cycle.is_empty() || !(cycle.contains(start) || reaches_cycle(*start)) {
+        let keys: Vec<(ComponentId, String)> = missing.iter().map(|n| key_of(&nodes, *n)).filter(|k| !k.1.is_empty()).collect();
+        prefetch_versions(&repo, &mut remote, &mut fetched, &keys, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+        let mut without_edges: Vec<(u32, Vec<u32>)> = Vec::new();
+        for n in &missing {
+            let (id, version) = key_of(&nodes, *n);
+            if version.is_empty() {
                 continue;
             }
-            let mut seen: Vec<u32> = Vec::new();
-            let mut seen_set: IdSet<u32> = IdSet::default();
-            let mut edges: Vec<(u32, u32, u16)> = Vec::new();
-            let mut edge_set: IdSet<(u32, u32, u16)> = IdSet::default();
-            let mut queue = std::collections::VecDeque::from([*start]);
-            while let Some(n) = queue.pop_front() {
-                for m in sub_flat_of.get(&n).into_iter().flatten() {
-                    if seen_set.insert(*m) {
-                        seen.push(*m);
-                        queue.push_back(*m);
-                    }
-                }
-                for e in adj.get(&n).into_iter().flatten() {
-                    if edge_set.insert(*e) {
-                        edges.push(*e);
-                    }
-                    if seen_set.insert(e.1) {
-                        seen.push(e.1);
-                        queue.push_back(e.1);
+            // (a version neither local nor fetched - offline - adds nothing: what the previous graphs have stays)
+            let Ok(g) = stored_flattened(&repo, &fetched, &id, &version, &mut nodes) else { continue };
+            if g.edges.is_empty() && !g.flat.is_empty() {
+                without_edges.push((*n, g.flat.clone()));
+            }
+            for e in &g.edges {
+                merged.edge(*e);
+            }
+        }
+        if !without_edges.is_empty() {
+            let mut ids: Vec<u32> = Vec::new();
+            let mut seen: IdSet<u32> = IdSet::default();
+            for (n, flat) in &without_edges {
+                for m in flat.iter().chain(std::iter::once(n)) {
+                    if seen.insert(*m) {
+                        ids.push(*m);
                     }
                 }
             }
-            let flat: Vec<u32> = seen.into_iter().filter(|n| n != start).collect();
-            versions[i]["flattenedDependencies"] = Value::Array(flat.iter().map(|n| nodes.json[*n as usize].clone()).collect());
-            graphs[i] = Graph { flat, edges };
-        }
-    }
-    // flattened dependencies and edges in the order legacy's graph walk gives them
-    {
-        let mut rank: IdMap<(u32, u32), u64> = IdMap::default();
-        let mut add = |src: u64, out: &mut dyn Iterator<Item = &(u32, u32, u16)>| {
-            for (i, e) in out.enumerate() {
-                rank.entry((e.0, e.1)).or_insert((src << 32) | i as u64);
-            }
-        };
-        let mut src = 0u64;
-        for edges in &first_level {
-            add(src, &mut edges.iter());
-            src += 1;
-        }
-        for pg in parent_graphs.iter().flatten() {
-            for out in pg.out.values() {
-                add(src, &mut out.iter());
-            }
-            src += 1;
-        }
-        for key in &stored_order {
-            if let Some(g) = flattened_memo.get(key) {
-                let mut out: IdMap<u32, Vec<(u32, u32, u16)>> = IdMap::default();
-                for e in &g.edges {
-                    out.entry(e.0).or_default().push(*e);
+            let keys: Vec<(ComponentId, String)> = ids.iter().map(|n| key_of(&nodes, *n)).filter(|k| !k.1.is_empty()).collect();
+            prefetch_versions(&repo, &mut remote, &mut fetched, &keys, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+            for n in ids {
+                let (id, version) = key_of(&nodes, n);
+                merged.node(n);
+                for e in direct_edges(&repo, &fetched, &id, &version, n, &mut nodes) {
+                    merged.edge(e);
                 }
-                for o in out.values() {
-                    add(src, &mut o.iter());
-                }
-                src += 1;
             }
         }
         for ((g, v), root) in graphs.iter_mut().zip(versions.iter_mut()).zip(&self_nodes) {
-            *g = legacy_order(g, *root, &rank);
+            *g = merged.successors_subgraph(*root);
             v["flattenedDependencies"] = Value::Array(g.flat.iter().map(|n| nodes.json[*n as usize].clone()).collect());
         }
     }
@@ -1344,7 +1174,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         });
         let (env_planned, env_pkg) = env_now.unwrap_or_default();
         // an env component's own descriptor, as the env is now
-        let env_self = is_env_component(&Value::Object(obj.clone())).then(|| crate::env_aspects::env_self(&ws.root, &p.s.id.to_string(), true)).flatten().map(|mut s| {
+        // (an env component: one whose parent recorded it as one, or one the workspace knows as an env - legacy's
+        // isEnvRegistered - which an older Bit's parent may not have recorded)
+        let env_component = is_env_component(&Value::Object(obj.clone())) || ctx.is_env_id(&p.s.id.to_string());
+        // the env's descriptor as the env gives it now (legacy calcDescriptor on load: type, id, name, icon), when its
+        // answer is at hand (a core env, or the cached answer)
+        let env_descriptor = env_of(&Value::Object(obj.clone())).and_then(|env| {
+            let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
+            crate::env_aspects::env_descriptor(&ws.root, &env, workspace)
+        });
+        let env_self = env_component.then(|| crate::env_aspects::env_self(&ws.root, &p.s.id.to_string(), true)).flatten().map(|mut s| {
             // legacy describes the env as it was loaded: at its .bitmap version before this snap (a new env has none)
             let version = ctx.bitmap_versions.get(&p.s.id).cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| p.hash.clone());
             s["services"]["env"]["id"] = json!(format!("{}@{version}", p.s.id));
@@ -1402,8 +1241,30 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         e["data"]["packageJsonModification"] = merged;
                     }
                 }
+                if let (Some(d), Some("teambit.envs/envs")) = (&env_descriptor, ext_id(e).as_deref()) {
+                    if e["data"]["id"].is_string() && d["id"] == e["data"]["id"] {
+                        let mut data = Map::new();
+                        for (k, v) in d.as_object().into_iter().flatten() {
+                            data.insert(k.clone(), v.clone());
+                        }
+                        for (k, v) in e["data"].as_object().into_iter().flatten() {
+                            if !d.get(k).is_some() && !["type", "id", "name", "icon", "description"].contains(&k.as_str()) {
+                                data.insert(k.clone(), v.clone());
+                            }
+                        }
+                        e["data"] = Value::Object(data);
+                    }
+                }
+                // an env component's preview data has the env's preview support (legacy calculateDataForEnvComponent,
+                // merged last into calcPreviewData): isScaling from the preview config, else true
+                if env_self.is_some() && ext_id(e).as_deref() == Some(crate::env_aspects::PREVIEW_ASPECT) && e["data"].is_object() {
+                    let is_scaling = e["config"]["isScaling"].as_bool().unwrap_or(true);
+                    e["data"]["isScaling"] = is_scaling.into();
+                    e["data"]["supportsOnlyOverview"] = true.into();
+                    e["data"]["supportsUseNameParam"] = true.into();
+                }
                 if let (Some(s), Some("teambit.envs/envs")) = (&env_self, ext_id(e).as_deref()) {
-                    if e["data"].get("self").is_some() {
+                    if e["data"].is_object() {
                         e["data"]["self"] = s.clone();
                     }
                 } else if env_self.is_none() && ext_id(e).as_deref() == Some("teambit.envs/envs") && e["data"]["self"]["services"]["env"]["id"].is_string() {
@@ -1894,50 +1755,79 @@ fn edge_node_json(scope: &str, name: &str, version: &str) -> String {
     serde_json::to_string(&Value::Object(m)).unwrap_or_default()
 }
 
-/// `g` ordered as legacy's FlattenedEdgesGetter gives it: graph.successorsSubgraph(root) (cleargraph's
-/// _successorsSubgraphUtil) - a depth-first walk with a stack, a node's successors in the order their edges were
-/// added to the graph (`rank`: each component's own dependencies, then the previous versions' graphs, then the
-/// stored graphs read); an edge is recorded when it's popped, a node the first time it's reached. The
-/// flattened dependencies are those nodes but the root. One edge per pair, as in legacy's graph.
-fn legacy_order(g: &Graph, root: u32, rank: &IdMap<(u32, u32), u64>) -> Graph {
-    let mut out: IdMap<u32, Vec<(u32, u16, u64, usize)>> = IdMap::default();
-    let mut at: IdMap<(u32, u32), (u32, usize)> = IdMap::default();
-    for (i, e) in g.edges.iter().enumerate() {
-        match at.get(&(e.0, e.1)) {
-            // setEdge on an existing pair relabels it in place
-            Some(&(src, j)) => out.get_mut(&src).unwrap()[j].1 = e.2,
+/// legacy's FlattenedEdgesGetter graph (a cleargraph Graph): nodes in the order they were set, each node's successors
+/// in the order their edges were set, one edge per (source, target) - setting it again relabels it in place.
+#[derive(Default)]
+struct MergedGraph {
+    order: Vec<u32>,
+    known: IdSet<u32>,
+    out: IdMap<u32, Vec<(u32, u16)>>,
+    at: IdMap<(u32, u32), usize>,
+}
+
+impl MergedGraph {
+    fn node(&mut self, n: u32) {
+        if self.known.insert(n) {
+            self.order.push(n);
+        }
+    }
+
+    fn edge(&mut self, (src, tgt, kind): (u32, u32, u16)) {
+        self.node(src);
+        self.node(tgt);
+        let list = self.out.entry(src).or_default();
+        match self.at.get(&(src, tgt)) {
+            Some(&i) => list[i].1 = kind,
             None => {
-                let list = out.entry(e.0).or_default();
-                at.insert((e.0, e.1), (e.0, list.len()));
-                list.push((e.1, e.2, rank.get(&(e.0, e.1)).copied().unwrap_or(u64::MAX), i));
+                self.at.insert((src, tgt), list.len());
+                list.push((tgt, kind));
             }
         }
     }
-    for list in out.values_mut() {
-        list.sort_by_key(|x| (x.2, x.3));
-    }
-    let mut res = Graph::default();
-    let mut reached: IdSet<u32> = IdSet::default();
-    let mut expanded: IdSet<u32> = IdSet::default();
-    reached.insert(root);
-    expanded.insert(root);
-    let mut stack: Vec<(u32, u32, u16)> = out.get(&root).into_iter().flatten().rev().map(|x| (root, x.0, x.1)).collect();
-    while let Some((parent, n, kind)) = stack.pop() {
-        if reached.insert(n) {
-            res.flat.push(n);
+
+    /// graph.successorsSubgraph(root) (cleargraph's _successorsSubgraphUtil): a depth-first walk with a stack, a node's
+    /// successors in their edges' order; an edge is recorded when it's popped, a node the first time it's reached.
+    /// The flattened dependencies are those nodes but the root.
+    fn successors_subgraph(&self, root: u32) -> Graph {
+        let mut res = Graph::default();
+        let mut reached: IdSet<u32> = IdSet::default();
+        let mut expanded: IdSet<u32> = IdSet::default();
+        reached.insert(root);
+        expanded.insert(root);
+        let mut stack: Vec<(u32, u32, u16)> = self.out.get(&root).into_iter().flatten().rev().map(|x| (root, x.0, x.1)).collect();
+        while let Some((parent, n, kind)) = stack.pop() {
+            if reached.insert(n) {
+                res.flat.push(n);
+            }
+            res.edges.push((parent, n, kind));
+            if expanded.insert(n) {
+                stack.extend(self.out.get(&n).into_iter().flatten().rev().map(|x| (n, x.0, x.1)));
+            }
         }
-        res.edges.push((parent, n, kind));
-        if expanded.insert(n) {
-            stack.extend(out.get(&n).into_iter().flatten().rev().map(|x| (n, x.0, x.1)));
+        res
+    }
+}
+
+/// A Version's direct edges (its dependencies → prod, dev dependencies → dev, component extensions → ext), from the
+/// local scope or the fetched objects: legacy's addComponentsWithMissingFlattenedEdges, for a dependency an old Bit
+/// versioned without flattened edges.
+fn direct_edges(repo: &Repository, fetched: &HashMap<String, RawObject>, id: &ComponentId, version: &str, node: u32, nodes: &mut Nodes) -> Vec<(u32, u32, u16)> {
+    let local = ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.resolve(version)).and_then(|h| Version::load(repo, &h).ok().flatten());
+    let Some(ver) = local.or_else(|| Version::from_raw(fetched.get(&resolve_fetched(fetched, id, version)?)?).ok()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for (key, kind) in [("dependencies", "prod"), ("devDependencies", "dev")] {
+        for d in ver.value[key].as_array().into_iter().flatten() {
+            let k = nodes.kind(kind);
+            out.push((node, nodes.id(&d["id"]), k));
         }
     }
-    // (a node recorded without an edge to it - an older Bit's flattened dependencies - stays, last)
-    for n in &g.flat {
-        if *n != root && reached.insert(*n) {
-            res.flat.push(*n);
+    for e in ver.value["extensions"].as_array().into_iter().flatten() {
+        if let Some(eid) = e.get("extensionId").filter(|x| x.is_object() && x["version"].is_string()) {
+            let k = nodes.kind("ext");
+            out.push((node, nodes.id(eid), k));
         }
     }
-    res
+    out
 }
 
 /// A component's flattened dependencies and edges, as interned nodes.
@@ -1951,37 +1841,13 @@ struct Graph {
 /// edges, and those edges (a dependency's own flattened data is exactly that part of its dependents' graph).
 struct ParentGraph {
     nodes: IdSet<u32>,
-    out: IdMap<u32, Vec<(u32, u32, u16)>>,
+    /// its flattened edges, in the order the Version stores them (the order legacy adds them to its graph)
+    edges: Vec<(u32, u32, u16)>,
 }
 
 impl ParentGraph {
     fn new(g: Graph) -> Self {
-        let mut out: IdMap<u32, Vec<(u32, u32, u16)>> = IdMap::default();
-        for e in g.edges {
-            out.entry(e.0).or_default().push(e);
-        }
-        ParentGraph { nodes: g.flat.into_iter().collect(), out }
-    }
-
-    /// `dep`'s flattened dependencies and edges, when the graph has it.
-    fn subgraph(&self, dep: u32) -> Option<Graph> {
-        if !self.nodes.contains(&dep) {
-            return None;
-        }
-        let mut g = Graph::default();
-        let mut seen: IdSet<u32> = IdSet::default();
-        seen.insert(dep);
-        let mut queue = std::collections::VecDeque::from([dep]);
-        while let Some(n) = queue.pop_front() {
-            for e in self.out.get(&n).into_iter().flatten() {
-                g.edges.push(*e);
-                if seen.insert(e.1) {
-                    g.flat.push(e.1);
-                    queue.push_back(e.1);
-                }
-            }
-        }
-        Some(g)
+        ParentGraph { nodes: g.flat.into_iter().collect(), edges: g.edges }
     }
 }
 
@@ -2324,42 +2190,6 @@ fn stored_flattened(repo: &Repository, fetched: &HashMap<String, RawObject>, id:
     flattened_of(repo, fetched, &ver, nodes)
 }
 
-/// Whether `sub` has exactly the flattened dependencies `id@version` records (true when that version is neither
-/// local nor fetched: nothing to check against). A dependency shared by many dependents is read once per snap:
-/// its stored set is kept in `memo` (only once found - a version missing now may still be fetched later).
-fn stored_flat_matches(
-    repo: &Repository,
-    fetched: &HashMap<String, RawObject>,
-    id: &ComponentId,
-    version: &str,
-    sub: &Graph,
-    nodes: &mut Nodes,
-    memo: &mut HashMap<(ComponentId, String), IdSet<u32>>,
-) -> bool {
-    let key = (id.clone(), version.to_string());
-    if !memo.contains_key(&key) {
-        let Some(flat) = stored_flat(repo, fetched, id, version, nodes) else { return true };
-        memo.insert(key.clone(), flat.into_iter().collect());
-    }
-    let stored = &memo[&key];
-    stored.len() == sub.flat.len() && sub.flat.iter().all(|n| stored.contains(n))
-}
-
-/// The flattened dependencies `id@version` records, as interned nodes (none when that version, or its flattened
-/// dependencies object, is neither local nor fetched).
-fn stored_flat(repo: &Repository, fetched: &HashMap<String, RawObject>, id: &ComponentId, version: &str, nodes: &mut Nodes) -> Option<Vec<u32>> {
-    let local = ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.resolve(version)).and_then(|h| Version::load(repo, &h).ok().flatten());
-    let remote = || {
-        Version::from_raw(fetched.get(&resolve_fetched(fetched, id, version)?)?).ok()
-    };
-    let ver = local.or_else(remote)?;
-    let mut flat: Vec<Value> = ver.value.get("flattenedDependencies").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-    if let Some(r) = ver.value["flattenedDependenciesRef"].as_str() {
-        flat = fetched.get(r).cloned().or_else(|| repo.load(r).ok().flatten()).and_then(|o| serde_json::from_slice(&o.body).ok())?;
-    }
-    Some(flat.iter().map(|x| x.as_str().map(|s| nodes.id_compact(s)).unwrap_or_else(|| nodes.id(x))).collect())
-}
-
 /// A Version's flattened dependencies and edges (inline, or by ref from the local scope / fetched objects).
 fn flattened_of(repo: &Repository, fetched: &HashMap<String, RawObject>, ver: &Version, nodes: &mut Nodes) -> Result<Graph> {
     use std::borrow::Cow;
@@ -2636,6 +2466,11 @@ fn is_env_component(v: &Value) -> bool {
 }
 
 /// A Version's env as `id@version` (the envs aspect's id, the version its extension entry pins).
+/// Whether a Version was made by an older major of Bit (0.x, 1.x): what it recorded about its env is that Bit's view.
+fn older_bit_major(v: &Value) -> bool {
+    v["bitVersion"].as_str().is_some_and(|b| b.starts_with("0.") || b.starts_with("1."))
+}
+
 fn env_of(v: &Value) -> Option<String> {
     let exts = v["extensions"].as_array()?;
     let id = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?["data"]["id"].as_str()?.to_string();
@@ -2844,39 +2679,56 @@ mod flattened_order_tests {
         assert_eq!(nodes.edges_json(&[]), "[]");
     }
 
-    /// cleargraph's successorsSubgraph: depth first, a node's successors in the order their edges were added to the
-    /// graph, an edge recorded when it's popped, a node when first reached; the root is not its own dependency.
+    /// cleargraph's successorsSubgraph: depth first, a node's successors in the order their edges were set, an edge
+    /// recorded when it's popped, a node when first reached; the root is not its own dependency.
     #[test]
     fn flattened_data_follows_legacy_graph_walk() {
         let mut nodes = Nodes::default();
         let [root, a, b, c, d] = ["s/root@1", "s/a@1", "s/b@1", "s/c@1", "s/d@1"].map(|x| node(&mut nodes, x));
         let (prod, dev) = (nodes.kind("prod"), nodes.kind("dev"));
-        // root → a, b (its own dependencies, first); a → c (a previous graph); b → c, d; c → a (a cycle)
-        let mut rank: IdMap<(u32, u32), u64> = IdMap::default();
-        for (i, e) in [(root, a), (root, b)].iter().enumerate() {
-            rank.insert(*e, i as u64);
+        // root → a, b (its own dependencies, first); then a previous graph: b → d, b → c, a → c, c → a (a cycle)
+        let mut g = MergedGraph::default();
+        for e in [(root, a, prod), (root, b, dev), (b, d, prod), (b, c, prod), (a, c, prod), (c, a, prod)] {
+            g.edge(e);
         }
-        for (i, e) in [(b, d), (b, c), (a, c), (c, a)].iter().enumerate() {
-            rank.insert(*e, (1 << 32) | i as u64);
-        }
-        // (the edges in breadth-first order, as composed from the dependencies' subgraphs)
-        let g = Graph { flat: vec![a, b, c, d], edges: vec![(root, a, prod), (root, b, dev), (a, c, prod), (b, c, prod), (b, d, prod), (c, a, prod)] };
-        let out = legacy_order(&g, root, &rank);
+        let out = g.successors_subgraph(root);
         assert_eq!(out.flat, vec![a, c, b, d]);
         assert_eq!(out.edges, vec![(root, a, prod), (a, c, prod), (c, a, prod), (root, b, dev), (b, d, prod), (b, c, prod)]);
     }
 
-    /// One edge per pair, as in legacy's graph: a pair set again keeps its place and takes the later type; a node
-    /// recorded without an edge to it (an older Bit's flattened dependencies) stays, last.
+    /// One edge per pair, as in legacy's graph: a pair set again keeps its place and takes the later type.
     #[test]
-    fn a_pair_is_one_edge_and_unreached_nodes_stay() {
+    fn a_pair_is_one_edge() {
         let mut nodes = Nodes::default();
-        let [root, a, x] = ["s/root@1", "s/a@1", "s/x@1"].map(|n| node(&mut nodes, n));
+        let [root, a, b] = ["s/root@1", "s/a@1", "s/b@1"].map(|n| node(&mut nodes, n));
         let (prod, ext) = (nodes.kind("prod"), nodes.kind("ext"));
-        let g = Graph { flat: vec![x, a], edges: vec![(root, a, prod), (root, a, ext)] };
-        let out = legacy_order(&g, root, &IdMap::default());
-        assert_eq!(out.edges, vec![(root, a, ext)]);
-        assert_eq!(out.flat, vec![a, x]);
+        let mut g = MergedGraph::default();
+        for e in [(root, a, prod), (root, b, prod), (root, a, ext)] {
+            g.edge(e);
+        }
+        let out = g.successors_subgraph(root);
+        assert_eq!(out.edges, vec![(root, a, ext), (root, b, prod)]);
+    }
+
+    /// A dependency's edges come from every source: one previous graph has a dependency's env edge, another component's
+    /// previous graph has the dependency without it - the subgraph has the edge whichever graph reached it first.
+    #[test]
+    fn a_dependencys_edges_come_from_every_graph() {
+        let mut nodes = Nodes::default();
+        let [one, two, dep, env, lib] = ["s/one@2", "s/two@2", "o/dep@1", "o/env@1", "o/lib@1"].map(|n| node(&mut nodes, n));
+        let (prod, ext) = (nodes.kind("prod"), nodes.kind("ext"));
+        let mut g = MergedGraph::default();
+        // first level: both components use dep
+        g.edge((one, dep, prod));
+        g.edge((two, dep, prod));
+        // one's previous graph: dep → lib only; two's previous graph: dep → env (ext)
+        g.edge((dep, lib, prod));
+        g.edge((dep, env, ext));
+        for root in [one, two] {
+            let out = g.successors_subgraph(root);
+            assert_eq!(out.flat, vec![dep, lib, env]);
+            assert_eq!(out.edges, vec![(root, dep, prod), (dep, lib, prod), (dep, env, ext)]);
+        }
     }
 }
 

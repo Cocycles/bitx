@@ -9,6 +9,9 @@
 //!   only;
 //! - an aspect a Version lists twice is recorded once (the first entry);
 //! - a workspace env's own dev-patterns group is keyed by the env with its version;
+//! - a dependency's flattened edges come from every previous graph (one merged graph, as legacy's
+//!   FlattenedEdgesGetter), not only the component's own;
+//! - the env's descriptor (the envs aspect's type, name, icon) is the env's current one;
 //! - with no env on the envs aspect's config, the env is the first env among the component's aspects (legacy's
 //!   calculateEnvId), not the fallback env an older snap recorded.
 
@@ -217,6 +220,11 @@ fn a_config_peer_component_has_the_configs_source() {
 /// Rewrite the Version `.bitmap` points `name` at (in place, under its hash) with `edit`.
 fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
     let hash = current_hash(h, name);
+    edit_object(h, &hash, edit);
+}
+
+/// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
+fn edit_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut Value)) {
     let objects = [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).unwrap();
     let path = objects.join(&hash[..2]).join(&hash[2..]);
     let mut raw = Vec::new();
@@ -304,4 +312,66 @@ fn an_aspect_listed_twice_is_recorded_once() {
     let docs: Vec<&Value> = v["extensions"].as_array().unwrap().iter().filter(|e| e["name"] == "teambit.docs/docs").collect();
     assert_eq!(docs.len(), 1, "{v}");
     assert!(docs[0]["data"].get("second").is_none(), "{v}");
+}
+
+// ---- flattened edges from every source ----
+
+/// What an older Bit left: `name`'s Version without `dep`'s edge to `lost` (and `lost` out of its flattened
+/// dependencies).
+fn drop_edge(h: &Helper, name: &str, dep: &str, lost: &str) {
+    let v = version_of(h, name);
+    if let Some(r) = v["flattenedEdgesRef"].as_str() {
+        edit_object(h, r, |edges| {
+            edges.as_array_mut().unwrap().retain(|e| !(e["source"]["name"] == dep && e["target"]["name"] == lost));
+        });
+    }
+    edit_current_version(h, name, |v| {
+        v["flattenedDependencies"].as_array_mut().unwrap().retain(|d| d["name"] != lost);
+    });
+}
+
+/// legacy's FlattenedEdgesGetter merges every previous version's flattened edges into one graph: comp-b's dependency
+/// `dep` lost its edge to `leaf` in comp-b's own previous graph and in its own stored graph (as an older Bit could
+/// write them), but comp-a's previous graph has it - so comp-b's new graph has it too
+#[test]
+fn a_dependencys_edges_come_from_every_previous_graph() {
+    let h = Helper::with_remote(R);
+    h.write("leaf/index.js", "module.exports = 'leaf';");
+    h.write("dep/index.js", &format!("module.exports = require('@{R}/leaf');"));
+    h.write("comp-a/index.js", &format!("module.exports = require('@{R}/dep');"));
+    h.write("comp-b/index.js", &format!("module.exports = require('@{R}/dep');"));
+    for c in ["leaf", "dep", "comp-a", "comp-b"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("link");
+    snap(&h, "");
+    drop_edge(&h, "dep", "dep", "leaf");
+    drop_edge(&h, "comp-b", "dep", "leaf");
+    assert!(!flattened_names(&version_of(&h, "comp-b")).contains(&"leaf".to_string()));
+    snap(&h, "comp-a comp-b --unmodified");
+    let v = version_of(&h, "comp-b");
+    assert_eq!(flattened_names(&v), ["dep", "leaf"], "{v}");
+}
+
+// ---- the env's descriptor ----
+
+/// legacy computes the envs aspect's data on load from the env (type, id, name, icon): a Version an older Bit made
+/// with another type recorded gets the env's type now
+#[test]
+fn an_older_bits_env_descriptor_is_recomputed() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.js", "module.exports = 1;");
+    h.bit("add comp1");
+    snap(&h, "");
+    edit_current_version(&h, "comp1", |v| {
+        v["bitVersion"] = "1.8.0".into();
+        for e in v["extensions"].as_array_mut().unwrap() {
+            if e["name"] == "teambit.envs/envs" {
+                e["data"]["type"] = "my-node".into();
+            }
+        }
+    });
+    snap(&h, "--unmodified");
+    let v = version_of(&h, "comp1");
+    assert_eq!(ext(&v, "teambit.envs/envs")["data"]["type"], "node", "{v}");
 }

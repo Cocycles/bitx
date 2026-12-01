@@ -2524,9 +2524,9 @@ impl Cli {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate })
             }
-            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors }) => {
+            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors }) => {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, wait, wait_timeout, wait_interval, simulate, build })
+                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build })
             }
             Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
                 use crate::ci_cmds::CiProvider as P;
@@ -3523,6 +3523,10 @@ pub enum CiCmd {
         /// don't install the workspace's dependencies first (the pipeline installs them itself)
         #[arg(long)]
         skip_install: bool,
+        /// also open, update and close the pull request's change request on bit.cloud (off by default: lanes,
+        /// exports and the pull request's comment and check don't need it)
+        #[arg(long)]
+        change_request: bool,
         /// run the env's whole build pipeline in this job before the export and report it on the pull
         /// request, instead of Ripple CI's build
         #[arg(short, long)]

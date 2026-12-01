@@ -315,7 +315,7 @@ fn github(pulls: Value) -> String {
 /// `bitx ci run <args>` as a GitHub Actions job for `event` with `payload`, against the mocks.
 fn ci_run_with(h: &Helper, cloud: &Cloud, gh: Option<&str>, event: Option<(&str, Value)>, args: &str, env: &[(&str, &str)]) -> Run {
     let mut c = Command::new(bin());
-    c.current_dir(&h.ws).args(["ci", "run"]).args(args.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN").env_remove("BITX_CR_GIT_SOURCE").env_remove("CIRCLE_BRANCH").env_remove("BITX_DEBUG");
+    c.current_dir(&h.ws).args(["ci", "run"]).args(with_change_request(args)).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN").env_remove("BITX_CR_GIT_SOURCE").env_remove("CIRCLE_BRANCH").env_remove("BITX_DEBUG");
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GITHUB_")) {
         c.env_remove(k);
     }
@@ -407,6 +407,20 @@ fn push_to_a_branch_verifies_and_keeps_one_lane_with_its_history() {
     h.bit("lane import ci-scope/fix-cart");
     let log = h.bit("log ci-scope/comp1");
     assert!(log.contains("fix: the cart total") && log.contains("fix: again"), "{log}");
+}
+
+#[test]
+fn without_change_request_a_pull_request_exports_its_lane_and_touches_no_change_request() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify --plain");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "{out}");
+    assert!(cloud.crs().is_empty(), "{out}");
+    assert!(cloud.ops().iter().all(|o| !o.name.contains("ChangeRequest")), "{:?}", cloud.ops().iter().map(|o| o.name.clone()).collect::<Vec<_>>());
+    // a pull request's edit has nothing to do without change requests
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "edited", false, "Cart fix, renamed"), "--plain");
+    assert!(out.contains("change requests are off"), "{out}");
+    assert!(cloud.ops().iter().all(|o| !o.name.contains("ChangeRequest")));
 }
 
 #[test]
@@ -1179,6 +1193,16 @@ impl HostApi {
     }
 }
 
+/// The run's arguments, with `--change-request` (change requests are opt-in; these tests drive them) unless the test
+/// asks for a `--plain` run.
+fn with_change_request(args: &str) -> Vec<String> {
+    let mut v: Vec<String> = args.split_whitespace().filter(|a| *a != "--plain").map(String::from).collect();
+    if !args.split_whitespace().any(|a| a == "--plain") {
+        v.push("--change-request".into());
+    }
+    v
+}
+
 /// Every CI provider's variables are dropped from the inherited environment: a run sees only the job it's given.
 fn is_ci_var(k: &str) -> bool {
     ["GITHUB_", "GITLAB_", "CI_", "BUILD_", "SYSTEM_", "BITBUCKET_", "BITX_GITLAB_", "BITX_AZURE_", "BITX_BITBUCKET_", "BITX_GIT_CONTEXT"].iter().any(|p| k.starts_with(p)) || k == "TF_BUILD"
@@ -1187,7 +1211,7 @@ fn is_ci_var(k: &str) -> bool {
 /// `bitx ci run <args>` as a GitLab, Azure Pipelines or Bitbucket job with `vars`, against the mocks.
 fn provider_run(h: &Helper, cloud: &Cloud, vars: &[(&str, String)], args: &str) -> Run {
     let mut c = Command::new(bin());
-    c.current_dir(&h.ws).args(["ci", "run"]).args(args.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN").env_remove("BITX_CR_GIT_SOURCE").env_remove("CIRCLE_BRANCH").env_remove("BITX_DEBUG");
+    c.current_dir(&h.ws).args(["ci", "run"]).args(with_change_request(args)).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BIT_CONFIG_SYMPHONY_URL", &cloud.url).env("BIT_CONFIG_USER_TOKEN", "fake-token").env_remove("BIT_CONFIG_CLOUD_DOMAIN").env_remove("BITX_CR_GIT_SOURCE").env_remove("CIRCLE_BRANCH").env_remove("BITX_DEBUG");
     for (k, _) in std::env::vars().filter(|(k, _)| is_ci_var(k)) {
         c.env_remove(k);
     }
