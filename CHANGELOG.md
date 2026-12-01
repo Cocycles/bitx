@@ -8,6 +8,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `compile`, `build` and `check-types` use the TypeScript Bit uses. Components on Bit's core React/Node envs (and the
+  envs built on them) compile with the TypeScript those envs hand their compiler, and an env that passes its own
+  `typescript` compiles with that one; `check-types` checks with Bit's bundled TypeScript, as `bit check-types` does.
+  bitx took the TypeScript compiler package's newer TypeScript, so some files compiled differently from Bit's (an
+  added `"use strict"`, comments inside JSX dropped).
 - `snap` / `tag` build each component's flattened dependencies and edges from one graph of every source, as Bit
   does: the components' own dependencies, every previous version's flattened edges and the stored edges of the
   dependencies none of those covers. A dependency an older Bit versioned (its stored graph without some edges) got

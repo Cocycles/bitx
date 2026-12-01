@@ -12,6 +12,21 @@ const { createRequire } = require('module');
 const fs = require('fs');
 const path = require('path');
 
+/** the TypeScript an env's TypescriptCompiler takes: the env's own `typescript` (own), else the compiler package's */
+function envTypescriptFrom(dir, own) {
+  const req = createRequire(path.join(dir, 'package.json'));
+  if (!own) {
+    try {
+      return createRequire(req.resolve('@teambit/typescript.typescript-compiler'))('typescript');
+    } catch {}
+  }
+  try {
+    return req('typescript');
+  } catch {
+    return null;
+  }
+}
+
 function loadTypeScript(dirs, compilerFirst) {
   for (const dir of dirs) {
     const req = createRequire(path.join(dir, 'package.json'));
@@ -54,10 +69,11 @@ function capsuleSources(job, file, text) {
 let input = '';
 process.stdin.on('data', (d) => (input += d));
 process.stdin.on('end', () => {
-  const { dirs, jobs, emit, envTypescript } = JSON.parse(input);
+  const { dirs, jobs, emit, envTypescript, tsDir, tsOwn } = JSON.parse(input);
   // envTypescript: the env hands its compiler its own TypeScript (Bit's core react/node envs pass the `typescript`
-  // @teambit/react requires), so that one - not the compiler package's
-  const ts = loadTypeScript(dirs, emit === 'all' && !envTypescript);
+  // @teambit/react requires), so that one - not the compiler package's. tsDir: where the env's compiler takes its
+  // TypeScript from, as compile picks it (tsOwn: the env's own `typescript`, else the compiler package's)
+  const ts = (tsDir && envTypescriptFrom(tsDir, tsOwn)) || loadTypeScript(dirs, emit === 'all' && !envTypescript);
   const results = [];
   for (const job of jobs) {
     const { options } = ts.convertCompilerOptionsFromJson(job.options || {}, job.rootDir);

@@ -628,7 +628,7 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
     let nm = ws.root.join("node_modules");
     let mut failed = Vec::new();
     // one run per env (its TypeScript version)
-    let mut by_env: std::collections::BTreeMap<Option<PathBuf>, Vec<Value>> = std::collections::BTreeMap::new();
+    let mut by_env: std::collections::BTreeMap<(Option<PathBuf>, Option<(PathBuf, bool)>), Vec<Value>> = std::collections::BTreeMap::new();
     for c in crate::compile::env_compilers(ws, ids)? {
         if let Some(label) = &c.other {
             failed.push((c.id.clone(), format!("compile: its env's compiler ({label}) isn't run by this build yet")));
@@ -667,11 +667,11 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
             continue;
         }
         files.extend(global_types);
-        by_env.entry(c.env_dir.clone()).or_default().push(json!({ "id": c.id.to_string(), "rootDir": src, "outDir": nm.join(&c.package).join("dist"), "files": files, "options": options }));
+        by_env.entry((c.env_dir.clone(), c.ts.clone())).or_default().push(json!({ "id": c.id.to_string(), "rootDir": src, "outDir": nm.join(&c.package).join("dist"), "files": files, "options": options }));
     }
     let script = std::env::temp_dir().join(format!("bitx-env-compile-{}.js", std::process::id()));
     std::fs::write(&script, TYPES_SCRIPT)?;
-    for (env_dir, jobs) in by_env {
+    for ((env_dir, ts), jobs) in by_env {
         // the env's TypeScript first (legacy compiles with the one the env gives its compiler), then the workspace's,
         // then the one Bit's TypeScript aspect ships
         // Bit's core react/node envs (their env dir is @teambit/react) hand the compiler the TypeScript @teambit/react
@@ -680,7 +680,9 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
         let mut dirs: Vec<PathBuf> = env_dir.into_iter().collect();
         dirs.push(ws.root.clone());
         dirs.extend(crate::ui::runtime::installed_bit_core().and_then(|nm| nm.parent().map(Path::to_path_buf)));
-        let out = run_node(&node, &script, &ws.root, &json!({ "dirs": dirs, "jobs": jobs, "emit": "all", "envTypescript": env_typescript }));
+        // (the TypeScript the env's compiler takes, as compile picks it: the env's own, else the compiler package's)
+        let (ts_dir, ts_own) = ts.unzip();
+        let out = run_node(&node, &script, &ws.root, &json!({ "dirs": dirs, "jobs": jobs, "emit": "all", "envTypescript": env_typescript, "tsDir": ts_dir, "tsOwn": ts_own }));
         let out = match out {
             Ok(o) => o,
             Err(e) => {
@@ -702,16 +704,17 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
 
 /// Emits `.d.ts` files into each target's package dist with the env's TypeScript options. Returns the components
 /// whose declarations failed.
-fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value)]) -> Result<Vec<(ComponentId, String)>> {
+fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, Option<(PathBuf, bool)>)]) -> Result<Vec<(ComponentId, String)>> {
     let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("Node.js is needed to emit declarations with TypeScript (none found on PATH)"))?;
     // the workspace's TypeScript, else the one Bit's TypeScript aspect uses (Bit's runtime in ~/.bitx, when it's
     // there: the build installs nothing)
     let mut dirs = vec![ws.root.clone()];
     dirs.extend(crate::ui::runtime::installed_bit_core().and_then(|nm| nm.parent().map(Path::to_path_buf)));
     let nm = ws.root.join("node_modules");
-    let mut jobs = Vec::new();
+    // one run per TypeScript (each env's compiler's, as legacy emits with it)
+    let mut by_ts: std::collections::BTreeMap<Option<(PathBuf, bool)>, Vec<Value>> = std::collections::BTreeMap::new();
     let mut failed = Vec::new();
-    for (id, root_dir, pkg, options) in targets {
+    for (id, root_dir, pkg, options, ts) in targets {
         // TypeScript writes files in place: into the component's own linked package only, never an installed one's
         if !crate::compile::is_component_link_dir(&nm, pkg) {
             failed.push((id.clone(), format!("declarations: node_modules/{pkg} isn't this component's linked package (bitx link {id})")));
@@ -726,24 +729,32 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value)]
         if files.is_empty() {
             continue;
         }
-        jobs.push(json!({ "id": id.to_string(), "rootDir": src, "outDir": nm.join(pkg).join("dist"), "files": files, "options": options }));
+        by_ts.entry(ts.clone()).or_default().push(json!({ "id": id.to_string(), "rootDir": src, "outDir": nm.join(pkg).join("dist"), "files": files, "options": options }));
     }
-    if jobs.is_empty() {
+    if by_ts.is_empty() {
         return Ok(failed);
     }
     let script = std::env::temp_dir().join(format!("bitx-local-build-types-{}.js", std::process::id()));
     std::fs::write(&script, TYPES_SCRIPT)?;
-    let out = run_node(&node, &script, &ws.root, &json!({ "dirs": dirs, "jobs": jobs }));
-    let _ = std::fs::remove_file(&script);
-    let out = out?;
-    for r in out["results"].as_array().into_iter().flatten() {
-        let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if errors.is_empty() {
-            continue;
+    for (ts, jobs) in by_ts {
+        let (ts_dir, ts_own) = ts.unzip();
+        let out = match run_node(&node, &script, &ws.root, &json!({ "dirs": dirs, "jobs": jobs, "tsDir": ts_dir, "tsOwn": ts_own })) {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = std::fs::remove_file(&script);
+                return Err(e);
+            }
+        };
+        for r in out["results"].as_array().into_iter().flatten() {
+            let errors: Vec<&str> = r["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if errors.is_empty() {
+                continue;
+            }
+            let Some((id, ..)) = targets.iter().find(|(id, ..)| r["id"] == id.to_string()) else { continue };
+            failed.push((id.clone(), format!("declarations: {}", errors.join("\n"))));
         }
-        let Some((id, ..)) = targets.iter().find(|(id, ..)| r["id"] == id.to_string()) else { continue };
-        failed.push((id.clone(), format!("declarations: {}", errors.join("\n"))));
     }
+    let _ = std::fs::remove_file(&script);
     Ok(failed)
 }
 

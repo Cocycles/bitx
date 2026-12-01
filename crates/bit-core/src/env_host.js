@@ -110,11 +110,26 @@ function babelCompiler(envDir, babelConfig, babelOptionsFrom, fallbackDir) {
   return babel;
 }
 
-/** the TypeScript the env compiles with: its TypescriptCompiler's (legacy's), else one the env itself resolves */
-function typescriptFor(envDir, fallbackDir) {
-  const key = `ts:${envDir}:${fallbackDir || ''}`;
+/** the TypeScript the env compiles with, as legacy's TypescriptCompiler gets it: the env's own `typescript` when the env
+ * hands it one (tsOwn: Bit's core React/Node envs pass the one @teambit/react requires, an env file passing
+ * `typescript`), else the compiler package's own; tsDir is where that resolves from. Without tsDir: its
+ * TypescriptCompiler's, else one the env itself resolves */
+function typescriptFor(envDir, fallbackDir, tsDir, tsOwn) {
+  const key = `ts:${envDir}:${fallbackDir || ''}:${tsDir || ''}:${tsOwn ? 1 : 0}`;
   if (cache.has(key)) return cache.get(key);
   let ts;
+  if (tsDir) {
+    if (!tsOwn) {
+      try { ts = requireFrom(findFrom(tsDir, '@teambit/typescript.typescript-compiler'), 'typescript'); } catch {}
+    }
+    if (!ts) {
+      try { ts = requireFrom(tsDir, 'typescript'); } catch {}
+    }
+    if (ts) {
+      cache.set(key, ts);
+      return ts;
+    }
+  }
   try {
     ts = requireFrom(findFrom(envDir, '@teambit/typescript.typescript-compiler'), 'typescript');
   } catch {
@@ -711,7 +726,7 @@ function run(job) {
     return { outputs: out.map(compiledOutput) };
   }
   if (job.type === 'ts') {
-    const ts = typescriptFor(job.envDir, job.tsFallbackDir);
+    const ts = typescriptFor(job.envDir, job.tsFallbackDir, job.tsDir, job.tsOwn);
     const conv = ts.convertCompilerOptionsFromJson(job.options || {}, '.');
     // an option this TypeScript doesn't know (react-jsx before 4.1) would be dropped silently: fail instead
     if (conv.errors && conv.errors.length) {

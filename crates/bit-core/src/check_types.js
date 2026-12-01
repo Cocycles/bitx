@@ -13,7 +13,13 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-function loadTypeScript(root) {
+function loadTypeScript(root, bitTsDir) {
+  // Bit's own TypeScript first (legacy's tsserver is the one Bit bundles, whatever the workspace installs)
+  if (bitTsDir) {
+    try {
+      return createRequire(path.join(bitTsDir, 'package.json'))('typescript');
+    } catch {}
+  }
   const fromRoot = createRequire(path.join(root, 'package.json'));
   try {
     return fromRoot('typescript');
@@ -27,9 +33,9 @@ function loadTypeScript(root) {
 let input = '';
 process.stdin.on('data', (d) => (input += d));
 process.stdin.on('end', () => {
-  const { root, cacheDir, groups, defaultTypes, defaultDeclarations = [], defaultPaths, forcedPaths = {}, salt = '' } = JSON.parse(input);
-  // the workspace's own TypeScript, else the one Bit's TypeScript aspect uses (what legacy checks with)
-  const ts = loadTypeScript(root);
+  const { root, cacheDir, groups, defaultTypes, defaultDeclarations = [], defaultPaths, forcedPaths = {}, salt = '', bitTsDir } = JSON.parse(input);
+  // Bit's own TypeScript (what legacy checks with), else the workspace's, else the one Bit's TypeScript aspect uses
+  const ts = loadTypeScript(root, bitTsDir);
   const out = [];
   const progress = (line) => process.stderr.write(`BITX_PROGRESS ${line}\n`);
   for (const { project, files, manifest, first: firstTypes } of groups) {

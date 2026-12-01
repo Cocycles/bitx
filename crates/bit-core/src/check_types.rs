@@ -136,15 +136,18 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
         let manifest = manifest_path(&cache, project.as_deref(), &files, &group_salt(mocha));
         b.1.push(json!({ "project": project, "files": files, "manifest": manifest, "first": if mocha { json!(["mocha"]) } else { Value::Null } }));
     }
+    // the TypeScript legacy checks with: Bit's own (its tsserver, found from @teambit/ts-server in Bit's install - not
+    // the workspace's), from Bit's runtime in ~/.bitx when it's there; else the workspace's
+    let bit_ts: Option<std::path::PathBuf> = crate::ui::runtime::installed_bit_core().and_then(|nm| crate::compile::find_package_version(&nm, "@teambit/ts-server", ""));
     let results: Vec<Result<Value>> = if batches.iter().all(|(_, g)| g.is_empty()) { vec![] } else { std::thread::scope(|s| {
         let handles: Vec<_> = batches
             .into_iter()
             .map(|(_, groups)| {
-                let (node, script, root, cache, default_types, default_declarations, default_paths, forced_paths, salt) = (node.clone(), script.clone(), ws.root.clone(), cache.clone(), default_types.clone(), default_declarations.clone(), default_paths.clone(), forced_paths.clone(), salt.clone());
+                let (node, script, root, cache, default_types, default_declarations, default_paths, forced_paths, salt, bit_ts) = (node.clone(), script.clone(), ws.root.clone(), cache.clone(), default_types.clone(), default_declarations.clone(), default_paths.clone(), forced_paths.clone(), salt.clone(), bit_ts.clone());
                 s.spawn(move || -> Result<Value> {
                     let mut child = crate::env_host::node_command(node).arg(&script).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting node")?;
                     let projects: Vec<String> = groups.iter().map(|g| g["project"].as_str().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_else(|| "default".into())).collect();
-                    child.stdin.take().expect("stdin").write_all(json!({ "root": root, "cacheDir": cache, "groups": groups, "defaultTypes": default_types, "defaultDeclarations": default_declarations, "defaultPaths": default_paths, "forcedPaths": forced_paths, "salt": salt }).to_string().as_bytes())?;
+                    child.stdin.take().expect("stdin").write_all(json!({ "root": root, "cacheDir": cache, "groups": groups, "defaultTypes": default_types, "defaultDeclarations": default_declarations, "defaultPaths": default_paths, "forcedPaths": forced_paths, "salt": salt, "bitTsDir": bit_ts }).to_string().as_bytes())?;
                     // stdout (the result) drains on its own thread while stderr carries the worker's progress
                     let mut stdout = child.stdout.take().expect("stdout");
                     let reader = std::thread::spawn(move || {
