@@ -15,6 +15,46 @@ const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 // @teambit/webpack (WebpackBitReporterPlugin, reporting compiles to Bit's pubsub). Small stand-ins answer
 // both, and the reporter tells bitx directly.
 const Module = require('module');
+// Bit's core aspects (`@teambit/typescript`, `@teambit/builder`: no dot in the name, unlike components such as
+// `@teambit/compilation.babel-compiler`) that an env's code imports without declaring them: legacy runs env code
+// inside Bit, which always has them. Not found from the env - a pnpm install gives each package only what it declares
+// - they resolve from Bit's installed runtime (BITX_BIT_RUNTIME_NM), as the env host does (env_host.js): for require
+// and for ES-module imports (an env's ESM *.bit-env.js) alike.
+if (process.env.BITX_BIT_RUNTIME_NM) {
+  const { pathToFileURL } = require('url');
+  const runtimeParent = path.join(process.env.BITX_BIT_RUNTIME_NM, '..', 'package.json');
+  const runtimeRequire = Module.createRequire(runtimeParent);
+  const core = /^@teambit\/[^/.]+(\/.*)?$/;
+  const resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = function (request, parent, isMain, options) {
+    try {
+      return resolveFilename.call(this, request, parent, isMain, options);
+    } catch (e) {
+      if (e && e.code === 'MODULE_NOT_FOUND' && core.test(request)) {
+        try { return runtimeRequire.resolve(request); } catch {}
+      }
+      throw e;
+    }
+  };
+  const parentURL = pathToFileURL(runtimeParent).href;
+  const missing = (e) => e && (e.code === 'ERR_MODULE_NOT_FOUND' || e.code === 'MODULE_NOT_FOUND');
+  if (typeof Module.registerHooks === 'function') {
+    // (synchronous hooks, Node 22.15+: they also reach an ES module loaded with require)
+    Module.registerHooks({
+      resolve(spec, ctx, next) {
+        try {
+          return next(spec, ctx);
+        } catch (e) {
+          if (missing(e) && core.test(spec)) return next(spec, { ...ctx, parentURL });
+          throw e;
+        }
+      },
+    });
+  } else if (typeof Module.register === 'function') {
+    const src = `const core = ${core}; export async function resolve(s, c, n) { try { return await n(s, c); } catch (e) { if (e && e.code === 'ERR_MODULE_NOT_FOUND' && core.test(s)) return n(s, { ...c, parentURL: ${JSON.stringify(parentURL)} }); throw e; } }`;
+    Module.register('data:text/javascript,' + encodeURIComponent(src));
+  }
+}
 class Logger {
   constructor(name) {
     this.name = name;

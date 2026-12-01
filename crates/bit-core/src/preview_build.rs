@@ -212,7 +212,7 @@ fn run_host(ws: &Workspace, job: &Value) -> Result<Value> {
     std::fs::write(&script, crate::ui::preview::SCRIPT)?;
     let job_file = dir.join(format!("job-{}.json", uuid::Uuid::new_v4().simple()));
     std::fs::write(&job_file, serde_json::to_string(job)?)?;
-    let out = crate::env_host::node_command(node).arg(&script).arg("build").arg(&ws.root).arg(&job_file).current_dir(&ws.root).output().context("starting the preview host")?;
+    let out = crate::ui::preview::host_command(node).arg(&script).arg("build").arg(&ws.root).arg(&job_file).current_dir(&ws.root).output().context("starting the preview host")?;
     let _ = std::fs::remove_file(&job_file);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let last = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok()).ok_or_else(|| anyhow!("the preview host printed nothing: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")))?;
