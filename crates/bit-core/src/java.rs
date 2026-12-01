@@ -718,6 +718,52 @@ pub fn package_name_of(root: &Path, dir: &Path) -> Option<String> {
     Some(archives.unwrap_or(path))
 }
 
+/// A Gradle project's group: its build file's `group = "…"`, else the root's (gradle.properties `group=`, the root
+/// build file).
+pub fn gradle_group_of(root: &Path, dir: &Path) -> Option<String> {
+    let own = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|src| {
+        src.lines().filter_map(|l| l.trim_start().strip_prefix("group")).filter(|r| r.trim_start().starts_with('=') || r.starts_with(' ')).find_map(|r| quoted(r).into_iter().next())
+    });
+    own.or_else(|| gradle_group(std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some()).unwrap_or(root)))
+}
+
+/// The repositories a module deploys to: a pom's `distributionManagement` (`repository` and `snapshotRepository`,
+/// its own or its parents' up the repository), a Gradle build's `publishing { repositories { maven { url … } } }`.
+pub fn deploy_repositories(root: &Path, dir: &Path) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    if read_pom(dir).is_some() {
+        for d in dir.ancestors().take_while(|d| d.starts_with(root)) {
+            let Ok(src) = std::fs::read_to_string(d.join(POM)) else { continue };
+            let Ok(doc) = roxmltree::Document::parse(&src) else { continue };
+            let Some(dm) = child(doc.root_element(), "distributionManagement") else { continue };
+            for kind in ["repository", "snapshotRepository"] {
+                if let Some(r) = child(dm, kind) {
+                    if let Some(url) = text_of(child(r, "url")) {
+                        out.push(serde_json::json!({ "name": text_of(child(r, "id")).unwrap_or_default(), "url": url }));
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        return out;
+    }
+    let Some(src) = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) else { return out };
+    for (open, close, header) in gradle_blocks(&src) {
+        if header.trim() != "repositories" || !gradle_blocks(&src).iter().any(|(o, c, h)| *o < open && close < *c && h.trim() == "publishing") {
+            continue;
+        }
+        let body = &src[open + 1..close];
+        for line in body.lines().filter(|l| l.contains("url")) {
+            if let Some(url) = quoted(line).into_iter().next().filter(|u| u.contains("://")) {
+                out.push(serde_json::json!({ "name": "", "url": url }));
+            }
+        }
+    }
+    out
+}
+
 /// The module's name for its id: the root module's artifactId / rootProject.name; any other's, its directory.
 pub fn root_module_name(root: &Path) -> Option<String> {
     read_pom(root).and_then(|p| p.artifact_id).or_else(|| gradle_settings(root).as_deref().and_then(gradle_root_name))

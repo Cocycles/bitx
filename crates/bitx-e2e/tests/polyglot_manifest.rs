@@ -571,9 +571,15 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     let (b, _) = head_graph(&h, "my-scope/billing");
     let deps: Vec<String> = b["dependencies"].as_array().unwrap().iter().map(|d| format!("{}/{}@{}", d["id"]["scope"].as_str().unwrap_or(""), d["id"]["name"].as_str().unwrap_or(""), d["id"]["version"].as_str().unwrap_or(""))).collect();
     assert_eq!(deps, vec!["my-scope/acme-money@1.2.1".to_string()], "{b}");
-    // a crate keeps what crates recorded before
+    // its own package - the name users install it by - not an npm name made from its id
+    let dr = |v: &Value| v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").map(|e| e["data"].clone()).unwrap_or(Value::Null);
+    assert_eq!(dr(&b)["packageName"], "billing", "{b}");
+    assert_eq!(dr(&b)["package"], serde_json::json!({ "ecosystem": "pypi", "name": "billing" }), "{b}");
+    // a crate keeps what crates recorded before, its package recorded too
     let (c, _) = head_graph(&h, "my-scope/core");
     assert!(!c.to_string().contains("cocycles.envs/"), "{c}");
+    assert_eq!(dr(&c)["package"]["name"], "core", "{c}");
+    assert_eq!(dr(&c)["package"]["ecosystem"], "cargo", "{c}");
     // not exported: that scope isn't on bit.cloud yet
     let out = h.fails("export");
     assert!(out.contains("can't be exported yet") && out.contains("my-scope/acme-money (cocycles.envs/python)"), "{out}");
@@ -598,4 +604,25 @@ fn a_vendored_crate_is_a_component_whose_version_a_tag_leaves_alone() {
     // its Cargo.toml keeps upstream's version; the crate using it was bumped as usual
     assert!(h.read("vendor/layout/Cargo.toml").contains("version = \"0.1.3\""), "{}", h.read("vendor/layout/Cargo.toml"));
     assert!(h.read("crates/core/Cargo.toml").contains("version = \"1.0.1\""), "{}", h.read("crates/core/Cargo.toml"));
+}
+
+#[test]
+fn a_crate_records_the_registries_its_manifest_publishes_to() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write(".cargo/config.toml", "[registries.acme]\nindex = \"sparse+https://crates.acme.example/index/\"\n");
+    h.write("crates/money/Cargo.toml", "[package]\nname = \"acme-money\"\nversion = \"1.0.0\"\nedition = \"2021\"\npublish = [\"acme\"]\n");
+    h.write("crates/money/src/lib.rs", "pub fn fmt() {}\n");
+    h.write("crates/tool/Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n");
+    h.write("crates/tool/src/main.rs", "fn main() {}\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    h.bit("tag -m first");
+    let dr = |v: &Value| v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").map(|e| e["data"]["package"].clone()).unwrap_or(Value::Null);
+    let (m, _) = head_graph(&h, "my-scope/acme-money");
+    assert_eq!(dr(&m), serde_json::json!({ "ecosystem": "cargo", "name": "acme-money", "registries": [{ "name": "acme", "url": "sparse+https://crates.acme.example/index/" }] }), "{m}");
+    let (t, _) = head_graph(&h, "my-scope/tool");
+    assert_eq!(dr(&t)["publish"], false, "{t}");
 }

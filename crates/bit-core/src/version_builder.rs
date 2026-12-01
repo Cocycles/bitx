@@ -211,9 +211,20 @@ pub fn build(
                         Value::Null => Value::from(crate::deps::detect::component_package_name(&entry.id())),
                         p => p.clone(),
                     };
+                    // (a crate, a Python project, a Java module: its own package - the name users install it by, where
+                    // its manifest says it's published - not an npm name derived from its id)
+                    let dir = ctx.root.join(entry.root_dir());
+                    let native = crate::core_envs::for_dir(&ctx.root, &dir).and_then(|env| env.package(&ctx.root, &dir));
+                    let pkg_name = match &native {
+                        Some(p) => p["name"].clone(),
+                        None => pkg_name,
+                    };
                     let deps = dr_dependencies(&issues, env_dependency(ctx, &issues, env_bare.as_deref()));
                     let policy = record_policy(&issues.ordered.policy, &deps);
                     e["data"] = dep_resolver_data(&e["data"], pkg_name, deps, policy);
+                    if let (Some(p), Some(d)) = (native, e["data"].as_object_mut()) {
+                        d.insert("package".into(), p);
+                    }
                 }
                 DEV_FILES_ASPECT => {
                     let mut pat_map = Map::new();

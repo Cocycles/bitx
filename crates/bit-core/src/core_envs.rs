@@ -88,6 +88,15 @@ pub trait CoreEnv: Sync {
     }
     /// The name it's published under (release tags are named after it).
     fn package_name(&self, dir: &Path) -> Option<String>;
+    /// What its version records as its package (the dependency-resolver data's `package`): the ecosystem, the name
+    /// users install it by, and the registries its manifest names explicitly to publish to (none: Bit Cloud's, the
+    /// owner's registry, serves it; bitx never publishes to a public one by default). `publish: false` when the
+    /// manifest says it's never published.
+    fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
+        let _ = root;
+        let name = self.package_name(dir)?;
+        Some(serde_json::json!({ "ecosystem": self.toolchain().name(), "name": name }))
+    }
     /// What the component at `dir` provides for import: a Python project's top-level packages and modules, a Java
     /// module's packages.
     fn provides(&self, _dir: &Path) -> Vec<String> {
@@ -186,6 +195,19 @@ pub fn env_id(t: Toolchain) -> String {
     format!("{}/{lang}", crate::env_policy::BITX_ENVS_SCOPE)
 }
 
+/// A version's `package` record: `{ ecosystem, name, registries?, publish? }` (registries only when the manifest
+/// names some; `publish: false` only when it says never).
+fn package_value(ecosystem: &str, name: &str, registries: Vec<serde_json::Value>, publish: bool) -> serde_json::Value {
+    let mut v = serde_json::json!({ "ecosystem": ecosystem, "name": name });
+    if !registries.is_empty() {
+        v["registries"] = serde_json::Value::Array(registries);
+    }
+    if !publish {
+        v["publish"] = serde_json::Value::Bool(false);
+    }
+    v
+}
+
 pub fn all() -> [&'static dyn CoreEnv; 3] {
     [&PYTHON, &JAVA, &CARGO]
 }
@@ -269,6 +291,25 @@ impl CoreEnv for Python {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::python::read_pyproject(dir).as_ref().and_then(crate::python::project_name)
+    }
+    fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
+        // its PyPI name; the indexes it publishes to: uv's `[[tool.uv.index]]` entries with a `publish-url` (the
+        // project's own, else the workspace root's)
+        let v = crate::python::read_pyproject(dir)?;
+        let name = crate::python::normalize_name(&crate::python::project_name(&v)?);
+        let indexes = |v: &toml::Value| -> Vec<serde_json::Value> {
+            v.get("tool").and_then(|t| t.get("uv")).and_then(|u| u.get("index")).and_then(|i| i.as_array()).into_iter().flatten()
+                .filter_map(|i| {
+                    let url = i.get("publish-url")?.as_str()?;
+                    Some(serde_json::json!({ "name": i.get("name").and_then(|n| n.as_str()).unwrap_or_default(), "url": url }))
+                })
+                .collect()
+        };
+        let mut registries = indexes(&v);
+        if registries.is_empty() {
+            registries = crate::python::read_pyproject(root).map(|r| indexes(&r)).unwrap_or_default();
+        }
+        Some(package_value("pypi", &name, registries, true))
     }
     fn provides(&self, dir: &Path) -> Vec<String> {
         crate::python::top_level_modules(dir)
@@ -406,6 +447,16 @@ impl CoreEnv for Java {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::java::read_pom(dir).and_then(|p| p.artifact_id)
+    }
+    fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
+        // `groupId:artifactId`; the repositories it deploys to: the pom's `distributionManagement` (its own, else its
+        // parents' up the repository), Gradle's `publishing { repositories { maven { url … } } }`
+        let (group, artifact) = match crate::java::read_pom(dir) {
+            Some(p) => (p.group_id.unwrap_or_default(), p.artifact_id?),
+            None => (crate::java::gradle_group_of(root, dir).unwrap_or_default(), crate::java::package_name_of(root, dir)?),
+        };
+        let name = if group.is_empty() { artifact } else { format!("{group}:{artifact}") };
+        Some(package_value("maven", &name, crate::java::deploy_repositories(root, dir), true))
     }
     fn provides(&self, dir: &Path) -> Vec<String> {
         // its packages, and its classes (`com.acme.money.Money` from Money.java / Money.kt): a package split across
@@ -589,6 +640,30 @@ impl CoreEnv for Cargo {
     }
     fn package_name(&self, dir: &Path) -> Option<String> {
         crate::cargo::crate_name(dir)
+    }
+    fn package(&self, root: &Path, dir: &Path) -> Option<serde_json::Value> {
+        // its crate name; `publish = ["acme"]` the registries it publishes to (their index from the workspace's
+        // .cargo/config.toml), `publish = false` never published
+        let src = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+        let m: toml::Table = toml::from_str(&src).ok()?;
+        let pkg = m.get("package")?;
+        let name = pkg.get("name")?.as_str()?.to_string();
+        let config: Option<toml::Table> = std::fs::read_to_string(root.join(".cargo/config.toml")).ok().and_then(|s| toml::from_str(&s).ok());
+        let (registries, publish) = match pkg.get("publish") {
+            Some(toml::Value::Boolean(false)) => (Vec::new(), false),
+            Some(toml::Value::Array(regs)) => (
+                regs.iter()
+                    .filter_map(|r| r.as_str())
+                    .map(|r| {
+                        let url = config.as_ref().and_then(|c| c.get("registries")?.get(r)?.get("index")?.as_str().map(String::from));
+                        serde_json::json!({ "name": r, "url": url })
+                    })
+                    .collect(),
+                true,
+            ),
+            _ => (Vec::new(), true),
+        };
+        Some(package_value("cargo", &name, registries, publish))
     }
     fn lock_graph(&self, root: &Path) -> Option<(&'static str, serde_json::Value)> {
         crate::cargo::lock_graph(root).map(|g| ("crates", g))
