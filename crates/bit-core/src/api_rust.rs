@@ -20,7 +20,7 @@ use crate::api::{ApiItem, ApiMember};
 /// The public API of the crate whose root is `main_file` in `dir`; files that couldn't be read or parsed go to
 /// `problems`.
 pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new(), hidden: false };
+    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new(), hidden: false, mods: Vec::new() };
     x.file(&dir.join(main_file), "", true, true);
     // the type names a macro call is handed (`define!(signed => I256, …)`), where no item of that name is declared:
     // likely what the call defines - recorded as generated, so a type moved into a macro isn't read as removed
@@ -71,10 +71,11 @@ pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String
     // a glob that resolved in the crate: its items are listed under their names here - its own line (keyed by the
     // module it came from) would read a moved module (`self::parser::*` → `self::impls::*`) as a removal; only a glob
     // of another crate's, unread, keeps one
+    let mod_defs: Vec<(ApiItem, bool)> = x.mods.iter().map(|m| (ApiItem { name: m.clone(), ..Default::default() }, false)).collect();
     let resolved_globs: Vec<String> = x
         .uses
         .iter()
-        .filter(|u| u.name == "*" && resolve(&u.module, &u.target, &x.defs).is_some())
+        .filter(|u| u.name == "*" && (resolve(&u.module, &u.target, &x.defs).is_some() || resolve(&u.module, &u.target, &mod_defs).is_some()))
         .map(|u| format!("{}* from {}", u.module, u.target))
         .collect();
     x.defs.retain(|(i, _)| !(i.kind == "module" && resolved_globs.contains(&i.name)));
@@ -85,6 +86,44 @@ pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String
             out.push(item);
         }
     }
+    out
+}
+
+/// Item tokens without the attributes a macro takes in type position (openssl-sys's
+/// `fn f(a: #[const_ptr_if(ossl300)] X509)`), which aren't Rust until it expands them: an attribute right after
+/// `:`, `(`, `,`, `->`, `*`, `&`, `mut` or `const`.
+fn without_type_attrs(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(at) = rest.find("# [") {
+        let before = rest[..at].trim_end();
+        let word = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        let in_type = ([":", "(", ",", ">", "*", "&"].iter().any(|t| before.ends_with(t)) && !before.ends_with("::")) || matches!(word, "mut" | "const" | "dyn" | "impl");
+        if !in_type {
+            out.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        // to the attribute's closing bracket
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (i, c) in rest[at + 2..].char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + 2 + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -167,6 +206,9 @@ struct Walk {
     /// walking a `#[doc(hidden)]` item reachable from the crate's root: what it defines is recorded as internal (it
     /// still compiles for anyone naming it, so becoming hidden isn't a removal)
     hidden: bool,
+    /// every module the crate declares, by full path (`a::b`): a glob of one is the crate's own, even when nothing
+    /// in it can be read (items a macro generates)
+    mods: Vec<String>,
 }
 
 /// `pub use target as name;` in `module`; `name` is `*` for a glob.
@@ -319,6 +361,25 @@ impl Walk {
                 let sig = tidy(&format!("static {}: {}", s.ident, s.ty.to_token_stream()));
                 self.push(named(&s.ident), "variable", sig, file, Vec::new(), public_mod);
             }
+            Item::ForeignMod(fm) => {
+                // `extern "C" { pub fn …; pub static …; }`: bindings crates (`-sys`) export these
+                for fi in &fm.items {
+                    match fi {
+                        syn::ForeignItem::Fn(f) if public(&f.vis) => {
+                            let sig = tidy(&f.sig.to_token_stream().to_string());
+                            self.push(named(&f.sig.ident), "function", sig, file, Vec::new(), public_mod);
+                        }
+                        syn::ForeignItem::Static(s) if public(&s.vis) => {
+                            let sig = tidy(&format!("static {}: {}", s.ident, s.ty.to_token_stream()));
+                            self.push(named(&s.ident), "variable", sig, file, Vec::new(), public_mod);
+                        }
+                        syn::ForeignItem::Type(t) if public(&t.vis) => {
+                            self.push(named(&t.ident), "type", format!("type {}", t.ident), file, Vec::new(), public_mod);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Item::Macro(m) if m.ident.is_some() => {
                 let ident = m.ident.as_ref().expect("ident");
                 // a macro's definition: exported ones live at the crate root, whatever module defines them - also one
@@ -335,7 +396,22 @@ impl Walk {
                 // a macro wrapping items, as crates gate modules by feature (`cfg_net! { pub mod net; }`): its body,
                 // when it parses as items, is what it expands to
                 let mac = m.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
-                if let Ok(body) = syn::parse2::<syn::File>(m.mac.tokens.clone()) {
+                if mac == "cfg_if" {
+                    // `cfg_if! { if #[cfg(…)] { items } else { items } }`: every branch's items (the first of a name
+                    // wins: which branch builds depends on the target)
+                    for tt in m.mac.tokens.clone() {
+                        if let proc_macro2::TokenTree::Group(g) = tt {
+                            if g.delimiter() == proc_macro2::Delimiter::Brace {
+                                if let Ok(body) = syn::parse2::<syn::File>(g.stream()) {
+                                    self.items(&body.items, prefix, public_mod, sub_dir, file);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let body = syn::parse2::<syn::File>(m.mac.tokens.clone()).or_else(|e| syn::parse_str::<syn::File>(&without_type_attrs(&m.mac.tokens.to_string())).map_err(|_| e));
+                if let Ok(body) = body {
                     let was = std::mem::replace(&mut self.exporting, self.exporting_wrappers.get(&mac).copied().unwrap_or(false));
                     self.items(&body.items, prefix, public_mod, sub_dir, file);
                     self.exporting = was;
@@ -377,6 +453,7 @@ impl Walk {
                 // convention, a `_module`'s (documentation and macro support: `_tutorial`, `_private`)
                 let public_mod = public_mod && public(&m.vis) && !m.ident.to_string().starts_with('_');
                 let inner = format!("{prefix}{}::", m.ident);
+                self.mods.push(format!("{prefix}{}", m.ident));
                 match &m.content {
                     Some((_, items)) => {
                         let dir = sub_dir.map(|d| d.join(m.ident.to_string()));
@@ -748,6 +825,23 @@ mod tests {
         let new = api(&[("src/lib.rs", "use std::fmt::Debug;\npub struct Str;\nimpl From<String> for Str { fn from(_: String) -> Self { Str } }\nimpl Debug for Str {}\n")]);
         assert_eq!(crate::api::diff(&old, &new), vec![], "the same impls");
         assert_eq!(short_paths("From<&'_ std::string::String>"), "From<&'_ String>");
+    }
+
+    /// a bindings crate's `extern "C"` functions and statics, also inside `cfg_if!` and inside a macro whose body
+    /// takes attributes in type position (openssl-sys's `const_ptr_api!`), and a glob of a module only macros fill
+    #[test]
+    fn reads_foreign_items_and_macro_wrapped_ones() {
+        let items = api(&[
+            ("src/lib.rs", "pub use stack::*;\nmod stack;\nextern \"C\" { pub fn PEM_read(bio: *mut u8) -> i32; pub static ERR: i32; fn hidden(); }\ncfg_if::cfg_if! { if #[cfg(ossl300)] { pub struct Sha1(u8); } else { pub struct Sha1(u16); } }\nconst_ptr_api! { extern \"C\" { pub fn i2d_X509(x: #[const_ptr_if(ossl300)] X509, buf: *mut #[const_ptr_if(ossl110)] u8) -> i32; } }\n"),
+            ("src/stack.rs", "stack!(stack_st_X509);\n"),
+        ]);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        for n in ["PEM_read", "ERR", "Sha1", "i2d_X509"] {
+            assert!(names.contains(&n), "{n} in {names:?}");
+        }
+        assert!(!names.contains(&"hidden") && !names.iter().any(|n| n.starts_with("* from")), "{names:?}");
+        assert_eq!(without_type_attrs("fn f (x : # [a (b)] X , y : * mut # [c] Y) ;"), "fn f (x :  X , y : * mut  Y) ;");
+        assert_eq!(without_type_attrs("# [cfg (x)] pub fn f () ;"), "# [cfg (x)] pub fn f () ;");
     }
 
     #[test]

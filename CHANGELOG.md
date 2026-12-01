@@ -8,6 +8,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `impact` on more real releases: a renamed type parameter (`T` → `TInstance`) or one given a default is compatible; a
+  Rust function's type parameter the arguments don't determine, added or removed, is breaking (every call names it);
+  a callback now called with fewer arguments (or a closure with another arity) is breaking; a Rust type alias of the
+  crate's own type compares through it, and an enum becoming an alias is breaking (`use E::*` stops compiling); a
+  `#[derive]` counts as the impls it writes; an auto trait's impl dropped, or an item becoming `#[doc(hidden)]`, is
+  no removal; enum discriminants compare by value; an exhaustive enum variant gaining a field is breaking.
+- `impact` reads a `-sys` crate's `extern "C"` functions and statics, items inside `cfg_if!`, and macro bodies with
+  attributes in type position; a glob of the crate's own module isn't a line of its own.
+- `impact` finds a root package marked `private` that's published from a build folder (a `publishConfig`, or a
+  publish, deploy, release or package script), and doesn't soften its breaking changes as unpublished; a TypeScript
+  package's hand-written declarations (`"types": "types/index.d.ts"`) are its API.
+- `impact` doesn't suggest `bitx install` or TypeScript's `export *` wording for a crate's changes.
 - `status` / `snap`: a crate's JavaScript (a bundled tool's sources, a fixture) isn't read for npm imports: its
   dependencies are its Cargo.toml's. A crate carrying an npm project got that project's imports as missing packages.
 
