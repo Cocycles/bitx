@@ -10,7 +10,7 @@ workflow:
 #@ job: the managed block, a top-level job (`stage:` added when the pipeline names its stages)
 # Bit CI, written by `bitx ci init --gitlab`. `bitx ci run` reads the pipeline's variables and runs the matching step:
 #   - a merge request's pipeline, or a push to a branch: the branch's lane snapped and exported; for a merge request,
-#     its bit.cloud change request opened or updated and the Ripple CI build reported on it (the "Bit" comment and
+#     its bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and
 #     commit status)
 #   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci],
 #     the merged branch's lane archived
@@ -18,7 +18,7 @@ workflow:
 # `bitx lane remove --remote <lane>`.
 #
 # CI/CD variables (Settings → CI/CD → Variables, masked): BIT_CONFIG_USER_TOKEN (bit.cloud), BITX_GITLAB_TOKEN (a
-# project access token, api scope: the "Bit" comment and status), BIT_CI_PUSH_TOKEN (write_repository: the .bitmap
+# project access token, api scope: the "bitx" comment and status), BIT_CI_PUSH_TOKEN (write_repository: the .bitmap
 # commit to {{default-branch}}).
 bit:
   image: node:22
@@ -41,5 +41,5 @@ bit:
     # the job token can't push: BIT_CI_PUSH_TOKEN pushes the .bitmap commit to the default branch
     - if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then git remote set-url origin "https://oauth2:${BIT_CI_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"; fi
     - cd "$WORKSPACE_DIR"
-    # --wait: the "Bit" commit status waits for the Ripple CI build and fails with it
+    # --wait: the "bitx" commit status waits for the Ripple CI build and fails with it
     - bitx ci run --wait

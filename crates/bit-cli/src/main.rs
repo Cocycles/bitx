@@ -33,6 +33,7 @@ mod info_view;
 mod validate_view;
 mod graph_view;
 mod graph_render;
+mod impact_markdown;
 mod ide;
 mod doctor_view;
 mod script_view;

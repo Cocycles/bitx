@@ -17,7 +17,7 @@ bitx-store:
 # Bit CI, written by `bitx ci init --bitbucket`. `bitx ci run` reads the pipeline's variables and runs the matching
 # step:
 #   - a push to a branch, a pull request's pipeline: the branch's lane snapped and exported; for a pull request, its
-#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "Bit" comment and build
+#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and build
 #     status)
 #   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci], the
 #     merged branch's lane archived
@@ -25,7 +25,7 @@ bitx-store:
 # `bitx lane remove --remote <lane>`.
 #
 # Repository variables (secured): BIT_CONFIG_USER_TOKEN (bit.cloud), BITX_BITBUCKET_TOKEN (a repository access token:
-# the "Bit" comment and build status).
+# the "bitx" comment and build status).
 - step: &bitx-ci
     name: bitx ci run
     image: node:22
@@ -39,5 +39,5 @@ bitx-store:
       # get it.
       - npm i -g @cocycles/bitx
       - cd {{working-directory}}
-      # --wait: the "Bit" build status waits for the Ripple CI build and fails with it
+      # --wait: the "bitx" build status waits for the Ripple CI build and fails with it
       - bitx ci run --wait

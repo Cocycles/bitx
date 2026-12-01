@@ -62,6 +62,21 @@ fn each_use_of_what_changed_is_found_by_file_and_line() {
     assert!(!out.contains("node_modules") && !out.contains("dist/"), "{out}");
 }
 
+/// `--markdown`: the same report for a pull request - the verdict, the API changes' table, each repository once with
+/// a line per reason and its uses' full locations, and the signatures as diffs.
+#[test]
+fn markdown_is_the_pull_request_report() {
+    let h = workspace();
+    let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
+    assert!(md.starts_with("### 🔴 2 API changes · 2 breaking (major)\n"), "{md}");
+    assert!(md.contains("| Unit | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
+    assert!(md.contains("🔴 **Breaks `../app`** · 3 uses\n\n- `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
+    assert!(md.contains("- `retryPayment`: passes 1 argument"), "{md}");
+    assert_eq!(md.matches("**Breaks `../app`**").count(), 1, "the repository once: {md}");
+    assert!(md.contains("```diff\n- retryPayment(orderId: string): Promise<boolean>\n+ retryPayment(orderId: string, attempts: number): Promise<boolean>\n```"), "{md}");
+    assert!(!md.contains('\x1b'), "no terminal colors: {md}");
+}
+
 #[test]
 fn json_has_each_use() {
     let h = workspace();

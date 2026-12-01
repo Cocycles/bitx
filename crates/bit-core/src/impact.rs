@@ -34,7 +34,7 @@ pub struct ChangeImpact {
 }
 
 /// bit.cloud's `LaneImpact`, plus what was asked and where the dependents came from.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Impact {
     /// the changed components the impact is computed for
     pub seeds: Vec<String>,

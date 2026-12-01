@@ -43,6 +43,10 @@ pub struct RunOptions {
     pub simulate: bool,
     /// the build pipeline in this job before the export (`--build`): the pull request's report is that build
     pub build: CiBuild,
+    /// `--fail-on`: the API change that fails the pull request's check run
+    pub fail_on: FailOn,
+    /// `--impact-repo`: repositories that use the workspace's packages, in the pull request's impact
+    pub impact_repos: Vec<String>,
 }
 
 /// The note that ends the change request of a merged pull request's lane (and marks it handled, for reruns).
@@ -56,6 +60,8 @@ pub fn run(opts: RunOptions) -> Result<()> {
     IMPORT_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
     INSTALL_FIRST.store(!opts.skip_install, std::sync::atomic::Ordering::Relaxed);
     let mut sum = Summary::new("run");
+    sum.fail_on = opts.fail_on;
+    sum.impact_repos = opts.impact_repos.clone();
     let mut guard = None;
     let env = |k: &str| std::env::var(k).ok();
     let r = match ci_event::detect(&env) {
@@ -100,9 +106,11 @@ fn event_default_branch(st: &Style, det: &Detected) -> String {
     default_branch(st)
 }
 
-fn action_name(a: &Action) -> &'static str {
+/// The action as the run's summary names it: a pull request's lane is "lane + change request" only when change
+/// requests are on (`--change-request`).
+fn action_name(a: &Action, change_requests: bool) -> &'static str {
     match a {
-        Action::UpdateLane { change_request: Some(_), .. } => "lane + change request",
+        Action::UpdateLane { change_request: Some(_), .. } if change_requests => "lane + change request",
         Action::UpdateLane { .. } => "lane",
         Action::EditChangeRequest { .. } => "change request",
         Action::Merge => "merge",
@@ -116,14 +124,16 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     let default = event_default_branch(st, det);
     let action = ci_event::plan(&det.event, &default);
     sum.event = Some(det.name.clone());
-    sum.action = Some(action_name(&action));
-    println!(" {} {}  {}", st.bold("bitx ci run"), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action))));
+    sum.action = Some(action_name(&action, opts.change_request));
+    println!(" {} {}  {}", st.bold("bitx ci run"), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action, opts.change_request))));
     let undelivered = ci_event::undelivered(det.provider);
     if !undelivered.is_empty() {
         note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
     }
     match action {
-        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref().filter(|_| opts.change_request), sum, guard),
+        // the pull request gets its report whether or not change requests are on: every run of it updates the one
+        // comment and check run, a run with nothing new to export too
+        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref(), sum, guard),
         Action::EditChangeRequest { .. } if !opts.change_request => {
             sum.status = "no-action";
             sum.set_git(None);
@@ -158,7 +168,8 @@ fn lane_of(opts: &RunOptions, branch: &str) -> Result<LaneId> {
     LaneId::parse(&s).filter(|l| !l.scope.is_empty()).ok_or_else(|| anyhow!("\"{s}\" isn't a lane id (scope/name)"))
 }
 
-/// verify, then `ci pr --keep-lane` onto the branch's lane; a pull request's change request after it.
+/// verify, then `ci pr --keep-lane` onto the branch's lane; a pull request's change request after it (with
+/// `--change-request`). A pull request's run reports to it either way.
 fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull: Option<&PullRequest>, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
     if let Some(p) = pull {
         sum.pull = Some(report::PullTarget { number: p.number, head_sha: p.head_sha.clone() });
@@ -174,7 +185,7 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     let message = pull.and_then(|p| p.head_sha.as_deref().and_then(commit_message).or_else(|| Some(p.title.clone()).filter(|t| !t.is_empty())));
     let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, ..PrOptions::default() };
     run_pr(st, &pr_opts, sum, guard)?;
-    if let Some(p) = pull {
+    if let Some(p) = pull.filter(|_| opts.change_request) {
         sum.phase("change request");
         let action = match &det.event {
             ci_event::Event::PullRequest { action, .. } => action.as_str(),

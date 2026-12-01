@@ -889,8 +889,12 @@ enum Cmd {
         /// every scope and change, with the components behind each count
         #[arg(short, long)]
         details: bool,
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "markdown")]
         json: bool,
+        /// the report as GitHub-flavored Markdown (a pull request comment, a job summary): the verdict, a table of
+        /// the API changes, each consumer's uses linked to their lines, the signatures as diffs
+        #[arg(long)]
+        markdown: bool,
         /// measure from a git revision (a PR's base branch, a release tag): the components whose files differ from it,
         /// what changed in their public API, and who uses them - no snap, no export
         #[arg(long, value_name = "REV")]
@@ -2540,13 +2544,13 @@ impl Cli {
                 Some(RippleCmd::Simulate { lane, scopes, owners, exclude_scopes, json }) => crate::ripple_view::simulate(bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes }, json),
             },
             Cmd::Ci(CiCmd::Verify) => crate::ci_cmds::verify(),
-            Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate }) => {
+            Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo }) => {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate })
+                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo })
             }
-            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors }) => {
+            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo }) => {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build })
+                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo })
             }
             Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
                 use crate::ci_cmds::CiProvider as P;
@@ -3081,11 +3085,11 @@ impl Cli {
                 crate::remote_cmds::fetch_pending_objects();
                 crate::component_cmds::api(pattern.as_deref(), unmodified, full, diff, syntax, base.as_deref(), json)
             }
-            Cmd::Impact { pattern, offline, details, json, base, repo, package } => {
+            Cmd::Impact { pattern, offline, details, json, markdown, base, repo, package } => {
                 if !offline {
                     crate::remote_cmds::fetch_pending_objects();
                 }
-                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, base.as_deref(), &repo, &package)
+                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, markdown, base.as_deref(), &repo, &package)
             }
             Cmd::Lint { pattern, changed, fix, fix_type, json } => warn_dangling_global_bit_links().and_then(|_| crate::component_cmds::defender(true, pattern.as_deref(), changed, fix, fix_type.as_deref(), false, json)),
             Cmd::Format { pattern, changed, check, json } => crate::component_cmds::defender(false, pattern.as_deref(), changed, false, None, check, json),
@@ -3546,6 +3550,14 @@ pub enum CiCmd {
         /// also run a Ripple CI simulation of the lane's dependents (a heavy, billed job: opt in)
         #[arg(long)]
         simulate: bool,
+        /// the API change that fails the pull request's check run: breaking (the default), review (a type
+        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
+        fail_on: crate::ci_cmds::FailOn,
+        /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
+        /// report shows what the API changes do to its code, each use linked to its line (as `bitx impact --repo`)
+        #[arg(long, value_name = "PATH|URL")]
+        impact_repo: Vec<String>,
     },
     /// One CI entry point: reads the git event (GitHub Actions) and runs the matching step - a branch push or pull
     /// request updates its lane (and change request), a merge to the default branch releases, a closed pull request
@@ -3596,6 +3608,14 @@ pub enum CiCmd {
         /// also run a Ripple CI simulation of the lane's dependents (a heavy, billed job: opt in)
         #[arg(long)]
         simulate: bool,
+        /// the API change that fails the pull request's check run: breaking (the default), review (a type
+        /// change TypeScript couldn't judge too), or never; the run itself doesn't fail on it
+        #[arg(long, default_value = "breaking", value_parser = crate::ci_cmds::parse_fail_on, value_name = "breaking|review|never")]
+        fail_on: crate::ci_cmds::FailOn,
+        /// a repository that uses the workspace's packages (a path or a git URL; repeatable): the pull request's
+        /// report shows what the API changes do to its code, each use linked to its line (as `bitx impact --repo`)
+        #[arg(long, value_name = "PATH|URL")]
+        impact_repo: Vec<String>,
     },
     /// Writes the CI file that runs `bitx ci run` (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps
     Init {

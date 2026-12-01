@@ -16,7 +16,7 @@ jobs:
 #@ header: the top of the managed block
 # Bit CI, written by `bitx ci init --azure`. `bitx ci run` reads the build's variables and runs the matching step:
 #   - a push to a branch, a pull request's build: the branch's lane snapped and exported; for a pull request, its
-#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "Bit" comment and pull
+#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and pull
 #     request status)
 #   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci], the
 #     merged branch's lane archived
@@ -62,7 +62,7 @@ jobs:
     # Azure checks out a detached commit: a pushed branch by name, for the merge's .bitmap commit
     if [ "$BUILD_REASON" != "PullRequest" ]; then git checkout -B "${BUILD_SOURCEBRANCH#refs/heads/}"; fi
     cd "$WORKSPACE_DIR"
-    # --wait: the "Bit" status waits for the Ripple CI build and fails with it
+    # --wait: the "bitx" status waits for the Ripple CI build and fails with it
     bitx ci run --wait
   displayName: bitx ci run
   env:

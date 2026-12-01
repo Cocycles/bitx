@@ -1244,7 +1244,7 @@ fn visible_len(s: &str) -> usize {
     n
 }
 
-pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, base: Option<&str>, repos: &[String], packages: &[String]) -> Result<()> {
+pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: bool, markdown: bool, base: Option<&str>, repos: &[String], packages: &[String]) -> Result<()> {
     let st = Style::detect();
     // a repository that isn't a Bit workspace but has packages: measured as `bitx init` would see it, with nothing
     // written to the repository (its scope is a temporary one, removed after)
@@ -1288,6 +1288,13 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    if markdown {
+        let links = crate::impact_markdown::cloud_links(&ws);
+        let top = if details { usize::MAX } else { 5 };
+        let o = crate::impact_markdown::Options { component_url: Some(&links), top, rows: if details { usize::MAX } else { 10 }, ..Default::default() };
+        print!("{}", crate::impact_markdown::document(&r, &o));
         return Ok(());
     }
     if r.seeds.is_empty() {

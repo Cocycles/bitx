@@ -1,7 +1,7 @@
 //! The git hosts a CI job reports to and asks about, other than GitHub (report.rs's): GitLab, Azure DevOps (Azure
 //! Repos) and Bitbucket Cloud, each behind [`PrHost`] like GitHub. What each gives `bitx ci run`:
 //!
-//! | host       | the one comment (found by marker) | the "Bit" status               | token                                  |
+//! | host       | the one comment (found by marker) | the status (`PRODUCT`)         | token                                  |
 //! |------------|-----------------------------------|--------------------------------|----------------------------------------|
 //! | GitLab     | the merge request's note          | a commit status on the head    | BITX_GITLAB_TOKEN / GITLAB_TOKEN (api) |
 //! | Azure      | a pull request thread (closed)    | a pull request status          | SYSTEM_ACCESSTOKEN                     |
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 /// reference definition, which renders as nothing.
 pub(super) const MD_MARKER: &str = "[//]: # (bitx-ci)";
 /// The status's name / context (what branch protection and policies require), as GitHub's check run's.
-const STATUS_NAME: &str = "Bit";
+const STATUS_NAME: &str = super::PRODUCT;
 /// Bitbucket's build status key and Azure's status genre.
 const STATUS_KEY: &str = "bitx-ci";
 
@@ -36,6 +36,8 @@ pub(super) struct StatusPost<'a> {
     pub title: &'a str,
     pub summary: &'a str,
     pub url: Option<&'a str>,
+    /// the lines to annotate (GitHub's check run's `output.annotations`, sent once each); other hosts have none
+    pub annotations: &'a [Value],
 }
 
 /// A git host's pull request API, as `ci run` uses it.
@@ -46,7 +48,7 @@ pub(super) trait PrHost {
     fn pull_noun(&self) -> &'static str {
         "pull request"
     }
-    /// the status, as the run's output names it: `check run "Bit"`, `commit status "Bit"`
+    /// the status, as the run's output names it: `check run "bitx"`, `commit status "bitx"`
     fn status_label(&self) -> String;
     /// the comment as this host renders it (its marker, the HTML it keeps)
     fn adapt(&self, md: &str) -> String {
@@ -267,7 +269,7 @@ impl PrHost for GitLab {
         }
     }
 
-    /// A commit status named "Bit" on the head commit, in this pipeline (CI_PIPELINE_ID) so it doesn't start an
+    /// A commit status named `PRODUCT` on the head commit, in this pipeline (CI_PIPELINE_ID) so it doesn't start an
     /// external one. GitLab refuses a status that's already in that state ("Cannot transition"): left unchanged.
     fn upsert_status(&self, s: &StatusPost, known: Option<&str>) -> Result<(String, &'static str, String)> {
         let state = match s.conclusion {

@@ -46,9 +46,29 @@ pub struct ConsumerReport {
     pub unreadable: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// the commit that was read, when the consumer is a git repository: its uses link to that exact revision
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// the repository's web page (`https://github.com/org/repo`), when its host has one bitx knows how to link into
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<String>,
 }
 
 impl ConsumerReport {
+    /// A use's source line on the repository's web page, at the commit that was read: GitHub's and GitLab's blob
+    /// URLs. None for other hosts, a package, or a directory that isn't a clone of a known host.
+    pub fn line_url(&self, file: &str, line: usize) -> Option<String> {
+        let (web, commit) = (self.web.as_deref()?, self.commit.as_deref()?);
+        let path: String = file.split('/').map(url_segment).collect::<Vec<_>>().join("/");
+        if web.starts_with("https://github.com/") || web.contains("github") {
+            Some(format!("{web}/blob/{commit}/{path}#L{line}"))
+        } else if web.contains("gitlab") {
+            Some(format!("{web}/-/blob/{commit}/{path}#L{line}"))
+        } else {
+            None
+        }
+    }
+
     /// breaks, else review, else safe (or unknown when the consumer couldn't be read)
     pub fn verdict(&self) -> &'static str {
         if self.error.is_some() {
@@ -100,6 +120,42 @@ pub fn check_dir(dir: &Path, label: &str, targets: &Targets) -> ConsumerReport {
     check_tree(dir, label, targets, false)
 }
 
+/// A path segment of a URL: what isn't a URL's own character percent-encoded (a space, `#`, `?`).
+fn url_segment(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~@+".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// A git remote's web page: `https://github.com/org/repo` for `https://github.com/org/repo.git`,
+/// `git@github.com:org/repo.git`, `ssh://git@github.com/org/repo` or `github.com/org/repo` (GitHub and GitLab, hosted
+/// or on their own domain when it names them). None for other hosts and local paths.
+pub fn web_url(remote: &str) -> Option<String> {
+    let r = remote.trim().trim_end_matches('/').trim_end_matches(".git");
+    let (host, path) = if let Some(rest) = r.strip_prefix("git@") {
+        rest.split_once(':')?
+    } else {
+        let rest = r.split_once("://").map(|(_, x)| x).unwrap_or(r);
+        // (credentials in an https URL are never kept in a link)
+        let rest = rest.rsplit_once('@').map(|(_, x)| x).unwrap_or(rest);
+        rest.split_once('/')?
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    let known = host.contains("github") || host.contains("gitlab");
+    (known && path.contains('/') && !path.starts_with('/')).then(|| format!("https://{host}/{path}"))
+}
+
+/// The commit a checkout is at and its origin's web page, when it's a git repository.
+fn git_identity(dir: &Path) -> (Option<String>, Option<String>) {
+    let git = |args: &[&str]| -> Option<String> {
+        let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).stderr(std::process::Stdio::null()).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    };
+    // (a folder inside a repository: its files' paths aren't the repository's, so no links)
+    if git(&["rev-parse", "--show-prefix"]).is_some() {
+        return (None, None);
+    }
+    (git(&["rev-parse", "HEAD"]), git(&["remote", "get-url", "origin"]).and_then(|u| web_url(&u)))
+}
+
 /// A git URL rather than a path: `https://…`, `git@host:…`, `ssh://…`, `file://…`, or `github.com/org/repo`
 pub fn is_git_url(spec: &str) -> bool {
     ["https://", "http://", "ssh://", "git://", "file://", "git@"].iter().any(|p| spec.starts_with(p))
@@ -110,7 +166,8 @@ pub fn is_git_url(spec: &str) -> bool {
 /// `~/.bitx/cache/repos`, with the user's own git access) or, when cloned before, brought to its latest commit
 pub fn check_repo(spec: &str, targets: &Targets) -> ConsumerReport {
     if !is_git_url(spec) {
-        return check_dir(Path::new(spec), spec, targets);
+        let (commit, web) = git_identity(Path::new(spec));
+        return ConsumerReport { commit, web, ..check_dir(Path::new(spec), spec, targets) };
     }
     let fail = |e: String| ConsumerReport { target: spec.to_string(), kind: "repo".into(), error: Some(e), ..Default::default() };
     // `github.com/org/repo` is `https://github.com/org/repo`
@@ -147,7 +204,8 @@ pub fn check_repo(spec: &str, targets: &Targets) -> ConsumerReport {
         };
         return fail(format!("couldn't clone {url}{hint}"));
     }
-    check_tree(&dir, spec, targets, false)
+    let (commit, _) = git_identity(&dir);
+    ConsumerReport { commit, web: web_url(&url), ..check_tree(&dir, spec, targets, false) }
 }
 
 /// `bitx impact --package <name>[@version]`: what `targets` do to a published npm package - its tarball from the
@@ -591,6 +649,21 @@ mod tests {
         assert_eq!(u, [(2, "retryPayment".into(), "breaks".into())]);
         let u = uses("import { PaymentError } from '@acme/checkout-flow';\nexport const A = () => <PaymentError />;\n", "a.tsx");
         assert_eq!(u.len(), 2, "{u:?}");
+    }
+
+    #[test]
+    fn uses_link_to_their_line_at_the_commit_read() {
+        assert_eq!(web_url("https://github.com/acme/drone.git").as_deref(), Some("https://github.com/acme/drone"));
+        assert_eq!(web_url("git@github.com:acme/drone.git").as_deref(), Some("https://github.com/acme/drone"));
+        assert_eq!(web_url("https://x-access-token:secret@github.com/acme/drone").as_deref(), Some("https://github.com/acme/drone"));
+        assert_eq!(web_url("ssh://git@gitlab.com/acme/sub/drone.git").as_deref(), Some("https://gitlab.com/acme/sub/drone"));
+        assert_eq!(web_url("https://example.com/acme/drone.git"), None);
+        assert_eq!(web_url("/tmp/drone"), None);
+        let r = ConsumerReport { web: Some("https://github.com/acme/drone".into()), commit: Some("abc123".into()), ..Default::default() };
+        assert_eq!(r.line_url("src/my file.ts", 12).as_deref(), Some("https://github.com/acme/drone/blob/abc123/src/my%20file.ts#L12"));
+        let r = ConsumerReport { web: Some("https://gitlab.com/acme/drone".into()), commit: Some("abc123".into()), ..Default::default() };
+        assert_eq!(r.line_url("a.ts", 3).as_deref(), Some("https://gitlab.com/acme/drone/-/blob/abc123/a.ts#L3"));
+        assert_eq!(ConsumerReport::default().line_url("a.ts", 3), None);
     }
 
     #[test]

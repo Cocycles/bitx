@@ -116,7 +116,7 @@ fn writes_the_github_workflow_for_ci_run() {
     assert_eq!(run["env"]["GITHUB_TOKEN"].as_str(), Some("${{ secrets.GITHUB_TOKEN }}"));
     // the manual steps
     assert!(out.contains("default branch trunk"), "{out}");
-    assert!(out.contains("BIT_CONFIG_USER_TOKEN") && out.contains("\"Bit\"") && out.contains("owner or admin of my-scope"), "{out}");
+    assert!(out.contains("BIT_CONFIG_USER_TOKEN") && out.contains("\"bitx\"") && out.contains("owner or admin of my-scope"), "{out}");
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn azure_writes_a_pipeline_running_ci_run() {
     assert_eq!(run["env"]["SYSTEM_ACCESSTOKEN"].as_str(), Some("$(System.AccessToken)"));
     assert_eq!(run["env"]["BIT_CONFIG_USER_TOKEN"].as_str(), Some("$(BIT_CONFIG_USER_TOKEN)"));
     assert_eq!(run["env"]["WORKSPACE_DIR"].as_str(), Some("."));
-    assert!(out.contains("Contribute to pull requests") && out.contains("Allow scripts to access the OAuth token") && out.contains("Build validation") && out.contains("bitx-ci/Bit"), "{out}");
+    assert!(out.contains("Contribute to pull requests") && out.contains("Allow scripts to access the OAuth token") && out.contains("Build validation") && out.contains("bitx-ci/bitx"), "{out}");
 }
 
 #[test]

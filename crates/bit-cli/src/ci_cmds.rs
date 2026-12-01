@@ -6,7 +6,7 @@
 //! - `merge`: after a pull request lands - main's head checked out, everything tagged and exported, `.bitmap` and the
 //!   lockfiles committed and pushed, and the pull request's lane archived.
 //! - `run`: the CI event read and the matching step run - lane updates, change requests, merge, lane removal (`run.rs`).
-//!   A pull request's run reports to it - a "Bit" comment and check run with the Ripple CI build, waited for with
+//!   A pull request's run reports to it - a comment and check run with the impact and the build, waited for with
 //!   `--wait` (`report.rs`; `ci pr --wait` too).
 //! - `init`: the CI workflow that runs `ci run` (`init.rs`, its templates in `templates/`).
 //!
@@ -28,13 +28,18 @@ use std::time::Instant;
 
 use crate::pretty::Style;
 
+mod annotate;
 mod hosts;
 mod init;
 mod report;
 mod run;
 pub use init::{init, InitOptions, Provider as CiProvider};
-pub use report::{parse_duration, ReportOptions};
+pub use report::{parse_duration, parse_fail_on, FailOn, ReportOptions};
 pub use run::{run, RunOptions};
+
+/// The product's name where a pull request shows it: the comment's heading, the check run (and other hosts'
+/// status), the footer. One place, so a rename is one line.
+pub(crate) const PRODUCT: &str = "bitx";
 
 /// legacy's markers for the conflicts a concurrent CI run on the same lane causes
 const LANE_HASH_MISMATCH: &str = "a lane with the same id already exists with a different hash";
@@ -102,6 +107,17 @@ fn current_lane() -> Result<Option<LaneId>> {
 fn pull_request_base(root: &std::path::Path, base: &str) -> Option<String> {
     let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(root).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     [format!("origin/{base}"), base.to_string()].iter().find_map(|b| git(&["merge-base", "HEAD", b])).filter(|c| !c.is_empty())
+}
+
+/// An error's gist for a report: its first line, without the secrets of the environment, at most 160 characters.
+fn short_reason(e: &str) -> String {
+    let first = e.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("unknown error");
+    let first = report::redact(first);
+    if first.chars().count() > 160 {
+        format!("{}…", first.chars().take(159).collect::<String>())
+    } else {
+        first
+    }
 }
 
 /// An API bump's mark in markdown: breaking, to review, a feature, compatible.
@@ -172,6 +188,19 @@ struct Summary {
     api: std::collections::BTreeMap<String, (&'static str, String)>,
     /// what the API was compared with: the pull request's base (`main @ abc1234`), else the components' last versions
     api_base: Option<String>,
+    /// the impact of the run's changes, as the pull request's report shows it: their API changes, the consumer
+    /// repositories named (`--impact-repo`) and, logged in to bit.cloud, Bit Cloud's dependents
+    impact: Option<bit_core::impact::Impact>,
+    /// whether `impact` looked up the dependents (not when its API changes are the components' last versions')
+    impact_dependents: bool,
+    /// why the impact is missing or compared with the last versions instead of the pull request's base
+    impact_note: Option<String>,
+    /// `--impact-repo`: repositories that use the workspace's packages, checked for what the changes break
+    impact_repos: Vec<String>,
+    /// the API changes that can break, on their lines in the head commit (the check run's annotations)
+    api_sites: Vec<annotate::ApiSite>,
+    /// `--fail-on`: the API change that fails the check run
+    fail_on: FailOn,
 }
 
 /// What a `ci run` did to the lane's bit.cloud change request.
@@ -230,29 +259,51 @@ impl Summary {
             skip_tasks: Vec::new(),
             api: Default::default(),
             api_base: None,
+            impact: None,
+            impact_dependents: false,
+            impact_note: None,
+            impact_repos: Vec::new(),
+            api_sites: Vec::new(),
+            fail_on: FailOn::default(),
         }
     }
 
     /// The API changes of what's about to be snapped or tagged, read while there's still a version to compare
-    /// with (TypeScript judging the type changes when the workspace has it).
-    /// `tagging`: a manifest-mode package's first tag is compared with its release's git tag.
+    /// with (TypeScript judging the type changes when the workspace has it), and the impact the pull request's
+    /// report shows. `tagging`: a manifest-mode package's first tag is compared with its release's git tag.
+    /// A failure to measure the impact is never the run's: the report says it's unavailable.
     fn record_api(&mut self, ws: &bit_core::workspace::Workspace, tagging: bool) {
         // a pull request: what it changes compared with where it branched from its base (what reviewers merge into)
         if let Some(base) = self.git.as_ref().and_then(|g| g.base_branch.clone()) {
             match pull_request_base(&ws.root, &base) {
-                Some(commit) => match bit_core::impact::impact_base(ws, &commit, None, true) {
-                    Ok(impact) => {
-                        self.api = impact
-                            .api_changes
-                            .iter()
-                            .filter_map(|(id, c)| bit_core::api::summary_line(c).map(|l| (id.clone(), (bit_core::api::bump(c), l))))
-                            .collect();
-                        self.api_base = Some(format!("{base} @ {}", &commit[..commit.len().min(7)]));
-                        return;
+                Some(commit) => {
+                    // Bit Cloud's dependents when logged in (never with BITX_BIT_CLOUD=off), else the workspace's
+                    let offline = std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") || bit_core::remote::GlobalConfig::load().token().is_none();
+                    match bit_core::impact::impact_base(ws, &commit, None, offline) {
+                        Ok(mut impact) => {
+                            self.api = impact
+                                .api_changes
+                                .iter()
+                                .filter_map(|(id, c)| bit_core::api::summary_line(c).map(|l| (id.clone(), (bit_core::api::bump(c), l))))
+                                .collect();
+                            self.api_base = Some(format!("{base} @ {}", &commit[..commit.len().min(7)]));
+                            impact.base = self.api_base.clone();
+                            self.check_consumers(ws, &mut impact);
+                            self.api_sites = annotate::api_sites(ws, Some(&commit), &impact.api_changes);
+                            self.impact = Some(impact);
+                            self.impact_dependents = true;
+                            return;
+                        }
+                        Err(e) => {
+                            println!(" ⚠ {}", format!("API changes against {base}: {e:#} - comparing with the last versions"));
+                            self.impact_note = Some(format!("couldn't compare with `{base}` ({})", short_reason(&format!("{e:#}"))));
+                        }
                     }
-                    Err(e) => println!(" ⚠ {}", format!("API changes against {base}: {e:#} - comparing with the last versions")),
-                },
-                None => println!(" ⚠ {}", format!("{base}'s commit isn't in this checkout (actions/checkout: fetch-depth: 0) - API changes compared with the last versions")),
+                }
+                None => {
+                    println!(" ⚠ {}", format!("{base}'s commit isn't in this checkout (actions/checkout: fetch-depth: 0) - API changes compared with the last versions"));
+                    self.impact_note = Some(format!("`{base}` isn't in this checkout (check out with `fetch-depth: 0`)"));
+                }
             }
         }
         let mut api = bit_core::api::changed_components(ws, true);
@@ -261,8 +312,32 @@ impl Summary {
             bit_core::impact::add_first_tags(ws, &mut api);
         }
         self.api = api
-            .into_iter()
-            .filter_map(|(id, c)| bit_core::api::summary_line(&c).map(|l| (id.to_string(), (bit_core::api::bump(&c), l))))
+            .iter()
+            .filter_map(|(id, c)| bit_core::api::summary_line(c).map(|l| (id.to_string(), (bit_core::api::bump(c), l))))
+            .collect();
+        let api_changes: std::collections::BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.into_iter().filter(|(_, c)| !c.is_empty()).map(|(id, c)| (id.to_string(), c)).collect();
+        let mut impact = bit_core::impact::Impact { seeds: api_changes.keys().cloned().collect(), api_changes, ..Default::default() };
+        self.check_consumers(ws, &mut impact);
+        self.api_sites = annotate::api_sites(ws, None, &impact.api_changes);
+        self.impact = Some(impact);
+        self.impact_dependents = false;
+    }
+
+    /// `--impact-repo`: what the API changes do to each repository named (read, never installed or built there).
+    fn check_consumers(&self, ws: &bit_core::workspace::Workspace, impact: &mut bit_core::impact::Impact) {
+        if self.impact_repos.is_empty() {
+            return;
+        }
+        let targets = bit_core::consumers::targets(ws, &impact.api_changes);
+        impact.consumers = self
+            .impact_repos
+            .iter()
+            .map(|spec| {
+                let c = bit_core::consumers::check_repo(spec, &targets);
+                let breaks = c.uses.iter().filter(|u| u.verdict == "breaks").count();
+                println!(" ◆ {spec}: {}{}", c.verdict(), if breaks > 0 { format!(" ({breaks} uses)") } else { String::new() });
+                c
+            })
             .collect();
     }
 
@@ -483,10 +558,14 @@ impl Summary {
             "localBuild": self.local_build.as_ref().map(report::LocalBuild::to_json),
             "api": self.api.iter().map(|(id, (bump, line))| serde_json::json!({ "id": id, "bump": bump, "summary": line })).collect::<Vec<_>>(),
             "apiBase": self.api_base,
+            "impact": self.impact,
+            "impactNote": self.impact_note,
         })
     }
 
-    fn markdown(&self) -> String {
+    /// The run's summary table; `details`: with the build's results and failures (the pull request's report has
+    /// them already when it comes first).
+    fn markdown(&self, details: bool) -> String {
         let icon = match self.status {
             "failed" => "❌",
             "success" => "✅",
@@ -546,14 +625,18 @@ impl Summary {
         for (k, v) in rows {
             md.push_str(&format!("| {k} | {} |\n", v.replace('|', "\\|").replace('\n', " ")));
         }
-        if let Some(e) = &self.error {
+        if let Some(e) = self.error.as_ref().filter(|_| details) {
             md.push_str(&format!("\n```\n{}\n```\n", e.replace("```", "'''")));
+        }
+        if !details {
+            md.push('\n');
+            return md;
         }
         if let Some(l) = &self.local_build {
             // the build's results per env, its failed components with their first error (workspace-relative)
             let notes = ws().map(|w| bit_core::ci_format::build_annotations(&w, &l.report.tasks, l.loose)).unwrap_or_default();
             md.push_str(&format!("\n#### Build\n\n{}", bit_core::ci_format::build_markdown(&l.report.tasks, &notes, l.loose)));
-            md.push_str(&l.failure_details());
+            md.push_str(&l.failure_details(None));
         }
         if let Some(b) = &self.build {
             md.push_str(&report::failure_details(b));
@@ -562,9 +645,18 @@ impl Summary {
         md
     }
 
-    /// The CI's job summary (GitHub's `$GITHUB_STEP_SUMMARY`, Azure's uploaded summary, a Buildkite annotation).
+    /// The CI's job summary (GitHub's `$GITHUB_STEP_SUMMARY`, Azure's uploaded summary, a Buildkite annotation): a
+    /// pull request's run starts with the report its comment has, whether or not it could be posted.
     fn write_step_summary(&self) {
-        bit_core::ci_format::summary(&self.markdown());
+        let mut md = String::new();
+        if self.pull.is_some() {
+            let none = report::Build { build: report::Job::none(report::BuildState::NoJob, "no Ripple CI build"), simulation: None, comment: None, check: None };
+            let b = self.build.as_ref().unwrap_or(&none);
+            md.push_str(report::markdown(self, b, self.error.as_deref()).replacen(report::MARKER, "", 1).trim_start());
+            md.push('\n');
+        }
+        md.push_str(&self.markdown(self.pull.is_none()));
+        bit_core::ci_format::summary(&report::redact(&md));
     }
 }
 
@@ -1052,11 +1144,15 @@ pub struct PrOptions {
     pub json: bool,
     /// then open (or update) the lane's bit.cloud change request
     pub change_request: bool,
-    /// then wait for the Ripple CI build and report it on the pull request (a "Bit" comment and check run)
+    /// then wait for the Ripple CI build and report it on the pull request (its comment and check run)
     pub wait: bool,
     pub wait_timeout: std::time::Duration,
     pub wait_interval: std::time::Duration,
     pub simulate: bool,
+    /// `--fail-on`: the API change that fails the pull request's check run
+    pub fail_on: FailOn,
+    /// `--impact-repo`: repositories that use the workspace's packages, in the pull request's impact
+    pub impact_repos: Vec<String>,
 }
 
 /// `ci pr`: the run, then - on a failure after it started changing the workspace - its rollback, and the summary.
@@ -1064,6 +1160,8 @@ pub fn pr(opts: PrOptions) -> Result<()> {
     let redirect = if opts.json { StdoutToStderr::start() } else { None };
     let st = Style::detect();
     let mut sum = Summary::new("pr");
+    sum.fail_on = opts.fail_on;
+    sum.impact_repos = opts.impact_repos.clone();
     let mut guard = None;
     let mut r = run_pr(&st, &opts, &mut sum, &mut guard);
     if r.is_ok() && opts.change_request {
@@ -1154,7 +1252,7 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
     let guard = guard.insert(Rollback::capture(&ws()?)?);
     sum.phase("lane");
     section(st, "🔄 Lane Management");
-    let opts = &PrOptions { build, skip_tasks: None, message: None, lane: None, ..*opts };
+    let opts = &PrOptions { build, skip_tasks: None, message: None, lane: None, impact_repos: Vec::new(), ..*opts };
     if opts.keep_lane {
         pr_reusing_lane(st, &lane, &message, opts, original.as_ref(), git.as_ref(), sum, guard)?;
     } else {

@@ -746,12 +746,13 @@ fn without_wait_the_pull_request_gets_the_links_and_a_running_build() {
     assert_eq!(comments.len(), 1, "{}", r.out);
     let body = comments[0]["body"].as_str().unwrap();
     assert!(body.starts_with("<!-- bitx-ci -->"), "{body}");
-    assert!(body.contains("⏳ running on Ripple CI") && body.contains("**Lane** `ci-scope/fix-cart`") && body.contains("**Change request** [#1]"), "{body}");
+    assert!(body.starts_with("<!-- bitx-ci -->\n### bitx · "), "{body}");
+    assert!(body.contains("⏳ running on Ripple CI") && body.contains("lane `ci-scope/fix-cart`") && body.contains("[change request #1]("), "{body}");
     assert!(body.contains("| `ci-scope/comp1` |") && body.contains("⏳ building"), "{body}");
     assert!(body.contains(&format!("[{JOB_SLUG}](https://bit.cloud/ci-scope/~lane/fix-cart/~ripple-ci/job/{JOB_SLUG})")), "{body}");
     let checks = gh.checks();
     assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0]["name"], "Bit");
+    assert_eq!(checks[0]["name"], "bitx");
     assert_eq!(checks[0]["status"], "in_progress");
     assert_eq!(checks[0]["head_sha"], git(&h, &["rev-parse", "HEAD"]));
     assert!(checks[0]["details_url"].as_str().unwrap().ends_with(JOB_SLUG));
@@ -809,7 +810,7 @@ fn a_failed_build_is_reported_then_fails_the_run() {
     assert!(r.out.contains("the Ripple CI build failed: ci-scope/comp1"), "{}", r.out);
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("❌ Ripple CI failed") && body.contains("| ❌ failed: TypeScript |"), "{body}");
-    assert!(body.contains("<details><summary>❌ ci-scope/comp1 - error log</summary>") && body.contains("error TS2322"), "{body}");
+    assert!(body.contains("<details><summary>❌ `ci-scope/comp1` · TypeScript</summary>") && body.contains("error TS2322"), "{body}");
     assert!(!body.contains("at check (index.ts"), "stack frames are left out: {body}");
     let check = &gh.checks()[0];
     assert_eq!((check["status"].as_str(), check["conclusion"].as_str()), (Some("completed"), Some("failure")), "{check}");
@@ -971,14 +972,14 @@ fn ci_run_build_reports_the_jobs_build_on_the_pull_request() {
     let r = pr_run(&h, &cloud, &gh, "opened", "--build");
     assert!(r.ok, "{}", r.out);
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
-    assert!(body.contains("### Bit · ✅ built in CI"), "{body}");
+    assert!(body.contains("### bitx · ✅ No public API changes · ✅ built in CI"), "{body}");
     assert!(body.contains("**Build** ran in this CI job (`bitx ci run --build`), not on Ripple CI: success · 1/1 built"), "{body}");
     assert!(body.contains("| `teambit.defender/tester:JestTest` (teambit.harmony/node) | ✅ 1/1 ·"), "{body}");
     assert!(body.contains("| `teambit.pkg/pkg:PackComponents` (teambit.harmony/node) | ✅ 1/1 ·"), "{body}");
-    assert!(body.contains("| Component | Version | Built in CI |") && body.contains("| ✅ built |"), "{body}");
+    assert!(body.contains("| Unit | Version | Built in CI |") && body.contains("| ✅ built |"), "{body}");
     assert!(body.contains("**Ripple CI** not waited for"), "{body}");
     let check = &gh.checks()[0];
-    assert_eq!((check["status"].as_str(), check["conclusion"].as_str(), check["output"]["title"].as_str()), (Some("completed"), Some("success"), Some("Built in CI: success")), "{check}");
+    assert_eq!((check["status"].as_str(), check["conclusion"].as_str(), check["output"]["title"].as_str()), (Some("completed"), Some("success"), Some("✅ No public API changes · ✅ built in CI")), "{check}");
     // no Ripple CI wait without --wait
     assert_eq!(cloud.count("getJob"), 0);
 
@@ -989,7 +990,8 @@ fn ci_run_build_reports_the_jobs_build_on_the_pull_request() {
     assert!(!r.ok, "{}", r.out);
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("❌ `bitx ci run` failed") && body.contains("| ❌ failed: JestTest |"), "{body}");
-    assert!(body.contains("<details><summary>❌ ci-scope/comp1 · teambit.defender/tester:JestTest - error log</summary>") && body.contains("● comp1 › should fail"), "{body}");
+    assert!(body.contains("The build in this job failed: its failed tasks are below."), "{body}");
+    assert!(body.contains("<details><summary>❌ `ci-scope/comp1` · `teambit.defender/tester:JestTest`</summary>") && body.contains("● comp1 › should fail"), "{body}");
     assert_eq!(gh.checks()[1]["conclusion"], "failure");
 }
 
@@ -1016,6 +1018,98 @@ fn ci_pr_wait_reports_on_the_events_pull_request() {
     assert_eq!((check["head_sha"].as_str().unwrap(), check["conclusion"].as_str()), (git(&h, &["rev-parse", "HEAD"]).as_str(), Some("success")));
     // no change request without --change-request
     assert_eq!(cloud.count("createChangeRequest"), 0);
+}
+
+/// Every run of a pull request updates its one comment and check run - one that fails, and one with nothing new to
+/// export after it - whether or not change requests are on: the comment never keeps an older run's outcome.
+#[test]
+fn every_run_of_a_pull_request_updates_its_report_without_change_requests() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let run = |action: &str, args: &str| ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, action, false, "Cart fix"))), &format!("--no-verify --plain --json {args}"), &[]);
+    let r = run("opened", "");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(json_doc(&r.out)["action"], "lane", "no change request without --change-request: {}", r.out);
+    assert_eq!(gh.comments().len(), 1, "{}", r.out);
+    assert_eq!(cloud.count("createChangeRequest"), 0);
+    // a failed run: the same comment says so
+    let r = run("synchronize", "--lane not-a-lane-id");
+    assert!(!r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("### bitx · ❌ `bitx ci run` failed") && body.contains("The run failed"), "{body}");
+    assert_eq!(gh.checks().last().unwrap()["conclusion"], "failure");
+    // then a run with nothing new to snap: the comment is this run's again
+    let r = run("synchronize", "");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(gh.comments().len(), 1, "{}", r.out);
+    assert_eq!(gh.count("PATCH", "issues/comments/"), 2, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(!body.contains("failed"), "the failure is gone: {body}");
+    assert!(body.contains("Nothing new to snap"), "{body}");
+    let check = gh.checks().last().unwrap().clone();
+    assert_eq!(check["head_sha"], git(&h, &["rev-parse", "HEAD"]), "{check}");
+    assert_ne!(check["conclusion"], "failure", "{check}");
+}
+
+/// A breaking pull request: the comment leads with the verdict and the API changes, the consumer repository named
+/// with --impact-repo shows each use linked to its line, the check run fails on it (--fail-on breaking, the default)
+/// with an annotation where the export was removed, and the job summary has the same report.
+#[test]
+fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
+    let h = repo(true);
+    h.write("comp1/index.js", "export function total() { return 1; }\nexport function legacy() { return 2; }\n");
+    git(&h, &["commit", "-q", "-am", "comp1: total and legacy"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("comp1/index.js", "export function total() { return 1; }\n");
+    git(&h, &["commit", "-q", "-am", "fix: drop legacy"]);
+    // a consumer repository, read in place: its uses link to its commit on GitHub
+    let consumer = h.root.join("storefront");
+    fs::create_dir_all(consumer.join("src")).unwrap();
+    fs::write(consumer.join("src/pay.ts"), "import { legacy, total } from '@ci-scope/comp1';\n\nexport const pay = () => total() + legacy();\n").unwrap();
+    let cgit = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&consumer).args(args).env("GIT_AUTHOR_NAME", "dev").env("GIT_AUTHOR_EMAIL", "dev@example.com").env("GIT_COMMITTER_NAME", "dev").env("GIT_COMMITTER_EMAIL", "dev@example.com").output().unwrap().status.success(), "git {args:?}");
+    cgit(&["init", "-q", "-b", "main"]);
+    cgit(&["add", "-A"]);
+    cgit(&["commit", "-q", "-m", "storefront"]);
+    cgit(&["remote", "add", "origin", "https://github.com/acme/storefront.git"]);
+    let sha = String::from_utf8(Command::new("git").arg("-C").arg(&consumer).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let summary = h.root.join("step-summary.md");
+    let env = [("GITHUB_STEP_SUMMARY", summary.to_str().unwrap()), ("GITHUB_RUN_ID", "42"), ("GITHUB_SERVER_URL", "https://github.com")];
+    let args = format!("--no-verify --plain --impact-repo {}", consumer.display());
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Drop legacy"))), &args, &env);
+    assert!(r.ok, "an API change never fails the run itself:\n{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    let base = git(&h, &["rev-parse", "--short=7", "main"]);
+    assert!(body.contains("### bitx · 🔴 1 API change · 1 breaking (major)"), "{body}");
+    assert!(body.contains(&format!("#### API changes · since `main @ {base}`")) && body.contains("| `ci-scope/comp1` | `legacy` "), "{body}");
+    assert!(body.contains("🔴 **Breaks [acme/storefront](https://github.com/acme/storefront)** · 2 uses\n\n- `legacy` was removed · 2 uses: "), "{body}");
+    assert!(body.contains(&format!("[`src/pay.ts:1`](https://github.com/acme/storefront/blob/{sha}/src/pay.ts#L1), [`src/pay.ts:3`]")), "{body}");
+    assert!(body.contains("```diff\n- legacy()\n```"), "{body}");
+    assert!(body.contains("[job log](https://github.com/acme/shop/actions/runs/42)"), "{body}");
+    assert!(!body.contains("not-a-real-token") && !body.contains("fake-token"), "{body}");
+    // the check run: failed by the policy, the same report, the removed export annotated in the head commit
+    let check = &gh.checks()[0];
+    assert_eq!((check["name"].as_str(), check["conclusion"].as_str()), (Some("bitx"), Some("failure")), "{check}");
+    assert!(check["output"]["title"].as_str().unwrap().starts_with("🔴 1 API change · 1 breaking (major)"), "{check}");
+    assert_eq!(check["output"]["summary"].as_str().unwrap(), body.replacen("<!-- bitx-ci -->", "", 1).trim_start(), "{check}");
+    let sent: Vec<Value> = gh.reqs().iter().filter(|r| r.path.contains("/check-runs")).flat_map(|r| r.body["output"]["annotations"].as_array().cloned().unwrap_or_default()).collect();
+    let note = sent.iter().find(|a| a["path"] == "comp1/index.js").unwrap_or_else(|| panic!("no annotation on comp1/index.js: {sent:?}"));
+    assert_eq!((note["start_line"].as_u64(), note["annotation_level"].as_str()), (Some(1), Some("failure")), "{note}");
+    assert!(note["title"].as_str().unwrap().contains("Breaking API change") && note["message"].as_str().unwrap().contains("legacy"), "{note}");
+    // the job summary: the same report, then the run's table
+    let md = fs::read_to_string(&summary).unwrap();
+    assert!(md.starts_with("### bitx · 🔴 1 API change · 1 breaking (major)") && md.contains("| Lane |"), "{md}");
+    // --fail-on never: the check doesn't fail on it, the annotation is a warning (a new run: its own check run)
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "synchronize", false, "Drop legacy"))), "--no-verify --plain --fail-on never", &env);
+    assert!(r.ok, "{}", r.out);
+    let check = gh.checks().last().unwrap().clone();
+    assert_ne!(check["conclusion"], "failure", "{check}");
+    let last = gh.reqs().into_iter().filter(|r| r.path.contains("/check-runs")).last().unwrap();
+    assert!(last.body["output"]["annotations"].as_array().unwrap().iter().all(|a| a["annotation_level"] == "warning"), "{:?}", last.body);
 }
 
 // ---------------------------------------------------------------- GitLab, Azure DevOps, Bitbucket
@@ -1346,7 +1440,7 @@ fn gitlab_merge_request_reports_and_the_push_to_main_merges() {
     assert!(body.starts_with("<!-- bitx-ci -->"), "{body}");
     let s = api.statuses();
     let head = git(&h, &["rev-parse", "HEAD"]);
-    assert_eq!((s[0]["name"].as_str(), s[0]["state"].as_str()), (Some("Bit"), Some("running")), "{s:?}");
+    assert_eq!((s[0]["name"].as_str(), s[0]["state"].as_str()), (Some("bitx"), Some("running")), "{s:?}");
     assert_eq!(s[1]["state"], "success");
     assert_eq!(s.last().unwrap()["sha"], head.as_str());
     assert!(s[0]["target_url"].as_str().unwrap().ends_with(JOB_SLUG), "{s:?}");
@@ -1386,7 +1480,7 @@ fn azure_pull_request_reports_and_the_push_to_main_merges() {
     assert_eq!(api.comments()[0]["status"], "closed");
     let s = api.statuses();
     assert_eq!((s[0]["state"].as_str(), s[1]["state"].as_str()), (Some("pending"), Some("succeeded")), "{s:?}");
-    assert_eq!(s[0]["context"], json!({ "name": "Bit", "genre": "bitx-ci" }));
+    assert_eq!(s[0]["context"], json!({ "name": "bitx", "genre": "bitx-ci" }));
     assert!(api.reqs().iter().all(|r| r.auth.eq_ignore_ascii_case("Authorization: Bearer not-a-real-token") && r.path.contains("api-version=7.0")), "{:?}", api.reqs());
     // the pull request's title and description came from the API (Azure's variables don't carry them)
     assert_eq!(api.count("GET", "/pullrequests/17"), 2);
@@ -1406,7 +1500,7 @@ fn bitbucket_pull_request_reports_and_the_push_to_main_merges() {
     let s = api.statuses();
     let head = git(&h, &["rev-parse", "HEAD"]);
     assert_eq!((s[0]["state"].as_str(), s[1]["state"].as_str()), (Some("INPROGRESS"), Some("SUCCESSFUL")), "{s:?}");
-    assert_eq!((s[0]["key"].as_str(), s[0]["name"].as_str()), (Some("bitx-ci"), Some("Bit")));
+    assert_eq!((s[0]["key"].as_str(), s[0]["name"].as_str()), (Some("bitx-ci"), Some("bitx")));
     assert_eq!(s.last().unwrap()["sha"], head.as_str());
     assert!(api.reqs().iter().all(|r| r.auth.eq_ignore_ascii_case("Authorization: Bearer not-a-real-token")), "{:?}", api.reqs());
     let desc = cloud.crs()[0]["description"].as_str().unwrap().to_string();
