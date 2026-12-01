@@ -186,6 +186,10 @@ enum Cmd {
         /// another package manager installs; bitx links and compiles after it (a postinstall script)
         #[arg(long)]
         external_package_manager: bool,
+        /// legacy's --no-package-json: a .bitmap workspace without the root package.json init otherwise writes
+        /// (hidden: accepted for scripts written for legacy Bit; manifest mode never writes one)
+        #[arg(long, hide = true)]
+        no_package_json: bool,
         /// initialize even though the local scope has objects and .bitmap is gone (a fresh .bitmap; the objects kept)
         #[arg(short, long)]
         force: bool,
@@ -2656,9 +2660,9 @@ impl Cli {
                 println!("   next › in a workspace: bitx remote add file://{}", dir.canonical().unwrap_or(dir.clone()).display());
                 Ok(())
             }
-            Cmd::Init { dir, default_scope, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, force, skip_interactive, agent, mcp, .. } => crate::remote_cmds::init(
+            Cmd::Init { dir, default_scope, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, no_package_json, force, skip_interactive, agent, mcp, .. } => crate::remote_cmds::init(
                 dir,
-                bit_core::workspace::init::InitOptions { default_scope, name: None, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, force },
+                bit_core::workspace::init::InitOptions { default_scope, name: None, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, force, no_package_json },
                 crate::agents_view::InitAgentFlags { agent, mcp, skip_interactive },
             ),
             Cmd::Mcp { cmd: None } => {

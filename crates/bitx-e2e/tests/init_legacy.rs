@@ -312,6 +312,26 @@ fn existing_env_init_reset_hard_recreates_bitmap_and_scope() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// --no-package-json
+
+/// legacy's `bit init --no-package-json` (what its e2e workspaces are made with): a .bitmap workspace without the root
+/// package.json, which plain `init` writes. A hidden flag: accepted, not listed in --help.
+#[test]
+fn no_package_json() {
+    let h = bare();
+    h.bit("init --no-package-json");
+    assert!(h.path(".bitmap").exists());
+    assert!(h.path("workspace.jsonc").exists());
+    assert!(!h.path("package.json").exists());
+
+    let plain = bare();
+    plain.bit("init");
+    assert_eq!(package_json(&plain)["type"], "module");
+
+    assert!(!h.bit("init --help").contains("no-package-json"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // when a project has package.json file
 
 /// 'when a project has package.json file' > 'without --standalone flag' > 'should preserve the default npm
