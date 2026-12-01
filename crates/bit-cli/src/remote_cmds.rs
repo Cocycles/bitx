@@ -56,13 +56,14 @@ pub fn import_quiet(ids: Vec<String>) -> Result<()> {
 
 /// A manifest-mode workspace fresh from git (a clone, a pull of CI's versions): the versions bit.lock records whose
 /// objects the local scope doesn't have yet are fetched - what `bitx import` does - before a command that reads them,
-/// so the first `status` after `git clone` + `pnpm install` isn't a list of "objects missing". Best effort: not with
-/// `BITX_BIT_CLOUD=off`; a failure (offline, no access) leaves the command to report them as before. A .bitmap
-/// workspace keeps legacy's "please use bit import" note.
+/// so the first `status` after `git clone` + `pnpm install` isn't a list of "objects missing". Best effort: with
+/// `BITX_BIT_CLOUD=off` only from the workspace's own remotes (file:// / http://), never bit.cloud; a failure
+/// (offline, no access) leaves the command to report them as before. A .bitmap workspace keeps legacy's "please use
+/// bit import" note.
 pub fn fetch_pending_objects() {
-    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
-        return;
-    }
+    // (BITX_BIT_CLOUD=off: only the scopes the workspace has as its own remotes - file:// or http:// in scope.json -
+    // never bit.cloud)
+    let cloud_off = std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off");
     let Ok(cwd) = std::env::current_dir() else { return };
     let Ok(ws) = Workspace::find(&cwd) else { return };
     if !ws.is_manifest_mode() {
@@ -86,6 +87,12 @@ pub fn fetch_pending_objects() {
         })
         .map(|(id, v)| format!("{id}@{v}"))
         .collect();
+    let wanted: Vec<String> = if cloud_off {
+        let remote = Remote::new();
+        wanted.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
+    } else {
+        wanted
+    };
     if wanted.is_empty() {
         return;
     }

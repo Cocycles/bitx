@@ -29,7 +29,10 @@ fn the_first_status_after_a_clone_fetches_the_versions_bit_lock_records() {
     files(&c);
     fs::copy(h.path("bit.lock"), c.path("bit.lock")).unwrap();
 
-    let out = c.bit("status");
+    // (the suite's BITX_BIT_CLOUD=off, as CI runs it: a scope directory remote is the workspace's own, still fetched)
+    let first = c.run_with("status", &[("BITX_BIT_CLOUD", "off")]);
+    assert!(first.ok, "{}", first.out);
+    let out = first.out;
     assert!(out.contains("fetching 1 component version recorded in bit.lock"), "{out}");
     assert!(!out.contains("objects missing"), "{out}");
     assert!(out.contains("oven"), "{out}");
@@ -39,8 +42,9 @@ fn the_first_status_after_a_clone_fetches_the_versions_bit_lock_records() {
     assert!(!again.contains("objects missing"), "{again}");
 }
 
+/// with bit.cloud off, a scope that isn't one of the workspace's own remotes (it would be bit.cloud's) isn't fetched
 #[test]
-fn bit_cloud_off_fetches_nothing() {
+fn bit_cloud_off_fetches_nothing_from_bit_cloud() {
     let h = Helper::with_remote(R);
     h.remove(".bitmap");
     files(&h);
@@ -50,8 +54,12 @@ fn bit_cloud_off_fetches_nothing() {
     c.remove(".bitmap");
     files(&c);
     fs::copy(h.path("bit.lock"), c.path("bit.lock")).unwrap();
-    let out = c.run_with("status", &[("BITX_BIT_CLOUD", "off")]);
-    let text = out.out;
-    assert!(!text.contains("fetching"), "{text}");
-    assert!(text.contains("objects missing"), "{text}");
+    // the clone without the remote: remote-scope would be looked up on bit.cloud
+    let scope_json = c.path(".bit/scope.json");
+    let mut v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&scope_json).unwrap()).unwrap();
+    v["remotes"] = serde_json::json!({});
+    fs::write(&scope_json, v.to_string()).unwrap();
+    let out = c.run_with("status", &[("BITX_BIT_CLOUD", "off")]).out;
+    assert!(!out.contains("fetching"), "{out}");
+    assert!(out.contains("objects missing"), "{out}");
 }
