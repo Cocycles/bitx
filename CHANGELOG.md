@@ -6,10 +6,28 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `graph` prints the graph in the terminal: every unit in layers (apps and services first, then libraries, each
+  above what it uses) with what it uses and what uses it, or for one unit its "uses" and "used by" trees.
+- `graph --mermaid` (a flowchart GitHub renders in Markdown) and `graph --dot` (Graphviz text).
+- `graph --depth N`, `--dependents` / `--dependencies` (one direction), `--changed` (the units the branch changed
+  since it left the default branch, and everything they touch), and patterns as the id (`bitx graph "ui/**"`).
+- `graph <org.scope>` draws a remote scope's components, the dependencies between them and the other scopes they
+  use; `graph <org>` draws an org's scopes and which uses which. Both are read only: nothing is imported into the
+  workspace.
+
 ### Fixed
 
 - A `workspace:` dependency on a lane is recorded against the snap as `0.0.0-<hash>` (`^0.0.0-<hash>`), as Bit writes
   a snap: a lane's export was refused with `^<hash>`, which isn't semver.
+
+### Changed
+
+- `graph` without a format prints the graph instead of writing an SVG: `--svg` writes the image (`--png` and
+  `--layout` still do). `graph --json --cycles` lists only the cycles' nodes and edges.
+- `graph` writes nothing in the workspace or its local scope: it no longer syncs `.bitmap` / `bit.lock` with the
+  scope or saves status caches, and the objects it fetches go to a temporary store, removed when it ends.
 
 ## [0.1.0-alpha.7] - 2026-12-01
 

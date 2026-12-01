@@ -335,7 +335,8 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path).ok();
     if let Some(r) = &repo {
-        if sync_bitmap_with_scope(ws, &mut bitmap, r)? {
+        // (read-only: the synced .bitmap isn't written, so it's the one in memory)
+        if sync_bitmap_with_scope(ws, &mut bitmap, r)? && !crate::read_only::on() {
             bitmap = ws.bitmap()?;
         }
     }

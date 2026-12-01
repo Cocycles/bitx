@@ -66,7 +66,10 @@ $ bitx api payments
      PaymentStatus = "paid" | "declined"
 ```
 
-`bitx graph` draws the units and their dependencies, and every command has `--json` output.
+`bitx graph` shows how the units connect: apps and services, then the libraries they use, each with what it uses
+and what uses it. `bitx graph payments` gives one unit's "uses" and "used by" trees, `--changed` what your
+branch touches, `--mermaid` a diagram GitHub renders, and `bitx graph acme.payments` (or `bitx graph acme`) a scope's
+or an org's graph on bit.cloud. Every command has `--json` output.
 
 ## See what breaks. Ship what doesn't.
 

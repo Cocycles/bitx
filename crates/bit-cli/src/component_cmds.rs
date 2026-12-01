@@ -1735,14 +1735,7 @@ fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(String, String)>
     if bitmap.entries.iter().any(|e| !e.is_new()) {
         return None;
     }
-    let git = |args: &[&str]| -> Option<String> {
-        let o = std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).output().ok()?;
-        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
-    };
-    let head_ref = git(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
-    let branch = head_ref.into_iter().chain(["origin/main", "main", "origin/master", "master"].map(String::from)).find(|b| git(&["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")]).is_some())?;
-    let commit = git(&["merge-base", "HEAD", &branch])?;
-    Some((commit, branch))
+    bit_core::impact::default_branch_base(&ws.root)
 }
 
 /// Why the TypeScript pass didn't run, in a reader's terms: the worker's own error (a Node stack, `ENOENT … lstat`)

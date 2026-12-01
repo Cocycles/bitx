@@ -71,6 +71,8 @@ pub mod lane_merge;
 pub mod lane_diff;
 pub mod comp_graph;
 pub mod graph_image;
+pub mod scope_graph;
+pub mod read_only;
 pub mod env_get;
 pub mod aspect_runtime;
 pub mod dependents;
