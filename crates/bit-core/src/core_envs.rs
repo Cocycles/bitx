@@ -176,6 +176,16 @@ pub trait CoreEnv: Sync {
 }
 
 /// Every core env, in the order commands run them.
+/// The env id a core env's components record: `cocycles.envs/python`, `cocycles.envs/java`, `cocycles.envs/rust`.
+pub fn env_id(t: Toolchain) -> String {
+    let lang = match t {
+        Toolchain::Python => "python",
+        Toolchain::Java => "java",
+        Toolchain::Cargo => "rust",
+    };
+    format!("{}/{lang}", crate::env_policy::BITX_ENVS_SCOPE)
+}
+
 pub fn all() -> [&'static dyn CoreEnv; 3] {
     [&PYTHON, &JAVA, &CARGO]
 }

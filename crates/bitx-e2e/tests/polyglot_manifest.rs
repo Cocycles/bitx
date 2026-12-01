@@ -553,3 +553,20 @@ fn a_root_project_and_a_member_named_alike_keep_their_own_ids() {
     // its entry is where maturin keeps it, and a bundled npm project isn't its code
     assert!(issues_of(&v, "my-scope/ruff").is_empty(), "{v}");
 }
+
+#[test]
+fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
+    let h = mixed_workspace();
+    h.bit("tag -m first");
+    // its own env, built into bitx - not node's, nor node's dev packages
+    let (v, _) = head_graph(&h, "my-scope/money");
+    let envs = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.envs/envs" || e["extensionId"]["name"] == "envs").map(|e| e.to_string()).unwrap_or_default();
+    assert!(envs.contains("cocycles.envs/python"), "{v}");
+    assert!(!v.to_string().contains("@types/jest") && !v.to_string().contains("teambit.harmony/node"), "{v}");
+    // a crate keeps what crates recorded before
+    let (c, _) = head_graph(&h, "my-scope/core");
+    assert!(!c.to_string().contains("cocycles.envs/"), "{c}");
+    // not exported: that scope isn't on bit.cloud yet
+    let out = h.fails("export");
+    assert!(out.contains("can't be exported yet") && out.contains("my-scope/money (cocycles.envs/python)"), "{out}");
+}

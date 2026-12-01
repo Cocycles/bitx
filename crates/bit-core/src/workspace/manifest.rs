@@ -952,7 +952,14 @@ pub fn pinned_env(ws_config: Option<&Value>, env: &str) -> Option<String> {
 fn implied_config(root: &Path, d: &Discovered, ws_config: Option<&Value>) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     let pj: Value = fs::read_to_string(root.join(&d.path).join("package.json")).ok().and_then(|s| serde_json::from_str(strip_bom(&s)).ok()).unwrap_or(Value::Null);
-    let env = pj["bit"]["env"].as_str().map(String::from).or_else(|| {
+    // (a Python project, a Java module: its core env, built into bitx. Crates keep what they recorded before bitx
+    // had core envs until `cocycles.envs` is on Bit Cloud: switching them now would mark every existing crate
+    // modified and stop their exports)
+    let core = crate::core_envs::all()
+        .into_iter()
+        .find(|e| e.toolchain().name() == d.source && e.toolchain() != crate::toolchain::Toolchain::Cargo)
+        .map(|e| crate::core_envs::env_id(e.toolchain()));
+    let env = core.or_else(|| pj["bit"]["env"].as_str().map(String::from)).or_else(|| {
         let kind = default_env_kind(root, d)?;
         ws_config?[ENVS_ASPECT]["defaultEnvs"][kind].as_str().map(String::from)
     });

@@ -269,7 +269,18 @@ pub const CORE_ENVS: &[&str] = &[
 ];
 
 pub fn is_core_env(id: &str) -> bool {
-    CORE_ENVS.contains(&id.split('@').next().unwrap_or(id))
+    let bare = id.split('@').next().unwrap_or(id);
+    CORE_ENVS.contains(&bare) || is_bitx_env(bare)
+}
+
+/// The scope of the envs built into bitx (Python, Java, Rust): `cocycles.envs/<lang>`. Recorded on every version of
+/// such a component, so permanent: one constant. Not on Bit Cloud yet - `bitx export` refuses their components until
+/// it is (see `export::bitx_env_guard`).
+pub const BITX_ENVS_SCOPE: &str = "cocycles.envs";
+
+/// Whether `id` is one of bitx's built-in envs (`cocycles.envs/python`): built in, never loaded as a package.
+pub fn is_bitx_env(id: &str) -> bool {
+    id.split('@').next().unwrap_or(id).strip_prefix(BITX_ENVS_SCOPE).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Core envs' `getDependencies()`, from the Bit source this release mirrors.
