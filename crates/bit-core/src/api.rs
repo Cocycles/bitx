@@ -1831,6 +1831,10 @@ mod tests {
         let mut c = ApiChange { name: "postConstruct".into(), kind: "variable".into(), change: "changed".into(), before: Some("const postConstruct = propertyEventDecorator(…)".into()), after: Some("const postConstruct: () => (target: { constructor: NewableFunction }, propertyKey: string) => void".into()), verdict: String::new(), reason: None, probe: false };
         classify(&mut c, None);
         assert_eq!(c.verdict, REVIEW, "{c:?}");
+        // an exhaustive enum variant gaining a field breaks building and matching it
+        assert_eq!(variant_verdict("Typescript { options: Value, esm: bool }", "Typescript { options: Value, esm: bool, ts: TsFrom }").0, BREAKING);
+        assert_eq!(variant_verdict("A(u32)", "A(u64)").0, REVIEW);
+        assert_eq!(variant_verdict("A(u32)", "A(u32, String)").0, BREAKING);
         // a required trait item's new signature breaks implementors; renamed parameters alone don't
         let req = |b: &str, a: &str| {
             let mut c = ApiChange { name: "Guard.check".into(), kind: "required".into(), change: "changed".into(), before: Some(b.into()), after: Some(a.into()), verdict: String::new(), reason: None, probe: false };
@@ -3420,6 +3424,42 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
     Some((found.iter().find(|(v, _)| verdict_rank(v) == worst).unwrap().0, reasons.join("; ")))
 }
 
+/// How an exhaustive enum variant's fields changed: `A { x: T }` / `A(T, U)` - fields added, removed or reordered (a
+/// tuple variant's arity) break building and matching it; only a type changed is to review.
+fn variant_verdict(before: &str, after: &str) -> (&'static str, Option<String>) {
+    let fields = |sig: &str| -> Option<(bool, Vec<(String, String)>)> {
+        let s = one_line(sig);
+        let (open, close, named) = match (s.find('{'), s.find('(')) {
+            (Some(b), p) if p.is_none_or(|p| b < p) => (b, s.rfind('}')?, true),
+            (_, Some(p)) => (p, s.rfind(')')?, false),
+            _ => return Some((true, Vec::new())),
+        };
+        let inner = &s[open + 1..close];
+        let parts: Vec<(String, String)> = split_top(inner, ',')
+            .into_iter()
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .enumerate()
+            .map(|(i, f)| if named { let (n, t) = f.split_once(':').unwrap_or((&f, "")); (n.trim().trim_start_matches("pub ").to_string(), t.trim().to_string()) } else { (i.to_string(), f) })
+            .collect();
+        Some((named, parts))
+    };
+    let (Some((_, old)), Some((_, new))) = (fields(before), fields(after)) else { return (REVIEW, Some("variant's fields changed".into())) };
+    let added: Vec<&str> = new.iter().filter(|(n, _)| !old.iter().any(|(o, _)| o == n)).map(|(n, _)| n.as_str()).collect();
+    let removed: Vec<&str> = old.iter().filter(|(o, _)| !new.iter().any(|(n, _)| n == o)).map(|(o, _)| o.as_str()).collect();
+    if !added.is_empty() || !removed.is_empty() {
+        let mut parts = Vec::new();
+        if !added.is_empty() {
+            parts.push(format!("field{} {} added", if added.len() == 1 { "" } else { "s" }, added.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+        }
+        if !removed.is_empty() {
+            parts.push(format!("field{} {} removed", if removed.len() == 1 { "" } else { "s" }, removed.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+        }
+        return (BREAKING, Some(format!("{}: building it or matching it without `..` elsewhere no longer compiles", parts.join(", "))));
+    }
+    (REVIEW, Some("variant's field types changed".into()))
+}
+
 /// The generic parameters of a type's declaration (`struct ZipFile<'a, R: Read>`, `interface Box<T = string>`):
 /// (name, has a default), lifetimes as `'a`.
 fn type_generics(sig: &str) -> Option<Vec<(String, bool)>> {
@@ -3607,7 +3647,9 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
                 }
                 None if c.kind == "member" => (REVIEW, Some("value changed".into())),
                 None if c.kind == "field" => (REVIEW, Some("field type changed".into())),
-                None if c.kind == "variant" => (REVIEW, Some("variant's fields changed".into())),
+                // (Rust) an exhaustive enum's variant: a field added or removed breaks building it and matching it
+                // without `..` elsewhere; a field's type changed is to review
+                None if c.kind == "variant" => variant_verdict(before, after),
                 // `const v = value` → `const v: string`
                 None if c.kind == "variable" && before.contains(" = ") && !before.contains(": ") && after.contains(": ") => {
                     (REVIEW, Some("type now written out (was inferred): likely the same".into()))
@@ -4587,7 +4629,14 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
 pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Value>, changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) -> TypesPass {
     let mut pass = TypesPass::default();
     if items.is_empty() {
-        if changes.values().flatten().any(|c| c.verdict == REVIEW) && !ws.root.join("node_modules").is_dir() {
+        // (only a JS/TS package's review is TypeScript's to settle: a crate's, a Python project's or a Java module's
+        // isn't helped by installing the workspace)
+        let dirs: std::collections::HashMap<String, String> = ws.bitmap().map(|b| b.entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect()).unwrap_or_default();
+        let typescript_review = changes.iter().any(|(id, cs)| {
+            cs.iter().any(|c| c.verdict == REVIEW)
+                && dirs.get(id).is_none_or(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)).is_none())
+        });
+        if typescript_review && !ws.root.join("node_modules").is_dir() {
             pass.skipped = Some("the workspace isn't installed (bitx install)".into());
         }
         return pass;
