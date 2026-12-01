@@ -19,6 +19,10 @@ use crate::models::{ext_id, ComponentId, Version};
 use crate::workspace::files::ComponentFile;
 use crate::workspace::BitMapEntry;
 
+/// Keys of a variant that configure the variant itself, not an aspect (legacy variants' INTERNAL_FIELDS): never
+/// recorded as an extension of the component
+pub(crate) const VARIANT_INTERNAL_FIELDS: [&str; 3] = ["propagate", "exclude", "defaultScope"];
+
 pub const ENVS_ASPECT: &str = "teambit.envs/envs";
 pub const DEP_RESOLVER_ASPECT: &str = "teambit.dependencies/dependency-resolver";
 pub const DEV_FILES_ASPECT: &str = "teambit.component/dev-files";
@@ -1025,7 +1029,7 @@ pub fn from_filesystem(
         let current = env_set(&final_ext);
         let variant_env = variant.get(ENVS_ASPECT).and_then(|c| c["env"].as_str()).map(bare);
         for (k, v) in variant {
-            if k == "propagate" {
+            if VARIANT_INTERNAL_FIELDS.contains(&k.as_str()) {
                 continue;
             }
             if superseded(&variant_env, &current, k) {

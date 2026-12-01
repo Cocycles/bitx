@@ -51,7 +51,7 @@ fn bare(id: &str) -> &str {
 /// Each config source's extensions, in precedence order: (origin, [(extension id, config)]).
 fn sources(ctx: &WorkspaceContext, ws: &Workspace, entry: &crate::workspace::BitMapEntry, model: Option<&Version>) -> Result<Vec<(&'static str, Vec<(String, Value)>)>> {
     let id = entry.id();
-    let map_list = |m: &Map<String, Value>| m.iter().filter(|(k, _)| k.as_str() != "propagate").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+    let map_list = |m: &Map<String, Value>| m.iter().filter(|(k, _)| !crate::fs_version::VARIANT_INTERNAL_FIELDS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
     let mut out: Vec<(&'static str, Vec<(String, Value)>)> = Vec::new();
     if let Some(c) = entry.config() {
         out.push(("BitmapFile", map_list(c)));

@@ -338,6 +338,28 @@ fn add_applies_a_variants_default_scope() {
     assert_eq!(h.bitmap()["bar2"]["defaultScope"], R2, ".bitmap: {}", h.bitmap());
 }
 
+/// The same variant, tagged: `defaultScope` (like `propagate` and `exclude`, legacy variants' INTERNAL_FIELDS)
+/// configures the variant, so the Version records no extension named after it - legacy's Version.parse throws on one
+/// ("scope is missing from a component-id \"defaultScope\"", as `tag --build` did when Bit's runtime loaded it).
+#[test]
+fn a_variants_default_scope_is_not_an_extension() {
+    let h = two_scopes(true);
+    h.write("bar2/foo2.js", "console.log(\"v1\");");
+    add_to_variant(&h, "bar2", "defaultScope", json!(R2));
+    h.bit("add bar2");
+    h.bit("tag");
+    let comp = cat_component(&h, &format!("{R2}/bar2"), None).unwrap();
+    let hash = comp["versions"]["0.0.1"].as_str().unwrap();
+    let version: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash}"))).unwrap();
+    let names: Vec<String> = version["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().or_else(|| e["extensionId"]["name"].as_str()).unwrap_or_default().to_string())
+        .collect();
+    assert!(!names.iter().any(|n| n == "defaultScope"), "extensions: {names:?}");
+}
+
 /// legacy's `linkAndRewire()` (`bit link --rewire`, the setup of "multiple scopes when the components are new"): bar1's
 /// relative `require("../bar2")` becomes bar2's package name.
 #[test]
