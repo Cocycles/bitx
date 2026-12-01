@@ -1818,6 +1818,11 @@ mod tests {
         assert_eq!(generics_verdict("interface Box<T>", "interface Box<T, U = string>").map(|v| v.0), Some(FEATURE));
         assert_eq!(generics_verdict("struct A<T>", "struct A<T>"), None);
         assert_eq!(generics_verdict("struct A<'a, T>", "struct A<T>").map(|v| v.0), Some(REVIEW));
+        // by position: a renamed parameter is the same one; one added with a default is compatible
+        assert_eq!(generics_verdict("type Newable<T> = X", "type Newable<TInstance = unknown> = X").map(|v| v.0), Some(FEATURE));
+        assert_eq!(generics_verdict("class ObservableQuery<T>", "class ObservableQuery<TData = any, TVariables = OperationVariables>").map(|v| v.0), Some(FEATURE));
+        assert_eq!(generics_verdict("class A<T>", "class A<U>").map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(generics_verdict("class A<T = string>", "class A<T>").map(|v| v.0), Some(BREAKING));
         // redundant parentheses aren't a different type; a function type's own parameter list stays
         assert_eq!(unwrap_parens("(A | B)"), "A | B");
         assert_eq!(unwrap_parens("((A))"), "A");
@@ -3457,35 +3462,42 @@ fn type_generics(sig: &str) -> Option<Vec<(String, bool)>> {
     )
 }
 
-/// How a type's generic parameters changed for code naming it: a type or const parameter added without a default, or
-/// one removed, breaks it; a lifetime added or removed is to review. None when they didn't change.
+/// How a type's generic parameters changed for code naming it, matched by position (a parameter renamed - `T` to
+/// `TInstance` - is the same one): a type or const parameter added without a default, one removed, or a default
+/// taken away breaks it; one added with a default, or a default given, is compatible; lifetimes added or removed are
+/// to review. None when they didn't change.
 fn generics_verdict(before: &str, after: &str) -> Option<(&'static str, String)> {
     let old = type_generics(before).unwrap_or_default();
     let new = type_generics(after).unwrap_or_default();
     if old == new {
         return None;
     }
-    let lifetime = |n: &str| n.starts_with('\'');
+    let lifetime = |n: &String| n.starts_with('\'');
+    let (old_lt, old_ty): (Vec<&(String, bool)>, Vec<&(String, bool)>) = old.iter().partition(|(n, _)| lifetime(n));
+    let (new_lt, new_ty): (Vec<&(String, bool)>, Vec<&(String, bool)>) = new.iter().partition(|(n, _)| lifetime(n));
     let mut found: Vec<(&'static str, String)> = Vec::new();
-    for (n, default) in &new {
-        if old.iter().any(|(o, _)| o == n) {
-            continue;
-        }
-        if lifetime(n) {
-            found.push((REVIEW, format!("lifetime `{n}` added")));
-        } else if *default {
-            found.push((FEATURE, format!("type parameter `{n}` added, with a default")));
-        } else {
-            found.push((BREAKING, format!("type parameter `{n}` added without a default: every use naming the type must pass it")));
+    for (i, (n, default)) in new_ty.iter().enumerate() {
+        match old_ty.get(i) {
+            // the same position: renamed or not, the same parameter to its users
+            Some((_, old_default)) => {
+                if *old_default && !*default {
+                    found.push((BREAKING, format!("type parameter `{n}` lost its default: every use naming the type must pass it")));
+                } else if !*old_default && *default {
+                    found.push((FEATURE, format!("type parameter `{n}` got a default")));
+                }
+            }
+            None if *default => found.push((FEATURE, format!("type parameter `{n}` added, with a default"))),
+            None => found.push((BREAKING, format!("type parameter `{n}` added without a default: every use naming the type must pass it"))),
         }
     }
-    for (o, _) in &old {
-        if !new.iter().any(|(n, _)| n == o) {
-            found.push(if lifetime(o) { (REVIEW, format!("lifetime `{o}` removed")) } else { (BREAKING, format!("type parameter `{o}` removed")) });
-        }
+    for (o, _) in old_ty.iter().skip(new_ty.len()) {
+        found.push((BREAKING, format!("type parameter `{o}` removed")));
+    }
+    if old_lt.len() != new_lt.len() {
+        found.push((REVIEW, format!("lifetime parameters {}", if new_lt.len() > old_lt.len() { "added" } else { "removed" })));
     }
     if found.is_empty() {
-        return None;
+        return Some((COMPATIBLE, "type parameters renamed".into()));
     }
     let worst = found.iter().map(|(v, _)| verdict_rank(v)).max().unwrap_or(0);
     let reasons: Vec<String> = found.iter().filter(|(v, _)| verdict_rank(v) == worst).map(|(_, r)| r.clone()).collect();
@@ -3521,6 +3533,82 @@ fn unwrap_parens(t: &str) -> String {
     t
 }
 
+/// Both sides' items with the newer side's in-crate type aliases followed: an alias item takes its target's kind and
+/// members (its own line stays, so becoming an alias is still a change), and every signature on both sides has the
+/// alias's name written as its target's (when the alias passes its parameters through as they are).
+fn through_aliases(old: &[ApiItem], new: &[ApiItem]) -> (Vec<ApiItem>, Vec<ApiItem>) {
+    // alias leaf name → target leaf name, for `type A<…> = B<…>` whose B is a struct, enum or trait of the crate
+    let leaf = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+    let rust_type = |k: &str| matches!(k, "struct" | "enum" | "trait" | "union");
+    let mut aliases: Vec<(String, String, &ApiItem)> = Vec::new();
+    for i in new.iter().filter(|i| i.kind == "type") {
+        let line = one_line(&i.summary);
+        let Some((head, target)) = line.split_once(" = ") else { continue };
+        let target = target.trim().trim_end_matches(';');
+        let (tname, targs) = target.split_once('<').map(|(n, a)| (n.trim(), Some(a.trim_end_matches('>')))).unwrap_or((target, None));
+        let hargs = head.split_once('<').map(|(_, a)| a.trim_end_matches('>'));
+        // (only an alias passing its parameters through as they are: `A<T> = B<T>`)
+        let names = |a: Option<&str>| a.map(|a| split_top(a, ',').iter().map(|p| p.trim().split([':', '=']).next().unwrap_or("").trim().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        if names(hargs) != names(targs) {
+            continue;
+        }
+        let tleaf = leaf(tname);
+        if let Some(t) = new.iter().find(|x| leaf(&x.name) == tleaf && rust_type(&x.kind)) {
+            aliases.push((leaf(&i.name), tleaf, t));
+        }
+    }
+    if aliases.is_empty() {
+        return (old.to_vec(), new.to_vec());
+    }
+    let rewrite = |sig: &str| -> String {
+        let mut out = sig.to_string();
+        for (a, t, _) in &aliases {
+            out = replace_word(&out, a, t);
+        }
+        out
+    };
+    let map = |items: &[ApiItem], follow: bool| -> Vec<ApiItem> {
+        items
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                if follow && i.kind == "type" {
+                    if let Some((_, _, t)) = aliases.iter().find(|(a, _, _)| *a == leaf(&i.name)) {
+                        i.kind = t.kind.clone();
+                        i.members = t.members.clone();
+                        return i;
+                    }
+                }
+                for m in i.members.iter_mut() {
+                    m.signature = rewrite(&m.signature);
+                    // (an impl's key names its trait's arguments: `impl Offset<<Located<I> as Stream>…>`)
+                    m.name = rewrite(&m.name);
+                }
+                if i.kind != "type" {
+                    i.signature = rewrite(&i.signature);
+                }
+                i
+            })
+            .collect()
+    };
+    (map(old, false), map(new, true))
+}
+
+/// `s` with the whole word `from` written as `to`.
+fn replace_word(s: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(from) {
+        let before_ok = !rest[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after_ok = !rest[i + from.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        out.push_str(&rest[..i]);
+        out.push_str(if before_ok && after_ok { to } else { from });
+        rest = &rest[i + from.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A variable signature whose type is only what set it: `const x = make(…)`, `let y = new X(…)`, `const z = 1` - no
 /// `: T` before the ` = `.
 fn inferred_from_init(sig: &str) -> bool {
@@ -3539,6 +3627,11 @@ fn property_optional(sig: &str) -> bool {
 fn classify(c: &mut ApiChange, parent: Option<&str>) {
     let callable_kind = matches!(c.kind.as_str(), "function" | "method" | "constructor" | "variable" | "overload" | "required");
     let (verdict, reason): (&str, Option<String>) = match c.change.as_str() {
+        // (Rust) an auto trait's impl (Send, Sync…) written out no more: the compiler implements it whenever the
+        // fields allow, so it's to review, not a removal
+        "removed" if c.kind == "impl" && ["impl Send", "impl Sync", "impl Unpin", "impl UnwindSafe", "impl RefUnwindSafe"].iter().any(|t| c.name.rsplit('.').next() == Some(*t)) => {
+            (REVIEW, Some("auto trait: still implemented when the type's fields are (check they are)".into()))
+        }
         "removed" => (BREAKING, Some(format!("{} removed", match (parent, c.kind.as_str()) {
             (_, "overload") => "overload",
             (None, _) => "export",
@@ -3560,6 +3653,17 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
         // the same declaration, its paths written differently (`std::io::Result<T>`, `io::Result<T>`)
         "changed" if crate::api_rust::short_paths(&one_line(c.before.as_deref().unwrap_or(""))) == crate::api_rust::short_paths(&one_line(c.after.as_deref().unwrap_or(""))) => {
             (COMPATIBLE, Some("same declaration, its paths written differently".into()))
+        }
+        // (Rust) a type that became an alias of another (`enum LocalResult<T>` → `type LocalResult<T> =
+        // MappedLocalTime<T>`): what it had comes with the target, but an enum's variants can't be imported through an
+        // alias - `use LocalResult::*` stops compiling
+        "changed" if c.after.as_deref().is_some_and(|a| one_line(a).starts_with("type ") && a.contains(" = ")) && c.before.as_deref().is_some_and(|b| { let b = one_line(b); b.contains("enum ") || b.contains("struct ") }) => {
+            let target = c.after.as_deref().and_then(|a| a.split_once(" = ")).map(|(_, t)| one_line(t).trim_end_matches(';').to_string()).unwrap_or_default();
+            if one_line(c.before.as_deref().unwrap_or("")).contains("enum ") {
+                (BREAKING, Some(format!("now an alias of `{target}`: its variants can't be imported through it (`use {}::*` stops compiling)", c.name.rsplit("::").next().unwrap_or(&c.name))))
+            } else {
+                (REVIEW, Some(format!("now an alias of `{target}`: what it had comes with it")))
+            }
         }
         // (Rust) a trait item every implementor writes (no default) with another signature: each implementation must
         // change to match (async-graphql 7.0.2: `async fn check` → `fn check(…) -> impl Future…` broke every guard)
@@ -3591,10 +3695,10 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
                 }
                 // (Rust) a struct whose fields were all public gets a private one: struct literals and full patterns
                 // elsewhere no longer compile
-                None if c.kind == "struct" && after.contains(" { .. }") && !before.contains(" { .. }") && !before.contains("#[non_exhaustive]") => {
+                None if c.kind == "struct" && before.contains("struct ") && after.contains("struct ") && after.contains(" { .. }") && !before.contains(" { .. }") && !before.contains("#[non_exhaustive]") => {
                     (BREAKING, Some("private field added: code elsewhere can no longer build it with a struct literal or match all its fields".into()))
                 }
-                None if c.kind == "struct" && before.contains(" { .. }") && !after.contains(" { .. }") && generics_verdict(before, after).is_none() => {
+                None if c.kind == "struct" && before.contains("struct ") && after.contains("struct ") && before.contains(" { .. }") && !after.contains(" { .. }") && generics_verdict(before, after).is_none() => {
                     (FEATURE, Some("every field now public: code elsewhere can build it with a struct literal".into()))
                 }
                 // a type's generic parameters: one added without a default breaks every use naming the type
@@ -3893,7 +3997,7 @@ fn classify_type_parameters(out: &mut [ApiChange]) {
     let required = |s: &str| -> usize {
         let s = one_line(s);
         let mut rest = s.as_str();
-        for kw in ["export ", "default ", "declare ", "abstract ", "class ", "interface ", "type "] {
+        for kw in ["export ", "default ", "declare ", "abstract ", "#[non_exhaustive] ", "pub ", "class ", "interface ", "type ", "struct ", "enum ", "union ", "trait "] {
             rest = rest.strip_prefix(kw).unwrap_or(rest);
         }
         let name_len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
@@ -4170,7 +4274,11 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
 }
 
 pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
-    let mut out = diff(&before.items, &now.items);
+    // (Rust) a type alias of another type of the crate (`type Located<I> = LocatingSlice<I>`, chrono's
+    // `type LocalResult<T> = MappedLocalTime<T>`) is that type: compared through it, and a signature written with the
+    // alias or its target is the same signature
+    let (before_items, now_items) = through_aliases(&before.items, &now.items);
+    let mut out = diff(&before_items, &now_items);
     // (Rust) what a macro call generates can't be read: its own line says so once - no line per member it had, no
     // line for each name a call is handed
     let mut generated: std::collections::HashSet<&str> = now.items.iter().filter(|i| i.kind == "generated").map(|i| i.name.as_str()).collect();
@@ -4711,7 +4819,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v13";
+const API_CACHE_VERSION: &str = "v14";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {
