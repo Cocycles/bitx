@@ -39,6 +39,9 @@ pub enum CompilerKind {
     NoCompiler,
     /// no compiler bitx can run
     Unsupported(String),
+    /// an env file whose compiler() bitx couldn't make out (a tsconfig or Babel config it can't find): asked through
+    /// the env host, and a component it still can't compile is a compile error - never skipped quietly
+    Unreadable(String),
 }
 
 #[derive(Debug, Clone)]
@@ -193,7 +196,9 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     // an env whose compiler() bitx found nowhere in its class chain (one it couldn't follow) is asked itself: a
     // component its env can compile is never skipped as having no compiler
     for ((env, version), p) in profiles.iter_mut() {
-        let Some(main) = p.env_dir.as_deref().filter(|_| p.kind == CompilerKind::NoCompiler).and_then(env_main_file) else { continue };
+        // (and one whose compiler bitx can't read - a tsconfig it can't find: the env answers for itself)
+        let unread = matches!(p.kind, CompilerKind::NoCompiler | CompilerKind::Unreadable(_));
+        let Some(main) = p.env_dir.as_deref().filter(|_| unread).and_then(env_main_file) else { continue };
         if let Ok(r) = host.call(json!({ "type": "env-compiler-probe", "envId": env, "envVersion": version, "envMain": main, "rootDir": ws.root })) {
             if r["compiler"].as_bool() == Some(true) {
                 p.kind = CompilerKind::Env;
@@ -225,6 +230,10 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
         .unwrap_or_else(|| Profile { label: "?".into(), kind: CompilerKind::Unsupported("no env".into()), env_dir: None });
         if let CompilerKind::Unsupported(why) = &profile.kind {
             unsupported.lock().unwrap().push((t.id.clone(), why.clone()));
+            return;
+        }
+        if let CompilerKind::Unreadable(why) = &profile.kind {
+            errors.lock().unwrap().push((t.id.clone(), format!("bitx couldn't determine its env's compiler, nor could the env host: {why}")));
             return;
         }
         if profile.kind == CompilerKind::NoCompiler {
@@ -520,7 +529,7 @@ fn supported(kind: &CompilerKind, rel: &str) -> bool {
         CompilerKind::Typescript { .. } | CompilerKind::BabelAspect => {
             [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx"].iter().any(|e| rel.ends_with(e))
         }
-        CompilerKind::Mdx | CompilerKind::Babel { .. } | CompilerKind::Copy | CompilerKind::Env | CompilerKind::NoCompiler | CompilerKind::Unsupported(_) => false,
+        CompilerKind::Mdx | CompilerKind::Babel { .. } | CompilerKind::Copy | CompilerKind::Env | CompilerKind::NoCompiler | CompilerKind::Unsupported(_) | CompilerKind::Unreadable(_) => false,
     }
 }
 
@@ -737,7 +746,7 @@ fn transpile(kind: &CompilerKind, rel: &str, src: &str, src_root: &Path) -> Resu
             "module": { "type": "commonjs", "lazy": true, "exportInteropAnnotation": true },
             "sourceMaps": true,
         }),
-        CompilerKind::Mdx | CompilerKind::Babel { .. } | CompilerKind::Copy | CompilerKind::Env | CompilerKind::NoCompiler | CompilerKind::Unsupported(_) => return Err(anyhow!("no native compiler")),
+        CompilerKind::Mdx | CompilerKind::Babel { .. } | CompilerKind::Copy | CompilerKind::Env | CompilerKind::NoCompiler | CompilerKind::Unsupported(_) | CompilerKind::Unreadable(_) => return Err(anyhow!("no native compiler")),
     };
     run_swc(opts, rel, src, src_root)
 }
@@ -866,9 +875,58 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
         Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
         None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!("{env}@{version} is not installed (run bitx install)"))?,
     };
-    let mut p = env_dir_profile(&dir, 0)?;
+    // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
+    // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own
+    // compiler
+    if let Some(why) = legacy_load_failure(&dir) {
+        let mut p = env_profile(ws, nm, "teambit.harmony/node", "", ws_envs)?;
+        p.label = format!("{} - {env} doesn't load in Bit ({why}): its components fall back to teambit.harmony/node", p.label);
+        return Ok(p);
+    }
+    // an env file bitx can't read is still the env's: kept as unreadable, so its own compiler is asked through the
+    // env host (a package with no env file at all stays unsupported, skipped as before)
+    let has_env_file = env_main_file(&dir).is_some();
+    let mut p = env_dir_profile(&dir, 0).unwrap_or_else(|e| {
+        let why = format!("{e:#}");
+        // (a compiler it names whose config bitx can't find - "TypescriptCompiler without a tsconfig")
+        let unreadable = has_env_file && why.contains(" without a ");
+        Profile { label: "?".into(), kind: if unreadable { CompilerKind::Unreadable(why) } else { CompilerKind::Unsupported(why) }, env_dir: None }
+    });
     p.env_dir = Some(dir);
     Ok(p)
+}
+
+/// Why Bit 2.2.164 can't load an env, when it can't: an aspect-style env (a `*.main.runtime.js` provider, no
+/// `*.bit-env.js`) that asks a compiler instance for its build task (`babel.createCompiler(…).createTask()`) - a
+/// method Bit's compilers no longer have, so the provider throws and the env never loads (silently, or as
+/// NonLoadedEnv: "babelCompiler.createTask is not a function").
+fn legacy_load_failure(dir: &Path) -> Option<String> {
+    if env_main_file(dir).is_some() {
+        return None;
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("dist")).ok()?.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".main.runtime.js")).collect();
+    files.sort();
+    for f in files {
+        let Ok(src) = fs::read_to_string(&f) else { continue };
+        // `const babelCompiler = babel.createCompiler({…})` … `babelCompiler.createTask()`
+        let mut rest = src.as_str();
+        while let Some(i) = rest.find(".createTask()") {
+            let before = &rest[..i];
+            let start = before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).map(|p| p + 1).unwrap_or(0);
+            let var = &before[start..];
+            rest = &rest[i + ".createTask()".len()..];
+            if var.is_empty() {
+                continue;
+            }
+            let assigned = [format!("{var} = "), format!("{var}="), format!("{var} =")].iter().any(|a| {
+                src.match_indices(a.as_str()).any(|(k, _)| src[k..].lines().next().is_some_and(|l| l.contains("createCompiler(")))
+            });
+            if assigned {
+                return Some(format!("{var}.createTask is not a function"));
+            }
+        }
+    }
+    None
 }
 
 /// What the build's declaration step needs of each component its env compiles with TypeScript: (id, rootDir, package
@@ -986,7 +1044,7 @@ fn env_dir_profile(dir: &Path, depth: usize) -> Result<Profile> {
             // the config the compiler is given, ahead of any other Babel config in the env file (e.g. its tester's)
             return Ok(match babel_config_in(&body, &main).or_else(|| babel_config(&src, &main, dir)) {
                 Some(config) => Profile { label: format!("babel ({}, env host)", short_path(&config, &name)), kind: CompilerKind::Babel { config }, env_dir: None },
-                None => Profile { label: "babel".into(), kind: CompilerKind::Unsupported("BabelCompiler without a babel config bitx can find".into()), env_dir: None },
+                None => Profile { label: "babel".into(), kind: CompilerKind::Unreadable("BabelCompiler without a babel config bitx can find".into()), env_dir: None },
             });
         }
         // another compiler (VueCompiler.from(…), a framework's own): the env's compiler instance, run as it is - unless
@@ -1384,16 +1442,83 @@ pub(crate) fn method_body(src: &str, sig: &str) -> Option<String> {
     None
 }
 
-/// `tsconfig: require.resolve('./config/tsconfig.json')` (relative to the env file, else the package root).
+/// `tsconfig: require.resolve('./config/tsconfig.json')` (relative to the env file, else the package root), or
+/// `tsconfig: this.tsconfigPath` with the property set elsewhere in the env file - a class field or the constructor
+/// (`this.tsconfigPath = cjsRequire.resolve('./config/tsconfig.base.json')`, `join(__dirname, 'config/…')`).
 fn explicit_tsconfig(body: &str, main: &Path, dir: &Path) -> Option<PathBuf> {
+    let found = |rel: &str| {
+        let rel = rel.trim_start_matches("./");
+        [main.parent()?.join(rel), dir.join(rel)].into_iter().find(|p| p.exists())
+    };
     let i = body.find("tsconfig:")?;
-    let rest = &body[i..];
-    let q = rest.find("resolve(")?;
-    let lit = rest[q + 8..].trim_start();
-    let quote = lit.chars().next().filter(|c| *c == '\'' || *c == '"')?;
-    let end = lit[1..].find(quote)?;
-    let rel = &lit[1..1 + end];
-    [main.parent()?.join(rel), dir.join(rel)].into_iter().find(|p| p.exists())
+    let rest = &body[i + "tsconfig:".len()..];
+    let expr = rest[..rest.find([',', '}', '\n']).unwrap_or(rest.len())].trim();
+    if let Some(rel) = path_literal(expr) {
+        return found(&rel);
+    }
+    // a property: its assignment in the env file (the full source: compiler() is a part of it)
+    let prop = expr.strip_prefix("this.")?;
+    if prop.is_empty() || !prop.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
+        return None;
+    }
+    let src = fs::read_to_string(main).ok()?;
+    let mut from = 0;
+    while let Some(k) = src[from..].find(prop) {
+        let at = from + k;
+        from = at + prop.len();
+        let before = &src[..at];
+        let whole_word = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+        let after = src[from..].trim_start();
+        if !whole_word || !after.starts_with('=') || after.starts_with("==") {
+            continue;
+        }
+        // `this.x = …` or a class field `x = …`
+        let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let lead = before[line_start..].trim();
+        if !(lead.is_empty() || lead == "this." || lead.ends_with("this.")) {
+            continue;
+        }
+        let value = &after[1..];
+        let value = &value[..value.find([';', '\n']).unwrap_or(value.len())];
+        if let Some(p) = path_literal(value).and_then(|rel| found(&rel)) {
+            return Some(p);
+        }
+    }
+    // a class field compiled by Babel: `_defineProperty(this, "tsconfigPath", require.resolve('…'))`
+    for q in ['"', '\''] {
+        let key = format!("defineProperty)(this, {q}{prop}{q},");
+        let key2 = format!("defineProperty(this, {q}{prop}{q},");
+        for k in [key, key2] {
+            if let Some(at) = src.find(&k) {
+                let value = &src[at + k.len()..];
+                let value = &value[..value.find('\n').unwrap_or(value.len())];
+                if let Some(p) = path_literal(value).and_then(|rel| found(&rel)) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The path an expression names: `require.resolve('x')` / `cjsRequire.resolve("x")`, `join(__dirname, 'x')` (any
+/// base: the env file's directory), or a string literal.
+fn path_literal(expr: &str) -> Option<String> {
+    let lit = |s: &str| -> Option<String> {
+        let s = s.trim_start();
+        let quote = s.chars().next().filter(|c| *c == '\'' || *c == '"' || *c == '`')?;
+        let end = s[1..].find(quote)?;
+        Some(s[1..1 + end].to_string())
+    };
+    if let Some(q) = expr.find("resolve(") {
+        return lit(&expr[q + "resolve(".len()..]);
+    }
+    if let Some(q) = expr.find("join(") {
+        let args = &expr[q + "join(".len()..];
+        let parts: Vec<String> = args.split(',').skip(1).map_while(|a| lit(a.trim_end_matches(')'))).collect();
+        return (!parts.is_empty()).then(|| parts.join("/"));
+    }
+    lit(expr).filter(|p| p.ends_with(".json"))
 }
 
 /// The package a env class extends: `extends _x().Name` → `function _x() { const data = require("pkg")`,
@@ -1501,6 +1626,46 @@ fn split_package(spec: &str) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    /// A tsconfig the env's compiler() takes from a property set elsewhere in the env file - in the constructor, as
+    /// a class field, or a Babel-compiled field - is the env's tsconfig, as legacy loads it.
+    #[test]
+    fn env_tsconfig_from_a_property() {
+        let cases = [
+            "constructor() {\n    this.tsconfigPath = cjsRequire.resolve('./config/tsconfig.base.json');\n  }\n  compiler() {\n    return TypescriptCompiler.from({ tsconfig: this.tsconfigPath, typescript });\n  }",
+            "tsconfigPath = require.resolve('./config/tsconfig.base.json');\n  compiler() {\n    return TypescriptCompiler.from({\n      tsconfig: this.tsconfigPath,\n    });\n  }",
+            "constructor() {\n    _defineProperty(this, \"tsconfigPath\", require.resolve('./config/tsconfig.base.json'));\n  }\n  compiler() {\n    return TypescriptCompiler.from({ tsconfig: this.tsconfigPath });\n  }",
+        ];
+        for body in cases {
+            let dir = std::env::temp_dir().join(format!("bitx-env-tsconfig-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(dir.join("dist/config")).unwrap();
+            std::fs::write(dir.join("dist/config/tsconfig.base.json"), r#"{ "compilerOptions": { "target": "es2017", "jsx": "react-jsx" } }"#).unwrap();
+            std::fs::write(dir.join("package.json"), r#"{ "name": "@acme/envs.my-env", "version": "1.0.0" }"#).unwrap();
+            std::fs::write(dir.join("dist/my.bit-env.js"), format!("export class MyEnv {{\n  {body}\n}}\n")).unwrap();
+            let p = super::env_dir_profile(&dir, 0).unwrap_or_else(|e| panic!("{e:#}\n{body}"));
+            assert!(matches!(p.kind, super::CompilerKind::Typescript { .. }), "{}: {body}", p.label);
+            assert!(p.label.contains("tsconfig.base.json"), "{}", p.label);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// An aspect-style env whose provider asks its Babel compiler for a build task (`babelCompiler.createTask()`, a
+    /// method Bit's compilers no longer have) doesn't load in Bit: its components are on teambit.harmony/node. One
+    /// that doesn't, or a modern env, loads.
+    #[test]
+    fn envs_bit_cannot_load() {
+        let provider = |extra: &str| format!("static async provider([react, envs, babel]) {{\n    const babelCompiler = babel.createCompiler({{\n      babelTransformOptions: babelConfig\n    }});\n    return envs.compose(react.compose([react.overrideCompiler(babelCompiler){extra}]));\n  }}");
+        let dir = std::env::temp_dir().join(format!("bitx-old-env-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
+        assert_eq!(super::legacy_load_failure(&dir).as_deref(), Some("babelCompiler.createTask is not a function"));
+        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider("")).unwrap();
+        assert_eq!(super::legacy_load_failure(&dir), None);
+        std::fs::write(dir.join("dist/my-env.main.runtime.js"), provider(", react.overrideCompilerTasks([babelCompiler.createTask()])")).unwrap();
+        std::fs::write(dir.join("dist/my.bit-env.js"), "export class MyEnv {}\n").unwrap();
+        assert_eq!(super::legacy_load_failure(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn env_compiler_types_forms() {
         let cases = [

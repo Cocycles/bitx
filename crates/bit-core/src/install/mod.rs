@@ -153,6 +153,25 @@ fn top_vote(votes: &BTreeMap<String, usize>) -> Option<(&String, &usize)> {
 }
 
 /// `name@version(peer@x)(…)` → (`name`, `version`)
+/// A package fetch failure that means the registry has no such package or version (HTTP 404) - not a failure to
+/// reach it, nor a tarball that doesn't match its recorded integrity (whose fallback lookups may 404 too: that one
+/// stays an error, `--accept-registry-integrity` decides it).
+fn is_not_found_failure(f: &str) -> bool {
+    f.contains("HTTP 404") && !f.contains("integrity")
+}
+
+/// Drops the given `name@version`s from the plan: their nodes and the edges to them (a root vote for one links
+/// nothing: the root links take planned nodes only).
+fn prune_unfetchable(gone: &HashSet<(String, String)>, nodes: &mut BTreeSet<String>, edges: &mut BTreeMap<String, BTreeSet<String>>, versions: &mut BTreeMap<(String, String), String>) {
+    let is_gone = |n: &str| parse_node_id(n).is_some_and(|k| gone.contains(&k));
+    nodes.retain(|n| !is_gone(n));
+    edges.retain(|n, _| !is_gone(n));
+    for deps in edges.values_mut() {
+        deps.retain(|d| !is_gone(d));
+    }
+    versions.retain(|k, _| !gone.contains(k));
+}
+
 pub fn parse_node_id(id: &str) -> Option<(String, String)> {
     let base = id.split('(').next()?;
     let at = if let Some(rest) = base.strip_prefix('@') { rest.find('@').map(|i| i + 1)? } else { base.find('@')? };
@@ -2511,12 +2530,26 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (after the resolve's failures: a package the registry doesn't have must not read as installed)
         let download_failed = failures.into_inner().unwrap();
         let download_failures = download_failed.len();
-        let fetch_failed = download_failures > 0 || !meta_failures.is_empty();
-        report.failures.extend(meta_failures);
-        report.failures.extend(download_failed);
+        let mut fetch_failed = download_failures > 0 || !meta_failures.is_empty();
         report.packages_downloaded = to_fetch.len().saturating_sub(download_failures);
         report.bytes_downloaded = bytes.into_inner();
         report.fetch_ms = t1.elapsed().as_millis();
+        // versions the registry doesn't have (404: a private package of another registry, an unpublished version) -
+        // a version a component's dependency graph pins as much as one resolved from a range: reported as packages
+        // the registry couldn't resolve, the rest installed without them. Anything else (network, integrity) still
+        // stops the install with nothing changed
+        // (a workspace's install only: bitx's own installs in ~/.bitx - Bit's runtime, the default preview - must be
+        // complete, and fail as they were)
+        if fetch_failed && !is_bitx_own_install(&ws.root) && meta_failures.iter().chain(download_failed.iter()).all(|f| is_not_found_failure(f)) {
+            let gone: HashSet<(String, String)> =
+                meta_failures.iter().chain(download_failed.iter()).filter_map(|f| f.split(": ").next().and_then(parse_node_id)).collect();
+            prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
+            report.unresolved.extend(meta_failures.drain(..).chain(download_failed));
+            fetch_failed = false;
+        } else {
+            report.failures.extend(meta_failures);
+            report.failures.extend(download_failed);
+        }
         // a package that couldn't be fetched (or whose version the registry doesn't describe): nothing changes - no
         // prune, no relink, no bit.lock - as pnpm stops before node_modules when it can't fetch. A layout without
         // them would drop what the last install linked (the root's react, eslint…) for links to nothing
@@ -2553,7 +2586,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 if ws_packages.contains_key(name) {
                     continue;
                 }
-                let Some((n, _)) = top_vote(votes) else { continue };
+                let Some((n, _)) = top_vote(votes).filter(|(n, _)| nodes.contains(*n)) else { continue };
                 roots.insert(name.clone(), n.clone());
                 root_choice.insert(name.as_str(), n.as_str());
                 root_links += 1;
@@ -2707,7 +2740,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 if !planned_roots.contains(name.as_str()) {
                     continue;
                 }
-                let Some((n, _)) = top_vote(votes) else { continue };
+                // (a version the registry didn't have left the plan: no link to it)
+                let Some((n, _)) = top_vote(votes).filter(|(n, _)| nodes.contains(*n)) else { continue };
                 // the package's own directory in its node: under its real name - an npm alias (`pl-b-alias`:
                 // npm:pl-dep-b) is linked at the root under the alias, to the node's `pl-dep-b`
                 let real = parse_node_id(n).map(|(real, _)| real).unwrap_or_else(|| name.clone());
@@ -3312,7 +3346,7 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
             })
             .chain(aspect_deps)
             // env peers that are components (an env.jsonc peer naming a component's package)
-            .chain(st.issues.env_peer_components.iter().filter(|(cid, ..)| !st.issues.ordered.components.iter().any(|d| d.id == *cid)).map(|(_, version, _, pkg, _)| CompDep {
+            .chain(st.issues.env_peer_components.iter().filter(|(cid, ..)| !st.issues.ordered.components.iter().any(|d| d.id == *cid)).map(|(_, version, _, pkg, _, _)| CompDep {
                 package_name: pkg.clone(),
                 version: version.clone(),
                 lifecycle: "peer".to_string(),
@@ -4586,6 +4620,13 @@ fn full_runtime() -> bool {
 /// A project bitx installs for itself in ~/.bitx/runtime (Bit's runtime, the core templates, the default preview): an
 /// install of packages, as Bit's release bundle is installed with pnpm - not a Bit workspace, whose core dependencies are
 /// Bit's own.
+/// Whether `root` is one of bitx's own installs in ~/.bitx (Bit's runtime, the default preview, a tool): an install
+/// that must be complete - a package it can't fetch fails it, nothing is left out.
+fn is_bitx_own_install(root: &Path) -> bool {
+    let base = crate::platform::bitx_dir();
+    root.starts_with(&base) || root.canonical().is_ok_and(|r| base.canonical().is_ok_and(|b| r.starts_with(b)))
+}
+
 pub fn is_bitx_tool_install(root: &Path) -> bool {
     let runtime = crate::platform::bitx_dir().join("runtime");
     root.starts_with(&runtime) || root.canonical().is_ok_and(|r| runtime.canonical().is_ok_and(|rt| r.starts_with(rt)))
@@ -5757,6 +5798,34 @@ mod tests {
     }
 
     use super::*;
+
+    /// A version the registry doesn't have (a graph-pinned private package, 404) leaves the plan - its node, the edges
+    /// to it and the root votes for it - the way a range the registry can't resolve never enters it; other failures
+    /// aren't "not found".
+    #[test]
+    fn unfetchable_versions_leave_the_plan() {
+        let mut nodes: BTreeSet<String> = ["app-lib@1.0.0", "@acme/private@2.0.0", "left-pad@1.3.0"].iter().map(|s| s.to_string()).collect();
+        let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        edges.insert("app-lib@1.0.0".into(), ["@acme/private@2.0.0".to_string(), "left-pad@1.3.0".to_string()].into_iter().collect());
+        edges.insert("@acme/private@2.0.0".into(), BTreeSet::new());
+        let mut votes: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+        votes.entry("@acme/private".into()).or_default().insert("@acme/private@2.0.0".into(), 3);
+        let mut versions: BTreeMap<(String, String), String> = BTreeMap::new();
+        versions.insert(("@acme/private".into(), "2.0.0".into()), "sha512-a".into());
+        versions.insert(("left-pad".into(), "1.3.0".into()), "sha512-b".into());
+        let failure = "@acme/private@2.0.0: https://registry.npmjs.org/@acme/private/-/private-2.0.0.tgz responded with HTTP 404 Not Found";
+        assert!(is_not_found_failure(failure));
+        assert!(!is_not_found_failure("left-pad@1.3.0: integrity check failed"));
+        assert!(!is_not_found_failure("left-pad@1.3.0: integrity check failed (expected sha512 …) (from http://mirror); npm: https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz responded with HTTP 404 Not Found"));
+        let gone: HashSet<(String, String)> = [failure].iter().filter_map(|f| f.split(": ").next().and_then(parse_node_id)).collect();
+        prune_unfetchable(&gone, &mut nodes, &mut edges, &mut versions);
+        assert!(!nodes.contains("@acme/private@2.0.0") && nodes.contains("left-pad@1.3.0"));
+        assert_eq!(edges["app-lib@1.0.0"].iter().cloned().collect::<Vec<_>>(), vec!["left-pad@1.3.0".to_string()]);
+        assert!(!edges.contains_key("@acme/private@2.0.0"));
+        // the root vote for it links nothing: the root links take planned nodes only
+        assert!(top_vote(&votes["@acme/private"]).filter(|(n, _)| nodes.contains(*n)).is_none());
+        assert_eq!(versions.len(), 1);
+    }
 
     /// A graph's package depending on a package through an npm alias - alone, or next to another version of it under
     /// its own name - links it under the alias.

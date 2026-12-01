@@ -403,6 +403,9 @@ fn nested_components_imported_together() {
     assert_eq!(bitmap_names(&b), vec!["foo".to_string(), "foo/bar".to_string()]);
     assert!(b.path(&format!("{R}/foo_1")).is_dir());
     assert!(b.path(&format!("{R}/foo")).is_dir());
+    // the parent moves, the child keeps its default dir - whichever is written first (fixDirsIfNested)
+    assert_eq!(b.bitmap()["foo"]["rootDir"], format!("{R}/foo_1"));
+    assert_eq!(b.bitmap()["foo/bar"]["rootDir"], format!("{R}/foo/bar"));
 }
 
 /// multiple components some are directory of others › import them all at the same time, with `<scope>/**` (not a
@@ -414,6 +417,9 @@ fn nested_components_imported_together_double_star() {
     assert_eq!(bitmap_names(&b), vec!["foo".to_string(), "foo/bar".to_string()]);
     assert!(b.path(&format!("{R}/foo_1")).is_dir());
     assert!(b.path(&format!("{R}/foo")).is_dir());
+    // the parent moves, the child keeps its default dir - whichever is written first (fixDirsIfNested)
+    assert_eq!(b.bitmap()["foo"]["rootDir"], format!("{R}/foo_1"));
+    assert_eq!(b.bitmap()["foo/bar"]["rootDir"], format!("{R}/foo/bar"));
 }
 
 /// multiple components some are directory of others › import the parent dir first and then the child › should not

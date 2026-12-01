@@ -470,9 +470,13 @@ impl Remote {
             }
         }
         let e = last_err.unwrap();
-        let msg = format!("resolving scope \"{scope}\": {e}");
-        // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable)
-        Err(if network_error(&e) { anyhow::Error::new(Unreachable(msg)) } else { anyhow!(msg) })
+        // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
+        // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
+        if network_error(&e) {
+            let host = self.symphony.split("://").nth(1).unwrap_or(&self.symphony).split('/').next().unwrap_or_default().to_string();
+            return Err(anyhow::Error::new(Unreachable(format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({e})"))));
+        }
+        Err(anyhow!("resolving scope \"{scope}\": {e}"))
     }
 
     /// The components of a scope matching `namespaces` (the part of a pattern after the scope, like `ui/**`),
@@ -1368,7 +1372,7 @@ mod push_retry_tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let e = remote_at(format!("http://{closed}")).scope_url(&scope).unwrap_err();
         assert!(is_unreachable(&e), "{e:#}");
-        assert!(e.to_string().starts_with(&format!("resolving scope \"{scope}\": ")), "{e}");
+        assert!(e.to_string().starts_with(&format!("resolving scope \"{scope}\": couldn't reach bit.cloud (127.0.0.1:")), "{e}");
         // bit.cloud answering that the scope isn't there: reachable
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
