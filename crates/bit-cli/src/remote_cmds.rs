@@ -1845,6 +1845,9 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     let st = Style::detect();
     let started = Instant::now();
     let prog = crate::progress_view::Progress::start("tag");
+    // manifest mode: packages released before (from CI, or another clone) that no git tag marks: their last released
+    // version, from their scope, is what the tag compares with and continues from
+    let released = if opts.persist { Vec::new() } else { bit_core::impact::import_untagged_releases(&ws, &Remote::new()) };
     // the API changes, read before the tag moves the components' versions (afterwards there's nothing to compare)
     // (with the workspace's TypeScript judging the type changes when it's installed: a tag decides a version)
     let (mut api, types) = match opts.persist {
@@ -1898,6 +1901,11 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         return Ok(());
     }
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    if !released.is_empty() {
+        let list: Vec<String> = released.iter().take(3).map(|i| i.to_string()).collect();
+        let more = if released.len() > 3 { format!(" +{} more", released.len() - 3) } else { String::new() };
+        println!("   {}", st.dim(&format!("{}{more}: compared with the last version released to the scope (no git tag marks it)", list.join(", "))));
+    }
     let mut under_bumped: Vec<String> = Vec::new();
     for s in &r.snapped {
         let version = s.tag.clone().unwrap_or_default();
@@ -1936,7 +1944,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         let list: Vec<String> = unjudged.iter().take(3).map(|(id, v)| format!("{id} ({v})")).collect();
         let more = if unjudged.len() > 3 { format!(" +{} more", unjudged.len() - 3) } else { String::new() };
         println!("   {} first tag, no release to compare the API with: {}{more} - bumped as a patch", st.yellow("⚠"), list.join(", "));
-        println!("     {}", st.dim("a git tag <package>@<version> or v<version> marks the release; or bitx reset, then bitx tag --minor / --major"));
+        println!("     {}", st.dim("a git tag <package>@<version> or v<version>, or the version in the package's scope, marks the release; or bitx reset, then bitx tag --minor / --major"));
     }
     if !under_bumped.is_empty() {
         let hint = if api_bump.release_given { "the release type asked for is less than a major" } else { "tagged as a patch by default" };

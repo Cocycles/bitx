@@ -23,6 +23,7 @@ mod generator_cmds;
 mod system_cmds;
 mod update_view;
 mod link_view;
+mod link_as;
 mod stash_view;
 mod pkg_view;
 mod switch_view;

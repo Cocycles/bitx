@@ -176,3 +176,49 @@ fn cargo_crates_get_their_versions_and_the_requirements_on_them_follow() {
     assert!(y.contains("version = \"1.0.1\""), "{y}");
     assert_eq!(lock_version(&h, "crates/x"), "0.4.0");
 }
+
+/// `a` 2.3.1 tagged and exported to the remote `acme` from one clone; a second clone of the repo as it was before
+/// (its bit.lock doesn't track `a`, and no git tag marks the release: what a CI runner checks out when the version
+/// commit never landed) with `a`'s API changed to `api`. Returns the first clone (it owns the case's directory), the
+/// second, and the second's tag output.
+fn tag_after_a_release_elsewhere(api: &str) -> (Helper, Helper, String) {
+    let h = Helper::with_remote("acme");
+    h.remove(".bitmap");
+    let files = |w: &Helper, version: &str, src: &str| {
+        w.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+        w.write("packages/a/package.json", &pretty(&json!({ "name": "@acme/a", "version": version, "main": "index.ts" })));
+        w.write("packages/a/index.ts", src);
+    };
+    let v1 = "export function oven(t: number): number { return t; }\nexport const other = 1;\n";
+    files(&h, "2.3.1", v1);
+    git(&h, &["init", "-q"]);
+    let out = h.bit("tag -m first");
+    assert!(out.contains("2.3.1 → 2.3.2"), "{out}");
+    h.bit("export");
+    let ci = h.another_workspace("ci", "acme");
+    ci.remove(".bitmap");
+    files(&ci, "2.3.1", api);
+    git(&ci, &["init", "-q"]);
+    let out = ci.bit("tag -m change");
+    (h, ci, out)
+}
+
+#[test]
+fn without_a_git_tag_the_api_is_compared_with_the_version_released_to_the_scope() {
+    // a feature: an optional parameter added
+    let (_h, ci, out) = tag_after_a_release_elsewhere("export function oven(t: number, fan?: boolean): number { return fan ? t : t; }\nexport const other = 1;\n");
+    assert!(out.contains("2.3.2 → 2.4.0"), "{out}");
+    assert!(!out.contains("no release to compare"), "{out}");
+    assert_eq!(pj(&ci, "packages/a")["version"], "2.4.0");
+    assert_eq!(lock_version(&ci, "packages/a"), "2.4.0");
+    // the release's history continues: 2.4.0's parent is the scope's 2.3.2
+    let log = ci.bit("log acme/a");
+    assert!(log.contains("2.3.2") && log.contains("2.4.0"), "{log}");
+}
+
+#[test]
+fn without_a_git_tag_a_removed_export_since_the_scopes_release_is_a_major() {
+    let (_h, ci, out) = tag_after_a_release_elsewhere("export function oven(t: number): number { return t; }\n");
+    assert!(out.contains("2.3.2 → 3.0.0"), "{out}");
+    assert_eq!(pj(&ci, "packages/a")["version"], "3.0.0");
+}

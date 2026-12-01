@@ -76,29 +76,73 @@ async function ask(msg) {
   return JSON.parse(await nextLine());
 }
 
-const errorText = (e) => (e && e.message) || String(e);
+// an error with no text still fails its component (the builder counts it): it must say something, or the build
+// reports a failure nobody can see
+const NO_MESSAGE = "bitx: the task failed this component without an error message (the build's output log may say why)";
+function errorText(e) {
+  let text;
+  if (typeof e === 'string') text = e;
+  else if (e instanceof Error || (e && typeof e.message === 'string')) text = e.message;
+  else if (e && typeof e === 'object') {
+    try {
+      text = JSON.stringify(e);
+    } catch {}
+    if (text === '{}') text = undefined;
+  } else if (e !== undefined && e !== null) text = String(e);
+  return text && text.trim() ? text : NO_MESSAGE;
+}
 const bare = (id) => id.toStringWithoutVersion();
 
 // what ran before a task threw (legacy's builder rethrows it: the pipeline stops, and its results are lost): the
-// pipes the builder ran, which tasks bitx ran natively, and the task that threw - reported with the error
-const ran = { pipes: [], planned: new Map(), threw: undefined };
+// pipes the builder ran, which tasks bitx ran natively, and the task that threw - reported with the error. And each
+// task the builder judged failed (its "has failed" line, the skips after it), by env: `taskRow` makes sure its
+// results say so
+const ran = { pipes: [], planned: new Map(), threw: undefined, failed: new Map() };
+
+/** `run` (the builder's executeTask of `task` for `env`), recording whether the builder judged the task failed */
+async function judged(pipe, task, env, run) {
+  const before = (pipe.failedTasks || []).length;
+  try {
+    return await run();
+  } finally {
+    if ((pipe.failedTasks || []).length > before) {
+      if (!ran.failed.has(task)) ran.failed.set(task, new Set());
+      ran.failed.get(task).add(env.id);
+    }
+  }
+}
 
 /** a task's results as bitx reads them */
 function taskRow(t) {
+  const components = t.componentsResults.map((r) => ({
+    id: bare(r.component.id),
+    errors: (r.errors || []).map(errorText),
+    warnings: r.warnings || [],
+    status: r.status,
+  }));
+  // a task the builder failed (it printed "has failed" and skipped what depends on it) whose results carry no error -
+  // they were moved or dropped on the way - would count as passed: the env summary, the totals and the exit code
+  // green while its dependents never ran. Each of its components fails it, saying so
+  const failed = ran.failed.has(t.task) && ran.failed.get(t.task).has(t.env.id);
+  if (failed && !components.some((c) => c.errors.length)) {
+    const why = `bitx: Bit's builder failed the task "${t.task.aspectId}:${t.task.name}" but its results name no error (the build's output log may say why)`;
+    if (components.length) for (const c of components) c.errors.push(why);
+    else {
+      const pipe = ran.pipes.find((p) => p.envsBuildContext && p.envsBuildContext[t.env.id]);
+      const seeders = pipe ? [...pipe.envsBuildContext[t.env.id].capsuleNetwork.seedersCapsules] : [];
+      for (const c of seeders) components.push({ id: bare(c.component.id), errors: [why], warnings: [], status: undefined });
+    }
+  }
   return {
     aspectId: t.task.aspectId,
     name: t.task.name,
     description: t.task.description || '',
     env: t.env.id,
     native: !!ran.planned.get(t.task),
+    failed,
     startTime: t.startTime,
     endTime: t.endTime,
-    components: t.componentsResults.map((r) => ({
-      id: bare(r.component.id),
-      errors: (r.errors || []).map(errorText),
-      warnings: r.warnings || [],
-      status: r.status,
-    })),
+    components,
   };
 }
 
@@ -654,10 +698,13 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
  * ones (`runTsc`) attribute by `diagnostic.file.fileName.startsWith(capsule.path)`, as this does - with both paths in
  * a comparable form (`capsuleOf`: a file TypeScript names through a junction, a short name or `/` separators on
  * Windows is still its capsule's). A diagnostic in a capsule that is one of the task's components goes to it; one in
- * a capsule that isn't (a dependency compiled as a referenced project) is that component's own, reported by its own
- * env's compile, and leaves this task's results, as the compiler keeps only its seeders' results. A diagnostic that
- * can't be placed (no capsule holds its file, or it isn't diagnostic text) is never dropped: it stays on a row the
- * builder keeps - its own row when that is one of the task's components, else the task's first component.
+ * a capsule that isn't (a dependency compiled as a referenced project, another env's component whose TypeScript
+ * source this compile type-checks through its package) leaves this task's results only when that component's own
+ * compile already reported it (`opts.reportedOn`: id -> its reported texts). Otherwise it is this compile's failure -
+ * the other env's compiler may not type-check at all (one that copies or strips its sources): dropped, the builder
+ * would have failed the task ("has failed", its dependents skipped) on results that show no error. A diagnostic that
+ * can't be placed (no capsule holds its file, or it isn't diagnostic text) is never dropped either: it stays on a row
+ * the builder keeps - its own row when that is one of the task's components, else the task's first component.
  */
 function attributeDiagnostics(result, network, opts = {}) {
   const rows = (result && result.componentsResults) || [];
@@ -666,6 +713,7 @@ function attributeDiagnostics(result, network, opts = {}) {
   const seeders = new Set([...((network.seedersCapsules && [...network.seedersCapsules]) || [])].map((c) => bare(c.component.id)));
   const rowOf = new Map(rows.filter((r) => r.component).map((r) => [bare(r.component.id), r]));
   const kept = rows.find((r) => r.component && seeders.has(bare(r.component.id))) || rows[0];
+  const reportedOn = (id) => (opts.reportedOn && opts.reportedOn.get(id)) || new Set();
   const owner = (error) => {
     if (typeof error !== 'string') return undefined;
     // the file the text names, else the text's start (a capsule's path)
@@ -683,10 +731,10 @@ function attributeDiagnostics(result, network, opts = {}) {
       if (id && id !== from && rowOf.has(id)) {
         changed = true;
         byRow.get(rowOf.get(id)).errors.push(error);
-      } else if (id && id !== from && seeders.size && !seeders.has(id)) {
-        // (another env's component: its own compile reports it)
+      } else if (id && id !== from && seeders.size && !seeders.has(id) && reportedOn(id).has(error)) {
+        // (another env's component whose own compile already reported it: once is enough)
         changed = true;
-      } else if (seeders.size && from && !seeders.has(from) && (!id || seeders.has(id))) {
+      } else if (seeders.size && from && !seeders.has(from) && id !== from) {
         // (on a row the builder drops - no capsule holds it, or its component has no row of its own: kept on the
         // task's component)
         changed = true;
@@ -777,6 +825,10 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   const broken = new Map();
   // why a component reaching a failed one through a package isn't compiled
   const reachedFailed = new Map();
+  // each component's diagnostics its own compile reported so far, by id: another env's compile type-checking its
+  // files (a dependency's TypeScript source, through its package) leaves out only those - the rest are the other
+  // compile's failure, and fail it
+  const reportedOn = new Map();
   for (const { envId, ids: wave } of compileWaves(envIds, componentsOf, waitsFor)) {
     const context = contexts[envId];
     const { capsuleNetwork, components } = context;
@@ -833,10 +885,16 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
           if (ownExecute) task.execute = execute;
           else delete task.execute;
         }
-        const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork);
+        const result = attributeDiagnostics(pipe.taskResults.pop(), context.capsuleNetwork, { reportedOn });
         debugCompileTask('attributed', task, entry.env, context.capsuleNetwork, watch, result);
         results.get(entry).push(result);
-        for (const r of result.componentsResults || []) if (r.errors && r.errors.length) broken.set(bare(r.component.id), bare(r.component.id));
+        for (const r of result.componentsResults || []) {
+          if (!r.errors || !r.errors.length) continue;
+          const id = bare(r.component.id);
+          broken.set(id, id);
+          if (!reportedOn.has(id)) reportedOn.set(id, new Set());
+          for (const e of r.errors) if (typeof e === 'string') reportedOn.get(id).add(e);
+        }
       }
       // (a component of this wave depending on one that failed in it: its compiler skipped it, or compiled the failed
       // one's source with it - either way no declarations to build on)
@@ -978,7 +1036,7 @@ async function run(job) {
         return await executeCompileTask(this, task, env);
       }
       if (job.taskCache) withTaskCache(task, { deps, throughPackages });
-      return await origExecuteTask.call(this, task, env);
+      return await judged(this, task, env, () => origExecuteTask.call(this, task, env));
     } catch (e) {
       if (!ran.threw) ran.threw = { aspectId: task.aspectId, name: task.name, env: env.id };
       throw e;
@@ -992,13 +1050,14 @@ async function run(job) {
     const at = queue.findIndex((e) => e.task === task && e.env.id === env.id);
     if (!compiled.has(pipe)) compiled.set(pipe, new Map());
     const done = compiled.get(pipe);
-    if (at < 0) return origExecuteTask.call(pipe, task, env);
+    if (at < 0) return judged(pipe, task, env, () => origExecuteTask.call(pipe, task, env));
     if (!done.has(queue[at])) {
       let end = at;
       while (end < queue.length && queue[end].task.aspectId === COMPILER) end++;
       const execute = async function (t, e) {
         try {
-          return await origExecuteTask.call(this, t, e);
+          // (each wave's judgment is the builder's: one failed wave fails the task for its env)
+          return await judged(this, t, e, () => origExecuteTask.call(this, t, e));
         } catch (err) {
           if (!ran.threw) ran.threw = { aspectId: t.aspectId, name: t.name, env: e.id };
           throw err;

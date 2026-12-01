@@ -50,8 +50,13 @@ pub fn request(args: &[OsString]) -> Option<Request> {
     asked.then_some(Request { all, bare: false })
 }
 
-/// The name bitx was run as (`bitx`, or `bit` where bitx replaces the classic CLI): argv[0]'s file name.
+/// The name bitx was run as (`bitx`, or `bit` where bitx replaces the classic CLI): argv[0]'s file name, unless
+/// a shim says otherwise (`BITX_INVOKED_AS`): the Windows `bit.cmd` that `bitx link --as bit` writes runs
+/// `bitx.exe` or npm's `bitx.cmd`, so argv[0] can't carry the name there.
 pub fn invoked_name(argv0: Option<&OsString>) -> String {
+    if let Some(n) = std::env::var("BITX_INVOKED_AS").ok().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])) {
+        return n;
+    }
     argv0
         .map(Path::new)
         .and_then(|p| p.file_name())

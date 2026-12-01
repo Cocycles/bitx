@@ -1683,6 +1683,13 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         bail!("Cannot complete CI merge due to unresolved conflicts. Please resolve conflicts manually and try again.");
     }
 
+    // manifest mode: packages released before that the workspace doesn't track yet (a CI run never creates git tags):
+    // their last released versions, for the tag to compare the API with and continue from
+    let released = bit_core::impact::import_untagged_releases(&ws()?, &Remote::new());
+    if !released.is_empty() {
+        note(st, &format!("{} package(s) continue the versions released to their scope", released.len()));
+    }
+
     sum.phase("status");
     verify_status(st, opts.strict)?;
     let w = ws()?;

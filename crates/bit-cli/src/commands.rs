@@ -536,6 +536,19 @@ enum Cmd {
         /// with --target: link the components' peer dependencies too
         #[arg(long)]
         peers: bool,
+        /// create a command that runs bitx (`--as bit`), next to the bitx that ran (npm's global bin directory for
+        /// the npm package); an existing one that isn't bitx's is left alone unless --force
+        #[arg(long = "as", value_name = "NAME", conflicts_with_all = ["names", "target", "rewire", "peers", "comp_summary"])]
+        as_name: Option<String>,
+        /// with --as: remove the command (and put back what --force moved aside)
+        #[arg(long, requires = "as_name")]
+        remove: bool,
+        /// with --as: move an existing command of that name aside as <NAME>-legacy
+        #[arg(long, requires = "as_name")]
+        force: bool,
+        /// with --as: the directory for the command, instead of the bitx install's
+        #[arg(long, value_name = "DIR", requires = "as_name")]
+        dir: Option<String>,
         #[arg(long, hide = true)]
         verbose: bool,
         #[arg(long, hide = true)]
@@ -2921,7 +2934,10 @@ impl Cli {
                 }
                 StashCmd::List => crate::stash_view::list(),
             },
-            Cmd::Link { names, json, target, comp_summary, rewire, peers, .. } => {
+            Cmd::Link { names, json, target, comp_summary, rewire, peers, as_name, remove, force, dir, .. } => {
+                if let Some(name) = as_name {
+                    return crate::link_as::link_as(&name, remove, force, dir.as_deref(), json);
+                }
                 if rewire {
                     crate::link_view::rewire(&names, json)?;
                 }

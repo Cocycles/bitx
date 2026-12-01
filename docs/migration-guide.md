@@ -27,6 +27,19 @@ npm i -g @cocycles/bitx
 bitx --version
 ```
 
+To type `bit` for bitx too (your scripts and habits say `bit`), link it next to npm's `bitx`:
+
+```sh
+bitx link --as bit          # creates bit in npm's global bin directory (a .cmd shim on Windows)
+bit --version               # bitx 0.1.0-alpha.x
+```
+
+If a `bit` is already there (the legacy CLI installed by npm), bitx leaves it alone and says so.
+`bitx link --as bit --force` moves it aside as `bit-legacy`. `bitx link --as bit --remove` removes bitx's `bit`
+and puts back what `--force` moved aside. A plain bitx binary gets `bit` in the directory of the `bitx` on your
+`PATH`; `--dir <dir>` puts it somewhere else. A legacy `bit` that comes earlier on `PATH` (bvm's, for example)
+still runs first, and bitx tells you when that's the case.
+
 The commands below are written `bitx`, as the CI files bitx generates use it. If you installed with bvm, type
 `bit` instead.
 
@@ -119,7 +132,8 @@ bvm remove --next <bitx version>      # optional (bvm list --next)
 <!-- TODO(maintainers): bvm defines delBitxLink but no command calls it. Until one does, `bvm use` and `bvm link`
 refuse the name "bit" while bitx holds it ("the link name "bit" is used by bitx"), hence the `config del`. -->
 
-**With npm:** `npm uninstall -g @cocycles/bitx`.
+**With npm:** `bitx link --as bit --remove` if you linked `bit` (it puts back a legacy `bit` it moved aside),
+then `npm uninstall -g @cocycles/bitx`.
 
 Then reinstall each workspace with the legacy CLI, and optionally delete bitx's store, runtime and caches:
 

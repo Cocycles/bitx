@@ -3292,7 +3292,8 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
         inp.overrides = o.clone();
     }
     let mut env_order: Vec<(String, Option<String>)> = Vec::new();
-    for c in comps {
+    // (a package root's directory is the root project's: its packages are the root manifest's already)
+    for c in comps.iter().filter(|c| c.root_dir != ".") {
         let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
         // the component's env as configured now (its version from the stored one when the config names none)
         let stored = c.version.as_ref().and_then(env_with_version);
@@ -3542,6 +3543,12 @@ fn pnpm_importers(
     for c in comps {
         let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
         let mut seen: HashSet<String> = HashSet::new();
+        // a package root's directory is the root importer's: its dependencies join that importer's (pnpm has one per
+        // directory)
+        let at_root = c.root_dir == ".";
+        if at_root {
+            seen.extend(out[0].deps.iter().map(|d| d.name.clone()));
+        }
         let mut deps = Vec::new();
         for p in &st.issues.ordered.packages {
             let section = if p.optional == Some(true) {
@@ -3567,7 +3574,11 @@ fn pnpm_importers(
                 }
             }
         }
-        out.push(Importer { dir: c.root_dir.clone(), deps });
+        if at_root {
+            out[0].deps.extend(deps);
+        } else {
+            out.push(Importer { dir: c.root_dir.clone(), deps });
+        }
     }
     out
 }
@@ -5447,7 +5458,10 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     fs::create_dir_all(&dir)?;
     // a package.json the component tracks (trackAllFiles) stays its source file: the package gets the generated one
     // (legacy), written as a real file - a link from an earlier install goes first, never written through
-    for f in files.iter().filter(|f| f.relative_path != "package.json") {
+    // a package root's link has the package's files, not the workspace's own beside them (bit.lock may not mark the
+    // root a package yet, before its first tag, and the file list then has them)
+    let at_root = c.root_dir == crate::workspace::files::WORKSPACE_ROOT_DIR;
+    for f in files.iter().filter(|f| f.relative_path != "package.json" && !(at_root && crate::workspace::files::WORKSPACE_OWN_FILES.contains(&f.relative_path.as_str()))) {
         symlink_absolute(&f.abs, &dir.join(&f.relative_path))?;
     }
     let pj_path = dir.join("package.json");
@@ -5530,13 +5544,15 @@ pub fn relink_installed_package(nm: &Path, name: &str) -> Result<Option<PathBuf>
     Ok(Some(target))
 }
 
-/// The workspace's npm components (not Cargo crates: cargo fetches them) with their stored versions.
+/// The workspace's npm components (not Cargo crates: cargo fetches them) with their stored versions. A package root
+/// (a single-package repo's own package.json) is one of them: its dependencies and env install like any unit's, and
+/// it's linked under its package name. The workspace-root component isn't.
 /// (each component's stored Version read in parallel: a big workspace has hundreds)
 fn workspace_components(ws: &Workspace, repo: &Repository, bitmap: &crate::workspace::BitMap) -> Vec<WsComponent> {
     bitmap
         .entries
         .par_iter()
-        .filter(|e| e.root_dir() != "." && e.is_available_on_current_lane())
+        .filter(|e| (e.root_dir() != "." || e.is_package_root()) && e.is_available_on_current_lane())
         .filter(|e| !ws.root.join(e.root_dir()).join("Cargo.toml").is_file())
         // a component deleted locally (until it's snapped) isn't the workspace's: its package comes from its scope
         .filter(|e| !e.is_soft_removed())
