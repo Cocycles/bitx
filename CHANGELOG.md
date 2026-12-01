@@ -6,6 +6,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.9] - 2026-12-01
+
 ### Fixed
 
 - `bitx ci run`: when bit.cloud refuses a pull request's change request ("access denied"), bitx says why: the org's
@@ -159,7 +161,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.8...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.9...HEAD
+[0.1.0-alpha.9]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.8...v0.1.0-alpha.9
 [0.1.0-alpha.8]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
 [0.1.0-alpha.7]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.6...v0.1.0-alpha.7
 [0.1.0-alpha.6]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.5...v0.1.0-alpha.6
