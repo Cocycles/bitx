@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `status` / `snap`: a crate's JavaScript (a bundled tool's sources, a fixture) isn't read for npm imports: its
+  dependencies are its Cargo.toml's. A crate carrying an npm project got that project's imports as missing packages.
+
 ## [0.1.0-alpha.10] - 2026-12-01
 
 ### Fixed

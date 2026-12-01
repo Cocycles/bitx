@@ -1267,7 +1267,11 @@ pub fn from_filesystem(
     // directory's own files before its subdirectories' (which legacy visits as their reads finish)
     // the workspace-root component's files aren't parsed for dependencies (legacy): it isn't a package (a package
     // root - a single-package repo's own package - is, and is parsed like any component)
-    let mut walk: Vec<_> = if entry.is_workspace_root() { Vec::new() } else { files.iter().collect() };
+    // Nor are a crate's (a Cargo.toml with a `[package]`, no package.json): its dependencies are its Cargo.toml's, and
+    // the JavaScript it carries - a bundled tool's sources, a test fixture - isn't an npm package's code
+    let is_crate = !comp_dir.join("package.json").is_file()
+        && std::fs::read_to_string(comp_dir.join("Cargo.toml")).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("[package]")));
+    let mut walk: Vec<_> = if entry.is_workspace_root() || is_crate { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
     for f in walk {
         let Ok(src) = std::fs::read_to_string(&f.abs) else { continue };

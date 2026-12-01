@@ -177,3 +177,19 @@ fn a_cargo_workspace_lists_its_crates() {
     assert_eq!(core["manifestType"], "crate");
     assert_eq!(core["kindReason"], "a library crate (lib.rs)");
 }
+
+#[test]
+fn a_crates_javascript_isnt_read_for_npm_imports() {
+    // a crate carrying a bundled tool's TypeScript sources (its own npm project, built into a file the crate embeds):
+    // its dependencies are its Cargo.toml's, not the imports of that TypeScript
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition = \"2021\"\n");
+    h.write("crates/core/src/lib.rs", "pub const TOOL: &str = include_str!(\"tool.cjs\");\n");
+    h.write("crates/core/src/tool.cjs", "module.exports = 1;\n");
+    h.write("crates/core/tool/package.json", r#"{ "name": "tool", "private": true, "dependencies": { "lodash": "^4" } }"#);
+    h.write("crates/core/tool/entry.ts", "import lodash from 'lodash';\nimport ts from 'typescript';\nexport default [lodash, ts];\n");
+    let v = h.status();
+    assert!(!v["componentsWithIssues"].to_string().contains("my-scope/core"), "{v}");
+}
