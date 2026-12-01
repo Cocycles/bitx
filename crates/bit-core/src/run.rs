@@ -1,5 +1,6 @@
 //! `bitx run [app]`: find the app natively, compile what changed natively, then start it in the installed
-//! Bit runtime loading only that app (run_app.js) — not the whole workspace like legacy `bit run`.
+//! Bit runtime loading only that app (run_app.js) — not the whole workspace like legacy `bit run`. A package-script
+//! app (crate::apps) runs its own script instead, as `npm run` does: no Bit runtime.
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -35,6 +36,9 @@ pub fn prepare(ws: &Workspace, name: Option<&str>, compile: bool) -> Result<Prep
 
 /// Start the app in the foreground; returns its exit code.
 pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
+    if let Some(script) = &app.script {
+        return run_package_script(ws, app, script, port);
+    }
     // Bit's framework: the workspace's own (BITX_RUNTIME=full installs it there), else bitx's runtime in ~/.bitx -
     // never a global bit
     let mut bit_nm = ws.root.join("node_modules");
@@ -71,6 +75,47 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     let _ = std::fs::remove_file(&script);
     crate::children::unregister_temp_file(&script);
     Ok(status?.code().unwrap_or(1))
+}
+
+/// A package-script app: its `pre<script>` then its script, as `npm run` runs them - from the package's directory,
+/// its and the workspace's node_modules/.bin first on PATH, `npm_lifecycle_event` and `npm_package_name` set; a port
+/// asked for is `PORT` (what Next.js, Vite's preview, Express apps and most dev servers read). Returns the exit code.
+fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>) -> Result<i32> {
+    let dir = ws.root.join(&app.root_dir);
+    let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&std::fs::read_to_string(dir.join("package.json"))?))?;
+    let path = std::env::join_paths(
+        [dir.join("node_modules").join(".bin"), ws.root.join("node_modules").join(".bin")]
+            .into_iter()
+            .chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()),
+    )?;
+    let pre = format!("pre{script}");
+    let steps: Vec<(&str, &str)> = [(pre.as_str(), pj["scripts"][&pre].as_str()), (script, pj["scripts"][script].as_str())]
+        .into_iter()
+        .filter_map(|(name, cmd)| Some((name, cmd?)))
+        .collect();
+    if steps.iter().all(|(name, _)| *name != script) {
+        bail!("{}'s package.json has no \"{script}\" script", app.id);
+    }
+    for (name, command) in steps {
+        let mut cmd = crate::platform::shell(command);
+        cmd.current_dir(&dir).env("PATH", &path).env("npm_lifecycle_event", name);
+        if let Some(n) = pj["name"].as_str() {
+            cmd.env("npm_package_name", n);
+        }
+        if let Some(p) = port {
+            cmd.env("PORT", p.to_string());
+        }
+        let status = cmd.spawn().with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
+            crate::children::register(child.id());
+            let status = child.wait();
+            crate::children::unregister(child.id());
+            Ok(status?)
+        })?;
+        if !status.success() {
+            return Ok(status.code().unwrap_or(1));
+        }
+    }
+    Ok(0)
 }
 
 /// The scripts of earlier runs whose bitx is gone (`bitx-run-<pid>.cjs`): left by one killed outright (SIGKILL), or by
