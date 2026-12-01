@@ -19,6 +19,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact` finds a root package marked `private` that's published from a build folder (a `publishConfig`, or a
   publish, deploy, release or package script), and doesn't soften its breaking changes as unpublished; a TypeScript
   package's hand-written declarations (`"types": "types/index.d.ts"`) are its API.
+- `impact`: a required member added to an interface the package itself hands out (a method's result) is to review, not
+  breaking, even when consumers pass it back.
 - `impact` doesn't suggest `bitx install` or TypeScript's `export *` wording for a crate's changes.
 - `status` / `snap`: a crate's JavaScript (a bundled tool's sources, a fixture) isn't read for npm imports: its
   dependencies are its Cargo.toml's. A crate carrying an npm project got that project's imports as missing packages.

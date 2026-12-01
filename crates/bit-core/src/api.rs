@@ -284,8 +284,25 @@ fn mark_consumer_implemented(items: &mut [ApiItem], entries: &mut [EntryApi]) {
         }
         taken = next;
     }
+    // what the package hands out (a function's, a class's or an API object's method's result: stripe's
+    // `elements(): StripeElements`): consumers get it from the package, so it isn't theirs to implement, even when
+    // they hand it back (`confirmPayment({ elements })`) - a member added is to review, not breaking
+    let mut handed_out: HashSet<String> = HashSet::new();
+    let returns_of = |sig: &str, out: &mut HashSet<String>| {
+        if let Some((_, _, ret)) = callable(sig) {
+            out.extend(taken_idents(&ret));
+        }
+    };
+    for i in &all {
+        match i.kind.as_str() {
+            "function" => returns_of(&i.summary, &mut handed_out),
+            "class" => i.members.iter().filter(|m| !m.internal && m.kind == "method").for_each(|m| returns_of(&m.signature, &mut handed_out)),
+            "interface" if !taken.contains(&i.name) => i.members.iter().filter(|m| !m.internal && m.kind == "method").for_each(|m| returns_of(&m.signature, &mut handed_out)),
+            _ => {}
+        }
+    }
     for i in items.iter_mut().chain(entries.iter_mut().flat_map(|e| e.items.iter_mut())) {
-        if (i.kind == "interface" || (i.kind == "type" && !i.members.is_empty())) && !i.implemented && taken.contains(&i.name) {
+        if (i.kind == "interface" || (i.kind == "type" && !i.members.is_empty())) && !i.implemented && taken.contains(&i.name) && !handed_out.contains(&i.name) {
             i.consumer_implemented = true;
         }
     }
