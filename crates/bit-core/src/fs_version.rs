@@ -1352,6 +1352,19 @@ pub fn from_filesystem(
         }
     }
 
+    // a Python project's, a Java module's component dependencies: what its manifest declares (optional ones - dev,
+    // test, extras - as dev dependencies). (Crates switch with their env, once `cocycles.envs` is on bit.cloud:
+    // recording them now would mark every existing crate modified.)
+    if core_env_component && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) {
+        for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
+            let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
+            if dev {
+                comp_dev.insert(cid, ver);
+            } else {
+                comp_runtime.insert(cid, ver);
+            }
+        }
+    }
     // component deps: runtime wins over dev; versions fall back to the model's
     for k in comp_runtime.keys() {
         comp_dev.remove(k);

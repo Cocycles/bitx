@@ -563,6 +563,10 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     let envs = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.envs/envs" || e["extensionId"]["name"] == "envs").map(|e| e.to_string()).unwrap_or_default();
     assert!(envs.contains("cocycles.envs/python"), "{v}");
     assert!(!v.to_string().contains("@types/jest") && !v.to_string().contains("teambit.harmony/node"), "{v}");
+    // its workspace dependencies, from its manifest, at the versions this tag gives them
+    let (b, _) = head_graph(&h, "my-scope/billing");
+    let deps: Vec<String> = b["dependencies"].as_array().unwrap().iter().map(|d| format!("{}/{}@{}", d["id"]["scope"].as_str().unwrap_or(""), d["id"]["name"].as_str().unwrap_or(""), d["id"]["version"].as_str().unwrap_or(""))).collect();
+    assert_eq!(deps, vec!["my-scope/money@1.2.1".to_string()], "{b}");
     // a crate keeps what crates recorded before
     let (c, _) = head_graph(&h, "my-scope/core");
     assert!(!c.to_string().contains("cocycles.envs/"), "{c}");

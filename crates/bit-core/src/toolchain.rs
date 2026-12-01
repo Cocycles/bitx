@@ -318,6 +318,51 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
     out
 }
 
+/// The workspace components the core env component in `dir` (absolute) depends on by its manifest, and whether only
+/// optionally (dev, test, an extra): what its version records as its component dependencies. `components`: every
+/// workspace component's id → (version, rootDir). The other components' names (what manifests refer to them by) are
+/// read once per workspace and process.
+pub fn manifest_deps_of(root: &Path, components: &HashMap<ComponentId, (String, String)>, dir: &Path) -> Vec<(ComponentId, bool)> {
+    type Names = HashMap<(Toolchain, String), ComponentId>;
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<Names>)>>> = std::sync::OnceLock::new();
+    let Some(env) = crate::core_envs::for_dir(root, dir) else { return Vec::new() };
+    let rel = dir.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    let names = {
+        let mut cache = NAMES.get_or_init(Default::default).lock().unwrap();
+        match cache.get(root).filter(|(n, _)| *n == components.len()) {
+            Some((_, m)) => m.clone(),
+            None => {
+                let mut m: Names = HashMap::new();
+                for (id, (_, d)) in components {
+                    let abs = root.join(d);
+                    if let Some(e) = crate::core_envs::for_dir(root, &abs) {
+                        for n in e.names(root, &abs) {
+                            m.insert((e.toolchain(), n), id.clone());
+                        }
+                    }
+                }
+                let m = std::sync::Arc::new(m);
+                cache.insert(root.to_path_buf(), (components.len(), m.clone()));
+                m
+            }
+        }
+    };
+    let own = components.iter().find(|(_, (_, d))| crate::core_envs::normalize(d) == crate::core_envs::normalize(&rel)).map(|(id, _)| id.clone());
+    let mut out: Vec<(ComponentId, bool)> = Vec::new();
+    for r in env.refs(root, &rel) {
+        let dep = match &r.to {
+            crate::core_envs::Ref::Dir(p) => components.iter().find(|(_, (_, d))| crate::core_envs::normalize(d) == crate::core_envs::normalize(p)).map(|(id, _)| id.clone()),
+            crate::core_envs::Ref::Name(n) => names.get(&(env.toolchain(), n.clone())).cloned(),
+        };
+        let Some(dep) = dep.filter(|d| Some(d) != own.as_ref()) else { continue };
+        match out.iter_mut().find(|(d, _)| *d == dep) {
+            Some(e) => e.1 &= r.dev,
+            None => out.push((dep, r.dev)),
+        }
+    }
+    out
+}
+
 /// One component's dependency graph (what its version's `dependenciesGraphRef` points to), from its language's lock
 /// (`lock`: a core env's `lock_graph` - `roots` and `packages` by package URL): everything its node (`root`) reaches,
 /// each package with its hashes, source and dependency edges; the workspace's own packages as component nodes at the
