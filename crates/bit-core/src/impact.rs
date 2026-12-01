@@ -419,12 +419,52 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let tree = if prefix.is_empty() { commit.clone() } else { format!("{commit}:{prefix}") };
-    let archive = git(&["archive", "--format=tar", &tree])?;
-    if !archive.status.success() {
+    // only what reading the changed components' APIs needs, not the whole repository (thousands of files a large repo
+    // pays seconds to minutes for): nothing when no component changed; the changed components' folders when they're
+    // crates (their APIs are read from their own sources); every component's folder and the root's own files when a
+    // JavaScript package changed (TypeScript follows imports across packages); the whole tree for a package root
+    if seed_ids.is_empty() {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Err(anyhow!("git archive {tree}: {}", String::from_utf8_lossy(&archive.stderr).trim()));
+        return Ok(BaseApiChanges { seeds: seed_ids, api_changes: BTreeMap::new(), types: Default::default() });
     }
-    let unpacked = tar::Archive::new(std::io::Cursor::new(archive.stdout)).unpack(&tmp);
+    let entry_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id);
+    let is_crate = |dir: &str| ws.root.join(dir).join("Cargo.toml").is_file() && !ws.root.join(dir).join("package.json").is_file();
+    let js_seed = seed_ids.iter().filter_map(|id| entry_of(id)).any(|e| !is_crate(e.root_dir()));
+    let whole = bitmap.entries.iter().any(|e| e.is_package_root() || e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && js_seed);
+    let mut pathspecs: Vec<String> = Vec::new();
+    if !whole {
+        let wanted: BTreeSet<String> = if js_seed {
+            bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| d != crate::workspace::files::WORKSPACE_ROOT_DIR).collect()
+        } else {
+            seed_ids.iter().filter_map(|id| entry_of(id)).map(|e| e.root_dir().to_string()).collect()
+        };
+        // (only the folders the base has: a component new since base has nothing to extract)
+        let listed = git(&["ls-tree", "-r", "-d", "--name-only", &tree])?;
+        let at_base: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout).lines().map(String::from).collect();
+        pathspecs.extend(wanted.into_iter().filter(|d| at_base.contains(d)));
+        if js_seed {
+            let top = git(&["ls-tree", "--name-only", &tree])?;
+            let dirs: BTreeSet<&str> = at_base.iter().map(|d| d.split('/').next().unwrap_or(d)).collect();
+            pathspecs.extend(String::from_utf8_lossy(&top.stdout).lines().filter(|n| !dirs.contains(n)).map(String::from));
+        }
+    }
+    // (every changed component new since base: nothing to extract)
+    let extract = whole || !pathspecs.is_empty();
+    let mut args: Vec<&str> = vec!["archive", "--format=tar", &tree];
+    if !whole {
+        args.push("--");
+        args.extend(pathspecs.iter().map(String::as_str));
+    }
+    let unpacked = if extract {
+        let archive = git(&args)?;
+        if !archive.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(anyhow!("git archive {tree}: {}", String::from_utf8_lossy(&archive.stderr).trim()));
+        }
+        tar::Archive::new(std::io::Cursor::new(archive.stdout)).unpack(&tmp)
+    } else {
+        Ok(())
+    };
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(anyhow!("extracting {base}: {e}"));
@@ -450,9 +490,13 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
                 partial.entry(id.to_string()).or_insert(why);
             }
             let mut changes = crate::api::package_diff(&before, &now);
-            // the exports left to inference: TypeScript compares what syntax can't see
-            changes.extend(crate::api::inferred_probes(&before, &now));
-            typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
+            // the exports left to inference: TypeScript compares what syntax can't see (a JS/TS package's only: a
+            // crate's, a Python project's or a Java module's types are read from their own sources)
+            let js_package = now_dir.join("package.json").is_file() || !now_dir.join("Cargo.toml").is_file();
+            if js_package {
+                changes.extend(crate::api::inferred_probes(&before, &now));
+                typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
+            }
             changes
         } else {
             // new since base: its whole API is added

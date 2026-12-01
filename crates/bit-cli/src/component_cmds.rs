@@ -1291,7 +1291,12 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         return Ok(());
     }
     if r.seeds.is_empty() {
-        println!(" {} {}", st.dim("·"), st.dim("nothing changed (name components: bitx impact <pattern>)"));
+        // (a workspace with no components at all isn't one where nothing changed: say what bitx found)
+        if ws.bitmap().map(|b| b.entries.is_empty()).unwrap_or(false) {
+            println!(" {} {}", st.yellow("⚠"), "no components here: none of the repo's manifests names a package bitx could read (bitx status shows what it found)");
+        } else {
+            println!(" {} {}", st.dim("·"), st.dim("nothing changed (name components: bitx impact <pattern>)"));
+        }
         return Ok(());
     }
     let term = terminal_size::terminal_size().map(|(w, _)| w.0 as usize).unwrap_or(100).clamp(60, 160);

@@ -20,8 +20,16 @@ use crate::api::{ApiItem, ApiMember};
 /// The public API of the crate whose root is `main_file` in `dir`; files that couldn't be read or parsed go to
 /// `problems`.
 pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new() };
+    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new() };
     x.file(&dir.join(main_file), "", true, true);
+    // the type names a macro call is handed (`define!(signed => I256, …)`), where no item of that name is declared:
+    // likely what the call defines - recorded as generated, so a type moved into a macro isn't read as removed
+    for (name, mac, file, public) in std::mem::take(&mut x.generated) {
+        if !x.defs.iter().any(|(i, _)| i.name == name) && !x.uses.iter().any(|u| format!("{}{}", u.module, u.name) == name) {
+            let sig = format!("{mac}!(… {} …)", leaf(&name));
+            x.push(name, "generated", sig, &file, Vec::new(), public);
+        }
+    }
     // inherent methods and trait impls onto their types: the type as the impl's module names it (its own item, a
     // `use`, a path), else the one type of that name in the crate
     for (module, ty, member) in std::mem::take(&mut x.impls) {
@@ -140,6 +148,8 @@ struct Walk {
     /// walking the body of such a wrapper's invocation
     exporting: bool,
     problems: Vec<(String, String)>,
+    /// (full name, macro, file, public): type-like names handed to item-position macro calls that aren't items
+    generated: Vec<(String, String, String, bool)>,
 }
 
 /// `pub use target as name;` in `module`; `name` is `*` for a glob.
@@ -207,7 +217,9 @@ impl Walk {
                     Fields::Unnamed(f) => f.unnamed.iter().enumerate().filter(|(_, x)| public(&x.vis)).map(|(n, x)| member(n.to_string(), kind, tidy(&format!("{n}: {}", x.ty.to_token_stream())))).collect(),
                     Fields::Unit => Vec::new(),
                 };
-                let sig = format!("{}struct {}{}", if non_exhaustive(&s.attrs) { "#[non_exhaustive] " } else { "" }, s.ident, tidy(&s.generics.to_token_stream().to_string()));
+                // ` { .. }`: it has private fields, so code elsewhere can't build it with a literal or match all of it
+                let private_fields = s.fields.iter().any(|f| !public(&f.vis));
+                let sig = format!("{}struct {}{}{}", if non_exhaustive(&s.attrs) { "#[non_exhaustive] " } else { "" }, s.ident, tidy(&s.generics.to_token_stream().to_string()), if private_fields { " { .. }" } else { "" });
                 self.push(named(&s.ident), "struct", sig, file, members, public_mod);
             }
             Item::Enum(e) if public(&e.vis) => {
@@ -257,11 +269,19 @@ impl Walk {
             Item::Macro(m) => {
                 // a macro wrapping items, as crates gate modules by feature (`cfg_net! { pub mod net; }`): its body,
                 // when it parses as items, is what it expands to
+                let mac = m.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
                 if let Ok(body) = syn::parse2::<syn::File>(m.mac.tokens.clone()) {
-                    let wrapper = m.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
-                    let was = std::mem::replace(&mut self.exporting, self.exporting_wrappers.get(&wrapper).copied().unwrap_or(false));
+                    let was = std::mem::replace(&mut self.exporting, self.exporting_wrappers.get(&mac).copied().unwrap_or(false));
                     self.items(&body.items, prefix, public_mod, sub_dir, file);
                     self.exporting = was;
+                } else {
+                    // a macro generating items from its arguments (`define!(signed => I256, …)`): the type-like names
+                    // it's handed (no expansion here: what it defines can't be read)
+                    let mut names = Vec::new();
+                    type_like_idents(&m.mac.tokens.to_string(), &mut names);
+                    for n in names {
+                        self.generated.push((format!("{prefix}{n}"), mac.clone(), file.to_string(), public_mod));
+                    }
                 }
             }
             Item::Use(u) if !public(&u.vis) => {
@@ -326,7 +346,8 @@ impl Walk {
                     // implementing a trait is API: code relies on it
                     Some((neg, path, _)) => {
                         // the trait as it's named, paths shortened: `std::fmt::Debug` and `Debug` (with a `use`) are one
-                        let tr = short_paths(&tidy(&path.to_token_stream().to_string()));
+                        // (and its lifetimes elided: `From<&'a Fields>` and `From<&Fields>` are one impl)
+                        let tr = elide_lifetimes(&short_paths(&tidy(&path.to_token_stream().to_string())));
                         let sig = format!("impl {}{tr} for {}", if neg.is_some() { "!" } else { "" }, leaf(&ty));
                         self.impls.push((module, ty, member(format!("impl {tr}"), "impl", sig)));
                     }
@@ -391,6 +412,70 @@ fn flatten_use(tree: &UseTree, base: String, out: &mut Vec<(String, String)>) {
 }
 
 /// Every path to its last segment: `From<std::string::String>` → `From<String>`, `std::fmt::Debug` → `Debug`.
+/// The identifiers in a macro call's tokens that name types by convention (`I256`, `U256`): upper-case first, not a
+/// keyword-like name (`Self`), not a path segment's qualifier.
+fn type_like_idents(tokens: &str, out: &mut Vec<String>) {
+    let mut word = String::new();
+    let mut qualifier = false;
+    let chars: Vec<char> = tokens.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_alphanumeric() || c == '_' {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            // `a::B`: `a` qualifies; a name followed by `::` is a path's qualifier, not what's defined
+            let next_is_path = c == ':' && chars.get(i + 1) == Some(&':') || (c == ' ' && chars.get(i + 1) == Some(&':') && chars.get(i + 2) == Some(&':'));
+            if !qualifier && !next_is_path && word.chars().next().is_some_and(char::is_uppercase) && word != "Self" && !out.contains(&word) {
+                out.push(word.clone());
+            }
+            word.clear();
+        }
+        qualifier = false;
+    }
+    if !word.is_empty() && word.chars().next().is_some_and(char::is_uppercase) && word != "Self" && !out.contains(&word) {
+        out.push(word);
+    }
+}
+
+/// A path with its named lifetimes left out, as elision writes it: `From<&'a Fields>` → `From<&Fields>`,
+/// `Cow<'a, str>` → `Cow<str>` (`'static` stays: it says something).
+pub(crate) fn elide_lifetimes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' && chars.peek().is_some_and(|n| n.is_alphabetic() || *n == '_') {
+            let mut name = String::new();
+            while let Some(&n) = chars.peek() {
+                if n.is_alphanumeric() || n == '_' {
+                    name.push(n);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if name == "static" {
+                out.push_str("'static");
+                continue;
+            }
+            // the lifetime and what separates it from the next argument
+            while chars.peek() == Some(&' ') {
+                chars.next();
+            }
+            if chars.peek() == Some(&',') {
+                chars.next();
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    // `Cow<>` (a lifetime was the only argument) and `<x, >`
+    out.replace("<>", "").replace(", >", ">")
+}
+
 pub(crate) fn short_paths(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut word = String::new();
@@ -484,6 +569,13 @@ mod tests {
         assert_eq!(get("select").kind, "macro");
         let stream = get("net::TcpStream");
         // private fields: no literal elsewhere, so no fields; its pub fn and its trait impl
+        let mut names = Vec::new();
+        type_like_idents("unsigned => U256, signed => I256, unsigned_wide => u128, bits => 256, path => crate::Thing", &mut names);
+        assert_eq!(names, vec!["U256", "I256", "Thing"]);
+        assert_eq!(elide_lifetimes("From<&'a Fields>"), "From<&Fields>");
+        assert_eq!(elide_lifetimes("PartialEq<&'a str>"), "PartialEq<&str>");
+        assert_eq!(elide_lifetimes("Into<Cow<'a, str>>"), "Into<Cow<str>>");
+        assert_eq!(elide_lifetimes("Fn(&'static str)"), "Fn(&'static str)");
         assert_eq!(stream.members.iter().map(|m| (m.name.as_str(), m.kind.as_str(), m.signature.as_str())).collect::<Vec<_>>(), vec![("connect", "method", "async fn connect(addr: &str) -> io::Result<TcpStream>"), ("impl Read", "impl", "impl Read for TcpStream")]);
         // every field public: a literal can build it, so a new field breaks that
         assert!(get("net::Point").members.iter().all(|m| m.kind == "field"));
