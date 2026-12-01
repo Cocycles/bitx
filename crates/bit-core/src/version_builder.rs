@@ -387,7 +387,10 @@ fn record_policy(policy: &[crate::env_policy::PolicyEntry], deps: &[Value]) -> V
         .iter()
         .filter_map(|p| {
             let Some(spec) = p.version.strip_prefix("workspace:") else { return Some(p.to_recorded()) };
+            // (a snap on a lane is a hash: recorded as legacy's snapToSemver `0.0.0-<hash>`, which semver accepts)
             let version = deps.iter().find(|d| d["__type"] == "component" && d["packageName"] == p.name.as_str()).and_then(|d| d["version"].as_str())?;
+            let version = crate::config_merge::snap_to_semver(version);
+            let version = version.as_str();
             let resolved = match spec {
                 "^" | "~" => format!("{spec}{version}"),
                 "*" | "" => version.to_string(),
@@ -813,10 +816,11 @@ mod dependency_resolver_tests {
         let deps = vec![
             json!({ "__type": "component", "packageName": "@acme/dough", "version": "1.2.1" }),
             json!({ "__type": "component", "packageName": "@acme/oven", "version": "0.0.0-abc" }),
+            json!({ "__type": "component", "packageName": "@acme/money", "version": "69e7c9be269aad813007cea2931a75c9ad99d8d1" }),
         ];
-        let policy = [entry("@acme/dough", "workspace:^"), entry("@acme/oven", "workspace:*"), entry("@acme/dough", "workspace:~"), entry("@acme/gone", "workspace:^"), entry("react", "^19.0.0")];
+        let policy = [entry("@acme/dough", "workspace:^"), entry("@acme/oven", "workspace:*"), entry("@acme/dough", "workspace:~"), entry("@acme/gone", "workspace:^"), entry("react", "^19.0.0"), entry("@acme/money", "workspace:^")];
         let versions: Vec<String> = record_policy(&policy, &deps).iter().map(|p| p["value"]["version"].as_str().unwrap().to_string()).collect();
-        assert_eq!(versions, ["^1.2.1", "0.0.0-abc", "~1.2.1", "^19.0.0"]);
+        assert_eq!(versions, ["^1.2.1", "0.0.0-abc", "~1.2.1", "^19.0.0", "^0.0.0-69e7c9be269aad813007cea2931a75c9ad99d8d1"]);
     }
 
     #[test]

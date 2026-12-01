@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- A `workspace:` dependency on a lane is recorded against the snap as `0.0.0-<hash>` (`^0.0.0-<hash>`), as Bit writes
+  a snap: a lane's export was refused with `^<hash>`, which isn't semver.
+
 ## [0.1.0-alpha.7] - 2026-12-01
 
 ### Fixed
