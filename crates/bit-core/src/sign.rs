@@ -177,6 +177,26 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let checkout: Vec<String> = versions.iter().map(|(id, v, _)| format!("{id}@{v}")).collect();
     let write = crate::import::ImportOptions { override_local: true, ..Default::default() };
     crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
+    // the workspace components a version's bitx graph builds with (a crate's path dependencies) that this run doesn't
+    // sign: their versions' objects, so the isolated build can lay them out
+    let mut graph_deps: Vec<String> = Vec::new();
+    for (_, _, hash) in &versions {
+        let Some(g) = Version::load(repo, hash)?.and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from)).and_then(|r| repo.load(&r).ok().flatten()).and_then(|o| o.json_value().ok()) else { continue };
+        if g["schemaVersion"] != "bitx/1" {
+            continue;
+        }
+        for node in g["packages"].as_object().into_iter().flatten().map(|(_, n)| n) {
+            if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
+                if !checkout.iter().any(|x| x == c) && !graph_deps.iter().any(|x| x == c) {
+                    graph_deps.push(c.to_string());
+                }
+            }
+        }
+    }
+    if !graph_deps.is_empty() {
+        let fetch = crate::import::ImportOptions { objects_only: true, ..Default::default() };
+        crate::import::import(&ws, remote, &graph_deps, &fetch).context("importing the components the versions build with")?;
+    }
     phases.push(("import".into(), t_import.elapsed().as_millis(), format!("{} component{}", versions.len(), plural(versions.len()))));
     let t_install = std::time::Instant::now();
     // the versions the snap recorded (its dependency graph): the build is the one the developer built and tested, and

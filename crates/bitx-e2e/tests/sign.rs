@@ -320,3 +320,46 @@ fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
     let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap();
     assert!(!install["errors"].as_array().unwrap().is_empty(), "{install}");
 }
+
+fn cargo_available() -> bool {
+    std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Two crates in a Cargo workspace (`cli` uses `core` through `[workspace.dependencies]`, and inherits its edition),
+/// tagged and exported unbuilt.
+fn exported_unbuilt_crates() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
+    h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::three(), 3); }\n}\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("add core --main src/lib.rs");
+    h.bit("add cli --main src/lib.rs");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/cli"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/cli@{head}"))
+}
+
+#[test]
+fn sign_builds_a_crate_from_its_version_without_the_repository() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_crates();
+    // only cli: its graph names core, which the signer fetches and lays out next to it
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
+    assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
+}

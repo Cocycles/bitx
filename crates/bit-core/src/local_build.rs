@@ -1357,45 +1357,103 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
             skipped,
             native: true,
         };
-        // install: exactly what each version's graph recorded, where the env can (else its regular install)
-        let start = now();
-        let install_failed = install_core(ws, &repo, env, &list, &out_root);
-        report.tasks.push(task("install", start, &install_failed, None));
-        errors.insert("install", install_failed);
-        // compile
-        let start = now();
-        let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
-        report.tasks.push(task("compile", start, &compile_failed, None));
-        errors.insert("compile", compile_failed);
-        // tests: the components with test files, in one run
-        let start = now();
-        let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
-            let specs = test_files(env, &ws.root.join(d));
-            (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
-        }).collect();
-        let test_failed: Vec<(String, String)> = if with_tests.is_empty() {
-            Vec::new()
-        } else {
-            match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
-                Ok(true) => Vec::new(),
-                Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
-                Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
-            }
-        };
-        report.tasks.push(task("test", start, &test_failed, with_tests.is_empty().then(|| "no test files".to_string())));
-        errors.insert("test", test_failed);
-        // the isolated build: each component's artifact
-        let start = now();
-        let named: Vec<(String, String)> = list.iter().map(|(id, _, d)| (d.clone(), id.name.replace('/', "-"))).collect();
         let out = out_root.join(lang);
-        let mut built: Vec<crate::core_envs::Built> = Vec::new();
-        let build_failed: Vec<(String, String)> = match env.build(ws, &named, &out, &mut |b| built.push(b)) {
-            Ok(()) => named.iter().filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok)).map(|(d, _)| (d.clone(), "its build failed (see its output above)".to_string())).collect(),
-            Err(e) => named.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
-        };
-        let build_how = built.first().map(|b| b.how).unwrap_or("build");
-        report.tasks.push(task(build_how, start, &build_failed, None));
-        errors.insert("build", build_failed);
+        let build_how: &str;
+        if env.toolchain() == crate::toolchain::Toolchain::Cargo {
+            // crates: laid out from their versions (their recorded Cargo.toml, the workspace crates their graphs
+            // name, a Cargo.lock from the graphs) and built there with cargo - nothing of the repository needed
+            build_how = "crate";
+            let targets: Vec<(ComponentId, String)> = list.iter().map(|(id, h, _)| (id.clone(), h.clone())).collect();
+            let laid = crate::cargo::lay_out_from_versions(&repo, &targets, &out_root.join("cargo-workspace"));
+            let crate_of = |id: &ComponentId| laid.as_ref().ok().and_then(|l| l.targets.iter().find(|(c, _)| c == id).map(|(_, n)| n.clone()));
+            // each task, crate by crate (a failure is its own crate's): cargo's output to the terminal
+            let mut run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
+                let start = now();
+                let failed: Vec<(String, String)> = match &laid {
+                    Err(e) => list.iter().map(|(_, _, d)| (d.clone(), format!("{e:#}"))).collect(),
+                    Ok(l) => list
+                        .iter()
+                        .filter_map(|(id, _, d)| {
+                            let krate = crate_of(id)?;
+                            let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+                            (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
+                        })
+                        .collect(),
+                };
+                report.tasks.push(task(name, start, &failed, None));
+                errors.insert(match name { "fetch" => "install", "build" => "compile", "test" => "test", _ => "build" }, failed);
+            };
+            // (fetch prunes the lock to what these crates use - the graphs carry the whole workspace's feature
+            // edges - keeping every locked version; anything it needed beyond the graphs fails the build)
+            run("fetch", &|_| vec!["fetch".into()], &mut report, &mut errors);
+            if let Ok(l) = &laid {
+                let extra = l.unrecorded();
+                if !extra.is_empty() {
+                    let why = format!("the build needs packages its version's graph didn't record: {}", extra.join(", "));
+                    if let Some(e) = errors.get_mut("install") {
+                        e.extend(list.iter().map(|(_, _, d)| (d.clone(), why.clone())));
+                    }
+                }
+            }
+            run("build", &|k| vec!["build".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            run("test", &|k| vec!["test".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            // (its package without a lockfile: packaging resolves one against crates.io, where a workspace crate it
+            // depends on isn't - its exact dependencies are its version's graph)
+            run("crate", &|k| vec!["package".into(), "--no-verify".into(), "--exclude-lockfile".into(), "--allow-dirty".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            // each crate's package as its artifact
+            if let Ok(l) = &laid {
+                for (id, krate) in &l.targets {
+                    let dest = out.join(id.name.replace('/', "-"));
+                    let _ = std::fs::create_dir_all(&dest);
+                    for e in std::fs::read_dir(l.dir.join("target/package")).into_iter().flatten().flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
+                            let _ = std::fs::copy(e.path(), dest.join(&n));
+                        }
+                    }
+                }
+            }
+        } else {
+            // install: exactly what each version's graph recorded, where the env can (else its regular install)
+            let start = now();
+            let install_failed = install_core(ws, &repo, env, &list, &out_root);
+            report.tasks.push(task("install", start, &install_failed, None));
+            errors.insert("install", install_failed);
+            // compile
+            let start = now();
+            let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+            report.tasks.push(task("compile", start, &compile_failed, None));
+            errors.insert("compile", compile_failed);
+            // tests: the components with test files, in one run
+            let start = now();
+            let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
+                let specs = test_files(env, &ws.root.join(d));
+                (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
+            }).collect();
+            let test_failed: Vec<(String, String)> = if with_tests.is_empty() {
+                Vec::new()
+            } else {
+                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
+                    Ok(true) => Vec::new(),
+                    Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
+                    Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
+                }
+            };
+            report.tasks.push(task("test", start, &test_failed, with_tests.is_empty().then(|| "no test files".to_string())));
+            errors.insert("test", test_failed);
+            // the isolated build: each component's artifact
+            let start = now();
+            let named: Vec<(String, String)> = list.iter().map(|(id, _, d)| (d.clone(), id.name.replace('/', "-"))).collect();
+            let mut built: Vec<crate::core_envs::Built> = Vec::new();
+            let build_failed: Vec<(String, String)> = match env.build(ws, &named, &out, &mut |b| built.push(b)) {
+                Ok(()) => named.iter().filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok)).map(|(d, _)| (d.clone(), "its build failed (see its output above)".to_string())).collect(),
+                Err(e) => named.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
+            };
+            let build_how_other: &str = built.first().map(|b| b.how).unwrap_or("build");
+            report.tasks.push(task(build_how_other, start, &build_failed, None));
+            errors.insert("build", build_failed);
+            build_how = build_how_other;
+        }
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {
             let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
@@ -1415,7 +1473,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
                 repo.write(&obj)?;
             }
             // (a package file: a crate's isolated build is a check, not a package yet)
-            if !files.is_empty() && matches!(build_how, "wheel" | "jar") {
+            if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
                 artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
             }
             set_build_data(&mut v, artifacts, pipeline, Vec::new());

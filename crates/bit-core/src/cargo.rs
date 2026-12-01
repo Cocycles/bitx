@@ -134,6 +134,177 @@ pub fn at_versions(manifest: &str, crate_dir: &str, dir_versions: &std::collecti
     toml::to_string(&m).unwrap_or_else(|_| manifest.to_string())
 }
 
+/// Crates laid out from their versions for an isolated build (bitx sign): each at `<out>/<crate name>`, its files
+/// as its version holds them and its manifest as its version's graph recorded it (`manifests`), its own version
+/// written back and each path dependency pointed at its crate's new folder; the workspace crates their graphs name
+/// laid out with them; a workspace `Cargo.toml` of exactly these crates and a `Cargo.lock` from the graphs.
+pub struct LaidOut {
+    pub dir: std::path::PathBuf,
+    /// (component, its crate's name) for each target
+    pub targets: Vec<(crate::models::ComponentId, String)>,
+    /// every package the versions' graphs locked (`name version`): what cargo may keep of the lock
+    pub locked: std::collections::BTreeSet<String>,
+}
+
+impl LaidOut {
+    /// The packages cargo's lock has now that no version's graph recorded (after a `cargo fetch` pruned it to what
+    /// these crates use - a workspace's lock records edges for features other crates turn on): a build that needs one
+    /// isn't the one the versions recorded.
+    pub fn unrecorded(&self) -> Vec<String> {
+        let Some(lock) = std::fs::read_to_string(self.dir.join("Cargo.lock")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else { return vec!["Cargo.lock (unreadable)".into()] };
+        lock.get("package")
+            .and_then(|p| p.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some(format!("{} {}", p.get("name")?.as_str()?, p.get("version")?.as_str()?)))
+            .filter(|p| !self.locked.contains(p))
+            .collect()
+    }
+}
+
+/// `targets`: (component, Version hash). A workspace crate a graph names must be in `repo` (sign imports them).
+pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::models::ComponentId, String)], out: &Path) -> Result<LaidOut> {
+    use crate::models::{ComponentId, ModelComponent, Version};
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out)?;
+    // purl → node, every graph's packages; each laid-out crate: (name, version)
+    let mut packages: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut crates: BTreeMap<String, String> = BTreeMap::new();
+    let mut laid_targets = Vec::new();
+    let mut todo: Vec<(ComponentId, String, bool)> = targets.iter().map(|(id, h)| (id.clone(), h.clone(), true)).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((id, hash, is_target)) = todo.pop() {
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow::anyhow!("version {hash} of {id} isn't in the scope"))?;
+        let graph_ref = v.value["dependenciesGraphRef"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version has no dependency graph (tag it again with this bitx)"))?;
+        let graph = repo.load_required(graph_ref)?.json_value()?;
+        let manifest = graph["manifests"]["Cargo.toml"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version didn't record its Cargo.toml (tag it again with this bitx)"))?;
+        let mut m: toml::Table = toml::from_str(manifest)?;
+        let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
+        // its version: the tag's (a snap's hash isn't one Cargo takes)
+        let model = ModelComponent::load(repo, &id)?;
+        let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| "0.0.0".to_string());
+        if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
+            pkg.insert("version".into(), toml::Value::String(version.clone()));
+        }
+        // path dependencies: at their crates' folders here (`../<crate>`)
+        let point = |t: &mut toml::Table| {
+            for (key, spec) in t.iter_mut() {
+                let Some(spec) = spec.as_table_mut() else { continue };
+                if spec.contains_key("path") {
+                    let krate = spec.get("package").and_then(|p| p.as_str()).unwrap_or(key).to_string();
+                    spec.insert("path".into(), toml::Value::String(format!("../{krate}")));
+                }
+            }
+        };
+        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
+                point(t);
+            }
+        }
+        if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
+            for (_, t) in targets.iter_mut() {
+                for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
+                        point(t);
+                    }
+                }
+            }
+        }
+        let dir = out.join(&name);
+        for f in v.files() {
+            if f.relative_path == "Cargo.toml" || f.relative_path == "Cargo.lock" {
+                continue;
+            }
+            let p = dir.join(&f.relative_path);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&p, repo.load_required(&f.hash)?.body)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("Cargo.toml"), toml::to_string(&m)?)?;
+        crates.insert(name.clone(), version.clone());
+        if is_target {
+            laid_targets.push((id.clone(), name.clone()));
+        }
+        // the graph's packages (its own node at this version), and the workspace crates it names, laid out too
+        let root = graph["root"].as_str().unwrap_or_default().to_string();
+        for (purl, node) in graph["packages"].as_object().into_iter().flatten() {
+            let purl = if *purl == root { format!("{root}@{version}") } else { purl.clone() };
+            packages.entry(purl).or_insert_with(|| node.clone());
+            if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
+                let (cid, ver) = ComponentId::parse(c);
+                let Some(ver) = ver else { continue };
+                let model = ModelComponent::load(repo, &cid)?.ok_or_else(|| anyhow::anyhow!("{id} depends on {c}, which isn't in the scope"))?;
+                let h = model.resolve(&ver).ok_or_else(|| anyhow::anyhow!("{id} depends on {c}, whose version isn't in the scope"))?;
+                todo.push((model.id(), h, false));
+            }
+        }
+    }
+    // the workspace: exactly these crates
+    let members: Vec<String> = crates.keys().cloned().collect();
+    std::fs::write(out.join("Cargo.toml"), format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n", members.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")))?;
+    std::fs::write(out.join("Cargo.lock"), lockfile(&packages, &crates))?;
+    let locked = packages.keys().filter_map(|p| p.strip_prefix("pkg:cargo/")?.rsplit_once('@').map(|(n, v)| format!("{n} {v}"))).collect();
+    Ok(LaidOut { dir: out.to_path_buf(), targets: laid_targets, locked })
+}
+
+/// A Cargo.lock from graph nodes (purl → node): every package sorted by name and version; the laid-out crates
+/// (`crates`: name → version) without a source; registry ones with crates.io's (or their recorded) source and
+/// checksum; each dependency by name, with its version (and source) only where several are locked.
+fn lockfile(packages: &BTreeMap<String, serde_json::Value>, crates: &BTreeMap<String, String>) -> String {
+    let parse = |purl: &str| -> Option<(String, String)> {
+        let rest = purl.strip_prefix("pkg:cargo/")?;
+        let (n, v) = rest.rsplit_once('@')?;
+        Some((n.to_string(), v.to_string()))
+    };
+    let source_of = |node: &serde_json::Value, name: &str, version: &str| -> Option<String> {
+        // (a crate laid out here: a path dependency, no source)
+        if crates.get(name).is_some_and(|v| v == version) {
+            return None;
+        }
+        match (node["source"]["type"].as_str(), node["source"]["url"].as_str()) {
+            (Some("git"), Some(u)) => Some(format!("git+{u}")),
+            (Some(_), Some(u)) => Some(format!("registry+{u}")),
+            _ => Some("registry+https://github.com/rust-lang/crates.io-index".into()),
+        }
+    };
+    let mut entries: Vec<(String, String, &serde_json::Value)> = packages.iter().filter_map(|(p, n)| parse(p).map(|(name, v)| (name, v, n))).collect();
+    entries.sort_by(|a, b| (a.0.as_str(), crate::semver::Semver::parse(&a.1)).cmp(&(b.0.as_str(), crate::semver::Semver::parse(&b.1))).then(a.1.cmp(&b.1)));
+    entries.dedup_by(|b, a| a.0 == b.0 && a.1 == b.1);
+    let count = |n: &str| entries.iter().filter(|(name, _, _)| name == n).count();
+    let mut out = String::from("# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n");
+    for (name, version, node) in &entries {
+        out.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n"));
+        if let Some(src) = source_of(node, name, version) {
+            out.push_str(&format!("source = \"{src}\"\n"));
+            if let Some(h) = node["hashes"].as_array().and_then(|h| h.iter().find_map(|x| x.as_str()?.strip_prefix("sha256:"))) {
+                out.push_str(&format!("checksum = \"{h}\"\n"));
+            }
+        }
+        let mut deps: Vec<String> = node["dependencies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| parse(e["id"].as_str()?))
+            .map(|(n, v)| if count(&n) > 1 { format!("{n} {v}") } else { n })
+            .collect();
+        deps.sort();
+        deps.dedup();
+        if !deps.is_empty() {
+            out.push_str("dependencies = [\n");
+            for d in deps {
+                out.push_str(&format!(" \"{d}\",\n"));
+            }
+            out.push_str("]\n");
+        }
+    }
+    out
+}
+
 /// `to` (relative to the workspace root) as a path from `from` (a directory relative to the root).
 fn relative_path(from: &Path, to: &Path) -> String {
     let from: Vec<String> = from.components().map(|c| c.as_os_str().to_string_lossy().to_string()).filter(|c| c != ".").collect();
@@ -561,3 +732,4 @@ checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
         assert_eq!(g["packages"]["pkg:cargo/forked@0.1.0"]["source"], serde_json::json!({ "type": "git", "url": "https://github.com/acme/forked?rev=abc#abc" }));
     }
 }
+
