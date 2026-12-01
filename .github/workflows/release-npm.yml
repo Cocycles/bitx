@@ -17,7 +17,7 @@ on:
         type: string
         required: false
       npm-tag:
-        description: "npm dist-tag: auto (a pre-release goes to next, else latest), latest or next"
+        description: "npm dist-tag: auto (latest), latest or next"
         type: choice
         options: [auto, latest, next]
         default: auto
@@ -28,7 +28,18 @@ permissions:
   contents: read
 
 jobs:
+  # a release must be described before it's published: CHANGELOG.md's section for the version (it becomes the GitHub
+  # release's notes). Checked first, so a missing entry fails in seconds, not after the builds
+  changelog:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: CHANGELOG.md describes the version
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        run: scripts/changelog-section.sh "${{ inputs.version }}"
+
   build:
+    needs: changelog
     strategy:
       fail-fast: true
       matrix:
@@ -126,8 +137,8 @@ jobs:
           NPM_CONFIG_LOGLEVEL: verbose
         run: scripts/release-npm.sh --publish --version "${{ inputs.version }}"
 
-  # the GitHub release, once npm has the version: tag v<version> on the released commit, notes generated from the
-  # merged PRs since the last release, each platform's binary as an archive, and SHA256SUMS. A re-run replaces the
+  # the GitHub release, once npm has the version: tag v<version> on the released commit, notes from CHANGELOG.md,
+  # each platform's binary as an archive, and SHA256SUMS. A re-run replaces the
   # assets of an existing release. (The tag, pushed by GITHUB_TOKEN, doesn't trigger the v* build above.)
   github-release:
     needs: publish
@@ -169,6 +180,6 @@ jobs:
             exit 0
           fi
           pre=$([ "${v#*-}" != "$v" ] && echo --prerelease || true)
-          tag=$([ "${{ inputs.npm-tag }}" = auto ] && { [ -n "$pre" ] && echo next || echo latest; } || echo "${{ inputs.npm-tag }}")
-          notes=$(printf 'Install: `npm i -g @cocycles/bitx@%s` or `bvm install --next`. Binaries for each platform are below (SHA256SUMS to verify).\n\nnpm dist-tag: `%s`' "$v" "$tag")
-          gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $pre --generate-notes --notes "$notes"
+          tag=$([ "${{ inputs.npm-tag }}" = auto ] && echo latest || echo "${{ inputs.npm-tag }}")
+          { scripts/changelog-section.sh "$v"; printf '\n---\n\nInstall: `npm i -g @cocycles/bitx@%s`. Binaries for each platform are below (SHA256SUMS to verify).\n\nnpm dist-tag: `%s`\n' "$v" "$tag"; } > notes.md
+          gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $pre --notes-file notes.md

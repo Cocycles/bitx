@@ -130,7 +130,10 @@ A pull request should:
 
 - include a test: an e2e case for anything a user can see (`crates/bitx-e2e/tests`), a unit test for internals;
 - pass `cargo build`, `cargo test --workspace --exclude bitx-e2e`, and the e2e files that cover the change;
-- keep `--help` texts and the docs in step with the behavior it changes.
+- keep `--help` texts and the docs in step with the behavior it changes;
+- add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for anything a user would notice (Added,
+  Changed, Fixed, Removed), written for users, not as a commit message. A release moves those lines into its own
+  section, and the release workflow won't publish a version CHANGELOG.md doesn't describe.
 
 AI-assisted contributions are welcome; much of bitx was written that way. You're responsible for what you submit:
 read it, understand it, and test it as you would your own code.

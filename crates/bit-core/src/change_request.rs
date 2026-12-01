@@ -130,7 +130,7 @@ impl ChangeRequests {
 
     /// The lane's change request: its open one, else its latest; None when it never had one.
     pub fn find_by_lane(&self, lane: &str) -> Result<Option<ChangeRequest>> {
-        let data = self.gql(&list_query(), json!({ "filters": { "source": [lane] }, "limit": 50 }))?;
+        let data = self.gql(&list_query(), json!({ "filters": { "source": [lane] }, "limit": 50 })).map_err(|e| self.explain_denied(e, lane))?;
         let mut all: Vec<ChangeRequest> = data["listChangeRequests"].as_array().into_iter().flatten().filter_map(ChangeRequest::from_value).filter(|c| c.lane.is_empty() || c.lane == lane).collect();
         all.sort_by_key(|c| (c.is_open(), c.number));
         Ok(all.pop())
@@ -138,7 +138,34 @@ impl ChangeRequests {
 
     pub fn create(&self, lane: &str, name: &str, description: &str, git: Option<&GitSource>) -> Result<ChangeRequest> {
         let input = create_input(lane, name, description, git, git_source_enabled());
-        Self::one(&self.gql(&create_mutation(), json!({ "changeReq": input }))?, "createChangeRequest")
+        match self.gql(&create_mutation(), json!({ "changeReq": input })) {
+            Ok(data) => Self::one(&data, "createChangeRequest"),
+            Err(e) => Err(self.explain_denied(e, lane)),
+        }
+    }
+
+    /// An "access denied" answer, with bit.cloud's own reason (its createChangeRequestAccess query: the org's
+    /// createChangeRequestPermission setting that applied, and why the user isn't allowed), or a note that bit.cloud
+    /// didn't recognize the token as a user. Any other error as is.
+    fn explain_denied(&self, e: anyhow::Error, lane: &str) -> anyhow::Error {
+        if !e.to_string().to_lowercase().contains("access denied") {
+            return e;
+        }
+        let scope = lane.split_once('/').map_or(lane, |(s, _)| s);
+        let q = "query createChangeRequestAccess($scopeId: String!) { createChangeRequestAccess(scopeId: $scopeId) { allowed permission reason } }";
+        let why = match self.gql(q, json!({ "scopeId": scope })) {
+            Ok(d) => {
+                let a = &d["createChangeRequestAccess"];
+                match (a["allowed"].as_bool(), a["permission"].as_str(), a["reason"].as_str()) {
+                    (Some(true), ..) => format!("bit.cloud says this user may create change requests on {scope}; the refusal came from another check"),
+                    (_, Some(p), Some(r)) => format!("the {} org's change request permission is \"{p}\": {r}", scope.split('.').next().unwrap_or(scope)),
+                    (_, Some(p), None) => format!("the org's change request permission is \"{p}\", and this user doesn't meet it"),
+                    _ => "bit.cloud didn't recognize the token as a user (check that BIT_CONFIG_USER_TOKEN is a bit.cloud user token)".to_string(),
+                }
+            }
+            Err(_) => return e,
+        };
+        anyhow!("{e}\n  {why}")
     }
 
     pub fn edit(&self, cr: &ChangeRequest, name: &str, description: &str) -> Result<ChangeRequest> {

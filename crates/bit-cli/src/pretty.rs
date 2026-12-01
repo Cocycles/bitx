@@ -562,6 +562,8 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "MissingLinksFromNodeModulesToSrc" => "not linked",
         "DuplicateComponentAndPackage" => "also a dependency in workspace.jsonc",
         "ImportNonMainFiles" => "imports a non-main file",
+        "RemovedDependencies" => "uses a deleted component",
+        "RemovedEnv" => "its env was deleted",
         _ => "issue",
     }
 }

@@ -306,6 +306,25 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
     let mut merges: Vec<(ComponentId, String)> = Vec::new();
     // --save-in-lane: components added to the current lane
     let mut lane_adds: Vec<(ComponentId, String)> = Vec::new();
+    // the default dirs of the components this run writes new, made unique and non-nested as one batch (legacy's
+    // fixDirsIfEqual + fixDirsIfNested over all the component writers): with "bar" and "bar/foo" both imported,
+    // "bar" moves to "bar_1" whichever is written first
+    let batch_dirs: HashMap<ComponentId, String> = if opts.objects_only {
+        HashMap::new()
+    } else {
+        let bitmap = ws.bitmap()?;
+        let existing: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+        let mut planned: Vec<(ComponentId, String)> = Vec::new();
+        for (id, _) in by_scope.values().flatten() {
+            let asked = opts.path_per_id.get(&ComponentId::new(&id.scope, &id.name).to_string()).or(opts.path.as_ref());
+            let tracked = bitmap.entries.iter().any(|e| e.id() == ComponentId::new(&id.scope, &id.name));
+            if asked.is_none() && !tracked && !planned.iter().any(|(p, _)| p == id) {
+                planned.push((id.clone(), component_dir(&default_dir, id)));
+            }
+        }
+        resolve_dirs(&mut planned, &existing);
+        planned.into_iter().collect()
+    };
     for (scope, comps) in by_scope {
         // counted once per scope (on its first component), so totals add up
         let mut object_count = objects_of.get(&scope).copied().unwrap_or(0);
@@ -414,6 +433,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                     if let Some(bad) = dir.split('{').nth(1).and_then(|r| r.split('}').next()) {
                         bail!("defaultDirectory \"{default_dir}\" has an unknown placeholder {{{bad}}} (known: {{name}}, {{scope}}, {{scopeId}}, {{owner}})");
                     }
+                    let dir = batch_dirs.get(&id).cloned().unwrap_or(dir);
                     let mut planned = vec![(id.clone(), dir)];
                     resolve_dirs(&mut planned, &existing);
                     let dir = planned.remove(0).1;

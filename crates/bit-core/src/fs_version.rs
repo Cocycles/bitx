@@ -240,6 +240,23 @@ impl WorkspaceContext {
     }
 
     /// The local scope has `id` and its latest version's env is `teambit.envs/env` (legacy isUsingEnvEnv).
+    /// [`Self::is_env_id`] for an aspect at a version: an exported env is one when that version of it is (legacy's
+    /// findFirstEnv loads the env component at the version the component's aspect names).
+    pub fn is_env_at(&self, id: &str, version: Option<&str>) -> bool {
+        if crate::fs_version::is_core_aspect_id(id) && !crate::env_policy::is_core_env(id) {
+            return false;
+        }
+        let cid = self.parse_id(id).0;
+        let Some(version) = version.filter(|v| !v.is_empty() && !self.components.contains_key(&cid)) else { return self.is_env_id(id) };
+        if cid.scope.is_empty() {
+            return false;
+        }
+        let Ok(repo) = crate::repo::Repository::open(crate::workspace::scope_path_for(&self.root)) else { return false };
+        let Some(model) = crate::models::ModelComponent::load(&repo, &cid).ok().flatten() else { return false };
+        let Some(hash) = model.resolve(version) else { return false };
+        crate::models::Version::load(&repo, &hash).ok().flatten().and_then(|v| v.env()).is_some_and(|e| e.split('@').next() == Some("teambit.envs/env"))
+    }
+
     fn scope_says_env(&self, id: &ComponentId) -> bool {
         if id.scope.is_empty() {
             return false;
@@ -824,7 +841,7 @@ pub struct FsIssues {
     pub missing_packages: BTreeSet<String>,
     /// env peers that are components (an env.jsonc peer whose package is a component): (id, version,
     /// the policy's range, package, optional) - recorded in the dependency-resolver data, not hashed
-    pub env_peer_components: Vec<(ComponentId, String, String, String, Option<bool>)>,
+    pub env_peer_components: Vec<(ComponentId, String, String, String, Option<bool>, String)>,
     pub relative_to_components: BTreeSet<String>,
     /// those relative imports by file: (import source, component)
     pub relative_imports: BTreeMap<String, Vec<(String, String)>>,
@@ -1064,8 +1081,13 @@ pub fn from_filesystem(
         // legacy's merged policy (VariantPolicy.fromConfigObject: runtime, dev, peer - reversed by mergePolices) has a
         // package's peer entry first, then dev, then runtime; with duplicates the first one wins (a package both a
         // dependency and a peer stays a peer)
+        // (mergePolices reverses the whole list, so within a lifecycle the entries are in reverse config order; an
+        // entry with no value - null, "" - is no entry: VariantPolicy's entriesFromObjectKey skips falsy values)
         for (key, lifecycle) in [("peerDependencies", "peer"), ("devDependencies", "dev"), ("dependencies", "runtime")] {
-            for (name, ver) in cfg["policy"][key].as_object().into_iter().flatten() {
+            for (name, ver) in cfg["policy"][key].as_object().into_iter().flatten().rev() {
+                if crate::version_builder::js_falsy(ver) {
+                    continue;
+                }
                 let version = ver.as_str().map(String::from).or_else(|| ver["version"].as_str().map(String::from)).unwrap_or_default();
                 policy.push(PolicyEntry {
                     name: name.clone(),
@@ -1134,10 +1156,21 @@ pub fn from_filesystem(
         .get(ENVS_ASPECT)
         .and_then(|(cfg, _)| cfg["env"].as_str())
         .map(|s| s.split('@').next().unwrap_or(s).to_string())
-        .or_else(|| model.env())
-        // legacy calculateEnvId → findFirstEnv: an env configured by its own id as an aspect key (`"*": {
-        // "teambit.react/react": {} }`) is the env
-        .or_else(|| final_ext.keys().find(|k| ctx.parse_id(k).0 != id && ctx.is_env_id(k)).cloned());
+        // legacy calculateEnvId → findFirstEnv: with no env configured on the envs aspect, the first of the component's
+        // aspects that is an env (in the order the Version lists them, then the ones configured now) - e.g. an env
+        // configured by its own id as an aspect key (`"*": { "teambit.react/react": {} }`), or an env aspect the Version
+        // kept while it recorded Bit's fallback env (the env didn't load then): what the Version recorded is only the
+        // last resort
+        .or_else(|| {
+            let mut ordered: Vec<&String> = model_exts.iter().filter_map(|e| ext_id(e)).filter_map(|n| final_ext.get_key_value(&n).map(|(k, _)| k)).collect();
+            for k in final_ext.keys() {
+                if !ordered.contains(&k) {
+                    ordered.push(k);
+                }
+            }
+            ordered.into_iter().find(|k| ctx.parse_id(k).0 != id && ctx.is_env_at(k, final_ext.get(*k).and_then(|(_, v)| v.as_deref()))).cloned()
+        })
+        .or_else(|| model.env());
     // a workspace env is at its .bitmap version (as loaded before a snap makes its new one), else as configured
     let ws_env_version = |e: &str| ctx.bitmap_versions.get(&ctx.parse_id(e).0).cloned().filter(|v| !v.is_empty());
     issues.env = env_id.as_ref().map(|e| match ws_env_version(e).or_else(|| final_ext.get(e).and_then(|(_, v)| v.clone())) {
@@ -1379,7 +1412,10 @@ pub fn from_filesystem(
         match (p.version.as_str(), p.lifecycle.as_str()) {
             ("-", _) => {}
             (_, "peer") => {
-                // recorded in the dependency-resolver data (env peer component), in policy order
+                // recorded in the dependency-resolver data (env peer component), in policy order; it leaves the
+                // detected dependencies (a forced entry adding it back appends it, as legacy's overrides do)
+                comp_order_rt.retain(|c| *c != cid);
+                comp_order_dev.retain(|c| *c != cid);
                 let first = policy.iter().find(|x| x.name == p.name).unwrap_or(p);
                 pending_env_peers.push((cid, p.version.clone(), p.name.clone(), first.optional));
             }
@@ -1445,7 +1481,7 @@ pub fn from_filesystem(
     for (cid, range, pkg, optional) in pending_env_peers {
         let version = resolve_comp_version(&cid, Some(&pkg));
         issues.env_peer_components.retain(|e| e.0 != cid);
-        issues.env_peer_components.push((cid, version, range, pkg, optional));
+        issues.env_peer_components.push((cid, version, range, pkg, optional, "env".to_string()));
     }
     // a component whose package the workspace policy lists as a peer is a peer dependency (legacy's
     // applyWorkspacePolicy): recorded with the policy's range, outside the hashed dependency fields
@@ -1504,11 +1540,19 @@ pub fn from_filesystem(
             .or_else(|| ctx.package_json(&comp_dir, name).and_then(|p| p["version"].as_str().map(String::from)))
             .unwrap_or_default()
     };
+    // a package with no version to record (not installed, not in the workspace policy nor the model: a missing
+    // package) isn't a dependency - legacy reports it as missing and leaves it out
     for p in &pkg_runtime {
-        c.packages.insert(p.clone(), resolve_version(p));
+        let v = resolve_version(p);
+        if !v.is_empty() {
+            c.packages.insert(p.clone(), v);
+        }
     }
     for p in &pkg_dev {
-        c.dev_packages.insert(p.clone(), resolve_version(p));
+        let v = resolve_version(p);
+        if !v.is_empty() {
+            c.dev_packages.insert(p.clone(), v);
+        }
     }
     // @types/X for TS imports, when a version is known (_addTypesPackagesForTypeScript): the workspace
     // policy (dependencies, peerDependencies), else the merge config (the other side added it), else the model's dev
@@ -1662,6 +1706,10 @@ pub fn from_filesystem(
             if !manual_comps.contains(&cid) {
                 manual_comps.push(cid.clone());
             }
+            // a forced runtime/dev entry replaces an env's peer of the same component (legacy keeps the config's)
+            if p.lifecycle != "peer" {
+                issues.env_peer_components.retain(|e| e.0 != cid);
+            }
             match p.lifecycle.as_str() {
                 "dev" => {
                     c.dev_dependencies.insert(entry);
@@ -1669,7 +1717,8 @@ pub fn from_filesystem(
                 // component peers live in their own (unhashed) field: the dependency-resolver data
                 "peer" => {
                     issues.env_peer_components.retain(|e| e.0 != cid);
-                    issues.env_peer_components.push((cid.clone(), version.clone(), p.version.clone(), p.name.clone(), p.optional));
+                    // (recorded with the entry's source: the component's config, when it lists the peer)
+                    issues.env_peer_components.push((cid.clone(), version.clone(), p.version.clone(), p.name.clone(), p.optional, p.source.clone()));
                 }
                 _ => {
                     c.dependencies.insert(entry);

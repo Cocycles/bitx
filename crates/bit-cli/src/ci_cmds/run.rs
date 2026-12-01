@@ -1,6 +1,8 @@
 //! `bitx ci run`: one CI entry point. It reads the CI event (bit_core::ci_event: GitHub Actions' event name and
 //! payload, GitLab CI's, Azure Pipelines' or Bitbucket Pipelines' variables), plans the action and runs it with `ci pr` / `ci merge`'s own steps, rollback and summary:
 //!
+//! Before its first status, the run installs the workspace's dependencies (`--skip-install` when the pipeline does).
+//!
 //! - a push to a branch, or a pull request opened / reopened / synchronized: `ci verify`, then the branch's lane
 //!   snapped and exported with `--keep-lane` semantics (one lane per branch, its history kept); for a pull request,
 //!   then its bit.cloud change request opened, or updated from the pull request's title and description, and the
@@ -29,6 +31,10 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub json: bool,
     pub no_verify: bool,
+    /// the workspace's dependencies aren't installed first (`--skip-install`: the pipeline installs them)
+    pub skip_install: bool,
+    /// open, update and close the pull request's bit.cloud change request (`--change-request`; off by default)
+    pub change_request: bool,
     /// a pull request's run: wait for the Ripple CI build and report its result (else report it running)
     pub wait: bool,
     pub wait_timeout: std::time::Duration,
@@ -45,6 +51,10 @@ const MERGED_NOTE: &str = "released by `bitx ci merge`";
 pub fn run(opts: RunOptions) -> Result<()> {
     let redirect = if opts.json { StdoutToStderr::start() } else { None };
     let st = Style::detect();
+    // a fresh CI runner has no node_modules: status and the build need the workspace's dependencies, so the run
+    // installs them before its first status (an up-to-date install takes under a second)
+    IMPORT_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
+    INSTALL_FIRST.store(!opts.skip_install, std::sync::atomic::Ordering::Relaxed);
     let mut sum = Summary::new("run");
     let mut guard = None;
     let env = |k: &str| std::env::var(k).ok();
@@ -113,7 +123,13 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
         note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
     }
     match action {
-        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref(), sum, guard),
+        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref().filter(|_| opts.change_request), sum, guard),
+        Action::EditChangeRequest { .. } if !opts.change_request => {
+            sum.status = "no-action";
+            sum.set_git(None);
+            println!(" {} nothing to do: change requests are off (--change-request turns them on)", st.dim("·"));
+            Ok(())
+        }
         Action::EditChangeRequest { branch, pull } => {
             let lane = lane_of(opts, &branch)?;
             sum.lane = Some(lane.to_string());
@@ -305,7 +321,7 @@ fn merge_default_branch(st: &Style, opts: &RunOptions, sum: &mut Summary, guard:
         skip_push: false,
         no_bitmap_commit: false,
         json: false,
-        change_request: true,
+        change_request: opts.change_request,
     };
     run_merge(st, &merge_opts, sum, guard)
 }
@@ -351,7 +367,9 @@ fn close_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) ->
     }
     sum.phase("change request");
     section(st, "📝 Change Request");
-    if let Some(api) = api(st, sum)? {
+    if !opts.change_request {
+        note(st, "change requests are off (--change-request turns them on)");
+    } else if let Some(api) = api(st, sum)? {
         match api.find_by_lane(&lane.to_string())? {
             Some(cr) if cr.is_open() => {
                 let closed = api.close(&cr)?;

@@ -1812,6 +1812,35 @@ fn strip_class(c: &mut Class) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn caught_in_the_wild_rules() {
+        // a type's generic parameters (zip 2.6.0: `ZipFile<'a>` → `ZipFile<'a, R: Read>`)
+        assert_eq!(generics_verdict("struct ZipFile<'a>", "struct ZipFile<'a, R: Read>").map(|v| v.0), Some(BREAKING));
+        assert_eq!(generics_verdict("interface Box<T>", "interface Box<T, U = string>").map(|v| v.0), Some(FEATURE));
+        assert_eq!(generics_verdict("struct A<T>", "struct A<T>"), None);
+        assert_eq!(generics_verdict("struct A<'a, T>", "struct A<T>").map(|v| v.0), Some(REVIEW));
+        // redundant parentheses aren't a different type; a function type's own parameter list stays
+        assert_eq!(unwrap_parens("(A | B)"), "A | B");
+        assert_eq!(unwrap_parens("((A))"), "A");
+        assert_eq!(unwrap_parens("(a: A) => B"), "(a: A) => B");
+        assert_eq!(unwrap_parens("(A) | (B)"), "(A) | (B)");
+        // a const whose type is what set it (inversify 6.1.0's `postConstruct`)
+        assert!(inferred_from_init("const postConstruct = propertyEventDecorator(…)"));
+        assert!(!inferred_from_init("const postConstruct: () => (target: {…}) => void"));
+        let mut c = ApiChange { name: "postConstruct".into(), kind: "variable".into(), change: "changed".into(), before: Some("const postConstruct = propertyEventDecorator(…)".into()), after: Some("const postConstruct: () => (target: { constructor: NewableFunction }, propertyKey: string) => void".into()), verdict: String::new(), reason: None, probe: false };
+        classify(&mut c, None);
+        assert_eq!(c.verdict, REVIEW, "{c:?}");
+        // a required trait item's new signature breaks implementors; renamed parameters alone don't
+        let req = |b: &str, a: &str| {
+            let mut c = ApiChange { name: "Guard.check".into(), kind: "required".into(), change: "changed".into(), before: Some(b.into()), after: Some(a.into()), verdict: String::new(), reason: None, probe: false };
+            classify(&mut c, Some("trait"));
+            c.verdict
+        };
+        assert_eq!(req("async fn check(&self, ctx: &Context<'_>) -> Result<()>", "fn check(&self, ctx: &Context<'_>) -> impl Future<Output = Result<()>> + Send"), BREAKING);
+        assert_eq!(req("fn check(&self, ctx: &Context)", "fn check(&self, context: &Context)"), COMPATIBLE);
+    }
+
     use super::*;
 
     #[test]
@@ -3334,7 +3363,7 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
         }
         if o.ty.is_empty() && !n.ty.is_empty() && o.rest == n.rest {
             found.push((REVIEW, format!("parameter {} type now written out (was inferred): likely the same", name(n))));
-        } else if o.ty != n.ty || o.rest != n.rest {
+        } else if unwrap_parens(&o.ty) != unwrap_parens(&n.ty) || o.rest != n.rest {
             found.push((REVIEW, format!("parameter {} type changed", name(n))));
         } else if !o.optional && n.optional {
             found.push((FEATURE, format!("parameter {} is now optional", name(n))));
@@ -3369,9 +3398,15 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
             found.push((BREAKING, format!("parameter {} removed", name(o))));
         }
     }
-    if or.is_empty() && !nr.is_empty() {
+    let was_async = before.contains("async ");
+    if or.is_empty() && !nr.is_empty() && !was_async && (nr.starts_with("Promise<") || after.contains("async ")) {
+        // sync → async: the result is a Promise now (`f()` → `f(): Promise<T>`), so code using it must await it
+        found.push((REVIEW, format!("now returns {}: was it async before? code using the result must await it", one_line(&nr))));
+    } else if !was_async && after.contains("async ") && !nr.is_empty() && or == nr {
+        found.push((REVIEW, "now async: code using the result must await it".into()));
+    } else if or.is_empty() && !nr.is_empty() {
         found.push((REVIEW, "return type now written out (was inferred): likely the same".into()));
-    } else if or != nr {
+    } else if unwrap_parens(&or) != unwrap_parens(&nr) {
         found.push((REVIEW, "return type changed".into()));
     }
     if og != ng {
@@ -3383,6 +3418,118 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
     let worst = found.iter().map(|(v, _)| verdict_rank(v)).max().unwrap_or(0);
     let reasons: Vec<String> = found.iter().filter(|(v, _)| verdict_rank(v) == worst).map(|(_, r)| r.clone()).collect();
     Some((found.iter().find(|(v, _)| verdict_rank(v) == worst).unwrap().0, reasons.join("; ")))
+}
+
+/// The generic parameters of a type's declaration (`struct ZipFile<'a, R: Read>`, `interface Box<T = string>`):
+/// (name, has a default), lifetimes as `'a`.
+fn type_generics(sig: &str) -> Option<Vec<(String, bool)>> {
+    let s = one_line(sig);
+    // the declaration's name, then its `<…>`
+    let head_end = s.find(['{', '(', '=']).unwrap_or(s.len());
+    let open = s[..head_end].find('<')?;
+    let mut depth = 0;
+    let mut close = None;
+    let mut prev = ' ';
+    for (i, c) in s[open..].char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' if prev != '=' && prev != '-' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    let inner = &s[open + 1..close?];
+    Some(
+        split_top(inner, ',')
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let p = p.trim_start_matches("const ").to_string();
+                let name: String = p.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '\'').collect();
+                (name, split_top(&p, '=').len() > 1)
+            })
+            .collect(),
+    )
+}
+
+/// How a type's generic parameters changed for code naming it: a type or const parameter added without a default, or
+/// one removed, breaks it; a lifetime added or removed is to review. None when they didn't change.
+fn generics_verdict(before: &str, after: &str) -> Option<(&'static str, String)> {
+    let old = type_generics(before).unwrap_or_default();
+    let new = type_generics(after).unwrap_or_default();
+    if old == new {
+        return None;
+    }
+    let lifetime = |n: &str| n.starts_with('\'');
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    for (n, default) in &new {
+        if old.iter().any(|(o, _)| o == n) {
+            continue;
+        }
+        if lifetime(n) {
+            found.push((REVIEW, format!("lifetime `{n}` added")));
+        } else if *default {
+            found.push((FEATURE, format!("type parameter `{n}` added, with a default")));
+        } else {
+            found.push((BREAKING, format!("type parameter `{n}` added without a default: every use naming the type must pass it")));
+        }
+    }
+    for (o, _) in &old {
+        if !new.iter().any(|(n, _)| n == o) {
+            found.push(if lifetime(o) { (REVIEW, format!("lifetime `{o}` removed")) } else { (BREAKING, format!("type parameter `{o}` removed")) });
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let worst = found.iter().map(|(v, _)| verdict_rank(v)).max().unwrap_or(0);
+    let reasons: Vec<String> = found.iter().filter(|(v, _)| verdict_rank(v) == worst).map(|(_, r)| r.clone()).collect();
+    Some((found.iter().find(|(v, _)| verdict_rank(v) == worst).unwrap().0, reasons.join("; ")))
+}
+
+/// A type without parentheses around all of it: `(A | B)` and `A | B` are one type (a function type's own
+/// parameter list, `(a: A) => B`, isn't around all of it).
+fn unwrap_parens(t: &str) -> String {
+    let mut t = one_line(t).trim().to_string();
+    while t.starts_with('(') && t.ends_with(')') {
+        // the opening parenthesis must close at the very end
+        let mut depth = 0;
+        let mut closes_at_end = true;
+        for (i, c) in t.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && i != t.len() - 1 {
+                        closes_at_end = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !closes_at_end {
+            break;
+        }
+        t = t[1..t.len() - 1].trim().to_string();
+    }
+    t
+}
+
+/// A variable signature whose type is only what set it: `const x = make(…)`, `let y = new X(…)`, `const z = 1` - no
+/// `: T` before the ` = `.
+fn inferred_from_init(sig: &str) -> bool {
+    let sig = one_line(sig);
+    let Some((head, _)) = sig.split_once(" = ") else { return false };
+    let name = head.trim().trim_start_matches("const ").trim_start_matches("let ").trim_start_matches("var ");
+    !name.contains(':') && !name.contains('(')
 }
 
 /// A property signature's optional mark: `name?: T`, `readonly name?: T`.
@@ -3409,10 +3556,26 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
         "added" if matches!(parent, Some("interface") | Some("type")) && c.kind == "property" && !property_optional(c.after.as_deref().unwrap_or("")) => {
             (REVIEW, Some("required property added: code that creates this type must now set it".into()))
         }
+        // a name a macro call is handed (Rust): what it generates can't be read, so it's never reported as added
+        "added" if c.kind == "generated" => (COMPATIBLE, Some("generated by a macro: not compared".into())),
         "added" => (FEATURE, None),
         // the same declaration, its paths written differently (`std::io::Result<T>`, `io::Result<T>`)
         "changed" if crate::api_rust::short_paths(&one_line(c.before.as_deref().unwrap_or(""))) == crate::api_rust::short_paths(&one_line(c.after.as_deref().unwrap_or(""))) => {
             (COMPATIBLE, Some("same declaration, its paths written differently".into()))
+        }
+        // (Rust) a trait item every implementor writes (no default) with another signature: each implementation must
+        // change to match (async-graphql 7.0.2: `async fn check` → `fn check(…) -> impl Future…` broke every guard)
+        "changed" if c.kind == "required" && c.before.is_some() && c.after.is_some() && !callable_verdict(c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or("")).is_some_and(|(v, _)| v == COMPATIBLE) => {
+            (BREAKING, Some("required trait item's signature changed: every implementation must change to match".into()))
+        }
+        // a type now generated by a macro call (Rust): it's still there, its shape can't be read
+        "changed" if c.after.as_deref().is_some_and(|a| a.contains("!(… ")) => {
+            (REVIEW, Some(format!("now generated by the macro `{}`: not compared (its expansion can't be read here)", c.after.as_deref().unwrap_or("").split("!(").next().unwrap_or("").trim())))
+        }
+        // a const whose type was inferred from what set it (`const x = make(…)`, `= new X(…)`, `= 1`) now written out:
+        // the call's `(…)` isn't a parameter list, so it isn't compared as one
+        _ if c.kind == "variable" && inferred_from_init(c.before.as_deref().unwrap_or("")) && !inferred_from_init(c.after.as_deref().unwrap_or("")) => {
+            (REVIEW, Some("type now written out (was inferred): likely the same".into()))
         }
         _ => {
             let (before, after) = (c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""));
@@ -3427,6 +3590,20 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
                         (false, true) => "property is now optional: readers may get undefined".into(),
                         _ => "property type changed".into(),
                     }))
+                }
+                // (Rust) a struct whose fields were all public gets a private one: struct literals and full patterns
+                // elsewhere no longer compile
+                None if c.kind == "struct" && after.contains(" { .. }") && !before.contains(" { .. }") && !before.contains("#[non_exhaustive]") => {
+                    (BREAKING, Some("private field added: code elsewhere can no longer build it with a struct literal or match all its fields".into()))
+                }
+                None if c.kind == "struct" && before.contains(" { .. }") && !after.contains(" { .. }") && generics_verdict(before, after).is_none() => {
+                    (FEATURE, Some("every field now public: code elsewhere can build it with a struct literal".into()))
+                }
+                // a type's generic parameters: one added without a default breaks every use naming the type
+                // (`ZipFile<'a>` → `ZipFile<'a, R: Read>`: `ZipFile<'a>` no longer compiles), one removed too
+                None if matches!(c.kind.as_str(), "struct" | "enum" | "trait" | "union" | "class" | "interface" | "type") && generics_verdict(before, after).is_some() => {
+                    let (v, r) = generics_verdict(before, after).unwrap();
+                    (v, Some(r))
                 }
                 None if c.kind == "member" => (REVIEW, Some("value changed".into())),
                 None if c.kind == "field" => (REVIEW, Some("field type changed".into())),
@@ -4009,6 +4186,24 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
 
 pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     let mut out = diff(&before.items, &now.items);
+    // (Rust) what a macro call generates can't be read: its own line says so once - no line per member it had, no
+    // line for each name a call is handed
+    let mut generated: std::collections::HashSet<&str> = now.items.iter().filter(|i| i.kind == "generated").map(|i| i.name.as_str()).collect();
+    // (and an alias of one: `pub type i256 = I256;`)
+    let aliases: Vec<&str> = now
+        .items
+        .iter()
+        .filter(|i| i.kind == "type" && i.signature.split_once(" = ").is_some_and(|(_, t)| generated.contains(t.trim().trim_end_matches(';'))))
+        .map(|i| i.name.as_str())
+        .collect();
+    generated.extend(aliases.iter().copied());
+    if !generated.is_empty() {
+        out.retain(|c| !(c.change == "added" && c.kind == "generated") && !c.name.split_once('.').is_some_and(|(owner, _)| generated.contains(owner)));
+        for c in out.iter_mut().filter(|c| c.change == "changed" && aliases.contains(&c.name.as_str())) {
+            c.verdict = REVIEW.into();
+            c.reason = Some(format!("now an alias of `{}`, which a macro generates: not compared", c.after.as_deref().and_then(|a| a.split_once(" = ")).map(|(_, t)| t.trim().trim_end_matches(';')).unwrap_or("")));
+        }
+    }
     // an entry point consumers import: removing it breaks every import of it, adding one adds API
     let entry = |name: &str, change: &str| ApiChange { name: name.to_string(), kind: "entry".into(), change: change.into(), before: None, after: None, verdict: if change == "removed" { BREAKING.into() } else { FEATURE.into() }, reason: Some(format!("entry point {change}")), probe: false };
     // an entry point named internal (`./internal`, `./utilities/internal`): not consumer API
@@ -4531,7 +4726,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v14";
+const API_CACHE_VERSION: &str = "v15";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

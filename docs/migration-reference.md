@@ -8,7 +8,7 @@ This is the reference for the [migration guide](migration-guide.md).
 | --- | --- | --- |
 | bvm | `bit` (replaces the legacy CLI) | `bvm install --next`, `bvm upgrade --next`, `bvm list --next`, `bvm use --next <version>` |
 | bvm, side by side | `bitx` | `bvm config set BITX_LINK bitx` before `bvm install --next` |
-| npm | `bitx` | `npm i -g @cocycles/bitx@next` (pre-releases are published under `next`) |
+| npm | `bitx` | `npm i -g @cocycles/bitx` |
 
 This page writes commands as `bitx`, as the generated CI files do. With bvm's default, type `bit`.
 With bvm, `bvm link bit-legacy <legacy version>` keeps the legacy CLI available as `bit-legacy`.

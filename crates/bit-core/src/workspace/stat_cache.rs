@@ -85,6 +85,9 @@ impl StatCache {
 
     pub fn save(&self) -> Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
+        if crate::read_only::on() {
+            return Ok(());
+        }
         if !*self.dirty.lock().unwrap() && self.written_ns != 0 {
             return Ok(());
         }

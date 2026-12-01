@@ -17,6 +17,11 @@ pub struct Repository {
 
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// An object's path in read-only mode's temporary store (crate::read_only); None when the mode is off.
+fn overlay_path(hash: &str) -> Option<PathBuf> {
+    crate::read_only::objects().map(|o| o.join(&hash[..2]).join(&hash[2..]))
+}
+
 impl Repository {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -37,15 +42,19 @@ impl Repository {
     }
 
     pub fn has(&self, hash: &str) -> bool {
-        self.object_path(hash).is_file()
+        self.object_path(hash).is_file() || overlay_path(hash).is_some_and(|p| p.is_file())
     }
 
     pub fn read_compressed(&self, hash: &str) -> Result<Option<Vec<u8>>> {
-        match fs::read(self.object_path(hash)) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("reading object {hash}")),
+        // read-only mode: what was fetched meanwhile is in its temporary store
+        for path in std::iter::once(self.object_path(hash)).chain(overlay_path(hash)) {
+            match fs::read(&path) {
+                Ok(b) => return Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("reading object {hash}")),
+            }
         }
+        Ok(None)
     }
 
     pub fn load(&self, hash: &str) -> Result<Option<RawObject>> {
@@ -67,14 +76,21 @@ impl Repository {
 
     /// Atomic write: temp file in the same dir, then rename. Existing objects are left untouched.
     pub fn write(&self, obj: &RawObject) -> Result<()> {
-        let path = self.object_path(&obj.hash);
-        if path.exists() {
+        if self.has(&obj.hash) {
             return Ok(());
         }
         self.write_compressed(&obj.hash, &obj.compress()?)
     }
 
     pub fn write_compressed(&self, hash: &str, compressed: &[u8]) -> Result<()> {
+        // read-only mode: into the temporary store, never the scope
+        if let Some(path) = overlay_path(hash) {
+            fs::create_dir_all(path.parent().unwrap())?;
+            let tmp = path.with_extension(format!("{}.{}", std::process::id(), WRITE_COUNTER.fetch_add(1, Ordering::Relaxed)));
+            fs::write(&tmp, compressed)?;
+            fs::rename(&tmp, &path)?;
+            return Ok(());
+        }
         let path = self.object_path(hash);
         let dir = path.parent().unwrap();
         // objects/ and its fan-out dir, never the scope itself: a write that outlives its scope (background work

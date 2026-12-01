@@ -895,10 +895,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.up_to_date {
         println!(" {} {}  {}", st.green("✓"), st.bold("already up to date"), st.dim(&format!("{} packages · {} components · {}", thousands(r.packages), thousands(r.components_linked), duration(total))));
         core_aspects_note(&st, r.core_aspects_pending, prefetch);
-        after_install_steps(&ws, &st, skip_compile, false)?;
+        // Bit's runtime before the compile and config steps: they load the envs from it (on a fresh machine - a CI
+        // runner - the config step otherwise found no runtime and wrote no config files, and tests then missed the
+        // tsconfig the workspace's tsconfig.json extends)
         if prefetch {
             runtime_for_workspace(&st, &ws);
         }
+        after_install_steps(&ws, &st, skip_compile, false)?;
         prune_after_install(&st, &ws);
         return Ok(());
     }
@@ -1030,7 +1033,11 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         }
     }
 
-    // then config files and compiling, as rows of the same summary
+    // Bit's runtime first (the compile and config steps load the envs from it), then config files and compiling, as
+    // rows of the same summary
+    if prefetch {
+        runtime_for_workspace(&st, &ws);
+    }
     after_install_steps(&ws, &st, skip_compile, true)?;
 
     // things to look at: one section each
@@ -1174,9 +1181,6 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         }
         // an incomplete install fails the command (scripts, CI): it's not recorded as installed either
         std::process::exit(1);
-    }
-    if prefetch {
-        runtime_for_workspace(&st, &ws);
     }
     prune_after_install(&st, &ws);
     Ok(())

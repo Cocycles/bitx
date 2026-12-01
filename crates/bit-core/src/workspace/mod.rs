@@ -132,8 +132,11 @@ impl Workspace {
         Ok(vec![(self.root.join(BITMAP), bitmap.to_string()?)])
     }
 
-    /// Write `bitmap` outside a transaction.
+    /// Write `bitmap` outside a transaction (not in read-only mode: crate::read_only).
     pub fn write_bitmap(&self, bitmap: &BitMap) -> Result<()> {
+        if crate::read_only::on() {
+            return Ok(());
+        }
         for (path, content) in self.bitmap_files(bitmap)? {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;

@@ -1503,21 +1503,50 @@ enum Cmd {
         #[arg(short, long)]
         json: bool,
     },
-    /// Component dependencies as a graph image (SVG; --json for nodes and edges)
+    /// The units and their dependencies, in the terminal (or as Mermaid, DOT, JSON, an image)
     ///
-    /// The SVG is written to the temp dir.
+    /// Without an id: every unit, apps and services first, then libraries - each with what it uses (→) and what
+    /// uses it. With an id or name: its "uses" and "used by" trees. A pattern ("ui/**") shows the units it matches
+    /// and what they use. A remote scope (org.scope) gives its components and the other scopes they use, an org its
+    /// scopes - read only. --mermaid / --dot print text for GitHub Markdown or Graphviz; --svg / --png write an image
+    /// to the temp dir.
+    ///
+    /// e.g. `bitx graph payments`, `bitx graph "ui/**" --mermaid`, `bitx graph db --dependents --depth 1`, `bitx graph
+    /// --changed`, `bitx graph acme.payments`, `bitx graph acme`
     Graph {
+        /// a component id, name or pattern ("ui/**"), a remote scope (org.scope) or an org; default: the workspace
         id: Option<String>,
-        /// remote name (not in bitx yet)
+        /// read the id as a remote scope or an org even when a workspace component has that name
         #[arg(short, long, num_args = 0..=1, default_missing_value = "")]
         remote: Option<String>,
-        /// Graphviz layout: bitx lays graphs out as "dot" (the default) only
+        /// Graphviz layout of the image: bitx lays graphs out as "dot" (the default) only
         #[arg(long)]
         layout: Option<String>,
-        /// save the graph as a png file instead of svg
-        #[arg(long)]
+        /// a Mermaid flowchart (paste it into a ```mermaid block in GitHub Markdown)
+        #[arg(long, conflicts_with_all = ["dot", "json", "svg", "png"])]
+        mermaid: bool,
+        /// Graphviz DOT text (e.g. `| dot -Tsvg`)
+        #[arg(long, conflicts_with_all = ["json", "svg", "png"])]
+        dot: bool,
+        /// an SVG image in the temp dir
+        #[arg(long, conflicts_with_all = ["json", "png"])]
+        svg: bool,
+        /// a PNG image in the temp dir
+        #[arg(long, conflicts_with = "json")]
         png: bool,
-        /// generate a graph of cycles only
+        /// only what is at most N dependencies away (from the id; without one, from the units nothing uses)
+        #[arg(long, value_name = "N")]
+        depth: Option<usize>,
+        /// only what uses the id (its dependents)
+        #[arg(long, conflicts_with = "dependencies")]
+        dependents: bool,
+        /// only what the id uses (its dependencies)
+        #[arg(long)]
+        dependencies: bool,
+        /// only the units this branch changed (since it left the default branch), what they use and what uses them
+        #[arg(long)]
+        changed: bool,
+        /// only the dependency cycles
         #[arg(long)]
         cycles: bool,
         /// DEPRECATED: only the workspace's components, now the default
@@ -1526,6 +1555,7 @@ enum Cmd {
         /// every dependency, not only the workspace's components
         #[arg(long)]
         include_dependencies: bool,
+        /// the nodes and edges as JSON
         #[arg(short, long)]
         json: bool,
     },
@@ -2494,9 +2524,9 @@ impl Cli {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate })
             }
-            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors }) => {
+            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors }) => {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, wait, wait_timeout, wait_interval, simulate, build })
+                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build })
             }
             Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
                 use crate::ci_cmds::CiProvider as P;
@@ -2586,7 +2616,9 @@ impl Cli {
                 crate::remote_cmds::run_app(app.as_deref(), port, skip_compile)
             }
             Cmd::Dependents { component_name, json } => crate::graph_view::dependents(&component_name, json),
-            Cmd::Graph { id, remote, layout, png, cycles, include_dependencies, json, .. } => crate::graph_view::graph(id.as_deref(), remote.as_deref(), &crate::graph_view::GraphOpts { layout, png, cycles, include_dependencies, json }),
+            Cmd::Graph { id, remote, layout, mermaid, dot, svg, png, depth, dependents, dependencies, changed, cycles, include_dependencies, json, .. } => {
+                crate::graph_view::graph(id.as_deref(), remote.as_deref(), &crate::graph_view::GraphOpts { layout, png, svg, mermaid, dot, json, cycles, include_dependencies, depth, dependents, dependencies, changed })
+            }
             Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote } => {
                 let flags = crate::doctor_view::DoctorFlags { json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote };
                 crate::doctor_view::doctor(diagnosis_name.as_deref(), flags)
@@ -3488,6 +3520,13 @@ pub enum CiCmd {
         /// skip `ci verify` (build and tests) before a lane update
         #[arg(long)]
         no_verify: bool,
+        /// don't install the workspace's dependencies first (the pipeline installs them itself)
+        #[arg(long)]
+        skip_install: bool,
+        /// also open, update and close the pull request's change request on bit.cloud (off by default: lanes,
+        /// exports and the pull request's comment and check don't need it)
+        #[arg(long)]
+        change_request: bool,
         /// run the env's whole build pipeline in this job before the export and report it on the pull
         /// request, instead of Ripple CI's build
         #[arg(short, long)]

@@ -31,6 +31,7 @@ mod ripple_view;
 mod info_view;
 mod validate_view;
 mod graph_view;
+mod graph_render;
 mod ide;
 mod doctor_view;
 mod script_view;

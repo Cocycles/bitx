@@ -23,7 +23,7 @@ installed as `bitx`, and `bit` stays the legacy CLI.
 **With npm.** The npm package installs a `bitx` command and never touches `bit`:
 
 ```sh
-npm i -g @cocycles/bitx@next
+npm i -g @cocycles/bitx
 bitx --version
 ```
 

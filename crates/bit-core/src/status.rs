@@ -40,8 +40,10 @@ pub struct ComponentStatus {
     pub missing_dir: bool,
     /// the other members of a dependency cycle it's in (legacy's CircularDependencies issue)
     pub circular_with: Vec<String>,
-    /// dependencies deleted in this workspace (legacy's RemovedDependencies issue)
+    /// dependencies deleted in this workspace or soft-removed in their scope (legacy's RemovedDependencies issue)
     pub removed_deps: Vec<String>,
+    /// its env, soft-removed in its scope (legacy's RemovedEnv issue)
+    pub removed_env: Option<String>,
     /// deleted (`bitx delete`: removed in .bitmap, its files gone) and not yet recorded: the next snap/tag records
     /// the deletion (legacy: a soft-removed component is snapped with `teambit.component/remove`)
     pub pending_delete: bool,
@@ -174,6 +176,9 @@ impl ComponentStatus {
         }
         if !self.undeclared_imports.is_empty() {
             out.push(("UndeclaredDependencies", self.undeclared_imports.clone()));
+        }
+        if let Some(env) = &self.removed_env {
+            out.push(("RemovedEnv", vec![env.clone()]));
         }
         if !self.issues.untracked.is_empty() {
             out.push(("UntrackedDependencies", self.issues.untracked.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect()));
@@ -339,7 +344,8 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path).ok();
     if let Some(r) = &repo {
-        if sync_bitmap_with_scope(ws, &mut bitmap, r)? {
+        // (read-only: the synced .bitmap isn't written, so it's the one in memory)
+        if sync_bitmap_with_scope(ws, &mut bitmap, r)? && !crate::read_only::on() {
             bitmap = ws.bitmap()?;
         }
     }
@@ -465,6 +471,46 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             }
         }
     }
+    // a dependency soft-removed in its scope (`bitx delete` exported; its head records teambit.component/remove): its
+    // dependents have the RemovedDependencies issue - RemovedEnv when it's their env (legacy's addRemovedDepIssue, for
+    // every component dependency at the version depended on, extensions included). A workspace component counts by
+    // its own .bitmap entry (deleted here: above; recovered: not removed), else by its model.
+    if let Some(r) = &repo {
+        let in_ws: HashMap<ComponentId, bool> = components.iter().map(|c| (c.id.clone(), c.locally_removed || c.remotely_removed)).collect();
+        let mut memo: HashMap<(ComponentId, String), bool> = HashMap::new();
+        let mut removed_at = |d: &ComponentId, version: &str| -> bool {
+            if version.is_empty() {
+                return false;
+            }
+            if let Some(removed) = in_ws.get(d) {
+                return *removed && !deleted.contains(d);
+            }
+            *memo.entry((d.clone(), version.to_string())).or_insert_with(|| ModelComponent::load(r, d).ok().flatten().is_some_and(|m| removed_in_scope(r, &m, version)))
+        };
+        for c in components.iter_mut().filter(|c| !c.locally_removed) {
+            let mut removed: Vec<String> = Vec::new();
+            for d in &c.issues.ordered.components {
+                let id = format!("{}@{}", d.id, d.version);
+                if removed_at(&d.id, &d.version) && !c.removed_deps.iter().any(|r| r.split('@').next() == Some(&d.id.to_string())) && !removed.contains(&id) {
+                    removed.push(id);
+                }
+            }
+            for (name, _, version) in &c.issues.extensions {
+                let Some(version) = version.as_deref().filter(|_| name.contains('/') && !crate::fs_version::is_core_aspect_id(name)) else { continue };
+                let cid = ctx.parse_id(name).0;
+                if !removed_at(&cid, version) {
+                    continue;
+                }
+                let is_env = c.issues.env.as_deref().is_some_and(|e| e.split('@').next() == Some(name.as_str()));
+                if is_env {
+                    c.removed_env = Some(format!("{cid}@{version}"));
+                } else if !removed.iter().any(|x| x.split('@').next() == Some(&cid.to_string())) {
+                    removed.push(format!("{cid}@{version}"));
+                }
+            }
+            c.removed_deps.extend(removed);
+        }
+    }
     // a component in a cycle has the CircularDependencies issue (legacy: a tag blocker, --ignore-issues lifts it)
     for cycle in &circular {
         for c in components.iter_mut().filter(|c| cycle.contains(&c.id)) {
@@ -544,6 +590,26 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     during_merge.sort();
     let lane_merge = ws.scope_path.join("last-merged").is_dir();
     Ok(StatusReport { components, during_merge, lane_merge, circular, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None })
+}
+
+/// Whether `version` of a component is soft-removed in its scope, as legacy's ModelComponent.isRemoved decides it:
+/// its head Version's teambit.component/remove config - `removed`, or a `range` the version's tag satisfies, or `snaps`
+/// listing it. Not removed when the head isn't in the local scope (legacy: unknown).
+fn removed_in_scope(repo: &Repository, model: &ModelComponent, version: &str) -> bool {
+    let Some(head) = model.head() else { return false };
+    let Some(v) = Version::load(repo, &head).ok().flatten() else { return false };
+    let Some(cfg) = v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove")).map(|e| e["config"].clone()) else {
+        return false;
+    };
+    if cfg["removed"] == true {
+        return true;
+    }
+    if let Some(range) = cfg["range"].as_str() {
+        if model.tags().iter().any(|(t, _)| t == version) {
+            return crate::semver::Semver::parse(version).is_some_and(|tag| crate::install::range::Range::parse(range).is_some_and(|r| r.satisfies(&tag)));
+        }
+    }
+    cfg["snaps"].as_array().is_some_and(|s| s.iter().any(|x| x.as_str() == Some(version)))
 }
 
 /// Whether `version` of a component is deprecated, as legacy's ModelComponent.isDeprecated decides it: the model's old

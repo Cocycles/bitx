@@ -36,7 +36,9 @@ pub struct Discovered {
 /// The component id a package name stands for, by Bit's package naming (`@owner/scope.name` for an owned
 /// scope, `@scope/name` for one without an owner; the name's `/` as `.` - component names can't contain dots):
 /// `@my-org/billing.ui.button` → (`my-org.billing`, `ui/button`). `@a/b.c` reads as owner a, scope b unless the
-/// workspace's default scope is `a`. None for names that don't follow it.
+/// workspace's default scope is `a`. `@a/b` (no dot) names an owner-less scope `a`, which bit.cloud doesn't have:
+/// with a workspace default scope that has an owner (`my-org.billing`), the component goes there instead, its
+/// package name kept. None for names that don't follow it.
 pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, String)> {
     let (owner, rest) = pkg.strip_prefix('@')?.split_once('/')?;
     let chunk = |c: &str| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
@@ -47,7 +49,7 @@ pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, 
         // an owner-less scope (the workspace's default one says so), or a package with no dot at all
         _ if default_scope == Some(owner) => Some((owner.to_string(), rest.replace('.', "/"))),
         Some((scope, name)) => Some((format!("{owner}.{scope}"), name.replace('.', "/"))),
-        None => Some((owner.to_string(), rest.to_string())),
+        None => Some((default_scope.filter(|d| d.contains('.')).unwrap_or(owner).to_string(), rest.to_string())),
     }
 }
 
@@ -610,7 +612,11 @@ fn source_of(declared: &[String], exists: &dyn Fn(&str) -> bool, is_source: &dyn
             }
         }
     }
-    None
+    // a build directory below the package's own folders (`lib/dist/es5/main/ts-utils.js`, its source in
+    // `lib/src/index.ts`): the source folder beside it (its candidates name `src/` themselves, so a first folder named
+    // like a build directory - `lib/` - doesn't disqualify them)
+    let is_decl_path = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
+    declared.iter().filter(|p| p.contains('/')).flat_map(|p| built_to_source(p)).find(|c| !is_decl_path(c) && exists(c))
 }
 
 fn leaf(dir: &str) -> String {
@@ -670,22 +676,35 @@ fn manifest_paths(pj: &Value) -> Vec<String> {
 /// like `build/legacy`) swapped for `src`, with source extensions. `dist/node/index.js` → `src/node/index.ts`, …
 fn built_to_source(path: &str) -> Vec<String> {
     const BUILD_DIRS: &[&str] = &["dist", "build", "lib", "out", "esm", "cjs", "es", "types", "bin"];
+    const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs"];
     let path = path.trim_start_matches("./");
     let stem = [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".jsx"].iter().find_map(|e| path.strip_suffix(e));
     let Some(stem) = stem else { return Vec::new() };
     let parts: Vec<&str> = stem.split('/').collect();
-    if parts.len() < 2 || !BUILD_DIRS.contains(&parts[0]) {
-        return Vec::new();
-    }
-    // the path under the build directory, and under a format directory beneath it
-    let mut rests = vec![parts[1..].join("/")];
-    if parts.len() > 2 {
-        rests.push(parts[2..].join("/"));
-    }
+    // the build directory may sit below the package's own folders (`lib/dist/es5/main/x.js`, source in `lib/src`):
+    // each build-directory segment, with what's before it as the source's parent
     let mut out = Vec::new();
-    for rest in rests {
-        for ext in ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs"] {
-            out.push(format!("src/{rest}.{ext}"));
+    let mut prefixes: Vec<String> = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i + 1 >= parts.len() || !BUILD_DIRS.contains(part) {
+            continue;
+        }
+        let prefix = if i == 0 { String::new() } else { format!("{}/", parts[..i].join("/")) };
+        // the path under the build directory, and under each format directory beneath it (`es5/main/`)
+        for skip in (i + 1)..parts.len() {
+            let rest = parts[skip..].join("/");
+            for ext in EXTS {
+                out.push(format!("{prefix}src/{rest}.{ext}"));
+            }
+        }
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+    // a bundle named after the package (rollup's `ts-utils.js`) is built from the source folder's index
+    for prefix in prefixes {
+        for ext in EXTS {
+            out.push(format!("{prefix}src/index.{ext}"));
         }
     }
     out
@@ -1220,6 +1239,15 @@ fn read_state(scope_path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn build_output_under_the_packages_own_folder_maps_to_its_source() {
+        // ts-utils: `lib/dist/es5/main/ts-utils.js`, built by rollup from `lib/src/index.ts`
+        let c = super::built_to_source("lib/dist/es5/main/ts-utils.js");
+        assert!(c.contains(&"lib/src/ts-utils.ts".to_string()) && c.contains(&"lib/src/index.ts".to_string()), "{c:?}");
+        assert!(c.iter().position(|x| x == "lib/src/ts-utils.ts") < c.iter().position(|x| x == "lib/src/index.ts"));
+        assert!(super::built_to_source("dist/index.js").contains(&"src/index.ts".to_string()));
+    }
+
     use super::*;
 
     #[test]
@@ -1241,6 +1269,9 @@ mod tests {
         assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("my-scope")), Some(("my-scope".into(), "ui/demo-button".into())));
         assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("other.scope")), Some(("my-scope.ui".into(), "demo-button".into())));
         assert_eq!(package_to_id("@acme/hello", None), Some(("acme".into(), "hello".into())));
+        // an owner-less package scope: the workspace's owned default scope (bit.cloud scopes have owners)
+        assert_eq!(package_to_id("@acme/hello", Some("my-org.billing")), Some(("my-org.billing".into(), "hello".into())));
+        assert_eq!(package_to_id("@acme/hello", Some("acme")), Some(("acme".into(), "hello".into())));
         assert_eq!(package_to_id("lodash-utils", None), None);
         assert_eq!(package_to_id("@Acme/Hello", None), None);
         assert_eq!(split_bit_name("my-org.billing/ui/button"), (Some("my-org.billing".into()), "ui/button".into()));

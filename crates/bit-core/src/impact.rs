@@ -321,35 +321,31 @@ fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[Comp
     Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new() })
 }
 
-/// `bitx impact --base <rev>`: what a branch (or a PR) changes compared with a git revision - no snap, no export.
-/// Seeds are the components with files that differ from `base` (committed, staged, modified or untracked); each one's
-/// public API is compared between `base` (read from the repo at that revision into a temporary directory - the
-/// repository and working tree are untouched) and the working tree, both read the same way (entry points, re-exports
-/// of the workspace's other packages followed); then who uses them, as `bitx impact`.
-/// The units whose files differ from the git revision `base` (a branch, tag or sha), and what changed in their public
-/// API since it: the repository at `base` extracted and compared unit by unit (`typescript`: the type changes syntax
-/// can't judge go to the workspace's TypeScript). `impact --base` and `api --diff` on units without a version.
-pub struct BaseApiChanges {
-    pub seeds: Vec<ComponentId>,
-    pub api_changes: BTreeMap<String, Vec<crate::api::ApiChange>>,
-    pub types: crate::api::TypesPass,
+/// The merge-base of HEAD with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`,
+/// `master`): where the current branch left it. (commit, branch); None outside git or without such a branch.
+pub fn default_branch_base(root: &std::path::Path) -> Option<(String, String)> {
+    let git = |args: &[&str]| -> Option<String> {
+        let o = std::process::Command::new("git").arg("-C").arg(root).args(args).stderr(std::process::Stdio::null()).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let head_ref = git(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+    let branch = head_ref.into_iter().chain(["origin/main", "main", "origin/master", "master"].map(String::from)).find(|b| git(&["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")]).is_some())?;
+    let commit = git(&["merge-base", "HEAD", &branch])?;
+    Some((commit, branch))
 }
 
-pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, typescript: bool) -> Result<BaseApiChanges> {
+/// The workspace components whose files differ from `commit` (committed since, uncommitted, or untracked): each
+/// changed file belongs to the component whose directory holds it.
+pub fn changed_since(ws: &Workspace, commit: &str) -> Result<BTreeSet<ComponentId>> {
     let git = |args: &[&str]| -> Result<std::process::Output> {
         let o = std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).output().map_err(|e| anyhow!("git: {e}"))?;
         Ok(o)
     };
-    let rev = git(&["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")])?;
-    if !rev.status.success() {
-        return Err(anyhow!("--base {base}: not a commit in this repository (a branch, tag or sha: git rev-parse {base})"));
-    }
-    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
     // the repo's root may be above the workspace's: paths from git are made relative to the workspace
     let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
     let prefix = std::path::Path::new(&ws.root).canonical().ok().and_then(|w| std::path::Path::new(&top).canonical().ok().and_then(|t| w.strip_prefix(&t).ok().map(|p| p.to_string_lossy().replace('\\', "/")))).unwrap_or_default();
     let mut changed: BTreeSet<String> = BTreeSet::new();
-    for args in [vec!["diff", "--name-only", "--no-renames", commit.as_str(), "--"], vec!["ls-files", "--others", "--exclude-standard", "--full-name"]] {
+    for args in [vec!["diff", "--name-only", "--no-renames", commit, "--"], vec!["ls-files", "--others", "--exclude-standard", "--full-name"]] {
         let o = git(&args)?;
         if !o.status.success() {
             return Err(anyhow!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim()));
@@ -377,6 +373,38 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
             seed_set.insert(e.id());
         }
     }
+    Ok(seed_set)
+}
+
+/// `bitx impact --base <rev>`: what a branch (or a PR) changes compared with a git revision - no snap, no export.
+/// Seeds are the components with files that differ from `base` (committed, staged, modified or untracked); each one's
+/// public API is compared between `base` (read from the repo at that revision into a temporary directory - the
+/// repository and working tree are untouched) and the working tree, both read the same way (entry points, re-exports
+/// of the workspace's other packages followed); then who uses them, as `bitx impact`.
+/// The units whose files differ from the git revision `base` (a branch, tag or sha), and what changed in their public
+/// API since it: the repository at `base` extracted and compared unit by unit (`typescript`: the type changes syntax
+/// can't judge go to the workspace's TypeScript). `impact --base` and `api --diff` on units without a version.
+pub struct BaseApiChanges {
+    pub seeds: Vec<ComponentId>,
+    pub api_changes: BTreeMap<String, Vec<crate::api::ApiChange>>,
+    pub types: crate::api::TypesPass,
+}
+
+pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, typescript: bool) -> Result<BaseApiChanges> {
+    let git = |args: &[&str]| -> Result<std::process::Output> {
+        let o = std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).output().map_err(|e| anyhow!("git: {e}"))?;
+        Ok(o)
+    };
+    let rev = git(&["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")])?;
+    if !rev.status.success() {
+        return Err(anyhow!("--base {base}: not a commit in this repository (a branch, tag or sha: git rev-parse {base})"));
+    }
+    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    // the repo's root may be above the workspace's: the base's tree is read from the workspace's directory in it
+    let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
+    let prefix = std::path::Path::new(&ws.root).canonical().ok().and_then(|w| std::path::Path::new(&top).canonical().ok().and_then(|t| w.strip_prefix(&t).ok().map(|p| p.to_string_lossy().replace('\\', "/")))).unwrap_or_default();
+    let mut seed_set = changed_since(ws, &commit)?;
+    let bitmap = ws.bitmap()?;
     if let Some(p) = pattern {
         let wanted: BTreeSet<ComponentId> = crate::defender::select(ws, Some(p), false)?.into_iter().collect();
         seed_set.retain(|id| wanted.contains(id));
@@ -391,12 +419,53 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let tree = if prefix.is_empty() { commit.clone() } else { format!("{commit}:{prefix}") };
-    let archive = git(&["archive", "--format=tar", &tree])?;
-    if !archive.status.success() {
+    // only what reading the changed components' APIs needs, not the whole repository (thousands of files a large repo
+    // pays seconds to minutes for): nothing when no component changed; the changed components' folders when they're
+    // crates, Python projects or Java modules (their APIs are read from their own sources); every component's folder and the root's own files when a
+    // JavaScript package changed (TypeScript follows imports across packages); the whole tree for a package root
+    if seed_ids.is_empty() {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Err(anyhow!("git archive {tree}: {}", String::from_utf8_lossy(&archive.stderr).trim()));
+        return Ok(BaseApiChanges { seeds: seed_ids, api_changes: BTreeMap::new(), types: Default::default() });
     }
-    let unpacked = tar::Archive::new(std::io::Cursor::new(archive.stdout)).unpack(&tmp);
+    let entry_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id);
+    // (a crate's, a Python project's, a Java module's API is read from its own sources)
+    let own_toolchain = |dir: &str| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(dir)).is_some();
+    let js_seed = seed_ids.iter().filter_map(|id| entry_of(id)).any(|e| !own_toolchain(e.root_dir()));
+    let whole = bitmap.entries.iter().any(|e| e.is_package_root() || e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && js_seed);
+    let mut pathspecs: Vec<String> = Vec::new();
+    if !whole {
+        let wanted: BTreeSet<String> = if js_seed {
+            bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| d != crate::workspace::files::WORKSPACE_ROOT_DIR).collect()
+        } else {
+            seed_ids.iter().filter_map(|id| entry_of(id)).map(|e| e.root_dir().to_string()).collect()
+        };
+        // (only the folders the base has: a component new since base has nothing to extract)
+        let listed = git(&["ls-tree", "-r", "-d", "--name-only", &tree])?;
+        let at_base: BTreeSet<String> = String::from_utf8_lossy(&listed.stdout).lines().map(String::from).collect();
+        pathspecs.extend(wanted.into_iter().filter(|d| at_base.contains(d)));
+        if js_seed {
+            let top = git(&["ls-tree", "--name-only", &tree])?;
+            let dirs: BTreeSet<&str> = at_base.iter().map(|d| d.split('/').next().unwrap_or(d)).collect();
+            pathspecs.extend(String::from_utf8_lossy(&top.stdout).lines().filter(|n| !dirs.contains(n)).map(String::from));
+        }
+    }
+    // (every changed component new since base: nothing to extract)
+    let extract = whole || !pathspecs.is_empty();
+    let mut args: Vec<&str> = vec!["archive", "--format=tar", &tree];
+    if !whole {
+        args.push("--");
+        args.extend(pathspecs.iter().map(String::as_str));
+    }
+    let unpacked = if extract {
+        let archive = git(&args)?;
+        if !archive.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(anyhow!("git archive {tree}: {}", String::from_utf8_lossy(&archive.stderr).trim()));
+        }
+        tar::Archive::new(std::io::Cursor::new(archive.stdout)).unpack(&tmp)
+    } else {
+        Ok(())
+    };
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(anyhow!("extracting {base}: {e}"));
@@ -422,9 +491,12 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
                 partial.entry(id.to_string()).or_insert(why);
             }
             let mut changes = crate::api::package_diff(&before, &now);
-            // the exports left to inference: TypeScript compares what syntax can't see
-            changes.extend(crate::api::inferred_probes(&before, &now));
-            typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
+            // the exports left to inference: TypeScript compares what syntax can't see (a JS/TS package's only: a
+            // crate's, a Python project's or a Java module's types are read from their own sources)
+            if crate::toolchain::Toolchain::of(&ws.root, &now_dir).is_none() {
+                changes.extend(crate::api::inferred_probes(&before, &now));
+                typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
+            }
             changes
         } else {
             // new since base: its whole API is added

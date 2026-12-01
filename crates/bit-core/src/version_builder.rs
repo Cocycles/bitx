@@ -92,7 +92,16 @@ pub fn build(
     // a workspace env's env.jsonc patterns, as the env has them now: each name's aspect group (the env's own names
     // keyed by the env)
     if let (Some(env), Some(named)) = (env_bare.as_deref(), env_id.as_deref().and_then(|e| crate::fs_version::workspace_env_jsonc_named_patterns(ctx, e))) {
-        crate::env_aspects::apply_env_jsonc_patterns(&mut dev_patterns, &named, env);
+        // keyed by the env as it's loaded (dev-files: the env's id with its version - a workspace env at its .bitmap
+        // version, before this run versions it)
+        let keyed = match env_id.as_deref().filter(|e| e.contains('@')) {
+            Some(full) => full.to_string(),
+            None => match ctx.components.get(&ctx.parse_id(env).0).map(|(v, _)| v.as_str()).filter(|v| !v.is_empty()) {
+                Some(v) => format!("{env}@{v}"),
+                None => env.to_string(),
+            },
+        };
+        crate::env_aspects::apply_env_jsonc_patterns(&mut dev_patterns, &named, &keyed);
     }
     // which files are previews (crate::previews). bitx's own `*.preview.*` pattern becomes the compositions
     // aspect's dev pattern only for a component with a file it matches: one without records exactly what legacy does
@@ -203,7 +212,7 @@ pub fn build(
                         p => p.clone(),
                     };
                     let deps = dr_dependencies(&issues, env_dependency(ctx, &issues, env_bare.as_deref()));
-                    let policy = issues.ordered.policy.iter().map(|p| p.to_recorded()).collect();
+                    let policy = record_policy(&issues.ordered.policy, &deps);
                     e["data"] = dep_resolver_data(&e["data"], pkg_name, deps, policy);
                 }
                 DEV_FILES_ASPECT => {
@@ -265,9 +274,66 @@ pub fn build(
         // a component aspect the merged config no longer has (removed with "-", left out of a component.json that
         // doesn't propagate) leaves the Version too; core aspects stay, they're re-added on every load
         exts.retain(|e| !e.get("extensionId").is_some_and(|x| x.is_object()) || ext_id(e).is_some_and(|n| issues.extensions.iter().any(|(k, _, _)| *k == n)));
+        // an aspect listed twice (an older Bit's Version can have that) is one: legacy merges the extension lists with
+        // lodash's unionWith, which keeps the first entry of an id
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        exts.retain(|e| ext_id(e).is_none_or(|n| seen_ids.insert(n)));
+        add_extension_dependencies(exts, &issues);
     }
     let _ = (ENVS_ASPECT, id);
     Ok(Built { value: v, issues })
+}
+
+/// Every component aspect the Version records is a dev dependency of the component, not only its env (legacy's
+/// ComponentDependencyFactory.fromLegacyComponent: transformLegacyComponentExtensionToSerializedDependency for each
+/// extension with an extensionId, in the extensions' order, after the runtime, dev and peer components). The env's
+/// entry ([`env_dependency`]) keeps its place among them; the others are added around it.
+fn add_extension_dependencies(exts: &mut [Value], issues: &FsIssues) {
+    let aspects: Vec<(ComponentId, String)> = exts
+        .iter()
+        .filter_map(|e| {
+            let x = e.get("extensionId").filter(|x| x.is_object())?;
+            let id = ComponentId::new(x["scope"].as_str()?, x["name"].as_str()?);
+            Some((id, x["version"].as_str().unwrap_or_default().to_string()))
+        })
+        .collect();
+    if aspects.is_empty() {
+        return;
+    }
+    let Some(dr) = exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(DEP_RESOLVER_ASPECT)) else { return };
+    let Some(deps) = dr["data"]["dependencies"].as_array_mut() else { return };
+    let is_ext = |d: &Value| d["__type"] == "component" && d["isExtension"] == true;
+    let recorded: Vec<Value> = deps.iter().filter(|d| is_ext(d)).cloned().collect();
+    let at = deps.iter().position(|d| is_ext(d)).unwrap_or_else(|| deps.iter().rposition(|d| d["__type"] == "component").map_or(0, |i| i + 1));
+    deps.retain(|d| !is_ext(d));
+    let mut list: Vec<Value> = Vec::new();
+    for (id, version) in &aspects {
+        let same = |d: &&Value| d["componentId"]["scope"] == id.scope.as_str() && d["componentId"]["name"] == id.name.as_str();
+        if let Some(d) = recorded.iter().find(same) {
+            list.push(d.clone());
+            continue;
+        }
+        let pkg = crate::deps::detect::component_package_name(id);
+        let (id_str, ver_str, cid_val) = comp_dep_fields(id, version);
+        let mut m = Map::new();
+        m.insert("id".into(), json!(id_str));
+        m.insert("version".into(), json!(ver_str));
+        m.insert("__type".into(), json!("component"));
+        m.insert("lifecycle".into(), json!("dev"));
+        m.insert("source".into(), json!(source_of(&issues.ordered.policy, &pkg, "auto")));
+        m.insert("componentId".into(), cid_val);
+        m.insert("isExtension".into(), json!(true));
+        m.insert("packageName".into(), json!(pkg));
+        list.push(Value::Object(m));
+    }
+    // an extension entry no aspect stands for (an env recorded without its extension entry) keeps its place
+    for d in recorded {
+        if !list.iter().any(|l| l["componentId"]["scope"] == d["componentId"]["scope"] && l["componentId"]["name"] == d["componentId"]["name"]) {
+            list.push(d);
+        }
+    }
+    let at = at.min(deps.len());
+    deps.splice(at..at, list);
 }
 
 /// JavaScript's falsiness for a JSON value (null, false, 0, ""; arrays and objects are truthy).
@@ -324,6 +390,35 @@ fn ordered_overrides(overrides: &BTreeMap<String, BTreeMap<String, String>>, ord
 
 /// The dependency-resolver data: legacy assigns its new data over the loaded component's (upsertExtensionData:
 /// Object.assign), so the keys the previous data had keep their place and the rest follow.
+/// The policy as recorded. A pnpm workspace protocol (`workspace:^` from a package workspace's package.json) isn't a
+/// version a scope accepts (it validates each policy version as semver and refuses the Version): it's resolved as
+/// `pnpm publish` resolves it, against the version recorded for that component dependency - `workspace:^` →
+/// `^<version>`, `workspace:~` → `~<version>`, `workspace:*` → `<version>`, `workspace:<range>` → `<range>`. One with no
+/// component dependency to resolve against is left out.
+fn record_policy(policy: &[crate::env_policy::PolicyEntry], deps: &[Value]) -> Vec<Value> {
+    policy
+        .iter()
+        .filter_map(|p| {
+            let Some(spec) = p.version.strip_prefix("workspace:") else { return Some(p.to_recorded()) };
+            // (a snap on a lane is a hash: recorded as legacy's snapToSemver `0.0.0-<hash>`, which semver accepts)
+            let version = deps.iter().find(|d| d["__type"] == "component" && d["packageName"] == p.name.as_str()).and_then(|d| d["version"].as_str())?;
+            let version = crate::config_merge::snap_to_semver(version);
+            let version = version.as_str();
+            let resolved = match spec {
+                "^" | "~" => format!("{spec}{version}"),
+                "*" | "" => version.to_string(),
+                range => range.to_string(),
+            };
+            let mut entry = p.clone();
+            entry.version = resolved.clone();
+            if let Some(Value::Object(v)) = entry.value.as_mut() {
+                v.insert("version".into(), resolved.into());
+            }
+            Some(entry.to_recorded())
+        })
+        .collect()
+}
+
 fn dep_resolver_data(old: &Value, package_name: Value, dependencies: Vec<Value>, policy: Vec<Value>) -> Value {
     let mut data = Map::new();
     for (k, v) in old.as_object().into_iter().flatten() {
@@ -411,14 +506,14 @@ fn dr_dependencies(issues: &FsIssues, env: Option<(ComponentId, String)>) -> Vec
         out.push(comp(&d.id, &d.version, "dev", false, &d.package_name));
     }
     // env peers that are components
-    for (id, version, range, pkg, optional) in &issues.env_peer_components {
+    for (id, version, range, pkg, optional, source) in &issues.env_peer_components {
         let mut m = Map::new();
         m.insert("id".into(), format!("{id}@{version}").into());
         m.insert("version".into(), version.clone().into());
         m.insert("versionRange".into(), range.clone().into());
         m.insert("__type".into(), "component".into());
         m.insert("lifecycle".into(), "peer".into());
-        m.insert("source".into(), "env".into());
+        m.insert("source".into(), source.clone().into());
         if let Some(o) = optional {
             m.insert("optional".into(), (*o).into());
         }
@@ -691,7 +786,7 @@ mod dependency_resolver_tests {
     fn components_are_runtime_dev_peer_then_the_env() {
         let mut issues = FsIssues::default();
         issues.ordered.components = vec![comp("button", false, None), comp("theme", false, Some("^1.0.0")), comp("tester", true, None)];
-        issues.env_peer_components.push((ComponentId::new("acme.ui", "icon"), "1.0.0".into(), "^1.0.0".into(), "@acme/ui.icon".into(), None));
+        issues.env_peer_components.push((ComponentId::new("acme.ui", "icon"), "1.0.0".into(), "^1.0.0".into(), "@acme/ui.icon".into(), None, "env".into()));
         issues.ordered.packages.push(OrderedPackageDep { name: "react".into(), version: "^19.0.0".into(), lifecycle: "peer", source: "env".into(), optional: None, hidden: None });
         let env = Some((ComponentId::new("acme.envs", "react-env"), "2.0.0".into()));
         let got: Vec<(String, String)> = dr_dependencies(&issues, env).iter().map(|d| (d["id"].as_str().unwrap().to_string(), d["lifecycle"].as_str().unwrap().to_string())).collect();
@@ -718,6 +813,29 @@ mod dependency_resolver_tests {
 
     /// toLegacyDepsOverrides fills each lifecycle's object in policy order (config first, then the env's own peers
     /// reversed), not sorted.
+    #[test]
+    fn workspace_protocol_policy_is_recorded_as_a_version() {
+        let entry = |name: &str, version: &str| crate::env_policy::PolicyEntry {
+            name: name.into(),
+            version: version.into(),
+            lifecycle: "runtime".into(),
+            force: false,
+            source: "config".into(),
+            optional: None,
+            value: None,
+            hidden: None,
+            force_first: false,
+        };
+        let deps = vec![
+            json!({ "__type": "component", "packageName": "@acme/dough", "version": "1.2.1" }),
+            json!({ "__type": "component", "packageName": "@acme/oven", "version": "0.0.0-abc" }),
+            json!({ "__type": "component", "packageName": "@acme/money", "version": "69e7c9be269aad813007cea2931a75c9ad99d8d1" }),
+        ];
+        let policy = [entry("@acme/dough", "workspace:^"), entry("@acme/oven", "workspace:*"), entry("@acme/dough", "workspace:~"), entry("@acme/gone", "workspace:^"), entry("react", "^19.0.0"), entry("@acme/money", "workspace:^")];
+        let versions: Vec<String> = record_policy(&policy, &deps).iter().map(|p| p["value"]["version"].as_str().unwrap().to_string()).collect();
+        assert_eq!(versions, ["^1.2.1", "0.0.0-abc", "~1.2.1", "^19.0.0", "^0.0.0-69e7c9be269aad813007cea2931a75c9ad99d8d1"]);
+    }
+
     #[test]
     fn overrides_follow_the_policy_order() {
         let mut ov: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();

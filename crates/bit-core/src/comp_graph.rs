@@ -71,7 +71,7 @@ pub(crate) fn flattened_edges(repo: &Repository, remote: &crate::remote::Remote,
 pub(crate) fn prefetch(repo: &Repository, remote: &crate::remote::Remote, batch: &[(ComponentId, String)]) {
     let missing_models: Vec<ComponentId> = batch.iter().filter(|(i, _)| ModelComponent::load(repo, i).ok().flatten().is_none()).map(|(i, _)| i.clone()).collect();
     if !missing_models.is_empty() {
-        let _ = crate::import::fetch_main_heads(repo, remote, &missing_models);
+        fetch_models(repo, remote, &missing_models);
     }
     let hashes: Vec<(ComponentId, String)> = batch
         .iter()
@@ -103,14 +103,31 @@ pub(crate) fn prefetch(repo: &Repository, remote: &crate::remote::Remote, batch:
     }
 }
 
+/// Components' Component objects from their scopes: as import fetches main's heads (which records them in the
+/// scope's index and remote refs), or in read-only mode only the objects, into its temporary store.
+fn fetch_models(repo: &Repository, remote: &crate::remote::Remote, ids: &[ComponentId]) {
+    if !crate::read_only::on() {
+        let _ = crate::import::fetch_main_heads(repo, remote, ids);
+        return;
+    }
+    let mut by_scope: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for id in ids.iter().filter(|i| !i.scope.is_empty()) {
+        by_scope.entry(id.scope.as_str()).or_default().push(id.object_hash());
+    }
+    for (scope, hashes) in by_scope {
+        let _ = crate::import::fetch_objects_into(repo, remote, scope, None, &hashes);
+    }
+}
+
 /// A component's Version at `version` (empty: its head), imported first when it isn't local, like legacy.
 fn load_version(repo: &Repository, remote: &crate::remote::Remote, id: &ComponentId, version: &str) -> Result<Option<Version>> {
-    if ModelComponent::load(repo, id)?.is_none() && !id.scope.is_empty() {
-        let _ = crate::import::fetch_main_heads(repo, remote, std::slice::from_ref(id));
+    let fetch = !id.scope.is_empty();
+    if ModelComponent::load(repo, id)?.is_none() && fetch {
+        fetch_models(repo, remote, std::slice::from_ref(id));
     }
     let Some(m) = ModelComponent::load(repo, id)? else { return Ok(None) };
     let Some(h) = m.resolve(version) else { return Ok(None) };
-    if Version::load(repo, &h)?.is_none() && !id.scope.is_empty() {
+    if Version::load(repo, &h)?.is_none() && fetch {
         let _ = crate::checkout::fetch_version(repo, remote, id, &h);
     }
     Version::load(repo, &h)

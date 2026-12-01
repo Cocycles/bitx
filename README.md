@@ -4,23 +4,23 @@
 
 Your code lives in repositories. Your software doesn't.
 
-Applications, services and libraries form connected systems, each with its own API, version and
-dependencies. Yet the software we build stays fragmented across repositories, tools and teams.
+Applications, services and libraries connect within monorepos and across repositories. AI can generate
+code faster than ever, but understanding what exists, how it connects, and what changes might break
+remains hard.
 
-**bitx makes software units and their relationships first-class.** It discovers the software in your existing
-Git repositories and gives each unit an identity, a public contract, a version and a place in a connected
-graph. Use that graph to understand, version and reuse software, and connect it to Bit Cloud to make it
-available across repositories, teams and AI agents.
+**bitx makes software units and their relationships first-class.** It discovers them in your existing Git
+repositories, giving each its own identity, public API and version in a connected graph. Developers and
+AI agents can use that graph to understand software, see what changes affect, and build on what's
+already there.
 
-It works on your existing repositories, alongside the tools you already use. No migration, and no cloud
-account needed to understand your local workspace.
+Works alongside Git and your existing tools. No migration, no account needed.
 
 > **Alpha.** Commands and output may change between releases.
 
 ## Quick start
 
 ```sh
-npm i -g @cocycles/bitx@next
+npm i -g @cocycles/bitx
 bitx init       # discover the software units in your repo
 ```
 
@@ -66,7 +66,10 @@ $ bitx api payments
      PaymentStatus = "paid" | "declined"
 ```
 
-`bitx graph` draws the units and their dependencies, and every command has `--json` output.
+`bitx graph` shows how the units connect: apps and services, then the libraries they use, each with what it uses
+and what uses it. `bitx graph payments` gives one unit's "uses" and "used by" trees, `--changed` what your
+branch touches, `--mermaid` a diagram GitHub renders, and `bitx graph acme.payments` (or `bitx graph acme`) a scope's
+or an org's graph on bit.cloud. Every command has `--json` output.
 
 ## See what breaks. Ship what doesn't.
 

@@ -305,3 +305,45 @@ fn remove_drops_the_aspect_from_workspace_jsonc() {
     h.bit("remove my-aspect --silent");
     assert!(!h.read("workspace.jsonc").contains(&format!("\"{R}/my-aspect\"")), "{}", h.read("workspace.jsonc"));
 }
+
+// a dependency soft-removed in its scope (deleted and exported from another workspace)
+
+/// comp1 → comp2 exported; comp2 deleted in another workspace and the deletion exported; comp1 imported into a third
+/// workspace, with comp2's objects (its head records the removal).
+fn dependency_removed_on_the_remote() -> (Helper, Helper) {
+    let a = exported_two();
+    let b = a.another_workspace("ws2", R);
+    b.bit(&format!("import {R}/comp2 -x"));
+    b.bit("delete comp2 --silent");
+    b.bit("tag");
+    b.bit("export");
+    let c = a.another_workspace("ws3", R);
+    c.bit(&format!("import {R}/comp1 -x"));
+    c.bit(&format!("import {R}/comp2 --objects"));
+    (a, c)
+}
+
+/// legacy's addRemovedDepIssue: a dependency whose model is removed at the version depended on (its head's
+/// teambit.component/remove) is a RemovedDependencies issue, with the dependency's id and version.
+#[test]
+fn a_dependency_removed_on_the_remote_is_a_removed_dependency() {
+    let (_a, c) = dependency_removed_on_the_remote();
+    let s = c.status();
+    let issue = s["componentsWithIssues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["id"].as_str().unwrap_or_default().starts_with(&format!("{R}/comp1")))
+        .flat_map(|e| e["issues"].as_array().cloned().unwrap_or_default())
+        .find(|i| i["type"] == "RemovedDependencies")
+        .unwrap_or_else(|| panic!("{s}"));
+    assert_eq!(issue["data"], json!([format!("{R}/comp2@0.0.1")]), "{s}");
+}
+
+/// RemovedDependencies blocks a snap (legacy's isTagBlocker)
+#[test]
+fn a_dependency_removed_on_the_remote_blocks_the_snap() {
+    let (_a, c) = dependency_removed_on_the_remote();
+    let out = c.fails("snap --unmodified -m blocked");
+    assert!(out.contains("RemovedDependencies") || out.contains("removed"), "{out}");
+}
