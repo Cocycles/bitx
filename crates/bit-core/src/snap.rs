@@ -793,6 +793,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // Cargo.lock - the tool's source of truth) - in bitx's own schema, which legacy Bit skips
     {
         let version_of: HashMap<ComponentId, String> = preps.iter().map(|p| (p.s.id.clone(), p.name.clone())).collect();
+        // rootDir → the version it has after this snap (a path dependency's requirement, in a crate's recorded manifest)
+        let dir_versions: HashMap<String, String> = bitmap
+            .entries
+            .iter()
+            .map(|e| (crate::core_envs::normalize(e.root_dir()), version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string())))
+            .collect();
         let mut locks: HashMap<crate::toolchain::Toolchain, Option<Value>> = HashMap::new();
         // per env: a workspace package's lock purl → (`id@version`, its purl at that version)
         let mut components: HashMap<crate::toolchain::Toolchain, HashMap<String, (String, String)>> = HashMap::new();
@@ -821,7 +827,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let Some(root) = lock["roots"][name.as_str()].as_str() else { continue };
             // (the toolchain's version, asked once per workspace; the requirement, the component's own)
             let tools = env.toolchains(&ws.root, &dir);
-            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&t).unwrap_or(&HashMap::new()), &tools) {
+            // (a crate's Cargo.toml with its workspace inheritance resolved: what sign builds it with)
+            let mut manifests = serde_json::Map::new();
+            if t == crate::toolchain::Toolchain::Cargo {
+                if let Some(m) = crate::cargo::resolved_manifest(&ws.root, &dir) {
+                    manifests.insert("Cargo.toml".into(), Value::String(crate::cargo::at_versions(&m, p.entry.root_dir(), &dir_versions)));
+                }
+            }
+            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&t).unwrap_or(&HashMap::new()), &tools, &manifests) {
                 let src = RawObject::source(bytes);
                 b.v["dependenciesGraphRef"] = src.hash.clone().into();
                 b.sources.push(src);

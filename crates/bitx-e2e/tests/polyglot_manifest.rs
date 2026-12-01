@@ -423,6 +423,10 @@ fn a_tag_records_each_crates_dependency_graph_from_cargo_lock() {
     );
     assert_eq!(g["packages"]["pkg:cargo/core@0.3.2"]["component"], "my-scope/core@0.3.2", "{g}");
     assert_eq!(g["packages"]["pkg:cargo/itoa@1.0.19"]["hashes"], serde_json::json!(["sha256:3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"]), "{g}");
+    // the Cargo.toml it builds with outside the workspace: its own version left to the Version, its path dependency
+    // pinned to the version this tag gave it
+    let manifest = g["manifests"]["Cargo.toml"].as_str().unwrap_or_default();
+    assert!(manifest.contains("name = \"cli\"") && !manifest.contains("1.0.0") && manifest.contains("\"=0.3.2\""), "{manifest}");
     // a change that leaves its dependencies alone: the next version shares the graph object
     let (v1, _) = head_graph(&h, "my-scope/cli");
     git(&h, &["commit", "-qam", "tagged"]);
