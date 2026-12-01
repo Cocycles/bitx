@@ -92,7 +92,16 @@ pub fn build(
     // a workspace env's env.jsonc patterns, as the env has them now: each name's aspect group (the env's own names
     // keyed by the env)
     if let (Some(env), Some(named)) = (env_bare.as_deref(), env_id.as_deref().and_then(|e| crate::fs_version::workspace_env_jsonc_named_patterns(ctx, e))) {
-        crate::env_aspects::apply_env_jsonc_patterns(&mut dev_patterns, &named, env);
+        // keyed by the env as it's loaded (dev-files: the env's id with its version - a workspace env at its .bitmap
+        // version, before this run versions it)
+        let keyed = match env_id.as_deref().filter(|e| e.contains('@')) {
+            Some(full) => full.to_string(),
+            None => match ctx.components.get(&ctx.parse_id(env).0).map(|(v, _)| v.as_str()).filter(|v| !v.is_empty()) {
+                Some(v) => format!("{env}@{v}"),
+                None => env.to_string(),
+            },
+        };
+        crate::env_aspects::apply_env_jsonc_patterns(&mut dev_patterns, &named, &keyed);
     }
     // which files are previews (crate::previews). bitx's own `*.preview.*` pattern becomes the compositions
     // aspect's dev pattern only for a component with a file it matches: one without records exactly what legacy does
@@ -265,6 +274,10 @@ pub fn build(
         // a component aspect the merged config no longer has (removed with "-", left out of a component.json that
         // doesn't propagate) leaves the Version too; core aspects stay, they're re-added on every load
         exts.retain(|e| !e.get("extensionId").is_some_and(|x| x.is_object()) || ext_id(e).is_some_and(|n| issues.extensions.iter().any(|(k, _, _)| *k == n)));
+        // an aspect listed twice (an older Bit's Version can have that) is one: legacy merges the extension lists with
+        // lodash's unionWith, which keeps the first entry of an id
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        exts.retain(|e| ext_id(e).is_none_or(|n| seen_ids.insert(n)));
         add_extension_dependencies(exts, &issues);
     }
     let _ = (ENVS_ASPECT, id);
@@ -493,14 +506,14 @@ fn dr_dependencies(issues: &FsIssues, env: Option<(ComponentId, String)>) -> Vec
         out.push(comp(&d.id, &d.version, "dev", false, &d.package_name));
     }
     // env peers that are components
-    for (id, version, range, pkg, optional) in &issues.env_peer_components {
+    for (id, version, range, pkg, optional, source) in &issues.env_peer_components {
         let mut m = Map::new();
         m.insert("id".into(), format!("{id}@{version}").into());
         m.insert("version".into(), version.clone().into());
         m.insert("versionRange".into(), range.clone().into());
         m.insert("__type".into(), "component".into());
         m.insert("lifecycle".into(), "peer".into());
-        m.insert("source".into(), "env".into());
+        m.insert("source".into(), source.clone().into());
         if let Some(o) = optional {
             m.insert("optional".into(), (*o).into());
         }
@@ -773,7 +786,7 @@ mod dependency_resolver_tests {
     fn components_are_runtime_dev_peer_then_the_env() {
         let mut issues = FsIssues::default();
         issues.ordered.components = vec![comp("button", false, None), comp("theme", false, Some("^1.0.0")), comp("tester", true, None)];
-        issues.env_peer_components.push((ComponentId::new("acme.ui", "icon"), "1.0.0".into(), "^1.0.0".into(), "@acme/ui.icon".into(), None));
+        issues.env_peer_components.push((ComponentId::new("acme.ui", "icon"), "1.0.0".into(), "^1.0.0".into(), "@acme/ui.icon".into(), None, "env".into()));
         issues.ordered.packages.push(OrderedPackageDep { name: "react".into(), version: "^19.0.0".into(), lifecycle: "peer", source: "env".into(), optional: None, hidden: None });
         let env = Some((ComponentId::new("acme.envs", "react-env"), "2.0.0".into()));
         let got: Vec<(String, String)> = dr_dependencies(&issues, env).iter().map(|d| (d["id"].as_str().unwrap().to_string(), d["lifecycle"].as_str().unwrap().to_string())).collect();

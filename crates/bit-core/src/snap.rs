@@ -690,8 +690,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     file_entries.push(json!({ "file": src.hash, "relativePath": f.relative_path, "name": name, "test": test }));
                     sources.push(src);
                 }
-                let mut v = crate::version_builder::build(&ctx, &p.entry, &files, &hashes, &base, file_entries)?.value;
-                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file());
+                let built = crate::version_builder::build(&ctx, &p.entry, &files, &hashes, &base, file_entries)?;
+                let mut v = built.value;
+                align_env_data(&mut v, &repo, &ctx, &p.s.id, p.entry.main_file(), built.issues.env.as_deref());
                 // the resolved package tree (legacy dependenciesGraphRef): computed below, once every version is built
                 v.as_object_mut().unwrap().shift_remove("dependenciesGraphRef");
                 Ok(BuiltVersion { v, base, sources, files: files.len() })
@@ -1191,8 +1192,27 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
             false
         };
+        let cycle: IdSet<u32> = self_nodes.iter().enumerate().filter(|(i, start)| in_cycle(*i, **start)).map(|(_, s)| *s).collect();
+        // a component depending on a cycle member (directly or not) took that member's graph before it was complete:
+        // its closure is recomputed too (legacy flattens over the whole graph)
+        let reaches_cycle = |start: u32| -> bool {
+            let mut seen: IdSet<u32> = IdSet::default();
+            let mut stack = vec![start];
+            while let Some(n) = stack.pop() {
+                let next = sub_flat_of.get(&n).into_iter().flatten().copied().chain(adj.get(&n).into_iter().flatten().map(|e| e.1));
+                for m in next {
+                    if m != start && cycle.contains(&m) {
+                        return true;
+                    }
+                    if seen.insert(m) {
+                        stack.push(m);
+                    }
+                }
+            }
+            false
+        };
         for (i, start) in self_nodes.iter().enumerate() {
-            if !in_cycle(i, *start) {
+            if cycle.is_empty() || !(cycle.contains(start) || reaches_cycle(*start)) {
                 continue;
             }
             let mut seen: Vec<u32> = Vec::new();
@@ -2505,12 +2525,16 @@ fn docs_in_parallel(bit_dir: &std::path::Path, files: &[Value], mdx: &[&String])
 /// Version whose envs config and data name different envs is one bit.cloud refuses ("env id X is different from the
 /// id in the envs aspect config Y"). The builder's planned tasks, the package.json changes and the dependency graph
 /// follow from the envs data later in the snap.
-pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_version::WorkspaceContext, id: &ComponentId, main_file: &str) {
+/// `calculated`: the env the component's config resolves to now ([`crate::fs_version::FsIssues::env`]) - with nothing on
+/// the envs aspect's config, the first env among its aspects (legacy's calculateEnvId), which may not be the one an
+/// older snap recorded (its env didn't load then, and Bit fell back to its default env).
+pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_version::WorkspaceContext, id: &ComponentId, main_file: &str, calculated: Option<&str>) {
     use crate::env_aspects::PREVIEW_ASPECT;
     let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
     let Some(exts) = v["extensions"].as_array() else { return };
     let Some(envs) = exts.iter().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::ENVS_ASPECT)) else { return };
-    let (Some(configured), Some(recorded)) = (envs["config"]["env"].as_str().map(bare), envs["data"]["id"].as_str().map(bare)) else { return };
+    let configured = envs["config"]["env"].as_str().map(bare).or_else(|| calculated.map(bare));
+    let (Some(configured), Some(recorded)) = (configured, envs["data"]["id"].as_str().map(bare)) else { return };
     if configured == recorded {
         return;
     }
@@ -2524,6 +2548,13 @@ pub(crate) fn align_env_data(v: &mut Value, repo: &Repository, ctx: &crate::fs_v
                 .flatten()
         })
         .unwrap_or_else(|| configured.clone());
+    // an exported env is asked the way the snap asks envs (the batch probe, which loads it as the workspace does) before
+    // its data is read; one at a time, so components realigned to the same env share one answer
+    if env.contains('@') && !crate::env_policy::is_core_env(&env) && !ctx.components.contains_key(&ctx.parse_id(&configured).0) {
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::env_aspects::prewarm(&ctx.root, &[(env.clone(), false, main_file.to_string())]);
+    }
     let wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
     let rel_paths: Vec<String> = v["files"].as_array().into_iter().flatten().filter_map(|f| f["relativePath"].as_str().map(String::from)).collect();
     let Some(exts) = v["extensions"].as_array_mut() else { return };
@@ -2566,7 +2597,10 @@ pub(crate) fn fill_env_aspects(base: &mut Version, repo: &Repository, ctx: &crat
     let has = |v: &Version, name: &str| v.value["extensions"].as_array().is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some(name)));
     let lacks_env_aspects = ![PREVIEW_ASPECT, COMPOSITIONS_ASPECT, DOCS_ASPECT].iter().all(|n| has(base, n));
     let older_bit = base.value["schema"].as_str().is_some_and(|s| s != CURRENT_VERSION_SCHEMA);
-    if !lacks_env_aspects && !older_bit {
+    // a version without the schema aspect (an older Bit's, also one of schema "2.0.0"): legacy adds the aspects its load
+    // computes after the stored ones, in the order it computes them
+    let appends = older_bit || !has(base, SCHEMA_ASPECT);
+    if !lacks_env_aspects && !appends {
         return;
     }
     let Some(env) = base.env() else { return };
@@ -2575,12 +2609,12 @@ pub(crate) fn fill_env_aspects(base: &mut Version, repo: &Repository, ctx: &crat
     for (name, data) in wanted {
         if let Some(e) = exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(name)) {
             // the preview settings as the env gives them now (legacy's preview data replaces the stored one on load)
-            if older_bit && name == PREVIEW_ASPECT && data.as_object().is_some_and(|d| d.keys().any(|k| e["data"].get(k).is_none())) {
+            if appends && name == PREVIEW_ASPECT && data.as_object().is_some_and(|d| d.keys().any(|k| e["data"].get(k).is_none())) {
                 e["data"] = data;
             }
             continue;
         }
-        let at = if name == SCHEMA_ASPECT && older_bit {
+        let at = if appends {
             exts.len()
         } else {
             exts.iter().position(|e| ext_id(e).as_deref() == Some(crate::env_aspects::BUILDER_ASPECT)).unwrap_or(exts.len())

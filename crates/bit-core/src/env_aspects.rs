@@ -600,7 +600,11 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     }
     // v2: with preview settings
     let cache = crate::platform::bitx_dir().join("env-data").join(format!("{}.v2.json", env.replace(['/', '@'], "_")));
-    let data: Value = match std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+    // the batch probe's answer for the env (prewarm, the snap's first step) when it has one: it loads the env as the
+    // workspace does, where the single-env probe below can fail to (the env then looks unloadable, and its data falls
+    // back to Bit's default env's although Bit loads it)
+    let batch = env_key(root, env, false).and_then(|key| cached(root, &key)).filter(|d| d["aspects"].is_object());
+    let data: Value = match batch.or_else(|| std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice(&b).ok())) {
         Some(d) => d,
         None => {
             if !first_time(&format!("probe\n{}\n{env}", root.display())) {
@@ -905,9 +909,16 @@ pub fn apply_env_jsonc_patterns(groups: &mut Vec<(String, Vec<String>)>, named: 
             None => from_env.push((key.to_string(), list.collect())),
         }
     }
+    let bare = |k: &str| k.split('@').next().unwrap_or(k).to_string();
     for (key, pats) in from_env {
-        match groups.iter_mut().find(|(k, _)| k.split('@').next() == Some(key.as_str())) {
-            Some(g) => g.1 = pats,
+        match groups.iter_mut().find(|(k, _)| bare(k) == bare(&key)) {
+            Some(g) => {
+                // (the env's own group keyed by the env as loaded now)
+                if key.contains('@') {
+                    g.0 = key;
+                }
+                g.1 = pats;
+            }
             None => groups.push((key, pats)),
         }
     }
@@ -1026,6 +1037,21 @@ mod cache_path_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the env's own group of env.jsonc patterns is keyed by the env as loaded (its id with its version): a new group
+    /// takes that key, and a group the parent keyed by another version of the env (or none) is rekeyed
+    #[test]
+    fn env_jsonc_patterns_are_keyed_by_the_env_with_its_version() {
+        let named: Map<String, Value> = serde_json::from_value(json!({ "tests": ["**/*.spec.*"], "fixtures": ["**/*.fixture.*"] })).unwrap();
+        let mut groups = vec![("config".to_string(), vec![]), ("teambit.defender/tester".to_string(), vec!["x".to_string()])];
+        apply_env_jsonc_patterns(&mut groups, &named, "acme.envs/my-env@abc");
+        assert_eq!(groups[1], ("teambit.defender/tester".to_string(), vec!["**/*.spec.*".to_string()]));
+        assert_eq!(groups[2], ("acme.envs/my-env@abc".to_string(), vec!["**/*.fixture.*".to_string()]));
+        let mut stale = vec![("acme.envs/my-env".to_string(), vec!["old".to_string()])];
+        apply_env_jsonc_patterns(&mut stale, &named, "acme.envs/my-env@def");
+        assert_eq!(stale.iter().find(|(k, _)| k.starts_with("acme.envs/my-env")).unwrap().0, "acme.envs/my-env@def");
+        assert_eq!(stale.iter().filter(|(k, _)| k.starts_with("acme.envs/my-env")).count(), 1);
+    }
     #[test]
     fn core_env_defaults_follow_legacy() {
         let node = core_defaults("teambit.harmony/node").unwrap();
