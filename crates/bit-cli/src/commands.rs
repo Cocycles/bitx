@@ -2509,7 +2509,10 @@ impl Cli {
             Cmd::EjectConf { pattern, propagate, override_ } => crate::component_cmds::eject_conf(&pattern, propagate, override_),
             Cmd::Internalize { pattern, revert, list, json } => crate::component_cmds::internalize(pattern.as_deref(), revert, list, json),
             Cmd::Undeprecate { pattern } => crate::component_cmds::undeprecate(&pattern),
-            Cmd::Show { id, json, remote, classic, legacy } => crate::show_view::show(&id, json, remote, classic, legacy),
+            Cmd::Show { id, json, remote, classic, legacy } => {
+                crate::remote_cmds::fetch_pending_objects();
+                crate::show_view::show(&id, json, remote, classic, legacy)
+            }
             Cmd::Ripple { cmd } => match cmd {
                 None => crate::ripple_view::no_subcommand(),
                 Some(RippleCmd::List { all, owner, scope, lane, user, status, limit, json }) => crate::ripple_view::list(crate::ripple_view::ListFlags { all, owner, scope, lane, user, status, limit, json }),
@@ -2587,7 +2590,10 @@ impl Cli {
                 println!("{summary}");
                 Ok(())
             }
-            Cmd::Status { json, verbose, expand, warnings, classic, updates, strict, fail_on_error, .. } => crate::workspace_cmds::status(json, verbose, expand, warnings, classic, updates, strict, fail_on_error),
+            Cmd::Status { json, verbose, expand, warnings, classic, updates, strict, fail_on_error, .. } => {
+                crate::remote_cmds::fetch_pending_objects();
+                crate::workspace_cmds::status(json, verbose, expand, warnings, classic, updates, strict, fail_on_error)
+            }
             Cmd::List { patterns, env, scope, changed, outdated, new, sort, json, local_scope, namespace, ids } => {
                 crate::list_view::list(crate::list_view::ListOptions { patterns, env, scope, changed, outdated, new, sort, json, local_scope, namespace, ids })
             }
@@ -2617,6 +2623,9 @@ impl Cli {
             }
             Cmd::Dependents { component_name, json } => crate::graph_view::dependents(&component_name, json),
             Cmd::Graph { id, remote, layout, mermaid, dot, svg, png, depth, dependents, dependencies, changed, cycles, include_dependencies, json, .. } => {
+                if remote.is_none() {
+                    crate::remote_cmds::fetch_pending_objects();
+                }
                 crate::graph_view::graph(id.as_deref(), remote.as_deref(), &crate::graph_view::GraphOpts { layout, png, svg, mermaid, dot, json, cycles, include_dependencies, depth, dependents, dependencies, changed })
             }
             Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote } => {
@@ -2642,7 +2651,10 @@ impl Cli {
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
-            Cmd::Log { id, limit, json, parents, one_line, full_hash, full_message, .. } => crate::workspace_cmds::log(&id, limit, json, parents, one_line, full_hash, full_message),
+            Cmd::Log { id, limit, json, parents, one_line, full_hash, full_message, .. } => {
+                crate::remote_cmds::fetch_pending_objects();
+                crate::workspace_cmds::log(&id, limit, json, parents, one_line, full_hash, full_message)
+            }
             Cmd::Blame { filepath, include_message } => crate::ide::blame_cmd(&filepath, include_message),
             Cmd::DebugDeps { verbose } => crate::workspace_cmds::debug_deps(verbose),
             Cmd::DebugComponent { id } => crate::workspace_cmds::debug_component(&id),
@@ -3015,7 +3027,10 @@ impl Cli {
             Cmd::RefreshHeads => crate::remote_cmds::refresh_heads(),
             Cmd::Add { paths, id, main, namespace, scope, env, json, root } => crate::workspace_cmds::add(paths, id, main, namespace, scope, env, json, root),
             Cmd::Move { from, to } => crate::workspace_cmds::move_component(&from, &to),
-            Cmd::Start { port, no_browser, skip_compilation, .. } => crate::workspace_cmds::start_native(port, no_browser, skip_compilation),
+            Cmd::Start { port, no_browser, skip_compilation, .. } => {
+                crate::remote_cmds::fetch_pending_objects();
+                crate::workspace_cmds::start_native(port, no_browser, skip_compilation)
+            }
             Cmd::Whoami => crate::account_cmds::whoami(),
             Cmd::Login { port, no_browser, skip_config_update, machine_name, refresh_token } => {
                 crate::account_cmds::login(&bit_core::account::LoginOptions { port, no_browser, skip_config_update, machine_name, refresh_token })
@@ -3042,8 +3057,16 @@ impl Cli {
                 crate::switch_view::switch(&opts, verbose, skip_dependency_installation, json, branch)
             }
             Cmd::CheckTypes { pattern, unmodified, strict, json } => crate::component_cmds::check_types(pattern.as_deref(), unmodified, strict, json),
-            Cmd::Api { pattern, unmodified, full, diff, syntax, base, json } => crate::component_cmds::api(pattern.as_deref(), unmodified, full, diff, syntax, base.as_deref(), json),
-            Cmd::Impact { pattern, offline, details, json, base, repo, package } => crate::component_cmds::impact(pattern.as_deref(), offline, details, json, base.as_deref(), &repo, &package),
+            Cmd::Api { pattern, unmodified, full, diff, syntax, base, json } => {
+                crate::remote_cmds::fetch_pending_objects();
+                crate::component_cmds::api(pattern.as_deref(), unmodified, full, diff, syntax, base.as_deref(), json)
+            }
+            Cmd::Impact { pattern, offline, details, json, base, repo, package } => {
+                if !offline {
+                    crate::remote_cmds::fetch_pending_objects();
+                }
+                crate::component_cmds::impact(pattern.as_deref(), offline, details, json, base.as_deref(), &repo, &package)
+            }
             Cmd::Lint { pattern, changed, fix, fix_type, json } => warn_dangling_global_bit_links().and_then(|_| crate::component_cmds::defender(true, pattern.as_deref(), changed, fix, fix_type.as_deref(), false, json)),
             Cmd::Format { pattern, changed, check, json } => crate::component_cmds::defender(false, pattern.as_deref(), changed, false, None, check, json),
             Cmd::Watch => crate::remote_cmds::watch(),

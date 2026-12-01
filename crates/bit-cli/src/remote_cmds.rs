@@ -54,6 +54,46 @@ pub fn import_quiet(ids: Vec<String>) -> Result<()> {
     do_import(&ws, &Remote::new(), &ids, &opts).map(|_| ())
 }
 
+/// A manifest-mode workspace fresh from git (a clone, a pull of CI's versions): the versions bit.lock records whose
+/// objects the local scope doesn't have yet are fetched - what `bitx import` does - before a command that reads them,
+/// so the first `status` after `git clone` + `pnpm install` isn't a list of "objects missing". Best effort: not with
+/// `BITX_BIT_CLOUD=off`; a failure (offline, no access) leaves the command to report them as before. A .bitmap
+/// workspace keeps legacy's "please use bit import" note.
+pub fn fetch_pending_objects() {
+    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+        return;
+    }
+    let Ok(cwd) = std::env::current_dir() else { return };
+    let Ok(ws) = Workspace::find(&cwd) else { return };
+    if !ws.is_manifest_mode() {
+        return;
+    }
+    // bit.lock's exported versions whose Version object isn't here (read from bit.lock and the scope: no status)
+    let Ok(lock) = bit_core::workspace::manifest::read_lock(&ws.root) else { return };
+    let repo = bit_core::repo::Repository::open(&ws.scope_path).ok();
+    let have = |id: &bit_core::models::ComponentId, v: &str| {
+        repo.as_ref().is_some_and(|r| bit_core::models::ModelComponent::load(r, id).ok().flatten().and_then(|m| m.resolve(v)).is_some_and(|h| r.has(&h)))
+    };
+    let wanted: Vec<String> = lock
+        .values()
+        // (only exported versions: one tagged here and never exported has nothing to fetch)
+        .filter(|c| c["exported"].as_bool() == Some(true))
+        .filter_map(|c| Some((c["id"].as_str()?, c["version"].as_str().filter(|v| !v.is_empty())?)))
+        .filter(|(id, v)| {
+            // (bit.lock's ids always carry their scope, dotted or not)
+            let cid = bit_core::models::ComponentId::parse_scoped(id).0;
+            !cid.scope.is_empty() && !have(&cid, v)
+        })
+        .map(|(id, v)| format!("{id}@{v}"))
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let st = Style::detect();
+    eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
+    let _ = import_quiet(wanted);
+}
+
 pub fn import_with(ids: Vec<String>, path: Option<String>, objects: bool, include_deprecated: bool, owner: bool, skip_install: bool, override_local: bool) -> Result<()> {
     import_ext(ids, path, objects, include_deprecated, owner, skip_install, override_local, false, false, false, None)
 }
