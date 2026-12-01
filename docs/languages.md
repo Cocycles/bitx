@@ -34,9 +34,13 @@ A folder with a `package.json` is an npm package, whatever else it has. Globs in
 
 ### Names, scopes and kinds
 
-A component is named after its folder (the root one: after its project, artifact or crate name); when two would get
-the same name (a root Python project and a crate both called `ruff`), the one in a folder takes its path
-(`crates/ruff`). Set it in the manifest:
+A component is named after what it's published as: a crate by its crate name, a Python project by its project name
+(normalized as PyPI does: `Pydantic_AI.slim` → `pydantic-ai-slim`), a Maven module by its artifactId, a Gradle project
+by its `archivesName`, else its project path after the settings' renames (`connect/json`). When two would get the same
+name (a root Python project and a crate both called `ruff`), the one in a folder takes its path (`crates/ruff`). Ids a
+workspace's `bit.lock` already records stay as they are. `bitx init` takes the default scope from the git remote
+(`github.com/apache/kafka` → `apache.kafka`); without one it's `my-scope`, a placeholder to change before exporting
+(`bitx scope set`). Set a name in the manifest:
 
 | Language | Where | Example |
 |---|---|---|
