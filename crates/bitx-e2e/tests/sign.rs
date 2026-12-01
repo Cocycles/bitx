@@ -363,3 +363,47 @@ fn sign_builds_a_crate_from_its_version_without_the_repository() {
     let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
     assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
 }
+
+#[test]
+fn an_imported_crate_builds_in_the_importing_workspace() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_crates();
+    // another workspace imports only cli: core comes along (no registry serves it yet), both become Cargo members,
+    // and cli's path dependency points at where core landed
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/cli -x"));
+    assert!(out.contains("Cargo.toml") && out.contains("imported what they build with"), "{out}");
+    let root = b.read("Cargo.toml");
+    assert!(root.contains("[workspace]") && root.contains(&format!("{R}/cli")) && root.contains(&format!("{R}/core")), "{root}");
+    let cli = b.read(&format!("{R}/cli/Cargo.toml"));
+    assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
+    let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
+    assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+}
+
+#[test]
+fn an_imported_python_project_joins_the_importing_uv_workspace() {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"money\", \"billing\"]\n");
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(a):\n    return a\n");
+    h.write("billing/pyproject.toml", "[project]\nname = \"billing\"\nversion = \"0.1.0\"\ndependencies = [\"acme-money\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\n");
+    h.write("billing/src/billing/__init__.py", "from acme_money import fmt\n");
+    h.write("uv.lock", "version = 1\nrequires-python = \">=3.9\"\n\n[[package]]\nname = \"acme-money\"\nversion = \"1.2.0\"\nsource = { editable = \"money\" }\n\n[[package]]\nname = \"billing\"\nversion = \"0.1.0\"\nsource = { editable = \"billing\" }\ndependencies = [{ name = \"acme-money\" }]\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("add billing --main src/billing/__init__.py");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    // a consumer with its own uv workspace imports billing: acme-money comes along, both join its members
+    let b = h.another_workspace("consumer", "acme.consumer");
+    b.write("pyproject.toml", "[tool.uv.workspace]\nmembers = []\n");
+    let out = b.bit(&format!("import {R}/billing -x"));
+    assert!(out.contains("imported what they build with"), "{out}");
+    let root = b.read("pyproject.toml");
+    assert!(root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")), "{root}");
+}

@@ -138,6 +138,14 @@ pub fn owner_ids(remote: &Remote, owner: &str, include_deprecated: bool) -> Resu
     Ok((ids, scopes.len(), failed))
 }
 
+/// What an import changed besides the components' files (a crate added to Cargo.toml's members…), for its report:
+/// `take_notes` empties it.
+static IMPORT_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_notes() -> Vec<String> {
+    std::mem::take(&mut *IMPORT_NOTES.lock().unwrap())
+}
+
 pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOptions) -> Result<Vec<Imported>> {
     let repo = Repository::open(&ws.scope_path)?;
     let config = ws.config()?;
@@ -481,6 +489,10 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             }
         }
     }
+    // crates and Python projects: built here by their own tools (their manifest as it builds outside its repository,
+    // what they depend on brought along, registered as members)
+    let native = crate::import_native::after_import(ws, remote, &repo, &mut results, opts)?;
+    IMPORT_NOTES.lock().unwrap().extend(native);
     if !written.is_empty() {
         update_policy_after_import(ws, &written)?;
     }

@@ -18,6 +18,7 @@ pub mod fs_version;
 pub mod env_policy;
 pub mod collate;
 pub mod import;
+pub mod import_native;
 pub mod remote;
 pub mod git_context;
 pub mod reset;

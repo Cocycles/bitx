@@ -136,10 +136,19 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     if imported.len() > shown {
         println!("   {}", st.dim(&format!("+ {} more", imported.len() - shown)));
     }
+    // (crates and Python projects: what else the import changed for their own tools to build them)
+    for n in bit_core::import::take_notes() {
+        println!("   {} {n}", st.dim("·"));
+    }
     print_missing(&missing, &st);
     // the imported components' packages in node_modules at once (-x skips installing packages, not linking), in
     // place of the packages installed under their names: nothing (a running watcher) may compile into those
-    let written: Vec<String> = imported.iter().filter(|i| !i.root_dir.is_empty()).map(|i| i.id.to_string()).collect();
+    // (npm packages only: a crate or a Python project isn't linked into node_modules)
+    let written: Vec<String> = imported
+        .iter()
+        .filter(|i| !i.root_dir.is_empty() && bit_core::toolchain::Toolchain::of(&ws.root, &ws.root.join(&i.root_dir)).is_none())
+        .map(|i| i.id.to_string())
+        .collect();
     if !objects && !written.is_empty() {
         let linked = bit_core::install::link(&ws, &written, None);
         // (the install below links them too: only -x has nothing after it)
