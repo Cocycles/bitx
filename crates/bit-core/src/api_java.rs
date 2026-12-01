@@ -512,7 +512,42 @@ pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiIt
             items.push(item(t, &rel));
         }
     }
+    distinct_names(&mut items);
     items
+}
+
+/// Types two packages of a module both have (Maven's `plugin.Mojo` interface and `plugin.annotations.Mojo`
+/// annotation) keyed apart: each takes the shortest end of its package that tells them apart (`plugin.Mojo`,
+/// `annotations.Mojo`), so one's members are never compared with the other's. A name only one type has stays as is.
+pub(crate) fn distinct_names(items: &mut [ApiItem]) {
+    let mut count: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for i in items.iter() {
+        *count.entry(i.name.clone()).or_default() += 1;
+    }
+    // its package, from its file's path under the source root (`org/apache/maven/api/plugin`)
+    let package = |file: &str| -> Vec<String> {
+        let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        let under = ["src/main/java/", "src/main/kotlin/"].iter().find_map(|r| dir.strip_prefix(r.trim_end_matches('/')).map(|d| d.trim_start_matches('/'))).unwrap_or(dir);
+        under.split('/').filter(|s| !s.is_empty()).map(String::from).collect()
+    };
+    let dups: Vec<String> = count.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
+    for name in dups {
+        let idx: Vec<usize> = items.iter().enumerate().filter(|(_, i)| i.name == name).map(|(n, _)| n).collect();
+        let pkgs: Vec<Vec<String>> = idx.iter().map(|&n| package(&items[n].file)).collect();
+        let deepest = pkgs.iter().map(Vec::len).max().unwrap_or(0);
+        // the fewest trailing package segments that make every one distinct
+        let take = (1..=deepest).find(|k| {
+            let ends: std::collections::HashSet<Vec<&String>> = pkgs.iter().map(|p| p.iter().rev().take(*k).collect()).collect();
+            ends.len() == pkgs.len()
+        });
+        let Some(k) = take else { continue };
+        for (&n, p) in idx.iter().zip(&pkgs) {
+            let end: Vec<&str> = p.iter().rev().take(k).rev().map(String::as_str).collect();
+            if !end.is_empty() {
+                items[n].name = format!("{}.{name}", end.join("."));
+            }
+        }
+    }
 }
 
 fn item(t: TypeDecl, file: &str) -> ApiItem {
@@ -553,6 +588,18 @@ fn item(t: TypeDecl, file: &str) -> ApiItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_two_packages_have_is_keyed_by_package() {
+        let mut items = vec![
+            ApiItem { name: "Mojo".into(), file: "src/main/java/org/apache/maven/api/plugin/Mojo.java".into(), ..Default::default() },
+            ApiItem { name: "Mojo".into(), file: "src/main/java/org/apache/maven/api/plugin/annotations/Mojo.java".into(), ..Default::default() },
+            ApiItem { name: "Session".into(), file: "src/main/java/org/apache/maven/api/Session.java".into(), ..Default::default() },
+        ];
+        distinct_names(&mut items);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["plugin.Mojo", "annotations.Mojo", "Session"]);
+    }
 
     fn types(src: &str) -> Vec<ApiItem> {
         file_types(src).into_iter().filter(|t| t.public).map(|t| item(t, "X.java")).collect()

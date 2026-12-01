@@ -105,6 +105,8 @@ mod tests {
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["Money", "fmt", "Pricing", "CURRENCY"]);
         let money = items.iter().find(|i| i.name == "Money").unwrap();
+        // (its own name, not its last method's)
+        assert_eq!(money.signature, "class Money");
         let ctor = money.members.iter().find(|m| m.kind == "constructor").unwrap();
         assert_eq!(ctor.signature, "constructor(cents: int, currency?: str)");
         assert!(money.members.iter().any(|m| m.name == "_raw" && m.internal));

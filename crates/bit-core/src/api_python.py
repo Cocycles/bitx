@@ -108,9 +108,9 @@ def class_item(node, name, path):
                 continue
             # a contract's concrete methods are provided: implementers needn't write them
             optional = contract and "abstractmethod" not in decs
-            name = s.name + ("?" if optional else "")
+            shown = s.name + ("?" if optional else "")
             static = "staticmethod" in decs or "classmethod" in decs
-            members.append({"name": s.name, "kind": "method", "signature": func_sig(name, s, method=not ("staticmethod" in decs)), "is_static": static, "internal": internal})
+            members.append({"name": s.name, "kind": "method", "signature": func_sig(shown, s, method=not ("staticmethod" in decs)), "is_static": static, "internal": internal})
         elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
             n = s.target.id
             ann = text(s.annotation)

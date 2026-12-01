@@ -548,6 +548,7 @@ pub fn module_api(dir: &Path, problems: &mut Vec<(String, String)>) -> Vec<ApiIt
             Err(e) => problems.push((rel, e.to_string())),
         }
     }
+    crate::api_java::distinct_names(&mut items);
     items
 }
 
