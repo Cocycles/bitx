@@ -369,9 +369,10 @@ pub fn manifest_deps_of(root: &Path, components: &HashMap<ComponentId, (String, 
 /// versions this snap gives them (`components`: a workspace package's lock purl → (`id@version`, the purl at that
 /// version)), every edge renamed with them; `toolchains`: what built it. Canonical JSON (keys sorted, no empty
 /// fields), so identical graphs are one object. `manifests`: file name → the component's manifest resolved for an
-/// isolated build (a crate's `Cargo.toml`). Its `schemaVersion` isn't legacy Bit's (`2.0`): legacy skips it ("If
+/// isolated build (a crate's `Cargo.toml`); `workspace`: what its workspace root sets for it (a Cargo workspace's
+/// `[patch]` and `[profile]`). Its `schemaVersion` isn't legacy Bit's (`2.0`): legacy skips it ("If
 /// the schema version is not supported, then we just ignore the data") and never turns it into a pnpm lockfile.
-pub fn version_graph(lock: &serde_json::Value, root: &str, components: &HashMap<String, (String, String)>, toolchains: &serde_json::Value, manifests: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<u8>> {
+pub fn version_graph(lock: &serde_json::Value, root: &str, components: &HashMap<String, (String, String)>, toolchains: &serde_json::Value, manifests: &serde_json::Map<String, serde_json::Value>, workspace: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<u8>> {
     let all = lock["packages"].as_object()?;
     all.get(root)?;
     // the component's own node without its version (its Version says which): consecutive versions whose
@@ -415,6 +416,9 @@ pub fn version_graph(lock: &serde_json::Value, root: &str, components: &HashMap<
     // written in): what an isolated build - bitx sign - writes in place of the stored ones
     if !manifests.is_empty() {
         graph.insert("manifests".into(), serde_json::Value::Object(manifests.clone()));
+    }
+    if !workspace.is_empty() {
+        graph.insert("workspace".into(), serde_json::Value::Object(workspace.clone()));
     }
     serde_json::to_vec(&canonical(serde_json::Value::Object(graph))).ok()
 }

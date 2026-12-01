@@ -104,6 +104,21 @@ pub fn resolved_manifest(root: &Path, dir: &Path) -> Option<String> {
     toml::to_string(&m).ok()
 }
 
+/// What a crate takes from its workspace root besides inheritance: the root Cargo.toml's `[patch]` (crates replaced
+/// workspace-wide - a git fork, a vendored copy) and `[profile.*]` (how it's compiled), as a TOML text for the
+/// generated workspace of an isolated build; None when the root has neither. A `[patch]` path is the root's (a
+/// folder no crate owns): laying it out needs that folder (see `lay_out_from_versions`).
+pub fn workspace_config(root: &Path) -> Option<String> {
+    let m: toml::Table = toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).ok()?).ok()?;
+    let mut out = toml::Table::new();
+    for k in ["patch", "profile"] {
+        if let Some(v) = m.get(k) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    (!out.is_empty()).then(|| toml::to_string(&out).ok()).flatten()
+}
+
 /// A resolved manifest for a version's graph: without its own `[package] version` (the Version says which, as the
 /// graph's root does - consecutive versions with the same dependencies share one graph; sign writes it back), and with
 /// each path dependency's `version` requirement pinned to the version its crate gets (`dir_versions`: rootDir →
@@ -147,6 +162,18 @@ pub struct LaidOut {
 }
 
 impl LaidOut {
+    /// Why the crate `krate` can't be packaged, when it can't: a dependency (not a dev one) straight from git with no
+    /// version - no registry takes a crate like that (cargo package refuses it), though it builds and tests.
+    pub fn unpackable(&self, krate: &str) -> Option<String> {
+        let m: toml::Table = toml::from_str(&std::fs::read_to_string(self.dir.join(krate).join("Cargo.toml")).ok()?).ok()?;
+        let mut tables: Vec<&toml::Table> = ["dependencies", "build-dependencies"].iter().filter_map(|k| m.get(*k)?.as_table()).collect();
+        for t in m.get("target").and_then(|t| t.as_table()).into_iter().flat_map(|t| t.values()) {
+            tables.extend(["dependencies", "build-dependencies"].iter().filter_map(|k| t.get(*k)?.as_table()));
+        }
+        let git: Vec<&str> = tables.iter().flat_map(|t| t.iter()).filter(|(_, s)| s.get("git").is_some() && s.get("version").is_none()).map(|(n, _)| n.as_str()).collect();
+        (!git.is_empty()).then(|| format!("not packaged: it depends on crates from git with no version ({}), which no registry takes", git.join(", ")))
+    }
+
     /// The packages cargo's lock has now that no version's graph recorded (after a `cargo fetch` pruned it to what
     /// these crates use - a workspace's lock records edges for features other crates turn on): a build that needs one
     /// isn't the one the versions recorded.
@@ -171,6 +198,8 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
     let mut packages: BTreeMap<String, serde_json::Value> = BTreeMap::new();
     let mut crates: BTreeMap<String, String> = BTreeMap::new();
     let mut laid_targets = Vec::new();
+    // the root Cargo.toml's [patch] and [profile], as the first target's graph recorded them
+    let mut workspace_cfg: Option<String> = None;
     let mut todo: Vec<(ComponentId, String, bool)> = targets.iter().map(|(id, h)| (id.clone(), h.clone(), true)).collect();
     let mut seen = std::collections::HashSet::new();
     while let Some((id, hash, is_target)) = todo.pop() {
@@ -180,6 +209,9 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow::anyhow!("version {hash} of {id} isn't in the scope"))?;
         let graph_ref = v.value["dependenciesGraphRef"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version has no dependency graph (tag it again with this bitx)"))?;
         let graph = repo.load_required(graph_ref)?.json_value()?;
+        if is_target && workspace_cfg.is_none() {
+            workspace_cfg = graph["workspace"]["Cargo.toml"].as_str().map(String::from);
+        }
         let manifest = graph["manifests"]["Cargo.toml"].as_str().ok_or_else(|| anyhow::anyhow!("{id}: its version didn't record its Cargo.toml (tag it again with this bitx)"))?;
         let mut m: toml::Table = toml::from_str(manifest)?;
         let name = m.get("package").and_then(|p| p.get("name")).and_then(|n| n.as_str()).map(String::from).ok_or_else(|| anyhow::anyhow!("{id}: its recorded Cargo.toml names no package"))?;
@@ -244,9 +276,34 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
             }
         }
     }
-    // the workspace: exactly these crates
+    // the workspace: exactly these crates, with what the root's own Cargo.toml set for them (`[patch]`,
+    // `[profile]`); a `[patch]` path is a folder of the root no crate owns, not versioned yet: said so, by path
     let members: Vec<String> = crates.keys().cloned().collect();
-    std::fs::write(out.join("Cargo.toml"), format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n", members.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", ")))?;
+    let mut ws = format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n", members.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", "));
+    if let Some(cfg) = workspace_cfg.as_deref().and_then(|c| toml::from_str::<toml::Table>(c).ok()) {
+        let mut cfg = cfg;
+        let mut needs: Vec<String> = Vec::new();
+        if let Some(patch) = cfg.get_mut("patch").and_then(|p| p.as_table_mut()) {
+            for (_, reg) in patch.iter_mut() {
+                let Some(reg) = reg.as_table_mut() else { continue };
+                reg.retain(|name, spec| match spec.get("path").and_then(|p| p.as_str()) {
+                    // (a patch only these crates' graphs use matters)
+                    Some(p) if packages.keys().any(|k| k.strip_prefix("pkg:cargo/").is_some_and(|r| r.rsplit_once('@').is_some_and(|(n, _)| n == name))) => {
+                        needs.push(format!("{name} (from {p})"));
+                        false
+                    }
+                    Some(_) => false,
+                    None => true,
+                });
+            }
+        }
+        if !needs.is_empty() {
+            anyhow::bail!("the build replaces crates with folders of its repository's root, which aren't versioned yet: {}", needs.join(", "));
+        }
+        ws.push('\n');
+        ws.push_str(&toml::to_string(&cfg)?);
+    }
+    std::fs::write(out.join("Cargo.toml"), ws)?;
     std::fs::write(out.join("Cargo.lock"), lockfile(&packages, &crates))?;
     let locked = packages.keys().filter_map(|p| p.strip_prefix("pkg:cargo/")?.rsplit_once('@').map(|(n, v)| format!("{n} {v}"))).collect();
     Ok(LaidOut { dir: out.to_path_buf(), targets: laid_targets, locked })

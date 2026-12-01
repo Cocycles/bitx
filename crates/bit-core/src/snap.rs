@@ -834,7 +834,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     manifests.insert("Cargo.toml".into(), Value::String(crate::cargo::at_versions(&m, p.entry.root_dir(), &dir_versions)));
                 }
             }
-            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&t).unwrap_or(&HashMap::new()), &tools, &manifests) {
+            let mut workspace = serde_json::Map::new();
+            if t == crate::toolchain::Toolchain::Cargo {
+                if let Some(cfg) = crate::cargo::workspace_config(&ws.root) {
+                    workspace.insert("Cargo.toml".into(), Value::String(cfg));
+                }
+            }
+            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&t).unwrap_or(&HashMap::new()), &tools, &manifests, &workspace) {
                 let src = RawObject::source(bytes);
                 b.v["dependenciesGraphRef"] = src.hash.clone().into();
                 b.sources.push(src);

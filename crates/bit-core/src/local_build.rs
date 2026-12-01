@@ -1399,7 +1399,21 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
             run("test", &|k| vec!["test".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
             // (its package without a lockfile: packaging resolves one against crates.io, where a workspace crate it
             // depends on isn't - its exact dependencies are its version's graph)
-            run("crate", &|k| vec!["package".into(), "--no-verify".into(), "--exclude-lockfile".into(), "--allow-dirty".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            // (a crate depending on git crates with no version builds and tests, but isn't packaged: its step says why)
+            let unpackable: Vec<String> = laid.as_ref().ok().map(|l| l.targets.iter().filter_map(|(_, k)| l.unpackable(k)).collect()).unwrap_or_default();
+            if laid.is_ok() && !unpackable.is_empty() && unpackable.len() == list.len() {
+                let start = now();
+                report.tasks.push(task("crate", start, &[], Some(unpackable.join("; "))));
+                errors.insert("build", Vec::new());
+            } else {
+                run("crate", &|k| {
+                    if laid.as_ref().ok().and_then(|l| l.unpackable(k)).is_some() {
+                        // (one of several: packaging it would fail; `cargo --version` stands in, a no-op)
+                        return vec!["--version".into()];
+                    }
+                    vec!["package".into(), "--no-verify".into(), "--exclude-lockfile".into(), "--allow-dirty".into(), "-p".into(), k.into()]
+                }, &mut report, &mut errors);
+            }
             // each crate's package as its artifact
             if let Ok(l) = &laid {
                 for (id, krate) in &l.targets {
