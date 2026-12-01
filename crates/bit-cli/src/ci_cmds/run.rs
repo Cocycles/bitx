@@ -51,6 +51,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
     let st = Style::detect();
     // a fresh CI runner has no node_modules: status and the build need the workspace's dependencies, so the run
     // installs them before its first status (an up-to-date install takes under a second)
+    IMPORT_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
     INSTALL_FIRST.store(!opts.skip_install, std::sync::atomic::Ordering::Relaxed);
     let mut sum = Summary::new("run");
     let mut guard = None;

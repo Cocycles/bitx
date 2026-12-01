@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx ci run` on a fresh runner fetches the objects of the versions `.bitmap` names before its first status. After a
+  merge's release, a pull request's run failed with every component "objects missing (bitx import)".
+
 ## [0.1.0-alpha.6] - 2026-12-01
 
 ### Fixed

@@ -911,11 +911,42 @@ fn default_branch(st: &Style) -> String {
 }
 
 /// `bitx ci run` installs the workspace's dependencies before its first status (unless `--skip-install`)
+/// `bitx ci run` fetches the objects of the versions .bitmap names before its first status (a fresh runner has none)
+pub(crate) static IMPORT_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static INSTALL_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The exported components whose .bitmap version the local scope doesn't have, as `id@version`.
+fn missing_bitmap_objects() -> Result<Vec<String>> {
+    let ws = ws()?;
+    let repo = bit_core::repo::Repository::open(&ws.scope_path)?;
+    let mut out = Vec::new();
+    for e in ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty()) {
+        let v = e.version().to_string();
+        if v.is_empty() {
+            continue;
+        }
+        let id = e.id().to_string();
+        let cid = bit_core::models::ComponentId::parse(&id).0;
+        let have = bit_core::models::ModelComponent::load(&repo, &cid).ok().flatten().and_then(|m| m.resolve(&v)).is_some_and(|h| repo.has(&h));
+        if !have {
+            out.push(format!("{id}@{v}"));
+        }
+    }
+    Ok(out)
+}
 
 /// The workspace status, printed; an error when it has snap/tag blockers (`strict`: any issue or warning). In a
 /// `bitx ci run`, the dependencies are installed first (once).
 fn verify_status(st: &Style, strict: bool) -> Result<()> {
+    if IMPORT_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        // a fresh runner's scope lacks the objects of the versions .bitmap names (exported by an earlier run): status
+        // would report them as pending import. Fetched first, as legacy's install imports what .bitmap is ahead of
+        let missing = missing_bitmap_objects()?;
+        if !missing.is_empty() {
+            section(st, "📥 Importing the workspace's exported versions");
+            crate::remote_cmds::import_with(missing, None, true, false, false, true, false)?;
+        }
+    }
     if INSTALL_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
         section(st, "📦 Installing dependencies");
         crate::remote_cmds::install_prefetching(false, false, false, false, false, false, &[])?;
