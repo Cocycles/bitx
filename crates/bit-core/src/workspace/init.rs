@@ -30,6 +30,41 @@ const DEFAULT_ENVS_BLOCK: &str = r#"  /**
 }
 "#;
 
+/// The default scope a repository's git remote implies: `github.com/apache/kafka` → `apache.kafka` (its `origin`,
+/// else its first remote; any host; https, ssh and scp-like URLs), lower case, with what scope names can't hold made
+/// a dash. None outside a git repository, without a remote, or when it doesn't read as `<owner>/<repo>`.
+pub fn scope_from_git_remote(dir: &Path) -> Option<String> {
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let url = git(&["remote", "get-url", "origin"]).or_else(|| git(&["remote"]).and_then(|r| r.lines().next().map(String::from)).and_then(|r| git(&["remote", "get-url", &r])))?;
+    scope_of_remote_url(&url)
+}
+
+/// `https://github.com/Cocycles/bitx.git`, `git@github.com:Cocycles/bitx.git`, `ssh://git@host/owner/repo` →
+/// `cocycles.bitx`. A local path isn't a remote.
+pub fn scope_of_remote_url(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let path = if let Some(rest) = url.split_once("://").map(|(_, r)| r) {
+        // (`host/owner/repo`, maybe `user@host:port/owner/repo`)
+        rest.split_once('/')?.1.to_string()
+    } else if let Some((host, p)) = url.split_once(':').filter(|(h, _)| h.contains('@') || h.contains('.')) {
+        let _ = host;
+        p.to_string()
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let clean = |p: &str| {
+        let s: String = p.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+        s.trim_matches('-').to_string()
+    };
+    // (a nested group - gitlab's `group/sub/repo`: the last two)
+    let (owner, repo) = (clean(parts[parts.len() - 2]), clean(parts[parts.len() - 1]));
+    (!owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}.{repo}"))
+}
+
 #[derive(Default)]
 pub struct InitOptions {
     pub default_scope: Option<String>,
@@ -306,4 +341,16 @@ fn recreate_new_lane(ws: &Workspace) -> Result<()> {
     ws.write_bitmap(&bitmap)?;
     crate::lane::create(ws, &id.name, Some(&id.scope))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod scope_tests {
+    #[test]
+    fn a_remote_url_reads_as_owner_dot_repo() {
+        assert_eq!(super::scope_of_remote_url("https://github.com/Cocycles/bitx.git").as_deref(), Some("cocycles.bitx"));
+        assert_eq!(super::scope_of_remote_url("git@github.com:apache/kafka.git").as_deref(), Some("apache.kafka"));
+        assert_eq!(super::scope_of_remote_url("ssh://git@gitlab.example.com:2222/group/sub/my.repo").as_deref(), Some("sub.my-repo"));
+        assert_eq!(super::scope_of_remote_url("/tmp/clones/kafka"), None);
+        assert_eq!(super::scope_of_remote_url("https://github.com/only"), None);
+    }
 }

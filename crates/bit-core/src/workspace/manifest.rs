@@ -31,6 +31,9 @@ pub struct Discovered {
     pub package: Option<String>,
     /// its scope, when its manifest says it (the package name, `bit.name` / `bit.scope`); else the workspace's
     pub scope: Option<String>,
+    /// its name is one its manifest sets for Bit (`bit.name`, `[tool.bit] name`, `[package.metadata.bit] name`): kept
+    /// as it is when another component's id is the same
+    pub declared: bool,
 }
 
 /// The component id a package name stands for, by Bit's package naming (`@owner/scope.name` for an owned
@@ -137,7 +140,7 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
                     d = env.component(root, &dir)?;
                 }
             }
-            let d = d.unwrap_or_else(|| Discovered { name: leaf(&dir), main_file: first_existing(root, &dir, &["index.ts", "index.tsx", "index.js"]).unwrap_or_else(|| "index.ts".into()), path: dir.clone(), source: "workspace.jsonc", package: None, scope: None });
+            let d = d.unwrap_or_else(|| Discovered { name: leaf(&dir), main_file: first_existing(root, &dir, &["index.ts", "index.tsx", "index.js"]).unwrap_or_else(|| "index.ts".into()), path: dir.clone(), source: "workspace.jsonc", package: None, scope: None, declared: false });
             out.entry(d.path.clone()).or_insert(d);
         }
     }
@@ -157,11 +160,22 @@ fn distinct_ids(mut found: Vec<Discovered>) -> Vec<Discovered> {
         *count.entry((d.scope.clone(), d.name.clone())).or_default() += 1;
     }
     for d in found.iter_mut() {
-        if count[&(d.scope.clone(), d.name.clone())] > 1 && d.path != "." && d.name == leaf(&d.path) {
+        if count[&(d.scope.clone(), d.name.clone())] > 1 && renamable(d) {
             d.name = d.path.replace('.', "-");
         }
     }
     found
+}
+
+/// Whether a colliding component's name gives way to its path: one bitx derived (its folder's; a crate's, a Python
+/// project's or a Java module's package name), not one its manifest sets for Bit, and not the root's.
+fn renamable(d: &Discovered) -> bool {
+    d.path != "." && !d.declared && (d.name == leaf(&d.path) || matches!(d.source, "cargo" | "python" | "java"))
+}
+
+/// A package name as a component name: lower case, and no dots (component names can't hold them).
+fn component_name(n: &str) -> String {
+    n.to_ascii_lowercase().replace('.', "-")
 }
 
 /// The entry of the package at the root (its package.json's, read from source), whatever else the root declares.
@@ -196,7 +210,7 @@ fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Disco
         },
     };
     let scope = pj["bit"]["scope"].as_str().map(String::from).or(scope);
-    Ok(Some(Discovered { path: crate::workspace::files::WORKSPACE_ROOT_DIR.to_string(), name, main_file, source: "npm", package: Some(package), scope }))
+    Ok(Some(Discovered { path: crate::workspace::files::WORKSPACE_ROOT_DIR.to_string(), name, main_file, source: "npm", package: Some(package), scope, declared: !pj["bit"]["name"].is_null() }))
 }
 
 /// Where a new npm component goes (bitx create/fork in manifest mode): `<dir>/<leaf>` under the first glob of
@@ -331,7 +345,9 @@ pub(crate) fn cargo_component(root: &Path, dir: &str) -> Result<Option<Discovere
     let bit = pkg.get("metadata").and_then(|m| m.get("bit"));
     // (the root crate is named by its package: a directory name "." isn't one)
     let crate_name = pkg.get("name").and_then(|n| n.as_str()).map(String::from);
-    let (id_scope, name) = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).map(split_bit_name).unwrap_or_else(|| (None, if dir == "." { crate_name.clone().unwrap_or_else(|| leaf(dir)) } else { leaf(dir) }));
+    // (named by its crate name - what it's published as and depended on by; Bit's `[package.metadata.bit] name` wins)
+    let declared = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).is_some();
+    let (id_scope, name) = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).map(split_bit_name).unwrap_or_else(|| (None, crate_name.as_deref().map(component_name).unwrap_or_else(|| leaf(dir))));
     let scope = bit.and_then(|b| b.get("scope")).and_then(|s| s.as_str()).map(String::from).or(id_scope);
     let lib = v.get("lib").and_then(|l| l.get("path")).and_then(|p| p.as_str()).map(String::from);
     // the library, else the binary; a crate of only targets (benches, examples) is its first declared target, else
@@ -353,7 +369,7 @@ pub(crate) fn cargo_component(root: &Path, dir: &str) -> Result<Option<Discovere
         .or_else(|| targets.into_iter().find(|t| root.join(dir).join(t).is_file()))
         .or_else(discovered)
         .unwrap_or_else(|| "src/lib.rs".into());
-    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "cargo", package: None, scope }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "cargo", package: None, scope, declared }))
 }
 
 /// A Python project (a pyproject.toml declaring one); named like a crate: `[tool.bit] name`, else its directory (the
@@ -364,10 +380,12 @@ pub(crate) fn python_component(root: &Path, dir: &str) -> Result<Option<Discover
     let v: toml::Value = toml::from_str(&src).with_context(|| format!("parsing {dir}/pyproject.toml"))?;
     let Some(project) = crate::python::project_name(&v) else { return Ok(None) };
     let bit = crate::python::bit_settings(&v);
-    let (id_scope, name) = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).map(split_bit_name).unwrap_or_else(|| (None, if dir == "." { project.to_ascii_lowercase().replace(['.', '_'], "-") } else { leaf(dir) }));
+    // (named by its project name, normalized as PyPI does - `Pydantic_AI.slim` → `pydantic-ai-slim`)
+    let declared = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).is_some();
+    let (id_scope, name) = bit.and_then(|b| b.get("name")).and_then(|n| n.as_str()).map(split_bit_name).unwrap_or_else(|| (None, component_name(&crate::python::normalize_name(&project))));
     let scope = bit.and_then(|b| b.get("scope")).and_then(|s| s.as_str()).map(String::from).or(id_scope);
     let main_file = crate::python::main_file(&abs, &v);
-    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "python", package: None, scope }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "python", package: None, scope, declared }))
 }
 
 /// A Maven or Gradle module; named like a crate: `bit.name` (pom properties, gradle.properties), else its directory
@@ -377,12 +395,15 @@ pub(crate) fn java_component(root: &Path, dir: &str) -> Result<Option<Discovered
     if !crate::java::is_module(&abs) {
         return Ok(None);
     }
+    // (named by what it's published as: Maven's artifactId; Gradle's archivesName, else its project path after the
+    // settings' renames - `connect/json`; the root module by its artifactId / rootProject.name)
+    let declared = crate::java::bit_setting(&abs, "name").is_some();
     let (id_scope, name) = crate::java::bit_setting(&abs, "name").as_deref().map(split_bit_name).unwrap_or_else(|| {
-        let own = if dir == "." { crate::java::root_module_name(root).map(|n| n.to_ascii_lowercase().replace(['.', '_'], "-")) } else { None };
+        let own = crate::java::package_name_of(root, &abs).map(|n| component_name(&n));
         (None, own.unwrap_or_else(|| if dir == "." { root.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_else(|| "app".into()) } else { leaf(dir) }))
     });
     let scope = crate::java::bit_setting(&abs, "scope").or(id_scope);
-    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::java::main_file(&abs), source: "java", package: None, scope }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::java::main_file(&abs), source: "java", package: None, scope, declared }))
 }
 
 fn npm_component(root: &Path, dir: &str, default_scope: Option<&str>) -> Result<Option<Discovered>> {
@@ -428,7 +449,7 @@ fn npm_component(root: &Path, dir: &str, default_scope: Option<&str>) -> Result<
     .or_else(|| ordered.iter().find(|m| exists(m)).cloned())
     .or_else(|| fallback_entry(&root.join(dir)))
     .unwrap_or_else(|| "index.ts".into());
-    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "npm", package, scope }))
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "npm", package, scope, declared: !pj["bit"]["name"].is_null() }))
 }
 
 const SOURCE_EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -1125,7 +1146,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         let d_scope = d.scope.as_deref().unwrap_or(default_scope);
         let taken = entries.values().any(|e| e.value["name"] == json!(d.name) && [&e.value["scope"], &e.value["defaultScope"]].iter().any(|s| s.as_str() == Some(d_scope)));
         let renamed;
-        let d = if taken && d.path != "." && d.name == leaf(&d.path) {
+        let d = if taken && renamable(d) {
             renamed = Discovered { name: d.path.replace('.', "-"), ..d.clone() };
             &renamed
         } else {
@@ -1510,7 +1531,7 @@ mod tests {
         fs::write(dir.join("cargo/derive/Cargo.toml"), "[package]\nname = \"clap_derive\"\n").unwrap();
         fs::write(dir.join("cargo/derive/src/lib.rs"), "").unwrap();
         let found = discover(&dir.join("cargo"), None).unwrap();
-        assert_eq!(found.iter().map(|d| (d.path.as_str(), d.name.as_str())).collect::<Vec<_>>(), vec![(".", "clap"), ("derive", "derive")]);
+        assert_eq!(found.iter().map(|d| (d.path.as_str(), d.name.as_str())).collect::<Vec<_>>(), vec![(".", "clap"), ("derive", "clap_derive")]);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -684,6 +684,40 @@ fn normalize(p: &str) -> String {
     parts.join("/")
 }
 
+/// What the module in `dir` is published as: its pom's artifactId; a Gradle project's `archivesName` (its build file,
+/// or the root build's `project(':x') { … }` block - Kafka's `kafka-clients`), else its project path after the
+/// settings' renames (`connect/json`, OkHttp's `logging-interceptor`; the root: rootProject.name). None when it has
+/// no build file the settings name.
+pub fn package_name_of(root: &Path, dir: &Path) -> Option<String> {
+    if let Some(a) = read_pom(dir).and_then(|p| p.artifact_id) {
+        return Some(a);
+    }
+    let settings_dir = std::iter::successors(Some(dir), |d| d.parent()).find(|d| gradle_settings(d).is_some())?;
+    let settings = gradle_settings(settings_dir)?;
+    if same_path(settings_dir, dir) {
+        return gradle_root_name(&settings);
+    }
+    let rel = dir.strip_prefix(settings_dir).ok()?.to_string_lossy().replace('\\', "/");
+    let path = gradle_projects(&settings).into_iter().find(|p| p.dir == rel).map(|p| p.path).unwrap_or_else(|| rel.clone());
+    let mut srcs: Vec<String> = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)).into_iter().collect();
+    if let Some(root_src) = gradle_build_file(settings_dir).and_then(|p| std::fs::read_to_string(p).ok()).map(|s| strip_comments(&s)) {
+        srcs.extend(project_blocks(&root_src, &path).into_iter().map(String::from));
+    }
+    let archives = srcs.iter().find_map(|s| {
+        s.lines().find_map(|l| {
+            let t = l.trim_start();
+            let rest = t.strip_prefix("archivesName").or_else(|| t.strip_prefix("archivesBaseName")).or_else(|| t.strip_prefix("base.archivesName"))?;
+            let rest = rest.trim_start();
+            if !(rest.starts_with('=') || rest.starts_with(".set(") || rest.starts_with('(')) {
+                return None;
+            }
+            quoted(rest).into_iter().next().filter(|n| !n.contains('$'))
+        })
+    });
+    let _ = root;
+    Some(archives.unwrap_or(path))
+}
+
 /// The module's name for its id: the root module's artifactId / rootProject.name; any other's, its directory.
 pub fn root_module_name(root: &Path) -> Option<String> {
     read_pom(root).and_then(|p| p.artifact_id).or_else(|| gradle_settings(root).as_deref().and_then(gradle_root_name))

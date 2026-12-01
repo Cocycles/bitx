@@ -82,7 +82,7 @@ fn every_language_is_a_unit_of_the_workspace() {
     let v = h.status();
     let units = &v["units"];
     assert_eq!(units.as_array().unwrap().len(), 5, "{v}");
-    let money = unit(units, "my-scope/money");
+    let money = unit(units, "my-scope/acme-money");
     assert_eq!((money["kind"].as_str(), money["manifestType"].as_str(), money["version"].as_str()), (Some("library"), Some("project"), Some("1.2.0")), "{money}");
     let billing = unit(units, "my-scope/billing");
     assert_eq!((billing["kind"].as_str(), billing["kindReason"].as_str()), (Some("service"), Some("depends on fastapi")), "{billing}");
@@ -139,13 +139,13 @@ fn compile_fails_only_the_python_project_with_a_syntax_error() {
     let h = mixed_workspace();
     h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str\n    return 1\n");
     // (the Python projects only: the crate needs Rust, the npm package its env)
-    let out = h.run("compile my-scope/money my-scope/billing");
+    let out = h.run("compile my-scope/acme-money my-scope/billing");
     let text = out.out;
-    assert!(!out.ok && text.contains("my-scope/money") && !text.contains("my-scope/billing"), "{text}");
+    assert!(!out.ok && text.contains("my-scope/acme-money") && !text.contains("my-scope/billing"), "{text}");
     // bytecode never goes into the sources
     assert!(!h.path("py/billing/billing/__pycache__").exists());
     h.write("py/money/src/acme_money/__init__.py", "def fmt(amount: int) -> str:\n    return f\"${amount}\"\n");
-    let out = h.run("compile my-scope/money my-scope/billing");
+    let out = h.run("compile my-scope/acme-money my-scope/billing");
     assert!(out.ok && out.out.contains("python -m compileall") && !out.out.contains("failed"), "{}", out.out);
 }
 
@@ -234,9 +234,9 @@ fn gradle_includes_are_units() {
     let v = h.status();
     let units = &v["units"];
     assert_eq!(units.as_array().unwrap().len(), 2, "{v}");
-    assert_eq!(unit(units, "my-scope/money")["version"], "0.3.1");
+    assert_eq!(unit(units, "my-scope/libs/money")["version"], "0.3.1");
     // app's implementation(project(":libs:money"))
-    assert_eq!(unit(units, "my-scope/money")["dependents"], 1, "{units}");
+    assert_eq!(unit(units, "my-scope/libs/money")["dependents"], 1, "{units}");
     let app = unit(units, "my-scope/app");
     assert_eq!((app["kind"].as_str(), app["kindReason"].as_str()), (Some("app"), Some("applies the application plugin")), "{app}");
     h.bit("tag -m first");
@@ -245,12 +245,12 @@ fn gradle_includes_are_units() {
     // a change to money: app, depending on it, is tagged with it
     h.write("libs/money/src/main/kotlin/Money.kt", "fun fmt(amount: Int) = \"USD $amount\"\n");
     let out = h.bit("tag -m usd");
-    assert!(out.contains("my-scope/money  0.3.2 → 0.3.3") && out.contains("my-scope/app  2.0.1 → 2.0.2"), "{out}");
+    assert!(out.contains("my-scope/libs/money  0.3.2 → 0.3.3") && out.contains("my-scope/app  2.0.1 → 2.0.2"), "{out}");
     git(&h, &["commit", "-qam", "usd"]);
     // a public Kotlin function removed: breaking, read from the sources (below 1.0, a minor)
     h.write("libs/money/src/main/kotlin/Money.kt", "fun format(amount: Int) = \"USD $amount\"\n");
     let out = h.bit("tag -m rename");
-    assert!(out.contains("my-scope/money  0.3.3 → 0.4.0") && out.contains("`fmt` export removed") && !out.contains("TypeScript"), "{out}");
+    assert!(out.contains("my-scope/libs/money  0.3.3 → 0.4.0") && out.contains("`fmt` export removed") && !out.contains("TypeScript"), "{out}");
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn init_enables_python_and_java_in_a_new_workspace() {
     std::fs::write(dir.join("py/money/acme_money/__init__.py"), "").unwrap();
     let out = Command::new(common::bin()).args(["init", "--default-scope", "acme.shop"]).current_dir(&dir).env("HOME", dir.join("home")).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success() && text.contains("acme.shop/money"), "{text}");
+    assert!(out.status.success() && text.contains("acme.shop/acme-money"), "{text}");
     let ws = std::fs::read_to_string(dir.join("workspace.jsonc")).unwrap();
     assert!(ws.contains("\"languages\": [") && ws.contains("\"python\"") && ws.contains("\"java\""), "{ws}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -302,7 +302,7 @@ fn an_import_of_a_workspace_component_the_manifest_doesnt_declare_is_an_issue() 
     let v = h.status();
     let reports = v["componentsWithIssues"].as_array().unwrap().iter().find(|c| c["id"].as_str().is_some_and(|i| i.ends_with("/reports"))).unwrap_or_else(|| panic!("no issue for reports: {v}"));
     let text = reports.to_string();
-    assert!(text.contains("UndeclaredDependencies") && text.contains("reports/__init__.py -> acme_money (my-scope/money)") && text.contains("-> billing") && !text.contains("doc.py"), "{text}");
+    assert!(text.contains("UndeclaredDependencies") && text.contains("reports/__init__.py -> acme_money (my-scope/acme-money)") && text.contains("-> billing") && !text.contains("doc.py"), "{text}");
     // billing declares it: no issue
     assert!(!v["componentsWithIssues"].as_array().unwrap().iter().any(|c| c["id"] == "my-scope/billing"), "{v}");
     // it blocks a tag, like a missing npm package
@@ -325,7 +325,7 @@ fn a_java_import_of_an_undeclared_workspace_module_is_an_issue() {
     h.write("app/src/main/java/com/acme/app/Main.java", "package com.acme.app;\n\nimport com.acme.money.Money;\n\npublic class Main { public static void main(String[] a) { System.out.println(Money.fmt(3)); } }\n");
     let v = h.status();
     let text = v["componentsWithIssues"].to_string();
-    assert!(text.contains("src/main/java/com/acme/app/Main.java -> com.acme.money.Money (my-scope/money)"), "{v}");
+    assert!(text.contains("src/main/java/com/acme/app/Main.java -> com.acme.money.Money (my-scope/libs/money)"), "{v}");
     h.write("app/build.gradle.kts", "plugins { id(\"application\") }\nversion = \"2.0.0\"\ndependencies { implementation(project(\":libs:money\")) }\n");
     assert!(!h.status()["componentsWithIssues"].to_string().contains("UndeclaredDependencies"));
 }
@@ -481,9 +481,9 @@ fn gradle_projects_follow_the_settings_and_test_only_cycles_are_allowed() {
     let v = h.status();
     let mut ids: Vec<&str> = v["units"].as_array().unwrap().iter().filter_map(|u| u["id"].as_str()).collect();
     ids.sort();
-    assert_eq!(ids, vec!["my-scope/app", "my-scope/core", "my-scope/old"], "{v}");
+    assert_eq!(ids, vec!["my-scope/app", "my-scope/core", "my-scope/legacy"], "{v}");
     assert_eq!(unit(&v["units"], "my-scope/core")["dependents"], 1, "{v}");
-    assert_eq!(unit(&v["units"], "my-scope/old")["dependents"], 1, "{v}");
+    assert_eq!(unit(&v["units"], "my-scope/legacy")["dependents"], 1, "{v}");
     // core's tests use app, app uses core: Gradle builds that
     assert!(!v["componentsWithIssues"].to_string().contains("CircularDependencies"), "{v}");
 }
@@ -563,20 +563,20 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     let h = mixed_workspace();
     h.bit("tag -m first");
     // its own env, built into bitx - not node's, nor node's dev packages
-    let (v, _) = head_graph(&h, "my-scope/money");
+    let (v, _) = head_graph(&h, "my-scope/acme-money");
     let envs = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.envs/envs" || e["extensionId"]["name"] == "envs").map(|e| e.to_string()).unwrap_or_default();
     assert!(envs.contains("cocycles.envs/python"), "{v}");
     assert!(!v.to_string().contains("@types/jest") && !v.to_string().contains("teambit.harmony/node"), "{v}");
     // its workspace dependencies, from its manifest, at the versions this tag gives them
     let (b, _) = head_graph(&h, "my-scope/billing");
     let deps: Vec<String> = b["dependencies"].as_array().unwrap().iter().map(|d| format!("{}/{}@{}", d["id"]["scope"].as_str().unwrap_or(""), d["id"]["name"].as_str().unwrap_or(""), d["id"]["version"].as_str().unwrap_or(""))).collect();
-    assert_eq!(deps, vec!["my-scope/money@1.2.1".to_string()], "{b}");
+    assert_eq!(deps, vec!["my-scope/acme-money@1.2.1".to_string()], "{b}");
     // a crate keeps what crates recorded before
     let (c, _) = head_graph(&h, "my-scope/core");
     assert!(!c.to_string().contains("cocycles.envs/"), "{c}");
     // not exported: that scope isn't on bit.cloud yet
     let out = h.fails("export");
-    assert!(out.contains("can't be exported yet") && out.contains("my-scope/money (cocycles.envs/python)"), "{out}");
+    assert!(out.contains("can't be exported yet") && out.contains("my-scope/acme-money (cocycles.envs/python)"), "{out}");
 }
 
 #[test]

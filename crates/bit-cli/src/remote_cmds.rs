@@ -19,6 +19,18 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
         bit_core::models::ensure_valid_scope_name(scope)?;
     }
     let created = !dir.join(bit_core::workspace::WORKSPACE_JSONC).exists();
+    // a new workspace without --default-scope: the scope its git remote implies (`github.com/apache/kafka` →
+    // `apache.kafka`), else the placeholder `my-scope` - said so either way
+    let mut scope_from: Option<&str> = None;
+    if created && opts.default_scope.is_none() {
+        match bit_core::workspace::init::scope_from_git_remote(&dir).filter(|s| bit_core::models::ensure_valid_scope_name(s).is_ok()) {
+            Some(s) => {
+                opts.default_scope = Some(s);
+                scope_from = Some("the git remote");
+            }
+            None => scope_from = Some("placeholder"),
+        }
+    }
     let mut agents = crate::agents_view::before_init(&dir, &mut opts, &agent_flags)?;
     let ws = do_init(&dir, &opts)?;
     // a manifest-mode workspace writes none of the user's files unasked (as --manifest): agent instructions and
@@ -28,6 +40,11 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
     }
     let st = Style::detect();
     println!(" {} {} {}", st.green("✓"), st.bold("initialized a bit workspace"), st.dim(&ws.root.display().to_string()));
+    match scope_from {
+        Some("the git remote") => println!("   {} default scope {} {}", st.dim("·"), st.bold(opts.default_scope.as_deref().unwrap_or_default()), st.dim("(from the git remote · bitx scope set <owner.scope> to change it)")),
+        Some(_) => println!("   {} default scope {} {}", st.yellow("⚠"), st.bold("my-scope"), st.dim("(a placeholder · bitx scope set <owner.scope> before you export)")),
+        None => {}
+    }
     // (--manifest: what it finds shows on the next status)
     if ws.is_manifest_mode() && !opts.manifest {
         let config = ws.config()?;
