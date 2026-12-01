@@ -578,3 +578,24 @@ fn a_python_or_java_version_records_its_core_env_and_isnt_exported_yet() {
     let out = h.fails("export");
     assert!(out.contains("can't be exported yet") && out.contains("my-scope/money (cocycles.envs/python)"), "{out}");
 }
+
+#[test]
+fn a_vendored_crate_is_a_component_whose_version_a_tag_leaves_alone() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    // bitx's own layout: a crate of someone else's, vendored and used through the root's [patch]
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[patch.crates-io]\nlayout = { path = \"vendor/layout\" }\n");
+    h.write("vendor/layout/Cargo.toml", "[package]\nname = \"layout\"\nversion = \"0.1.3\"\nedition = \"2021\"\n");
+    h.write("vendor/layout/src/lib.rs", "pub fn draw() {}\n");
+    h.write("crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"1.0.0\"\nedition = \"2021\"\n\n[dependencies]\nlayout = \"0.1\"\n");
+    h.write("crates/core/src/lib.rs", "pub fn go() { layout::draw() }\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    let v = h.status();
+    assert_eq!(unit(&v["units"], "my-scope/layout")["dependents"], 1, "{v}");
+    h.bit("tag -m first");
+    // its Cargo.toml keeps upstream's version; the crate using it was bumped as usual
+    assert!(h.read("vendor/layout/Cargo.toml").contains("version = \"0.1.3\""), "{}", h.read("vendor/layout/Cargo.toml"));
+    assert!(h.read("crates/core/Cargo.toml").contains("version = \"1.0.1\""), "{}", h.read("crates/core/Cargo.toml"));
+}

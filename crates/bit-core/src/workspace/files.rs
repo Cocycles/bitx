@@ -126,8 +126,9 @@ pub fn component_files(ws: &WorkspaceIgnore, root_dir: &str, nested_dirs: &[Stri
         .filter_entry(move |e| {
             let name = e.file_name().to_string_lossy();
             let dir = e.file_type().is_some_and(|t| t.is_dir());
-            // (and never an npm project inside it - a bundled web UI with its own package.json is that project's)
-            !(dir && (SCAN_SKIP_DIRS.contains(&name.as_ref()) || core.is_some_and(|c| c.generated_dir(&name, e.depth()) || (e.depth() > 0 && e.path().join("package.json").is_file()))))
+            // (an npm project inside it - a bundled tool's sources, a web UI - stays its files: it's often what the
+            // component is built from; it just isn't read for npm imports, see fs_version)
+            !(dir && (SCAN_SKIP_DIRS.contains(&name.as_ref()) || core.is_some_and(|c| c.generated_dir(&name, e.depth()))))
         })
         .build();
     for entry in walker {

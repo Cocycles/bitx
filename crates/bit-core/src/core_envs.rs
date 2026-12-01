@@ -517,6 +517,17 @@ impl CoreEnv for Cargo {
         let list = |k: &str| -> Vec<String> { v.get("workspace").and_then(|w| w.get(k)).and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
         let exclude = list("exclude");
         let mut out: Vec<String> = crate::workspace::manifest::expand_dirs(root, &list("members"))?.into_iter().filter(|d| !exclude.contains(d)).collect();
+        // crates the root's `[patch]` points at in the repository (a vendored crate: `layout-rs = { path =
+        // "vendor/layout-rs" }`): built with as much as the members are
+        for (_, reg) in v.get("patch").and_then(|p| p.as_table()).into_iter().flatten() {
+            for (_, spec) in reg.as_table().into_iter().flatten() {
+                let Some(p) = spec.get("path").and_then(|p| p.as_str()) else { continue };
+                let dir = normalize(p);
+                if !dir.is_empty() && !dir.starts_with("..") && crate::cargo::is_package(&root.join(&dir)) && !out.contains(&dir) {
+                    out.push(dir);
+                }
+            }
+        }
         // the root's own crate (a single-crate repo, or a workspace whose root is a crate too)
         if v.get("package").is_some() {
             out.push(".".into());

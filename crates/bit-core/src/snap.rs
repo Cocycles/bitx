@@ -787,10 +787,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     {
         let version_of: HashMap<ComponentId, String> = preps.iter().map(|p| (p.s.id.clone(), p.name.clone())).collect();
         // rootDir → the version it has after this snap (a path dependency's requirement, in a crate's recorded manifest)
+        // (a vendored crate's: upstream's, from its Cargo.toml - its Bit version isn't its Cargo version)
+        let vendored = crate::cargo::vendored_dirs(&ws.root);
         let dir_versions: HashMap<String, String> = bitmap
             .entries
             .iter()
-            .map(|e| (crate::core_envs::normalize(e.root_dir()), version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string())))
+            .map(|e| {
+                let dir = crate::core_envs::normalize(e.root_dir());
+                let v = if vendored.contains(&dir) {
+                    crate::workspace::manifest_version::cargo_read(&ws.root, &ws.root.join(e.root_dir())).unwrap_or_default()
+                } else {
+                    version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string())
+                };
+                (dir, v)
+            })
             .collect();
         let mut locks: HashMap<crate::toolchain::Toolchain, Option<Value>> = HashMap::new();
         // per env: a workspace package's lock purl → (`id@version`, its purl at that version)
@@ -806,7 +816,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             if version.is_empty() {
                 continue;
             }
-            let renamed = format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old));
+            // (a vendored crate's package stays at upstream's version: only its component is at the snap's)
+            let renamed = if vendored.contains(&crate::core_envs::normalize(e.root_dir())) { old.to_string() } else { format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old)) };
             components.entry(t).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
         }
         for (b, p) in built.iter_mut().zip(preps.iter()) {
@@ -824,7 +835,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let mut manifests = serde_json::Map::new();
             if t == crate::toolchain::Toolchain::Cargo {
                 if let Some(m) = crate::cargo::resolved_manifest(&ws.root, &dir) {
-                    manifests.insert("Cargo.toml".into(), Value::String(crate::cargo::at_versions(&m, p.entry.root_dir(), &dir_versions)));
+                    let is_vendored = vendored.contains(&crate::core_envs::normalize(p.entry.root_dir()));
+                    manifests.insert("Cargo.toml".into(), Value::String(crate::cargo::at_versions(&m, p.entry.root_dir(), &dir_versions, is_vendored)));
                 }
             }
             let mut workspace = serde_json::Map::new();

@@ -13,6 +13,28 @@ pub fn crate_name(dir: &Path) -> Option<String> {
     v.get("package")?.get("name")?.as_str().map(String::from)
 }
 
+/// The crates the root's `[patch]` points at in the repository that aren't workspace members (rootDirs, normalized):
+/// vendored copies of other people's crates (bitx's `vendor/layout-rs`). They're components - builds use them - but
+/// their version is upstream's: a tag never bumps or writes it.
+pub fn vendored_dirs(root: &Path) -> std::collections::HashSet<String> {
+    let Some(v) = std::fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()) else { return Default::default() };
+    let members: Vec<String> = v.get("workspace").and_then(|w| w.get("members")).and_then(|m| m.as_array()).into_iter().flatten().filter_map(|m| m.as_str()).map(crate::core_envs::normalize).collect();
+    let mut out = std::collections::HashSet::new();
+    for (_, reg) in v.get("patch").and_then(|p| p.as_table()).into_iter().flatten() {
+        for (_, spec) in reg.as_table().into_iter().flatten() {
+            if let Some(p) = spec.get("path").and_then(|p| p.as_str()) {
+                let dir = crate::core_envs::normalize(p);
+                // (a member it also patches isn't a vendored copy; a glob member covering it either)
+                let member = members.iter().any(|m| *m == dir || m.strip_suffix("/*").is_some_and(|b| dir.rsplit_once('/').is_some_and(|(parent, _)| parent == b)));
+                if !member {
+                    out.insert(dir);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether `dir`'s Cargo.toml declares a package (a `[package]` table) - not only a workspace.
 pub fn is_package(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("[package]")))
@@ -123,12 +145,15 @@ pub fn workspace_config(root: &Path) -> Option<String> {
 /// graph's root does - consecutive versions with the same dependencies share one graph; sign writes it back), and with
 /// each path dependency's `version` requirement pinned to the version its crate gets (`dir_versions`: rootDir →
 /// version), so the crates laid out together for an isolated build agree.
-pub fn at_versions(manifest: &str, crate_dir: &str, dir_versions: &std::collections::HashMap<String, String>) -> String {
+pub fn at_versions(manifest: &str, crate_dir: &str, dir_versions: &std::collections::HashMap<String, String>, vendored: bool) -> String {
     let Ok(mut m) = toml::from_str::<toml::Table>(manifest) else { return manifest.to_string() };
     // (a snap's version is a hash, not one Cargo takes: only a tag's is written)
     let semver = |v: &str| crate::semver::Semver::parse(v).is_some();
-    if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
-        pkg.remove("version");
+    // (a vendored crate keeps upstream's version: its Bit version is never its Cargo version)
+    if !vendored {
+        if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
+            pkg.remove("version");
+        }
     }
     let base = Path::new(crate_dir);
     let pin = |t: &mut toml::Table| {
@@ -218,9 +243,16 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         // its version: the tag's (a snap's hash isn't one Cargo takes)
         let model = ModelComponent::load(repo, &id)?;
         let version = model.as_ref().and_then(|m| m.tag_of(&hash)).filter(|t| crate::semver::Semver::parse(t).is_some()).unwrap_or_else(|| "0.0.0".to_string());
-        if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
-            pkg.insert("version".into(), toml::Value::String(version.clone()));
-        }
+        // (a vendored crate's recorded manifest keeps upstream's version; anyone else's gets its tag's back)
+        let version = match m.get("package").and_then(|p| p.get("version")).and_then(|v| v.as_str()) {
+            Some(own) => own.to_string(),
+            None => {
+                if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
+                    pkg.insert("version".into(), toml::Value::String(version.clone()));
+                }
+                version
+            }
+        };
         // path dependencies: at their crates' folders here (`../<crate>`)
         let point = |t: &mut toml::Table| {
             for (key, spec) in t.iter_mut() {
@@ -286,19 +318,26 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
         if let Some(patch) = cfg.get_mut("patch").and_then(|p| p.as_table_mut()) {
             for (_, reg) in patch.iter_mut() {
                 let Some(reg) = reg.as_table_mut() else { continue };
-                reg.retain(|name, spec| match spec.get("path").and_then(|p| p.as_str()) {
-                    // (a patch only these crates' graphs use matters)
-                    Some(p) if packages.keys().any(|k| k.strip_prefix("pkg:cargo/").is_some_and(|r| r.rsplit_once('@').is_some_and(|(n, _)| n == name))) => {
-                        needs.push(format!("{name} (from {p})"));
-                        false
+                reg.retain(|name, spec| {
+                    let Some(p) = spec.get("path").and_then(|p| p.as_str()).map(String::from) else { return true };
+                    let used = packages.keys().any(|k| k.strip_prefix("pkg:cargo/").is_some_and(|r| r.rsplit_once('@').is_some_and(|(n, _)| n == name)));
+                    // a crate of the repository (a vendored one, a component like the members): laid out here, at its
+                    // own folder
+                    if crates.contains_key(name) {
+                        if let Some(t) = spec.as_table_mut() {
+                            t.insert("path".into(), toml::Value::String(name.to_string()));
+                        }
+                        return true;
                     }
-                    Some(_) => false,
-                    None => true,
+                    if used {
+                        needs.push(format!("{name} (from {p})"));
+                    }
+                    false
                 });
             }
         }
         if !needs.is_empty() {
-            anyhow::bail!("the build replaces crates with folders of its repository's root, which aren't versioned yet: {}", needs.join(", "));
+            anyhow::bail!("the build replaces crates with folders of its repository that aren't components: {}", needs.join(", "));
         }
         ws.push('\n');
         ws.push_str(&toml::to_string(&cfg)?);

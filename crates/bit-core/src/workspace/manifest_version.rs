@@ -172,7 +172,12 @@ pub(crate) fn cargo_write(w: VersionWrite) -> Result<()> {
     // crate → its new version, for Cargo.lock
     let mut locked: Vec<(String, String)> = Vec::new();
     let mut inherited_names: Vec<String> = Vec::new();
+    // (a vendored crate keeps upstream's version: never bumped in its Cargo.toml, nor in the requirements on it)
+    let vendored = crate::cargo::vendored_dirs(root);
     for (id, dir, v, version) in &tagged {
+        if vendored.contains(&crate::core_envs::normalize(dir)) {
+            continue;
+        }
         let version = version.clone();
         let cargo_path = root.join(dir).join("Cargo.toml");
         let Some(src) = edits.load(&cargo_path) else { continue };
