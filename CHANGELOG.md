@@ -6,6 +6,49 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx ci run`: when bit.cloud refuses a pull request's change request ("access denied"), bitx says why: the org's
+  change request permission setting and bit.cloud's reason, or that the token isn't recognized as a user.
+- `snap` / `tag`: a component that depends on a dependency cycle snapped in the same run records the cycle's whole
+  closure as its flattened dependencies and edges, as Bit does. Only the cycle's members got it; their dependents
+  were left with part of it.
+- `snap` / `tag`: a component's config policy entry with no value (`null` or `""`) is ignored, as Bit ignores it,
+  and the package keeps its detected version. bitx recorded it as a forced empty version.
+- `snap` / `tag` with the missing-package issue ignored: a package that isn't installed is no longer recorded as a
+  dependency with an empty version (Bit leaves it out).
+- `snap` / `tag`: a package the component's config lists as a dependency and its env as a peer is recorded once,
+  as the config's dependency (at the end of the list, as Bit puts it). It was recorded twice.
+- `snap` / `tag` record a component's config policy in Bit's order (each lifecycle's entries last-first), so a new
+  version doesn't differ from what Bit makes only by that order.
+- `snap` / `tag`: the dev-file patterns a workspace env defines are keyed by the env with its version, as Bit keys
+  them, also when the env is versioned in the same run.
+- `snap` / `tag`: with no env set on the envs aspect, the env is the first env among the component's aspects, as
+  Bit decides it. A component whose last version recorded Bit's fallback env (the env didn't load then) kept that
+  fallback env although its env now loads. Its env data comes from the same probe the snap asks envs with, which
+  loads the env as the workspace does.
+- `snap` / `tag` of a component whose last version has no schema aspect (an older Bit's, also one written with
+  schema `2.0.0`) records the schema aspect's data and the env's full preview settings, as Bit does.
+- `snap` / `tag`: an aspect a component's last version lists twice (an older Bit could write that) is recorded once,
+  as Bit records it.
+- `compile` (and `build`'s compile) of components on an older aspect-style env that Bit 2.x can't load (one whose
+  provider calls `createTask()` on its Babel compiler) compiles them the way Bit does: with the default env,
+  `teambit.harmony/node` (TypeScript), the env snap already records for them. bitx ran the env's Babel config and
+  failed on its plugins (`Cannot find module '@babel/plugin-syntax-class-properties'`), where Bit compiles them.
+- `compile` finds the tsconfig of an env that keeps it in a property (`tsconfig: this.tsconfigPath`, set in the
+  constructor or as a class field) and compiles its components with it. An env whose compiler config bitx still
+  can't find is asked through the env host, and a component that can't be compiled that way fails `compile` (exit
+  code 1) with the reason: before, such components were left uncompiled and the command exited 0.
+- `import` of components where one's default directory is inside another's (`bar` and `bar/foo`) places them as Bit
+  does, whatever order they're written in: the outer component moves to `bar_1` and `bar/foo` keeps its directory.
+  bitx moved the inner one instead (`bar_1/foo`) when the outer was written first.
+- `install`: a package version the registry doesn't have (a private package from another registry, HTTP 404) is
+  reported under "packages the registry couldn't resolve" and the rest is installed, whether a component's dependency
+  graph pins the version or a range resolves it. A pinned one failed the whole install, leaving nothing installed.
+  (Bit's runtime and bitx's other own installs still fail when a package can't be fetched.)
+- A command that can't reach bit.cloud (no network, a firewall or sandbox blocking it) says so: "couldn't reach
+  bit.cloud (api.v2.bit.cloud) - check the network connection", not only "io: Operation not permitted".
+
 ## [0.1.0-alpha.8] - 2026-12-01
 
 ### Added
