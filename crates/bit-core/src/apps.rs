@@ -1,5 +1,9 @@
 //! Apps: workspace components with an app-type file (`*.<type>.*`, scopes/harmony/application). Legacy loads
 //! every app as an aspect to learn its name; here it is read statically from the app file, no env loaded.
+//!
+//! In a manifest-mode workspace, a package that is an app or a service (units' kind) and has a `dev` (else `start`)
+//! script is an app too, of type `package-script`: `bitx run` runs that script, as `npm run` does. A package with
+//! an app file is the app its file declares.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,6 +20,10 @@ use crate::workspace::Workspace;
 
 /// App types registered by core aspects (node, react) plus the generic `*.bit-app.*`.
 const CORE_APP_TYPES: &[&str] = &["bit-app", "node-app", "react-app"];
+/// A manifest-mode package run by its own script.
+pub const PACKAGE_SCRIPT_APP: &str = "package-script";
+/// The scripts that run a package-script app, in order of preference.
+const RUN_SCRIPTS: &[&str] = &["dev", "start"];
 
 #[derive(Debug, Clone)]
 pub struct App {
@@ -33,6 +41,8 @@ pub struct App {
     pub port: Option<u16>,
     /// the name could not be read statically (falls back to the component name)
     pub inferred_name: bool,
+    /// a package-script app: the package.json script that runs it (`dev`, `start`)
+    pub script: Option<String>,
 }
 
 pub struct AppList {
@@ -125,14 +135,49 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
                     env,
                     port: app_port(&src),
                     inferred_name: inferred,
+                    script: None,
                     id,
                 });
             }
             found
         })
         .collect();
+    let mut types = types;
+    if ws.is_manifest_mode() {
+        let with_file: BTreeSet<ComponentId> = apps.iter().map(|a| a.id.clone()).collect();
+        let scripted: Vec<App> = entries.iter().filter(|e| !with_file.contains(&e.id())).filter_map(|e| package_script_app(&ws.root, e.root_dir(), e.id(), e.version())).collect();
+        if !scripted.is_empty() {
+            types.push(PACKAGE_SCRIPT_APP.to_string());
+        }
+        apps.extend(scripted);
+    }
     apps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.to_string().cmp(&b.id.to_string())));
     Ok(AppList { apps, app_types: types })
+}
+
+/// The package at `root_dir` as a package-script app: an app or a service (its kind) with a `dev` or `start` script.
+/// Named after the last part of its component name (`web` for `slice/web`).
+fn package_script_app(root: &Path, root_dir: &str, id: ComponentId, version: &str) -> Option<App> {
+    let src = fs::read_to_string(root.join(root_dir).join("package.json")).ok()?;
+    let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
+    let kind = crate::units::npm_kind(&pj, root_dir, 0).kind;
+    if !matches!(kind, Some(crate::units::APP) | Some(crate::units::SERVICE)) {
+        return None;
+    }
+    let script = RUN_SCRIPTS.iter().find(|s| pj["scripts"][**s].as_str().is_some_and(|c| !c.trim().is_empty()))?;
+    Some(App {
+        name: id.name.rsplit('/').next().unwrap_or(&id.name).to_string(),
+        app_type: PACKAGE_SCRIPT_APP.to_string(),
+        application_type: None,
+        version: version.to_string(),
+        root_dir: root_dir.to_string(),
+        file: "package.json".to_string(),
+        env: None,
+        port: None,
+        inferred_name: false,
+        script: Some(script.to_string()),
+        id,
+    })
 }
 
 /// App type names an aspect registers: `new XAppType('name', …)` or `getReactAppType('name')`.
