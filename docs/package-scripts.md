@@ -80,6 +80,12 @@ runs that script the same way (its directory, `node_modules/.bin` on `PATH`). Bi
 React previews (so `*.preview.*` files and README docs work) and TypeScript-based API extraction. With script tasks,
 it's the env for packages whose build is their own.
 
+Its `env.jsonc` peers (`react`, `react-dom`, `@vitejs/plugin-react`) are what its preview needs. They aren't forced
+(no `"force": true`), so they don't become dependencies of the packages using it: a non-forced peer only sets the
+range for a package that imports it (`env_policy.rs`; checked: a library on js-env records only its own
+dependencies). They're installed in the workspace for the preview, like any env's tooling, and stay out of the
+packages' published dependencies.
+
 ## Modes
 
 - **Manifest mode:** on by default. A package opts out with `"bit": { "scripts": false }`.
@@ -88,17 +94,13 @@ it's the env for packages whose build is their own.
 
 ## Open questions
 
-1. **The js-env's peers.** Its `env.jsonc` lists `react`, `react-dom` and `@vitejs/plugin-react` as peers
-   (`override: true`), and an env's peers become peer dependencies of every component using it (`env_policy.rs`). As
-   the default env, every plain package would declare React as a peer. They belong to the preview host
-   (`hostDependencies`), not to components: a new js-env version is needed before it becomes the default.
-2. **A TypeScript package with no build script.** With a no-op compiler it would ship raw TypeScript. Proposed: the
+1. **A TypeScript package with no build script.** With a no-op compiler it would ship raw TypeScript. Proposed: the
    default env is chosen per package: js-env when the package has a `build` script or is plain JavaScript, the
    TypeScript env (as today) when it's TypeScript without one. Alternative: js-env always, with a warning.
-3. **`.bitmap` mode default.** Proposed opt-in (above). On by default would make existing workspaces' packages with a
+2. **`.bitmap` mode default.** Proposed opt-in (above). On by default would make existing workspaces' packages with a
    `build` script run it, and their builds differ from legacy's.
-4. **Artifacts: detected or declared.** Proposed: detected by default, declared when the package says so.
-5. **Bit Cloud's use of the `build` artifact.** Bit Cloud's UI and deploy know Bit's own artifact names (`dist`, the
+3. **Artifacts: detected or declared.** Proposed: detected by default, declared when the package says so.
+4. **Bit Cloud's use of the `build` artifact.** Bit Cloud's UI and deploy know Bit's own artifact names (`dist`, the
    package tarball, `preview-component`). Serving or deploying an app from a `build` artifact is Bit Cloud's side.
 
 ## Order of work
@@ -106,4 +108,4 @@ it's the env for packages whose build is their own.
 1. `bitx run` and `app list` for script-based apps (small; makes a plain Next.js app runnable).
 2. Script tasks and their artifacts in `bitx build` and `snap --build` / `tag --build`, pack after the scripts.
 3. The same in `sign`.
-4. js-env as the default env for script-driven packages, once its peers are fixed.
+4. js-env as the default env for script-driven packages.
