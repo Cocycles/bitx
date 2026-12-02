@@ -807,20 +807,31 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let mut locks: HashMap<LockKey, Option<Value>> = HashMap::new();
         // per lock: a workspace package's lock purl → (`id@version`, its purl at that version)
         let mut components: HashMap<LockKey, HashMap<String, (String, String)>> = HashMap::new();
-        for e in bitmap.entries.iter().filter(|e| e.is_available_on_current_lane()) {
+        // every lock the components are resolved by
+        let entries: Vec<&crate::workspace::bitmap::BitMapEntry> = bitmap.entries.iter().filter(|e| e.is_available_on_current_lane()).collect();
+        for e in &entries {
             let dir = ws.root.join(e.root_dir());
             let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
             let t = (env.toolchain(), env.lock_root(&ws.root, &dir));
-            let lock = locks.entry(t.clone()).or_insert_with(|| env.lock_graph(&t.1).map(|(_, g)| g));
-            let (Some(lock), Some(name)) = (lock.as_ref(), env.lock_name(&dir)) else { continue };
-            let Some(old) = lock["roots"][name.as_str()].as_str() else { continue };
-            let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
-            if version.is_empty() {
-                continue;
+            locks.entry(t.clone()).or_insert_with(|| env.lock_graph(&t.1).map(|(_, g)| g));
+        }
+        // each lock's workspace packages that are workspace components - also one another lock resolves (an independent
+        // project's path dependency on a sibling: langchain-openai's lock has langchain-core from ../core)
+        for (key, lock) in &locks {
+            let Some(lock) = lock else { continue };
+            for e in &entries {
+                let dir = ws.root.join(e.root_dir());
+                let Some(env) = crate::core_envs::for_dir(&ws.root, &dir).filter(|env| env.toolchain() == key.0) else { continue };
+                let Some(name) = env.lock_name(&dir) else { continue };
+                let Some(old) = lock["roots"][name.as_str()].as_str() else { continue };
+                let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
+                if version.is_empty() {
+                    continue;
+                }
+                // (a vendored crate's package stays at upstream's version: only its component is at the snap's)
+                let renamed = if vendored.contains(&crate::core_envs::normalize(e.root_dir())) { old.to_string() } else { format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old)) };
+                components.entry(key.clone()).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
             }
-            // (a vendored crate's package stays at upstream's version: only its component is at the snap's)
-            let renamed = if vendored.contains(&crate::core_envs::normalize(e.root_dir())) { old.to_string() } else { format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old)) };
-            components.entry(t).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
         }
         for (b, p) in built.iter_mut().zip(preps.iter()) {
             if p.s.pending_delete {
@@ -840,6 +851,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 if let Some(m) = crate::cargo::resolved_manifest(&ws.root, &dir) {
                     let is_vendored = vendored.contains(&crate::core_envs::normalize(p.entry.root_dir()));
                     manifests.insert("Cargo.toml".into(), Value::String(crate::cargo::at_versions(&m, p.entry.root_dir(), &dir_versions, is_vendored)));
+                }
+            }
+            // (a Python project's build backend honours the repository's .gitignore files above it - dagster
+            // force-includes a `tags/` package its root ignores: the rules that apply anywhere below, for sign)
+            if t == crate::toolchain::Toolchain::Python {
+                if let Some(rules) = crate::python::inherited_ignores(&ws.root, &dir) {
+                    manifests.insert(".gitignore".into(), Value::String(rules));
                 }
             }
             let mut workspace = serde_json::Map::new();

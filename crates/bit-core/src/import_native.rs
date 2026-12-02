@@ -16,6 +16,11 @@ use crate::remote::Remote;
 use crate::repo::Repository;
 use crate::workspace::Workspace;
 
+thread_local! {
+    /// an import of components brought along by another import (their dependencies are that import's)
+    static ALONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// After `results` were written: their workspace dependencies imported too (recursively, through `import`), each
 /// crate's manifest written as it builds here, and each crate and Python project registered with its tool. What was
 /// changed besides the components' own files, for the import's report.
@@ -32,12 +37,20 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         let g = v.value["dependenciesGraphRef"].as_str().and_then(|g| repo.load(g).ok().flatten()).and_then(|o| o.json_value().ok())?;
         (g["schemaVersion"] == "bitx/1").then_some((v, g))
     };
-    // the workspace components their graphs name that the workspace doesn't have: imported along, as source
+    // the workspace components their graphs name that the workspace doesn't have: imported along, as source (not
+    // again for those: brought along by an import above)
+    let along = ALONG.with(|a| a.get());
     let tracked: BTreeSet<ComponentId> = ws.bitmap()?.entries.iter().map(|e| e.id()).collect();
     let mut missing: Vec<String> = Vec::new();
-    for r in results.iter() {
+    for r in results.iter().filter(|_| !along) {
         let Some((_, g)) = graph_of(r) else { continue };
-        for node in g["packages"].as_object().into_iter().flatten().map(|(_, n)| n) {
+        // (only those it needs here: its dependencies and its own dev ones - not every component its graph names
+        // through others' tests or optional extras: one airflow provider isn't all 137 projects)
+        let needed = crate::core_envs::for_dir(&ws.root, &ws.root.join(&r.root_dir)).and_then(|env| env.needed_packages(std::slice::from_ref(&g), true));
+        for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
+            if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
+                continue;
+            }
             let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) else { continue };
             let (cid, _) = ComponentId::parse(c);
             if !tracked.iter().any(|t| t.name == cid.name && (cid.scope.is_empty() || t.scope == cid.scope)) && !missing.iter().any(|m| m == c) {
@@ -46,7 +59,12 @@ pub fn after_import(ws: &Workspace, remote: &Remote, repo: &Repository, results:
         }
     }
     if !missing.is_empty() {
-        let more = crate::import::import(ws, remote, &missing, &ImportOptions { objects_only: false, ..Default::default() })?;
+        // (their own dependencies are in the walk above already: the nested import doesn't look again - with their
+        // dev dependencies it would bring every project their tests use)
+        ALONG.with(|a| a.set(true));
+        let more = crate::import::import(ws, remote, &missing, &ImportOptions { objects_only: false, ..Default::default() });
+        ALONG.with(|a| a.set(false));
+        let more = more?;
         notes.push(format!("imported what they build with: {}", more.iter().map(|m| m.id.to_string()).collect::<Vec<_>>().join(", ")));
         results.extend(more);
     }

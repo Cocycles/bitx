@@ -1369,7 +1369,37 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             None => groups.push((env, vec![item])),
         }
     }
+    // (projects resolved by different locks - independent Python projects, each with its own uv.lock - pin packages at
+    // different versions: each set that agrees gets its own environment and run)
+    let graph_of = |hash: &str| -> Option<Value> {
+        let v = Version::load(&repo, hash).ok()??;
+        let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+        (g["schemaVersion"] == "bitx/1").then_some(g)
+    };
+    let run_dirs: std::collections::HashMap<String, String> = items.iter().map(|(id, _, d)| (id.to_string(), d.clone())).collect();
+    let mut split: Vec<(&'static dyn crate::core_envs::CoreEnv, Vec<&(ComponentId, String, String)>)> = Vec::new();
     for (env, list) in groups {
+        let mut sets: Vec<(Vec<&(ComponentId, String, String)>, std::collections::HashSet<String>)> = Vec::new();
+        for item in list {
+            let needed = graph_of(&item.1).and_then(|g| env.needed_packages(std::slice::from_ref(&g), true));
+            let Some(needed) = needed else {
+                match sets.first_mut() {
+                    Some(s) => s.0.push(item),
+                    None => sets.push((vec![item], Default::default())),
+                }
+                continue;
+            };
+            match sets.iter_mut().find(|(_, have)| !crate::python::packages_conflict(have, &needed)) {
+                Some((items, have)) => {
+                    items.push(item);
+                    have.extend(needed);
+                }
+                None => sets.push((vec![item], needed)),
+            }
+        }
+        split.extend(sets.into_iter().map(|(items, _)| (env, items)));
+    }
+    for (env, list) in split {
         let lang = env.toolchain().name();
         let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
         let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> = std::collections::HashMap::new();
@@ -1461,10 +1491,20 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                 }
             }
         } else {
+            // (the repository's ignore rules a build backend read above each project, from its version's graph: in the
+            // project's own .gitignore, as they applied where it was built)
+            for (_, hash, dir) in &list {
+                let Some(rules) = graph_of(hash).and_then(|g| g["manifests"][".gitignore"].as_str().map(String::from)) else { continue };
+                let p = ws.root.join(dir).join(".gitignore");
+                let own = std::fs::read_to_string(&p).unwrap_or_default();
+                if !own.contains(rules.trim()) {
+                    let _ = std::fs::write(&p, if own.is_empty() { rules } else { format!("{}\n{rules}", own.trim_end()) });
+                }
+            }
             // install: exactly what each version's graph recorded, where the env can (else its regular install)
             let start = now();
             if wants("install") {
-                let install_failed = install_core(ws, &repo, env, &list, &out_root);
+                let install_failed = install_core(ws, &repo, env, &list, &run_dirs, &out_root, wants("test"));
                 report.tasks.push(task("install", start, &install_failed, None));
                 errors.insert("install", install_failed);
             } else {
@@ -1559,7 +1599,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
 /// bitx's schema) where every version has one and the env installs from graphs - workspace dependencies built in
 /// this run from their folders, earlier ones from their versions' built packages (a Python wheel artifact) - else
 /// the env's regular install. The components that failed, and why.
-fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core_envs::CoreEnv, list: &[&(ComponentId, String, String)], out_root: &Path) -> Vec<(String, String)> {
+/// `with_dev`: the components' dev dependencies too (their tests run).
+/// `run`: every component of this build (id → its dir): one another group builds is installed from its folder too.
+#[allow(clippy::too_many_arguments)]
+fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core_envs::CoreEnv, list: &[&(ComponentId, String, String)], run: &std::collections::HashMap<String, String>, out_root: &Path, with_dev: bool) -> Vec<(String, String)> {
     let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
     let fail_all = |why: String| dirs.iter().map(|d| (d.clone(), why.clone())).collect::<Vec<_>>();
     let graph_of = |hash: &str| -> Option<Value> {
@@ -1578,13 +1621,18 @@ fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core
     }
     let graphs: Vec<Value> = graphs.into_iter().flatten().collect();
     // the workspace components the graphs depend on: this run's from their folders, the rest from their builds
-    let in_run: std::collections::HashMap<String, &String> = list.iter().map(|(id, _, d)| (id.to_string(), d)).collect();
+    let in_run: std::collections::HashMap<String, &String> = run.iter().map(|(id, d)| (id.clone(), d)).collect();
+    // (only those the build needs here: through edges whose markers hold, dev ones when tests run)
+    let needed = env.needed_packages(&graphs, with_dev);
     let mut local: Vec<String> = dirs.clone();
     let mut wheels: Vec<PathBuf> = Vec::new();
     let wheel_dir = out_root.join("dependencies");
     for g in &graphs {
         for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
             let Some(component) = node["component"].as_str().filter(|_| pkg.contains('@')) else { continue };
+            if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
+                continue;
+            }
             let (id, version) = component.rsplit_once('@').unwrap_or((component, ""));
             if let Some(d) = in_run.get(id) {
                 if !local.contains(d) {
@@ -1598,7 +1646,7 @@ fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core
             }
         }
     }
-    match env.install_from_graphs(ws, &graphs, &local, &wheels) {
+    match env.install_from_graphs(ws, &graphs, &local, &wheels, with_dev) {
         None => regular(),
         Some(Ok(crate::toolchain::Installed::Failed)) => fail_all("installing the dependencies its version recorded failed (see the output above)".into()),
         Some(Ok(_)) => Vec::new(),

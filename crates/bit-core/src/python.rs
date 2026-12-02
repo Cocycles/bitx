@@ -257,6 +257,30 @@ pub fn lock_root(root: &Path, dir: &Path) -> PathBuf {
     root.to_path_buf()
 }
 
+/// The `.gitignore` rules of the folders above a project (up to `root`) that apply anywhere below them - a name or a
+/// glob without a `/` before its end (`tags`, `*.pyc`, `build/`): what its build backend sees in the repository and
+/// doesn't when the project is built on its own. None without any.
+pub fn inherited_ignores(root: &Path, dir: &Path) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = dir.parent();
+    while let Some(d) = cur.filter(|d| d.starts_with(root)) {
+        for line in std::fs::read_to_string(d.join(".gitignore")).unwrap_or_default().lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') || l.trim_end_matches('/').contains('/') {
+                continue;
+            }
+            if !out.iter().any(|x| x == l) {
+                out.push(l.to_string());
+            }
+        }
+        if d == root {
+            break;
+        }
+        cur = d.parent();
+    }
+    (!out.is_empty()).then(|| out.join("\n") + "\n")
+}
+
 /// PEP 503: `Acme_Money.core` → `acme-money-core`
 pub fn normalize_name(n: &str) -> String {
     let mut out = String::new();
@@ -860,6 +884,25 @@ fn marker_atom(t: &[MarkerToken], at: &mut usize, env: &MarkerEnv, extras: &[Str
 /// component - its dependencies, every optional one and every dependency group, for its build and tests), following
 /// only edges whose markers hold, a package's optional dependencies only for the extras asked of it.
 fn reachable_packages(graphs: &[serde_json::Value], env: &MarkerEnv) -> std::collections::HashSet<String> {
+    reachable(graphs, env, true)
+}
+
+/// What a build of `graphs`' roots needs on this machine (`reachable_packages`; `with_dev`: their dependency groups
+/// too, for their tests), by the default interpreter's markers. None when the interpreter can't be asked.
+pub fn needed_packages(graphs: &[serde_json::Value], with_dev: bool) -> Option<std::collections::HashSet<String>> {
+    let env = marker_environment(&system_python().ok()?)?;
+    Some(reachable(graphs, &env, with_dev))
+}
+
+/// Whether two sets of needed packages pin one package at different versions (projects resolved by different locks:
+/// they can't share an environment).
+pub fn packages_conflict(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> bool {
+    let name = |p: &str| p.rsplit_once('@').map(|(n, _)| n.to_string()).unwrap_or_else(|| p.to_string());
+    let versions: std::collections::HashMap<String, &String> = a.iter().filter(|p| p.contains('@')).map(|p| (name(p), p)).collect();
+    b.iter().filter(|p| p.contains('@')).any(|p| versions.get(&name(p)).is_some_and(|q| *q != p))
+}
+
+fn reachable(graphs: &[serde_json::Value], env: &MarkerEnv, with_dev: bool) -> std::collections::HashSet<String> {
     use std::collections::{HashMap, HashSet};
     let mut out: HashSet<String> = HashSet::new();
     for g in graphs {
@@ -883,13 +926,18 @@ fn reachable_packages(graphs: &[serde_json::Value], env: &MarkerEnv) -> std::col
                 let Some(dep) = e["id"].as_str() else { continue };
                 let optional = e["optional"].as_bool().unwrap_or(false);
                 let dev = e["kind"].as_str() == Some("dev");
+                if dev && (!is_root || !with_dev) {
+                    continue;
+                }
                 if !is_root {
-                    if dev {
-                        continue;
-                    }
                     if optional && !e["extra"].as_str().is_some_and(|x| extras.iter().any(|r| normalize_name(r) == x)) {
                         continue;
                     }
+                }
+                // (the root's optional dependencies: for its tests - a build of its wheel doesn't need them; airflow's
+                // extras name every provider)
+                if is_root && optional && !with_dev {
+                    continue;
                 }
                 // (the root: all its extras asked, for markers naming them)
                 let asked: Vec<String> = if is_root { node["dependencies"].as_array().into_iter().flatten().filter_map(|d| d["extra"].as_str().map(String::from)).collect() } else { extras.clone() };
@@ -914,7 +962,7 @@ fn reachable_packages(graphs: &[serde_json::Value], env: &MarkerEnv) -> std::col
 /// then `local` (the workspace projects of this build and those it depends on: folders, editable) and `wheels` (the
 /// wheels of workspace dependencies built before), none resolving. Exactly what the snaps recorded.
 /// `versions`: local projects' versions (dir → version), for those whose backend computes it from git.
-pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[String], wheels: &[PathBuf], versions: &std::collections::HashMap<String, String>) -> Result<Installed> {
+pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[String], wheels: &[PathBuf], versions: &std::collections::HashMap<String, String>, with_dev: bool) -> Result<Installed> {
     use std::collections::BTreeMap;
     // purl → (name, version, hashes, source); purl → the markers of the edges reaching it (None: one without)
     let mut packages: BTreeMap<String, (String, String, Vec<String>, serde_json::Value)> = BTreeMap::new();
@@ -965,7 +1013,7 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
     let python = python(root)?;
     // what this interpreter needs: the packages reached through edges whose markers hold here (uv's own walk of its
     // lock); markers can't be read: every package, each with its edges' markers
-    let reached: Option<std::collections::HashSet<String>> = marker_environment(&python).map(|env| reachable_packages(graphs, &env));
+    let reached: Option<std::collections::HashSet<String>> = marker_environment(&python).map(|env| reachable(graphs, &env, with_dev));
     let mut hashed = String::new();
     let mut unhashed = String::new();
     let mut indexes: Vec<String> = Vec::new();
@@ -1320,6 +1368,17 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
         assert_eq!(independent_projects(&d), vec!["libs/core", "libs/partners/openai"]);
         assert_eq!(lock_root(&d, &d.join("libs/core")), d.join("libs/core"));
         assert_eq!(lock_root(&d, &d.join("libs/partners/openai")), d);
+    }
+
+    /// the ignore rules above a project that apply anywhere below (dagster's root ignores `tags`), not anchored ones
+    #[test]
+    fn inherited_ignore_rules() {
+        let d = tmp();
+        std::fs::create_dir_all(d.join("python_modules/dagster")).unwrap();
+        std::fs::write(d.join(".gitignore"), "# ctags\ntags\n*.pyc\n/dist\ndocs/build\nnode_modules/\n").unwrap();
+        std::fs::write(d.join("python_modules/.gitignore"), "*.egg-info\ntags\n").unwrap();
+        assert_eq!(inherited_ignores(&d, &d.join("python_modules/dagster")).as_deref(), Some("*.egg-info\ntags\n*.pyc\nnode_modules/\n"));
+        assert_eq!(inherited_ignores(&d, &d), None);
     }
 
     #[test]

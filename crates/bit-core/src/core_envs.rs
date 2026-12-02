@@ -132,7 +132,12 @@ pub trait CoreEnv: Sync {
     /// Install the components' dependencies exactly as their versions' graphs record them (`graphs`: bitx's
     /// schema), with `local` (workspace components here, editable) and `wheels` (workspace dependencies' built
     /// packages): `bitx sign`'s install. None: this env can't, its regular install runs.
-    fn install_from_graphs(&self, _ws: &Workspace, _graphs: &[serde_json::Value], _local: &[String], _wheels: &[std::path::PathBuf]) -> Option<Result<Installed>> {
+    /// What a build of `graphs`' roots needs (`with_dev`: their dev dependencies too, for their tests), by package id;
+    /// None: everything in them.
+    fn needed_packages(&self, _graphs: &[serde_json::Value], _with_dev: bool) -> Option<std::collections::HashSet<String>> {
+        None
+    }
+    fn install_from_graphs(&self, _ws: &Workspace, _graphs: &[serde_json::Value], _local: &[String], _wheels: &[std::path::PathBuf], _with_dev: bool) -> Option<Result<Installed>> {
         None
     }
     /// Install the components' dependencies (`dirs`: workspace-relative rootDirs).
@@ -351,7 +356,10 @@ impl CoreEnv for Python {
     fn install(&self, ws: &Workspace, dirs: &[String], force: bool) -> Result<Installed> {
         crate::python::install(&ws.root, dirs, force)
     }
-    fn install_from_graphs(&self, ws: &Workspace, graphs: &[serde_json::Value], local: &[String], wheels: &[std::path::PathBuf]) -> Option<Result<Installed>> {
+    fn needed_packages(&self, graphs: &[serde_json::Value], with_dev: bool) -> Option<std::collections::HashSet<String>> {
+        crate::python::needed_packages(graphs, with_dev)
+    }
+    fn install_from_graphs(&self, ws: &Workspace, graphs: &[serde_json::Value], local: &[String], wheels: &[std::path::PathBuf], with_dev: bool) -> Option<Result<Installed>> {
         // (each local project's version: one computed from git is handed to its build backend)
         let bitmap = ws.bitmap().ok();
         let versions: std::collections::HashMap<String, String> = local
@@ -361,7 +369,7 @@ impl CoreEnv for Python {
                 crate::semver::Semver::parse(&v).map(|_| (d.clone(), v))
             })
             .collect();
-        Some(crate::python::install_from_graphs(&ws.root, graphs, local, wheels, &versions))
+        Some(crate::python::install_from_graphs(&ws.root, graphs, local, wheels, &versions, with_dev))
     }
     fn install_command(&self) -> &'static str {
         "pip install"
