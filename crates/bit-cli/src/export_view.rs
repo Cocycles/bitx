@@ -87,6 +87,8 @@ fn print_json(r: &ExportReport, ripple_urls: &[String], ejected: Option<serde_js
         "objects": r.objects,
         "bytes": r.bytes,
         "nothingToExport": r.nothing_to_export,
+        "createdScopes": r.created_scopes,
+        "customPackages": r.custom_packages.iter().map(|(id, c)| json!({ "id": id.to_string(), "name": c.name, "registry": c.registry, "note": c.note() })).collect::<Vec<_>>(),
         "ejectResults": ejected,
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
@@ -144,11 +146,15 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
                 component_line(c);
             }
         }
+        if !r.created_scopes.is_empty() {
+            println!("   {} {}", st.dim("created"), r.created_scopes.join(&st.dim(" · ")));
+        }
         // what bit.cloud started for it (legacy prints the same links)
         for (i, url) in ripple_urls.iter().enumerate() {
             let label = if i == 0 { "ripple" } else { "      " };
             println!("   {} {}  {}", st.dim(label), st.cyan(url), st.dim("building"));
         }
+        print_custom_packages(st, r);
         return;
     }
     for (scope, comps) in &r.by_scope {
@@ -164,4 +170,30 @@ fn print_human(ws: &Workspace, st: &Style, r: &ExportReport, dry_run: bool, verb
             component_line(c);
         }
     }
+    print_custom_packages(st, r);
+}
+
+/// Components hosted on Bit Cloud whose packages it doesn't serve: where they're published (information only)
+fn print_custom_packages(st: &Style, r: &ExportReport) {
+    for (id, c) in &r.custom_packages {
+        println!("   {} {}", st.dim("·"), st.dim(&format!("{id}: {} {}", c.name, c.note())));
+    }
+}
+
+/// The question for an admin whose export needs a missing scope - only in an interactive terminal (not in CI, not
+/// with stdin or stdout redirected): elsewhere `--create-scopes` says yes.
+pub fn create_scope_question() -> Option<fn(&str) -> bool> {
+    use std::io::IsTerminal;
+    if std::env::var_os("CI").is_some() || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return None;
+    }
+    Some(|question| {
+        // (the progress line would draw over the question)
+        crate::progress_view::pause(true);
+        eprint!("\r\x1b[2K {} {question} ", Style::detect().yellow("?"));
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line);
+        crate::progress_view::pause(false);
+        read.is_ok() && matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+    })
 }

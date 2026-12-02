@@ -38,6 +38,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
   for the npm package, a `.cmd` shim on Windows). An existing `bit` that isn't bitx's is left alone unless
   `--force`, which moves it aside as `bit-legacy`; `--remove` undoes it and puts `bit-legacy` back. bitx's help and
   messages then say `bit`.
+- Custom package names: a component whose package name Bit Cloud's registry doesn't map back to its id (e.g.
+  `@slice/oven` in org `cocycles`) records its package name and target registry on its version (the pkg aspect's
+  data, `customPackage`: from `publishConfig.registry`, else the .npmrc registry for its npm scope, else npmjs), and
+  `bitx status` and `bitx export` say where it's published and why Bit Cloud doesn't serve it - information, never
+  an error.
+- `bitx export --create-scopes` (and `bitx ci pr|merge|run --create-scopes`, or `BITX_CREATE_SCOPES=1`): a bit.cloud
+  scope the export needs that doesn't exist is created when you're an admin of its owner. In a terminal an admin
+  is asked instead; anyone else gets a message naming who can create it (the owner's admins) and the alternatives
+  (`bit.scope` / `defaultScope`), before anything is sent.
+- `bitx scope create <owner>.<name>` (`--description`, `--public` / `--private`, `--json`): creates a bit.cloud scope
+  when you're an admin of its owner; one that exists already exits 0 ("already exists"), so CI can run it every
+  time. Anyone else gets a message naming who can create it. Bit has no such command (it creates bit.cloud scopes in
+  the web UI only).
+- Scopes bitx creates (`scope create`, `export --create-scopes` or its prompt) go through bit.cloud's scope
+  provisioning when the server has it: the packages going into the scope (name, description, keywords) let it
+  generate the scope's display name, description and icon; a given `--description` is kept. An older bit.cloud
+  gets the plain scope creation.
 
 ### Changed
 
@@ -54,6 +71,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   errors, folded, and a link to the whole log. An error of the CI setup (the token, permissions, the package
   registry, the network) is one sentence pointing to the job log, and nothing posted carries the environment's
   secrets.
+- Package → component ids follow Bit Cloud's registry: without a `defaultScope` set in workspace.jsonc,
+  `@owner/scope.a.b` becomes `owner.scope/a/b` and `@owner/name` becomes `owner.general/name` (the org's default
+  scope, as `npm publish` to Bit Cloud does), so `npm publish` and `bitx export` give a package the same id. With
+  a `defaultScope` set, every package goes to that scope, named by its package name without the npm scope
+  (`@slice/ui.button` → `<defaultScope>/ui/button`; a name in Bit's own form for that scope drops the scope part).
+  `bit.scope` / `bit.name` in a package.json still come first, and package names are kept as they are. This is a
+  behaviour change for workspaces without an explicit `defaultScope` (`bitx init`'s placeholder `my-scope` doesn't
+  count): `@acme/button` was `acme/button`. Components bit.lock already tracks keep their ids.
 
 ### Fixed
 

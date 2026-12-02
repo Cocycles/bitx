@@ -169,6 +169,8 @@ pub struct Unit {
     pub modified: bool,
     /// the API verdict of a modified unit, when status worked it out (major, minor, review, patch)
     pub api_bump: Option<&'static str>,
+    /// a package name Bit Cloud's registry doesn't serve for this unit, and the registry its build publishes to
+    pub custom_package: Option<crate::package_naming::CustomPackage>,
 }
 
 /// The units view: every unit, and the git branch.
@@ -243,6 +245,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
             }
         }
         let packages = std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
+        let custom: HashMap<ComponentId, crate::package_naming::CustomPackage> = crate::package_naming::custom_packages(&ws.root, &bitmap.entries).into_iter().collect();
         let mut units: Vec<Unit> = entries
             .par_iter()
             .map(|e| {
@@ -256,7 +259,8 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });
                 let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
-                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None }
+                let custom_package = custom.get(&id).cloned();
+                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package }
             })
             .collect();
         let git = git.join().ok().flatten();

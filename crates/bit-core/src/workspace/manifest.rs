@@ -32,24 +32,33 @@ pub struct Discovered {
     pub scope: Option<String>,
 }
 
-/// The component id a package name stands for, by Bit's package naming (`@owner/scope.name` for an owned
-/// scope, `@scope/name` for one without an owner; the name's `/` as `.` - component names can't contain dots):
-/// `@my-org/billing.ui.button` → (`my-org.billing`, `ui/button`). `@a/b.c` reads as owner a, scope b unless the
-/// workspace's default scope is `a`. `@a/b` (no dot) names an owner-less scope `a`, which bit.cloud doesn't have:
-/// with a workspace default scope that has an owner (`my-org.billing`), the component goes there instead, its
-/// package name kept. None for names that don't follow it.
+/// The component id a discovered package gets from its name, when its manifest doesn't name one (`bit.scope` /
+/// `bit.name` come first, in the callers). `default_scope` is the workspace's defaultScope only when the user set it
+/// (`package_naming::explicit_default_scope`):
+/// - with one, every package goes to that scope, named by its package name without the npm scope, dots as `/`
+///   namespaces (`@slice/ui.button` → `cocycles.slice/ui/button`); a name in Bit's own form for that very scope
+///   (`@cocycles/slice.ui.button` with `cocycles.slice`) drops the scope part, as it names it already;
+/// - without one, Bit Cloud's registry mapping, so `npm publish` and `bitx export` agree on the id:
+///   `@acme/billing.ui.button` → `acme.billing/ui/button`, `@acme/button` → `acme.general/button`.
+///
+/// None for names a component id can't hold, and for unscoped names without a defaultScope (the callers name those
+/// after their directory).
 pub fn package_to_id(pkg: &str, default_scope: Option<&str>) -> Option<(String, String)> {
-    let (owner, rest) = pkg.strip_prefix('@')?.split_once('/')?;
+    let Some(ds) = default_scope else { return crate::package_naming::bit_cloud_id(pkg) };
+    let (npm_scope, rest) = match pkg.strip_prefix('@') {
+        Some(p) => {
+            let (s, r) = p.split_once('/')?;
+            (Some(s), r)
+        }
+        None => (None, pkg),
+    };
     let chunk = |c: &str| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
-    if !chunk(owner) || rest.is_empty() || !rest.split('.').all(chunk) {
+    if npm_scope.is_some_and(|s| !chunk(s)) || !rest.split('.').all(chunk) {
         return None;
     }
-    match rest.split_once('.') {
-        // an owner-less scope (the workspace's default one says so), or a package with no dot at all
-        _ if default_scope == Some(owner) => Some((owner.to_string(), rest.replace('.', "/"))),
-        Some((scope, name)) => Some((format!("{owner}.{scope}"), name.replace('.', "/"))),
-        None => Some((default_scope.filter(|d| d.contains('.')).unwrap_or(owner).to_string(), rest.to_string())),
-    }
+    // Bit's own package name for this scope (`@<owner>/<scope-name>.<name>`): the name after the scope part
+    let own = ds.split_once('.').filter(|(owner, _)| npm_scope == Some(*owner)).and_then(|(_, scope_name)| rest.strip_prefix(scope_name)?.strip_prefix('.'));
+    Some((ds.to_string(), own.unwrap_or(rest).replace('.', "/")))
 }
 
 /// `bit.name`: a name (`ui/button`), or a full id when its first part is a scope (`my-org.billing/ui/button`)
@@ -63,7 +72,8 @@ fn split_bit_name(n: &str) -> (Option<String>, String) {
 /// Components declared by the workspace's manifests, sorted by path.
 pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered>> {
     let mut out: BTreeMap<String, Discovered> = BTreeMap::new();
-    let default_scope = ws_config.and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str());
+    // (only a defaultScope the user set: `bitx init`'s placeholder leaves package names to Bit Cloud's mapping)
+    let default_scope = crate::package_naming::explicit_default_scope(ws_config);
     // Cargo workspace members
     if let Ok(src) = fs::read_to_string(root.join("Cargo.toml")) {
         let v: toml::Value = toml::from_str(&src).context("parsing Cargo.toml")?;
@@ -1204,13 +1214,21 @@ mod tests {
 
     #[test]
     fn package_names_to_ids() {
-        assert_eq!(package_to_id("@my-org/billing.ui.button", None), Some(("my-org.billing".into(), "ui/button".into())));
+        // a defaultScope the user set: every package goes there
+        let ds = Some("cocycles.slice");
+        assert_eq!(package_to_id("@slice/oven", ds), Some(("cocycles.slice".into(), "oven".into())));
+        assert_eq!(package_to_id("@slice/ui.button", ds), Some(("cocycles.slice".into(), "ui/button".into())));
+        // Bit's own form for that scope: its scope part isn't repeated in the name
+        assert_eq!(package_to_id("@cocycles/slice.ui.button", ds), Some(("cocycles.slice".into(), "ui/button".into())));
+        assert_eq!(package_to_id("@cocycles/other.ui.button", ds), Some(("cocycles.slice".into(), "other/ui/button".into())));
+        assert_eq!(package_to_id("oven-utils", ds), Some(("cocycles.slice".into(), "oven-utils".into())));
+        assert_eq!(package_to_id("lodash.merge", ds), Some(("cocycles.slice".into(), "lodash/merge".into())));
+        assert_eq!(package_to_id("@Slice/Oven", ds), None);
+        // a defaultScope without an owner (a local scope)
         assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("my-scope")), Some(("my-scope".into(), "ui/demo-button".into())));
-        assert_eq!(package_to_id("@my-scope/ui.demo-button", Some("other.scope")), Some(("my-scope.ui".into(), "demo-button".into())));
-        assert_eq!(package_to_id("@acme/hello", None), Some(("acme".into(), "hello".into())));
-        // an owner-less package scope: the workspace's owned default scope (bit.cloud scopes have owners)
-        assert_eq!(package_to_id("@acme/hello", Some("my-org.billing")), Some(("my-org.billing".into(), "hello".into())));
-        assert_eq!(package_to_id("@acme/hello", Some("acme")), Some(("acme".into(), "hello".into())));
+        // none: Bit Cloud's registry mapping
+        assert_eq!(package_to_id("@acme/billing.ui.button", None), Some(("acme.billing".into(), "ui/button".into())));
+        assert_eq!(package_to_id("@acme/button", None), Some(("acme.general".into(), "button".into())));
         assert_eq!(package_to_id("lodash-utils", None), None);
         assert_eq!(package_to_id("@Acme/Hello", None), None);
         assert_eq!(split_bit_name("my-org.billing/ui/button"), (Some("my-org.billing".into()), "ui/button".into()));

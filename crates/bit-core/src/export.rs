@@ -43,6 +43,11 @@ pub struct ExportReport {
     pub nothing_to_export: bool,
     /// the Ripple CI jobs bit.cloud started for the export
     pub ripple_jobs: Vec<String>,
+    /// the scopes this export created on bit.cloud (see scope_create)
+    pub created_scopes: Vec<String>,
+    /// the exported components whose package name Bit Cloud doesn't serve, with the registry their build publishes
+    /// to - information for the output, never a reason to stop
+    pub custom_packages: Vec<(ComponentId, crate::package_naming::CustomPackage)>,
 }
 
 /// A Ripple CI job's page on bit.cloud (the lane's, when the export was a lane)
@@ -205,6 +210,11 @@ pub struct ExportOptions {
     pub resume: Option<String>,
     /// a CI export's git context (`bitx ci pr` / `ci merge`), sent to bit.cloud's exporter in the push-options header
     pub git: Option<crate::git_context::GitContext>,
+    /// `--create-scopes`: a missing bit.cloud scope is created when the user may create it, without asking (also
+    /// BITX_CREATE_SCOPES=1)
+    pub create_scopes: bool,
+    /// an interactive terminal's yes/no question, for an admin whose export needs a missing scope
+    pub ask_create_scope: Option<fn(&str) -> bool>,
 }
 
 pub fn export(ws: &Workspace, remote: &crate::remote::Remote, dry_run: bool) -> Result<ExportReport> {
@@ -421,6 +431,16 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     if let Some(l) = &lane_id {
         by_scope.entry(l.scope.clone()).or_default();
     }
+    // bit.cloud scopes that don't exist yet: created (when the user may, and says so) or a message - before anything
+    // is sent, so a refused scope leaves the whole export unsent
+    if !dry_run && opts.resume.is_none() {
+        let hub: Vec<String> = by_scope.keys().filter(|s| matches!(resolve_target(ws, s), Ok(Target::Hub))).cloned().collect();
+        let exported: BTreeSet<&ComponentId> = plans.iter().map(|p| &p.id).collect();
+        let packages = crate::package_naming::package_hints(&ws.root, &bitmap.entries, |id| exported.contains(id));
+        report.created_scopes = crate::scope_create::ensure(remote, &hub, &crate::scope_create::Policy::new(opts.create_scopes, opts.ask_create_scope), &packages)?;
+    }
+    let exporting: BTreeSet<&ComponentId> = plans.iter().map(|p| &p.id).collect();
+    report.custom_packages = crate::package_naming::custom_packages(&ws.root, &bitmap.entries).into_iter().filter(|(id, _)| exporting.contains(id)).collect();
     let date = crate::lane::now_ms();
     let mut sent_components: HashMap<ComponentId, Value> = HashMap::new();
     for (scope, comps) in &by_scope {

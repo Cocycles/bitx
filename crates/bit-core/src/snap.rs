@@ -1240,6 +1240,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         let merged = crate::env_aspects::merge_package_json_props(env_pkg.as_ref().unwrap_or(recorded), &e["config"]["packageJson"]);
                         e["data"]["packageJsonModification"] = merged;
                     }
+                    crate::package_naming::record(e, &ws.root, p.entry.root_dir(), &p.s.id);
                 }
                 if let (Some(d), Some("teambit.envs/envs")) = (&env_descriptor, ext_id(e).as_deref()) {
                     if e["data"]["id"].is_string() && d["id"] == e["data"]["id"] {

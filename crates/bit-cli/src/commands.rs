@@ -1695,6 +1695,10 @@ enum Cmd {
         /// allow exporting a lane forked from another scope's lane into its own scope
         #[arg(long)]
         fork_lane_new_scope: bool,
+        /// create a missing bit.cloud scope when you're an admin of its owner, without asking (for CI and scripts;
+        /// a terminal asks)
+        #[arg(long)]
+        create_scopes: bool,
     },
     /// Show a component's version history
     Log {
@@ -1835,6 +1839,23 @@ enum ScopeCmd {
         /// use ast to transform files instead of regex (accepted; bitx transforms by package-name boundaries)
         #[arg(long)]
         ast: bool,
+    },
+    /// create a scope on bit.cloud (<owner>.<name>), when you're an admin of the owner; a scope that exists already
+    /// is fine (exit 0), so CI can make sure of it on every run
+    Create {
+        /// the scope: <owner>.<name>
+        scope: String,
+        /// the scope's description on bit.cloud
+        #[arg(long)]
+        description: Option<String>,
+        /// visible to everyone (default: private)
+        #[arg(long, conflicts_with = "private")]
+        public: bool,
+        /// visible to the owner's members only (the default)
+        #[arg(long)]
+        private: bool,
+        #[arg(short = 'j', long)]
+        json: bool,
     },
     /// fork every component of <original-scope> (or those [pattern] names) into [new-scope] (default: the
     /// workspace's default scope), the forks' code pointed at each other's new packages
@@ -2454,6 +2475,7 @@ impl Cli {
                 crate::component_cmds::scope_rename(&current_scope_name, &new_scope_name, &opts, skip_dependency_installation)
             }
             Cmd::Scope(ScopeCmd::RenameOwner { current_owner_name, new_owner_name, refactor, ast: _ }) => crate::component_cmds::scope_rename_owner(&current_owner_name, &new_owner_name, refactor),
+            Cmd::Scope(ScopeCmd::Create { scope, description, public, private: _, json }) => scope_create(&scope, description, public, json),
             Cmd::Scope(ScopeCmd::Fork { original_scope, new_scope, pattern, ast: _, skip_dependency_installation }) => {
                 crate::component_cmds::scope_fork(&original_scope, new_scope.as_deref(), pattern.as_deref(), skip_dependency_installation)
             }
@@ -2544,11 +2566,13 @@ impl Cli {
                 Some(RippleCmd::Simulate { lane, scopes, owners, exclude_scopes, json }) => crate::ripple_view::simulate(bit_core::ripple::SimulateFlags { lane, scopes, owners, exclude_scopes }, json),
             },
             Cmd::Ci(CiCmd::Verify) => crate::ci_cmds::verify(),
-            Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo }) => {
+            Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
+                ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None })
             }
-            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo }) => {
+            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes }) => {
+                ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo })
             }
@@ -2557,7 +2581,8 @@ impl Cli {
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
                 crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing })
             }
-            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, .. }) => {
+            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, .. }) => {
+                ci_create_scopes(create_scopes);
                 if [patch, minor, major, pre_release.is_some()].iter().filter(|x| **x).count() > 1 {
                     bail!("you can use only one of the following - patch, minor, major, pre-release");
                 }
@@ -2659,7 +2684,7 @@ impl Cli {
             Cmd::Why { package, all, json } => crate::remote_cmds::why(&package, all, json),
             Cmd::Audit { all, json } => crate::remote_cmds::audit(all, json),
             Cmd::App(AppCmd::List { json }) => crate::app_view::list(json),
-            Cmd::Export { patterns, dry_run, all, all_versions, eject, open_browser, verbose, json, resume, head_only, origin_directly, fork_lane_new_scope, .. } => crate::export_view::export(
+            Cmd::Export { patterns, dry_run, all, all_versions, eject, open_browser, verbose, json, resume, head_only, origin_directly, fork_lane_new_scope, create_scopes, .. } => crate::export_view::export(
                 &bit_core::export::ExportOptions {
                     dry_run,
                     patterns: patterns.iter().flat_map(|p| p.split(',')).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
@@ -2669,6 +2694,8 @@ impl Cli {
                     origin_directly,
                     resume,
                     git: None,
+                    create_scopes,
+                    ask_create_scope: crate::export_view::create_scope_question(),
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
@@ -3144,6 +3171,39 @@ impl Cmd {
 
 /// `bitmapAutoSync`'s start-up step (bit_core::bitmap_sync): never fails the command it runs before, and says
 /// nothing to a `--json` run (its output is the JSON alone).
+/// `bitx ci pr|merge|run --create-scopes`: said to the export through the environment, which every CI step's export
+/// reads (scope_create::Policy), rather than threaded through each step's options.
+fn ci_create_scopes(on: bool) {
+    if on {
+        std::env::set_var("BITX_CREATE_SCOPES", "1");
+    }
+}
+
+/// `bitx scope create`: bitx-only (legacy creates bit.cloud scopes in the web UI only)
+fn scope_create(scope: &str, description: Option<String>, public: bool, json: bool) -> Result<()> {
+    use bit_core::scope_create::{create_one, NewScope, Outcome};
+    let remote = bit_core::remote::Remote::new();
+    if !remote.cloud_api_allowed() {
+        bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not creating scope {scope}");
+    }
+    // the workspace's components on that scope, if run in one (bit.cloud describes the scope from them)
+    let packages = bit_core::workspace::Workspace::find(&std::env::current_dir()?)
+        .ok()
+        .and_then(|ws| Some(bit_core::package_naming::package_hints(&ws.root, &ws.bitmap().ok()?.entries, |id| id.scope == scope).remove(scope).unwrap_or_default()))
+        .unwrap_or_default();
+    let outcome = create_one(&remote, scope, &NewScope { description, public, packages })?;
+    let st = crate::pretty::Style::detect();
+    if json {
+        println!("{}", serde_json::json!({ "scope": scope, "created": outcome == Outcome::Created, "alreadyExists": outcome == Outcome::AlreadyExists }));
+    } else if outcome == Outcome::Created {
+        let (owner, name) = scope.split_once('.').unwrap_or((scope, scope));
+        println!(" {} created scope {}  {}", st.green("✓"), st.bold(scope), st.dim(&format!("https://bit.cloud/{owner}/{name} · {}", if public { "public" } else { "private" })));
+    } else {
+        println!(" {} scope {scope} already exists", st.dim("·"));
+    }
+    Ok(())
+}
+
 fn bitmap_auto_sync() {
     let Ok(cwd) = std::env::current_dir() else { return };
     let quiet = std::env::args().any(|a| a == "--json" || a == "-j");
@@ -3558,6 +3618,9 @@ pub enum CiCmd {
         /// report shows what the API changes do to its code, each use linked to its line (as `bitx impact --repo`)
         #[arg(long, value_name = "PATH|URL")]
         impact_repo: Vec<String>,
+        /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
+        #[arg(long)]
+        create_scopes: bool,
     },
     /// One CI entry point: reads the git event (GitHub Actions) and runs the matching step - a branch push or pull
     /// request updates its lane (and change request), a merge to the default branch releases, a closed pull request
@@ -3616,6 +3679,9 @@ pub enum CiCmd {
         /// report shows what the API changes do to its code, each use linked to its line (as `bitx impact --repo`)
         #[arg(long, value_name = "PATH|URL")]
         impact_repo: Vec<String>,
+        /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
+        #[arg(long)]
+        create_scopes: bool,
     },
     /// Writes the CI file that runs `bitx ci run` (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps
     Init {
@@ -3718,6 +3784,9 @@ pub enum CiCmd {
         /// the result as JSON on stdout: status, error, components, dependents, export, git, timings
         #[arg(long)]
         json: bool,
+        /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
+        #[arg(long)]
+        create_scopes: bool,
     },
     /// Reconciles Bit lanes and the main scope with git branches (pull requests: a git host isn't wired yet)
     Sync {

@@ -26,6 +26,7 @@ pub fn units_json(view: &UnitsView) -> Value {
             "exports": u.exports,
             "dependents": u.dependents,
             "modified": u.modified,
+            "customPackage": u.custom_package.as_ref().map(|c| json!({ "name": c.name, "registry": c.registry, "note": c.note() })),
         }))
         .collect::<Vec<_>>())
 }
@@ -85,6 +86,10 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
             cells.push(st.dim(&format!("({})", u.kind.reason)));
         }
         out.push_str(&format!("   {}\n", cells.join("   ").trim_end()));
+        // information, not a problem: the package is Bit's to host, its registry's to serve
+        if let Some(c) = &u.custom_package {
+            out.push_str(&format!("     {}\n", st.dim(&format!("↳ {} {}", c.name, c.note()))));
+        }
     }
 
     // what keeps a unit from building or resolving: issues, invalid units, cycles; warnings summarized

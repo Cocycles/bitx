@@ -99,6 +99,8 @@ pub mod ci_format;
 pub mod bitmap_sync;
 pub mod cat;
 pub mod scope_set;
+pub mod package_naming;
+pub mod scope_create;
 pub mod ripple;
 pub mod ci_event;
 pub mod change_request;

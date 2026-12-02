@@ -405,6 +405,73 @@ impl Remote {
         self.token.is_some()
     }
 
+    /// bit.cloud's API (`symphony_url`): `BITX_BIT_CLOUD=off` lets only a loopback one be asked.
+    pub fn cloud_api_allowed(&self) -> bool {
+        std::env::var("BITX_BIT_CLOUD").map_or(true, |v| v != "off") || crate::ripple::is_loopback(&self.symphony)
+    }
+
+    /// A query or mutation on bit.cloud's central GraphQL: its `data`, or the first error's message.
+    fn cloud_graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        let url = format!("{}/graphql", self.symphony);
+        let req = self.agent.post(&url).header("content-type", "application/json");
+        let req = match &self.token {
+            Some(t) => crate::device::authorize(req, "POST", &url, t),
+            None => req,
+        };
+        let mut resp = req.send_json(&json!({ "query": query, "variables": variables })).map_err(|e| anyhow!("asking bit.cloud: {e}"))?;
+        let v: Value = resp.body_mut().read_json().context("reading bit.cloud's answer")?;
+        if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+            bail!("{}", errs[0]["message"].as_str().unwrap_or("unknown error"));
+        }
+        Ok(v["data"].clone())
+    }
+
+    /// Whether the logged-in user may create scopes under `owner`: bit.cloud's own rule for it (the scope service's
+    /// `isAccountAdmin`, which its createScope mutation and the npm registry's scope provisioning check) - the owner
+    /// is the user's own account, or an org the user is an admin of. Asked through `account { isAdmin }`, which
+    /// answers with that same check. None when bit.cloud doesn't say (not logged in: it answers no `isAdmin`).
+    pub fn may_create_scopes(&self, owner: &str) -> Result<Option<bool>> {
+        if self.token.is_none() {
+            return Ok(None);
+        }
+        let data = self.cloud_graphql("query accountAdmin($accountName: String) { account(accountName: $accountName) { isAdmin } }", json!({ "accountName": owner }))?;
+        Ok(data["account"]["isAdmin"].as_bool())
+    }
+
+    /// Creates scope `<owner>.<name>` on bit.cloud, private unless `public`. First through Hope's `provisionScope`
+    /// (the npm registry's provisioning on first publish: the display name, description, icon and color generated
+    /// from `packages` - `[{ packageName, description?, keywords? }]` - and skipped for a given description), else,
+    /// on a bit.cloud that doesn't have it yet, the scope service's plain createScope (a Harmony scope). Both refuse
+    /// unless the user is an admin of `owner`.
+    pub fn create_scope(&self, owner: &str, name: &str, description: Option<&str>, public: bool, packages: &Value) -> Result<()> {
+        if self.token.is_none() {
+            bail!("not logged in: run `bitx login`");
+        }
+        let mut input = json!({ "owner": owner, "name": name, "private": !public });
+        if let Some(d) = description {
+            input["description"] = json!(d);
+        }
+        if packages.as_array().is_some_and(|p| !p.is_empty()) {
+            input["packages"] = packages.clone();
+        }
+        match self.cloud_graphql("mutation provisionScope($input: ProvisionScopeInput!) { provisionScope(input: $input) { scopeId } }", json!({ "input": input })) {
+            Ok(_) => {}
+            Err(e) if unknown_operation(&format!("{e:#}")) => {
+                crate::progress::log(&format!("scope create: bit.cloud has no provisionScope ({e:#}); createScope instead"));
+                let mut input = json!({ "scope": name, "owner": owner, "visibility": public, "harmony": true });
+                if let Some(d) = description {
+                    input["description"] = json!(d);
+                }
+                self.cloud_graphql("mutation createScope($input: CreateScope) { createScope(input: $input) { __typename } }", json!({ "input": input }))?;
+            }
+            Err(e) => return Err(e),
+        }
+        let scope = format!("{owner}.{name}");
+        // (a lookup cached before the scope existed has nothing to say about it now)
+        self.forget_scope_url(&scope);
+        Ok(())
+    }
+
     /// (`url`: the POST's, for the request signature that binds the token to this machine - device.rs)
     fn with_common_headers<T>(&self, mut req: ureq::RequestBuilder<T>, url: &str, verb: &str) -> ureq::RequestBuilder<T> {
         // the bit.cloud token goes to bit.cloud, never to a scope server the workspace names
@@ -1280,6 +1347,13 @@ fn shadow_compare(scope: &str, ids: &[String], options: &Value, importer: &Resul
     }
 }
 
+/// A GraphQL validation error saying the server's schema lacks an operation or its input type (`Cannot query field
+/// "provisionScope" on type "Mutation"`, `Unknown type "ProvisionScopeInput"`): an older bit.cloud, not a refusal.
+fn unknown_operation(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("cannot query field") || m.contains("unknown type") || m.contains("unknown field") || m.contains("unknown argument")
+}
+
 /// The importer is opt-in: BITX_IMPORTER=1, `bitx.importer: true` in the config (BIT_CONFIG_BITX_IMPORTER), or
 /// legacy's feature toggle (`features` with cloud-importer / cloud-importer-v2)
 fn importer_enabled(cfg: &GlobalConfig) -> bool {
@@ -1319,6 +1393,16 @@ fn save_scope_url(scope: &str, url: Option<&str>) {
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod provision_tests {
+    #[test]
+    fn an_older_schema_reads_as_unknown_not_as_a_refusal() {
+        assert!(super::unknown_operation("Cannot query field \"provisionScope\" on type \"Mutation\"."));
+        assert!(super::unknown_operation("Unknown type \"ProvisionScopeInput\"."));
+        assert!(!super::unknown_operation("Only admin users are allowed to create scopes."));
     }
 }
 
