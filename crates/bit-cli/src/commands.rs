@@ -2546,7 +2546,7 @@ impl Cli {
             Cmd::Ci(CiCmd::Verify) => crate::ci_cmds::verify(),
             Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo }) => {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo })
+                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None })
             }
             Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo }) => {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };

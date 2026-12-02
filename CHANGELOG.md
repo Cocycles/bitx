@@ -6,6 +6,55 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `impact --markdown`: the report as GitHub-flavored Markdown, for a pull request comment or a job summary. A
+  verdict line (`✅ No public API changes`, `🟢 2 API changes · 2 features (minor)`, `⚠️ 2 API changes · 1 to
+  review`, `🔴 3 API changes · 1 breaking (major)`), a table of the API changes with each unit's suggested bump and
+  its Bit Cloud page, who's affected (each `--repo` use linked to its line at the commit that was read, Bit Cloud's
+  dependents by scope), and the changed signatures as diffs. Long lists fold away.
+- `ci run` and `ci pr --wait`: the pull request's comment and check run lead with the change's impact, rendered
+  like `impact --markdown`: its API changes compared with the pull request's base, and who they reach (Bit Cloud's
+  dependents when logged in, and the repositories named with the new `--impact-repo`). Then the build, a "Review on
+  Bit Cloud" line (the lane's API changes, visual compare and impact) when the lane is on Bit Cloud, and a footer
+  with the commit, the time and the job's log. When the impact can't be measured, the report says why instead.
+- `ci run` / `ci pr --fail-on breaking|review|never`: the API change that fails the pull request's check run. By
+  default a breaking change fails it, and a change TypeScript couldn't judge makes it neutral. The run itself
+  doesn't fail on an API change.
+- The check run annotates the lines a reviewer should look at: each breaking change (or one to review) at its
+  declaration in the head commit, or where the diff removed it, and the build's TypeScript, lint and test failures
+  when their file and line are known.
+- A pull request's run writes the same report to `$GITHUB_STEP_SUMMARY`, before the run's own summary table.
+- `ci run`: the branch's lane mirrors the branch through the pull request's life. Each update marks the git commit
+  it mirrored on the lane's history, so the next run, on a fresh runner, can tell a push on top from a rewrite. A
+  push snaps the new commit on top of the lane, and the same commit again snaps nothing. A force-push or rebase
+  resets the lane to the branch as it is now: the snaps start from main's versions and components the branch no
+  longer changes are dropped. When the branch merges or rebases onto main after main released new versions, the
+  lane is reset onto those versions. The lane keeps its name and lane object through a reset, so its change request
+  stays on it. A reopened pull request gets its lane back, re-created under the lane object its change request is
+  on. The run's summary, `--json` (`laneSync`) and the pull request's comment say what happened to the lane, such as
+  "reset to match the force-pushed branch".
+- `link --as bit`: creates a `bit` command that runs bitx, next to the `bitx` you ran (npm's global bin directory
+  for the npm package, a `.cmd` shim on Windows). An existing `bit` that isn't bitx's is left alone unless
+  `--force`, which moves it aside as `bit-legacy`; `--remove` undoes it and puts `bit-legacy` back. bitx's help and
+  messages then say `bit`.
+
+### Changed
+
+- `ci run` on a pull request whose CI checkout is its merge with the base branch (GitHub's default, GitLab's merged
+  results, Azure's pull request builds) checks out the pull request's head first, so the lane, the build and the
+  impact are the branch's changes, measured from where it forked. The push event's run and the pull request event's
+  run of one push mirror the same commit, and the second one has nothing to snap.
+- A lane removed from a scope directory (`lane remove --remote`, `ci run` archiving a lane) moves its lane object to
+  the scope's `trash/` directory, as Bit's scope does. A lane exported later under the same name and hash starts
+  over instead of being merged into the removed one.
+- The pull request's comment, check run and GitLab, Azure DevOps and Bitbucket status are named `bitx` (they were
+  "Bit"). A branch protection rule or merge check that requires the "Bit" check needs the new name.
+- A failed build in the pull request's comment shows each failed unit and task with the first 10 lines of its
+  errors, folded, and a link to the whole log. An error of the CI setup (the token, permissions, the package
+  registry, the network) is one sentence pointing to the job log, and nothing posted carries the environment's
+  secrets.
+
 ### Fixed
 
 - `impact` on more real releases: a renamed type parameter (`T` → `TInstance`) or one given a default is compatible; a
@@ -24,6 +73,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact` doesn't suggest `bitx install` or TypeScript's `export *` wording for a crate's changes.
 - `status` / `snap`: a crate's JavaScript (a bundled tool's sources, a fixture) isn't read for npm imports: its
   dependencies are its Cargo.toml's. A crate carrying an npm project got that project's imports as missing packages.
+- `ci run`: every run of a pull request updates its comment and check run, without `--change-request` too. Since
+  change requests became opt-in, a run without them didn't report to the pull request at all, so the comment kept
+  an older run's outcome (such as a failure the next push had fixed). The run's summary says the action was "lane",
+  not "lane + change request", when change requests are off.
+- `build`, `ci verify` and `ci … --build` report a compile that fails on another env's component's source. A
+  TypeScript compile that type-checks a dependency's `.ts` source through its package (a dependency on an env whose
+  compiler checks nothing) put the dependency's diagnostics on the dependent; bitx dropped them, expecting the
+  dependency's own compile to report them. Bit's builder still failed the task and skipped what depends on it, but
+  no error was printed, the env summary showed the task as passed, the totals said `0 failed` and the build exited
+  0. Those diagnostics now fail the dependent's compile, printed under it; only a diagnostic the dependency's own
+  compile already reported is left out.
+- A task Bit's builder fails always counts as failed: when its results carry no error (or an empty one), each of
+  its components fails with a reason, so the env summary, the totals, the exit code and `ci` agree with the
+  builder's "has failed". The pipeline's closing line says `Failed` instead of Bit's `Succeeded` when a task
+  failed or threw.
+- `tag` and `ci merge` (manifest mode) bump a package by its API change when no git tag marks its last release. CI
+  never creates git tags, so a package that bit.lock didn't track yet but that was released to its scope (a fresh
+  repo of released packages, a version commit that never landed) was tagged as a first version, bumped as a patch
+  whatever its API change, on a history of its own. Its last released version now comes from the scope: the tag
+  compares the API with it and continues its history.
+- `install` in a single-package repo installs the root package's own dependencies (and its env) and links it under
+  its package name. It planned only the packages below the root, found none, and said "already up to date" while
+  `status` listed the dependencies as missing.
+
 
 ## [0.1.0-alpha.10] - 2026-12-01
 

@@ -26,6 +26,7 @@ pub mod switch;
 pub mod ws_config;
 pub mod install;
 pub mod lane;
+pub mod lane_mirror;
 pub mod preview_build;
 pub mod previews;
 pub mod sign;

@@ -128,6 +128,8 @@ struct Cloud {
     ops: Arc<Mutex<Vec<Op>>>,
     crs: Arc<Mutex<Vec<Value>>>,
     ripple: Arc<Mutex<Option<Ripple>>>,
+    /// the remote scope directory change requests bind their lanes in (by hash), when set
+    lanes: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 /// Ripple CI on the bit.cloud mock: the lane's one job, whose `getJob` answers walk through `phases` (the last one
@@ -177,7 +179,16 @@ fn op_name(body: &Value) -> String {
     rest.split(|c: char| c == '(' || c.is_whitespace()).next().unwrap_or_default().to_string()
 }
 
-fn cloud_answer(crs: &Mutex<Vec<Value>>, op: &str, v: &Value) -> Value {
+/// The hash of a lane (`scope/name`) in the scope directory `index`'s index.json.
+fn lane_hash_in(index: Option<&std::path::Path>, lane: &str) -> Value {
+    let (Some(dir), Some((_, name))) = (index, lane.split_once('/')) else { return Value::Null };
+    let v: Value = fs::read_to_string(dir.join("index.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    v["lanes"].as_array().into_iter().flatten().find(|l| l["id"]["name"] == name).map(|l| l["hash"].clone()).unwrap_or(Value::Null)
+}
+
+/// `index`: the remote scope directory, whose lane a new change request is bound to by hash (bit.cloud's
+/// `sourceLaneHash`, set when it's created and never updated).
+fn cloud_answer(crs: &Mutex<Vec<Value>>, op: &str, v: &Value, index: Option<&std::path::Path>) -> Value {
     let mut crs = crs.lock().unwrap();
     let find = |crs: &mut Vec<Value>, n: &Value| crs.iter().position(|c| c["changeRequestId"] == *n);
     match op {
@@ -188,7 +199,8 @@ fn cloud_answer(crs: &Mutex<Vec<Value>>, op: &str, v: &Value) -> Value {
         "createChangeRequest" => {
             let n = crs.len() as u64 + 1;
             let input = &v["changeReq"];
-            let cr = json!({ "id": format!("cr-{n}"), "changeRequestId": n, "slug": n.to_string(), "name": input["name"], "description": input["description"], "status": "OPEN", "source": { "laneId": input["sourceId"] } });
+            let hash = lane_hash_in(index, input["sourceId"].as_str().unwrap_or_default());
+            let cr = json!({ "id": format!("cr-{n}"), "changeRequestId": n, "slug": n.to_string(), "name": input["name"], "description": input["description"], "status": "OPEN", "source": { "laneId": input["sourceId"], "hash": hash } });
             crs.push(cr.clone());
             json!({ "data": { op: cr } })
         }
@@ -225,7 +237,8 @@ impl Cloud {
         let ops = Arc::new(Mutex::new(Vec::new()));
         let crs = Arc::new(Mutex::new(Vec::new()));
         let ripple: Arc<Mutex<Option<Ripple>>> = Arc::new(Mutex::new(None));
-        let (rec, state, ripple_state) = (ops.clone(), crs.clone(), ripple.clone());
+        let lanes: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+        let (rec, state, ripple_state, lanes_state) = (ops.clone(), crs.clone(), ripple.clone(), lanes.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -262,11 +275,17 @@ impl Cloud {
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let name = op_name(&body);
                 rec.lock().unwrap().push(Op { name: name.clone(), vars: body["variables"].clone(), auth });
-                let resp = ripple_answer(&ripple_state, &name, &body["variables"]).unwrap_or_else(|| cloud_answer(&state, &name, &body["variables"])).to_string();
+                let index = lanes_state.lock().unwrap().clone();
+                let resp = ripple_answer(&ripple_state, &name, &body["variables"]).unwrap_or_else(|| cloud_answer(&state, &name, &body["variables"], index.as_deref())).to_string();
                 let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
             }
         });
-        Cloud { url, ops, crs, ripple }
+        Cloud { url, ops, crs, ripple, lanes }
+    }
+
+    /// New change requests are bound to their lane's hash in the scope directory `dir`, as bit.cloud binds them.
+    fn bind_lanes_in(&self, dir: std::path::PathBuf) {
+        *self.lanes.lock().unwrap() = Some(dir);
     }
 
     /// The lane's Ripple CI job from now on: its phases, poll by poll, and its build log.
@@ -608,6 +627,263 @@ fn a_fresh_ci_checkout_builds_on_the_branch_lane_of_new_components() {
     let out = ci_run(&h, &cloud, "push", push("feature/new"), "--no-verify");
     assert!(out.contains("reusing it") && out.contains("status      success"), "{out}");
     assert_eq!(remote_lanes(&h), vec!["feature-new"]);
+}
+
+// ---------------------------------------------------------------- the lane mirrors the branch through its life
+
+/// A fresh CI checkout of the branch's head: the files as committed (a run leaves `.bitmap` at the lane's versions,
+/// which CI never commits).
+fn fresh_checkout(h: &Helper) {
+    git(h, &["reset", "-q", "--hard"]);
+    git(h, &["clean", "-fdq"]);
+}
+
+/// An object of the remote scope directory, as JSON.
+fn remote_object(h: &Helper, hash: &str) -> Value {
+    let p = h.root.join(R).join("objects").join(&hash[..2]).join(&hash[2..]);
+    let bytes = fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let mut plain = Vec::new();
+    flate2::read::ZlibDecoder::new(&bytes[..]).read_to_end(&mut plain).unwrap();
+    let nul = plain.iter().position(|b| *b == 0).unwrap();
+    serde_json::from_slice(&plain[nul + 1..]).unwrap()
+}
+
+fn remote_index(h: &Helper) -> Value {
+    serde_json::from_str(&fs::read_to_string(h.root.join(R).join("index.json")).unwrap()).unwrap()
+}
+
+/// The remote lane `fix-cart`: its object's hash and its heads by component name.
+fn remote_lane(h: &Helper) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    let index = remote_index(h);
+    let hash = index["lanes"].as_array()?.iter().find(|l| l["id"]["name"] == "fix-cart")?["hash"].as_str()?.to_string();
+    let heads = remote_object(h, &hash)["components"].as_array().unwrap().iter().map(|c| (c["id"]["name"].as_str().unwrap().to_string(), c["head"].as_str().unwrap().to_string())).collect();
+    Some((hash, heads))
+}
+
+/// A remote Version's parents.
+fn parents(h: &Helper, version: &str) -> Vec<String> {
+    remote_object(h, version)["parents"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect()
+}
+
+/// A component's head on main, on the remote.
+fn main_head(h: &Helper, name: &str) -> String {
+    let index = remote_index(h);
+    let hash = index["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == name).unwrap()["hash"].as_str().unwrap().to_string();
+    remote_object(h, &hash)["head"].as_str().unwrap().to_string()
+}
+
+/// The git commit the remote lane's history last marks it as mirroring (its LaneHistory found by `laneHash`).
+fn mirrored_commit(h: &Helper, lane_hash: &str) -> Option<String> {
+    let objects = h.root.join(R).join("objects");
+    for dir in fs::read_dir(&objects).unwrap().flatten() {
+        for f in fs::read_dir(dir.path()).unwrap().flatten() {
+            let hash = format!("{}{}", dir.file_name().to_string_lossy(), f.file_name().to_string_lossy());
+            let bytes = fs::read(f.path()).unwrap();
+            let mut plain = Vec::new();
+            if flate2::read::ZlibDecoder::new(&bytes[..]).read_to_end(&mut plain).is_err() || !plain.starts_with(b"LaneHistory ") {
+                continue;
+            }
+            let v = remote_object(h, &hash);
+            if v["laneHash"] != lane_hash {
+                continue;
+            }
+            let entries = v["history"].as_object().unwrap();
+            let newest = entries.values().filter(|e| e.get("gitMirror").is_some()).max_by_key(|e| e["log"]["date"].as_str().unwrap_or("0").parse::<u128>().unwrap_or(0))?;
+            return newest["gitMirror"]["commit"].as_str().map(String::from);
+        }
+    }
+    None
+}
+
+/// The lane-sync row of a `--json` run.
+fn lane_sync(out: &str) -> Value {
+    serde_json::Deserializer::from_str(out).into_iter::<Value>().next().unwrap().unwrap_or_else(|e| panic!("{e}: {out}"))["laneSync"].clone()
+}
+
+/// One lane per branch, mirroring it through the pull request's life: opened (created), pushed (snapped on top), the
+/// same event again (nothing), force-pushed (reset: the snaps on main's heads, what the branch no longer changes
+/// dropped), main released and merged into the branch (reset onto main's new versions), closed (archived), reopened
+/// (back under the same lane object, so its change request is on it again), merged (released from main). After
+/// each step: the remote lane's object, heads and parents, and the change request calls.
+#[test]
+fn the_lane_mirrors_the_pull_request_branch_through_its_life() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.bind_lanes_in(h.root.join(R));
+    let sync = |action: &str, title: &str| {
+        let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, action, false, title), "--no-verify --json");
+        (lane_sync(&out), out)
+    };
+    let main1 = main_head(&h, "comp1");
+
+    // 1. opened: the lane is created and exported, its change request bound to it
+    let (ls, out) = sync("opened", "Cart fix");
+    let c1 = git(&h, &["rev-parse", "HEAD"]);
+    assert_eq!(ls["mode"], "created", "{out}");
+    let (lane_hash, heads) = remote_lane(&h).unwrap_or_else(|| panic!("no lane: {out}"));
+    assert_eq!(heads.keys().collect::<Vec<_>>(), ["comp1"], "{out}");
+    assert_eq!(parents(&h, &heads["comp1"]), vec![main1.clone()]);
+    assert_eq!(mirrored_commit(&h, &lane_hash).as_deref(), Some(c1.as_str()), "{out}");
+    assert_eq!(cloud.count("createChangeRequest"), 1);
+    assert_eq!(cloud.crs()[0]["source"]["hash"], lane_hash.as_str());
+
+    // 2. a push: this commit's snaps on top of the lane's (comp2 changed, comp1 comes along as its dependent)
+    fresh_checkout(&h);
+    let f = "comp2/index.js";
+    h.write(f, &format!("{}\n// pushed\n", h.read(f)));
+    git(&h, &["commit", "-q", "-am", "fix: comp2 too"]);
+    let c2 = git(&h, &["rev-parse", "HEAD"]);
+    let (ls, out) = sync("synchronize", "Cart fix");
+    assert_eq!(ls["mode"], "fast-forward", "{out}");
+    let (hash2, heads2) = remote_lane(&h).unwrap();
+    assert_eq!(hash2, lane_hash, "the same lane object: {out}");
+    assert_eq!(heads2.keys().collect::<Vec<_>>(), ["comp1", "comp2"], "{out}");
+    assert_eq!(parents(&h, &heads2["comp1"]), vec![heads["comp1"].clone()], "on top of the lane's snap: {out}");
+    assert_eq!(mirrored_commit(&h, &lane_hash).as_deref(), Some(c2.as_str()));
+
+    // 2'. the same event again: it mirrors that commit already
+    fresh_checkout(&h);
+    let (ls, out) = sync("synchronize", "Cart fix");
+    assert_eq!(ls["mode"], "already-mirrors", "{out}");
+    assert!(out.contains("\"status\": \"no-changes\""), "{out}");
+    assert_eq!(remote_lane(&h).unwrap(), (hash2.clone(), heads2.clone()), "{out}");
+    assert_eq!(cloud.count("createChangeRequest"), 1);
+
+    // 3. a force-push: the branch rewritten from main, changing comp1 only - the lane is reset to it, same object
+    fresh_checkout(&h);
+    git(&h, &["reset", "-q", "--hard", "main"]);
+    change(&h, "rewritten");
+    git(&h, &["commit", "-q", "-am", "fix: the cart total, rewritten"]);
+    let r1 = git(&h, &["rev-parse", "HEAD"]);
+    let (ls, out) = sync("synchronize", "Cart fix");
+    assert_eq!(ls["mode"], "reset-rewritten", "{out}");
+    assert!(ls["text"].as_str().unwrap().contains("force-pushed"), "{ls}");
+    let (hash3, heads3) = remote_lane(&h).unwrap_or_else(|| panic!("no lane: {out}"));
+    assert_eq!(hash3, lane_hash, "the lane keeps its object - its change request is bound to it: {out}");
+    assert_eq!(heads3.keys().collect::<Vec<_>>(), ["comp1"], "comp2 isn't changed on the branch any more: {out}");
+    assert_eq!(parents(&h, &heads3["comp1"]), vec![main1.clone()], "on main's head, not the old lane snaps: {out}");
+    assert_eq!(mirrored_commit(&h, &lane_hash).as_deref(), Some(r1.as_str()));
+    assert_eq!(cloud.count("createChangeRequest"), 1, "{out}");
+    assert_eq!(cloud.crs()[0]["status"], "OPEN");
+    // the run's summary says so (the pull request comment's line: report.rs's tests)
+    assert!(out.contains("lane sync") && out.contains("reset to match the force-pushed branch"), "{out}");
+
+    // 4. main moves on: comp1 released there, then merged into the branch - the lane is reset onto main's version
+    fresh_checkout(&h);
+    git(&h, &["checkout", "-q", "main"]);
+    fresh_checkout(&h);
+    h.write("comp1/extra.js", "module.exports = 'extra';\n");
+    h.bit("tag -m main-extra");
+    h.bit("export");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "release comp1 with extra.js"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let main2 = main_head(&h, "comp1");
+    assert_ne!(main2, main1);
+    git(&h, &["checkout", "-q", "fix/cart"]);
+    fresh_checkout(&h);
+    git(&h, &["merge", "-q", "--no-edit", "main"]);
+    let m1 = git(&h, &["rev-parse", "HEAD"]);
+    let (ls, out) = sync("synchronize", "Cart fix");
+    assert_eq!(ls["mode"], "reset-base-moved", "{out}");
+    let (hash4, heads4) = remote_lane(&h).unwrap_or_else(|| panic!("no lane: {out}"));
+    assert_eq!(hash4, lane_hash, "{out}");
+    assert_eq!(heads4.keys().collect::<Vec<_>>(), ["comp1"], "{out}");
+    assert_eq!(parents(&h, &heads4["comp1"]), vec![main2.clone()], "based on main's newest comp1: {out}");
+    assert_eq!(mirrored_commit(&h, &lane_hash).as_deref(), Some(m1.as_str()));
+
+    // 6. closed without merging: the change request closed, the lane archived (its object in the scope's trash)
+    fresh_checkout(&h);
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "closed", false, "Cart fix"), "");
+    assert!(out.contains("change request #1 closed") && out.contains("archived"), "{out}");
+    assert!(remote_lane(&h).is_none(), "{out}");
+    assert!(h.root.join(R).join("trash").join(&lane_hash[..2]).join(&lane_hash[2..]).is_file(), "{out}");
+    assert_eq!(cloud.crs()[0]["status"], "CLOSED");
+
+    // 7. reopened: the lane comes back as the same lane object (its change request's), under the same name - one
+    // lane, no duplicate - and the change request is reopened
+    fresh_checkout(&h);
+    let (ls, out) = sync("reopened", "Cart fix");
+    assert_eq!(ls["mode"], "recreated", "{out}");
+    let (hash7, heads7) = remote_lane(&h).unwrap_or_else(|| panic!("no lane: {out}"));
+    assert_eq!(hash7, lane_hash, "{out}");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "{out}");
+    assert_eq!(heads7.keys().collect::<Vec<_>>(), ["comp1"], "{out}");
+    assert_eq!(parents(&h, &heads7["comp1"]), vec![main2.clone()], "{out}");
+    assert_eq!(cloud.crs()[0]["status"], "OPEN", "{out}");
+    assert_eq!((cloud.count("createChangeRequest"), cloud.count("openChangeRequest")), (1, 1), "{out}");
+
+    // 8. merged: released from main, the change request closed as merged, the lane archived
+    fresh_checkout(&h);
+    git(&h, &["checkout", "-q", "main"]);
+    fresh_checkout(&h);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #7 from acme/fix/cart"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let gh = github(json!([{ "number": 7, "merged_at": "2026-11-01T00:00:00Z", "head": { "ref": "fix/cart" }, "base": { "ref": "main" } }]));
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("tagged 1 component") && r.out.contains("change request #1 closed as merged"), "{}", r.out);
+    assert!(remote_lane(&h).is_none(), "{}", r.out);
+    assert_ne!(main_head(&h, "comp1"), main2, "{}", r.out);
+    assert_eq!(cloud.crs()[0]["status"], "CLOSED");
+}
+
+/// Without change requests, a reopened pull request's lane is made anew under the same name: one lane on the
+/// remote, the archived one's object left in the trash.
+#[test]
+fn a_reopened_pull_requests_lane_comes_back_once_without_change_requests() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify --plain");
+    let (first, _) = remote_lane(&h).unwrap();
+    fresh_checkout(&h);
+    ci_run(&h, &cloud, "pull_request", pull_request(&h, "closed", false, "Cart fix"), "--plain");
+    assert!(remote_lane(&h).is_none());
+    fresh_checkout(&h);
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "reopened", false, "Cart fix"), "--no-verify --plain --json");
+    assert_eq!(lane_sync(&out)["mode"], "created", "{out}");
+    let (again, heads) = remote_lane(&h).unwrap_or_else(|| panic!("no lane: {out}"));
+    assert_ne!(again, first, "a new lane object: {out}");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "{out}");
+    assert_eq!(heads.keys().collect::<Vec<_>>(), ["comp1"]);
+    assert!(cloud.ops().iter().all(|o| !o.name.contains("ChangeRequest")), "{:?}", cloud.ops().iter().map(|o| o.name.clone()).collect::<Vec<_>>());
+    // the next push builds on it
+    fresh_checkout(&h);
+    change(&h, "after reopening");
+    git(&h, &["commit", "-q", "-am", "fix: after reopening"]);
+    let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "synchronize", false, "Cart fix"), "--no-verify --plain --json");
+    assert_eq!(lane_sync(&out)["mode"], "fast-forward", "{out}");
+}
+
+/// A pull request's CI checkout is its merge with main: the lane mirrors the pull request's head, and the push
+/// event's run of the same commit has nothing more to snap.
+#[test]
+fn a_merge_checkout_mirrors_the_pull_requests_head() {
+    let h = on_branch();
+    let head = git(&h, &["rev-parse", "HEAD"]);
+    // main moves on after the branch forked
+    git(&h, &["checkout", "-q", "main"]);
+    h.write("notes.md", "main moved\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "notes"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    // GitHub's refs/pull/7/merge: main merged with the head, checked out detached
+    git(&h, &["checkout", "-q", "--detach", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "--no-edit", &head]);
+    let cloud = Cloud::start();
+    let mut payload = pull_request(&h, "opened", false, "Cart fix");
+    payload["pull_request"]["head"]["sha"] = head.clone().into();
+    let out = ci_run(&h, &cloud, "pull_request", payload, "--no-verify --plain --json");
+    assert!(out.contains("checked out the pull request's head"), "{out}");
+    assert_eq!(git(&h, &["rev-parse", "HEAD"]), head);
+    let (lane_hash, _) = remote_lane(&h).unwrap_or_else(|| panic!("no lane: {out}"));
+    assert_eq!(mirrored_commit(&h, &lane_hash).as_deref(), Some(head.as_str()), "{out}");
+    // the push event of that commit
+    fresh_checkout(&h);
+    git(&h, &["checkout", "-q", "fix/cart"]);
+    let out = ci_run(&h, &cloud, "push", push("fix/cart"), "--no-verify --plain --json");
+    assert_eq!(lane_sync(&out)["mode"], "already-mirrors", "{out}");
 }
 
 // ---------------------------------------------------------------- the pull request's report: comment, check, --wait

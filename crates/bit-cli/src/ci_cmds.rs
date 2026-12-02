@@ -201,6 +201,25 @@ struct Summary {
     api_sites: Vec<annotate::ApiSite>,
     /// `--fail-on`: the API change that fails the check run
     fail_on: FailOn,
+    /// `ci run`: how the branch's lane was brought in step with the branch (created, on top, reset, ...)
+    lane_sync: Option<LaneSync>,
+}
+
+/// How a `ci run` brought the branch's lane in step with the branch, for its summary and the pull request's report.
+struct LaneSync {
+    /// created, recreated, fast-forward, already-mirrors, reset-rewritten, reset-base-moved, emptied
+    mode: &'static str,
+    /// what happened, as a sentence's predicate ("reset to match the force-pushed branch ...")
+    text: String,
+    /// the branch commit the lane mirrors now, and the one it mirrored before
+    mirrors: Option<String>,
+    previous: Option<String>,
+}
+
+impl LaneSync {
+    fn to_json(&self) -> Value {
+        serde_json::json!({ "mode": self.mode, "text": self.text, "mirrors": self.mirrors, "previous": self.previous })
+    }
 }
 
 /// What a `ci run` did to the lane's bit.cloud change request.
@@ -265,6 +284,7 @@ impl Summary {
             impact_repos: Vec::new(),
             api_sites: Vec::new(),
             fail_on: FailOn::default(),
+            lane_sync: None,
         }
     }
 
@@ -471,6 +491,9 @@ impl Summary {
         if let Some(l) = &self.lane {
             row("lane", l);
         }
+        if let Some(l) = &self.lane_sync {
+            row("lane sync", &l.text);
+        }
         let list = |k: &str, items: &[Released]| {
             for (i, r) in items.iter().enumerate() {
                 row(if i == 0 { k } else { "" }, &r.label());
@@ -560,6 +583,7 @@ impl Summary {
             "apiBase": self.api_base,
             "impact": self.impact,
             "impactNote": self.impact_note,
+            "laneSync": self.lane_sync.as_ref().map(LaneSync::to_json),
         })
     }
 
@@ -581,6 +605,9 @@ impl Summary {
         }
         if let Some(e) = &self.event {
             rows.push(("Event".into(), format!("`{e}` → {}", self.action.unwrap_or("nothing"))));
+        }
+        if let Some(l) = &self.lane_sync {
+            rows.push(("Lane sync".into(), l.text.clone()));
         }
         let verb = if self.verb() == "tagged" { "Tagged" } else { "Snapped" };
         if self.releases() {
@@ -1153,6 +1180,12 @@ pub struct PrOptions {
     pub fail_on: FailOn,
     /// `--impact-repo`: repositories that use the workspace's packages, in the pull request's impact
     pub impact_repos: Vec<String>,
+    /// `ci run`: the lane mirrors the branch at this commit - created, snapped on top, or reset to the branch as it
+    /// is, by what the lane mirrored last (bit_core::lane_mirror); the commit is marked on the lane
+    pub mirror: Option<bit_core::lane_mirror::Mirrored>,
+    /// a lane not on the remote is re-created under this hash: its change request's (bit.cloud binds a change
+    /// request to its lane's hash), so a reopened pull request's change request gets its lane back
+    pub recreate_hash: Option<String>,
 }
 
 /// `ci pr`: the run, then - on a failure after it started changing the workspace - its rollback, and the summary.
@@ -1252,8 +1285,10 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
     let guard = guard.insert(Rollback::capture(&ws()?)?);
     sum.phase("lane");
     section(st, "🔄 Lane Management");
-    let opts = &PrOptions { build, skip_tasks: None, message: None, lane: None, impact_repos: Vec::new(), ..*opts };
-    if opts.keep_lane {
+    let opts = &PrOptions { build, skip_tasks: None, message: None, lane: None, impact_repos: Vec::new(), mirror: opts.mirror.clone(), recreate_hash: opts.recreate_hash.clone(), ..*opts };
+    if let Some(target) = &opts.mirror {
+        pr_mirroring_lane(st, &lane, target, &message, opts, original.as_ref(), git.as_ref(), sum, guard)?;
+    } else if opts.keep_lane {
         pr_reusing_lane(st, &lane, &message, opts, original.as_ref(), git.as_ref(), sum, guard)?;
     } else {
         pr_with_temp_lane(st, &lane, &message, opts, original.as_ref(), git.as_ref(), sum, guard)?;
@@ -1483,12 +1518,170 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export", st.yellow("◌"));
     } else {
+        if let Some(m) = &opts.mirror {
+            mark_mirrored(st, lane, m)?;
+        }
         sum.phase("export");
-        export_with_adopt_on_conflict(st, lane, &snapped, git, sum, guard)?;
+        export_with_adopt_on_conflict(st, lane, &snapped, git, opts.mirror.as_ref(), sum, guard)?;
     }
     sum.phase("cleanup");
     restore(st, original, opts.skip_cleanup);
     Ok(())
+}
+
+/// `ci run`'s lane: the branch's mirror. What the remote lane mirrored last (the mark on its LaneHistory,
+/// bit_core::lane_mirror) decides: no lane yet - one created from main; the same commit - nothing to snap; the
+/// branch moved forward - this commit's snaps on top (`--keep-lane`, the lane's history kept); a force-push, a
+/// rebase, or a base that moved under the branch - the lane reset to the branch as it is.
+#[allow(clippy::too_many_arguments)]
+fn pr_mirroring_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::Mirrored, message: &str, opts: &PrOptions, original: Option<&LaneId>, git: Option<&GitContext>, sum: &mut Summary, guard: &mut Rollback) -> Result<()> {
+    use bit_core::lane_mirror::{Decision, ResetReason};
+    let short = |c: &str| c[..7.min(c.len())].to_string();
+    let now = short(&target.commit);
+    let sync = |mode: &'static str, text: String, previous: Option<&str>| LaneSync { mode, text, mirrors: Some(target.commit.clone()), previous: previous.map(String::from) };
+    let remote = if remote_has_lane(lane)? { bit_core::lane_mirror::read_remote(&Remote::new(), lane).with_context(|| format!("Failed to read lane {lane} from the remote"))? } else { None };
+    let Some(remote) = remote else {
+        let (mode, text) = match &opts.recreate_hash {
+            Some(_) => ("recreated", format!("re-created as the lane its change request is on (mirrors `{now}`)")),
+            None => ("created", format!("created for the branch (mirrors `{now}`)")),
+        };
+        sum.lane_sync = Some(sync(mode, text, None));
+        return pr_resetting_lane(st, lane, target, message, opts, original, git, sum, guard, opts.recreate_hash.as_deref());
+    };
+    let decision = bit_core::lane_mirror::decide(remote.mirrored.as_ref(), target, &git_is_ancestor, &bitmap_changed_between);
+    let previous = remote.mirrored.as_ref().map(|m| m.commit.as_str());
+    match decision {
+        Decision::AlreadyMirrors => {
+            note(st, &format!("lane {lane} already mirrors {now}: nothing to snap"));
+            sum.lane_sync = Some(sync("already-mirrors", format!("already mirrors `{now}`: nothing new to snap"), previous));
+            sum.status = "no-changes";
+            // the pull request's report keeps its impact: the branch's changes against its base, as the run that
+            // exported them measured it
+            sum.record_api(&ws()?, false);
+            Ok(())
+        }
+        Decision::FastForward { unmarked } => {
+            let text = match (unmarked, previous) {
+                (true, _) => format!("updated on top: the lane had no record of a mirrored commit (mirrors `{now}` now)"),
+                (false, Some(p)) => format!("updated: this commit's snaps on top (mirrors `{now}`, was `{}`)", short(p)),
+                (false, None) => format!("updated: this commit's snaps on top (mirrors `{now}`)"),
+            };
+            sum.lane_sync = Some(sync("fast-forward", text, previous));
+            pr_reusing_lane(st, lane, message, opts, original, git, sum, guard)
+        }
+        Decision::Reset(reason) => {
+            let (mode, text) = match &reason {
+                ResetReason::Rewritten { previous } => ("reset-rewritten", format!("reset to match the force-pushed branch: `{}` isn't in its history any more (mirrors `{now}`)", short(previous))),
+                ResetReason::BaseMoved { from, to } => ("reset-base-moved", format!("reset onto its base's newer versions: the branch forks from `{}` now, was `{}` (mirrors `{now}`)", short(to), short(from))),
+            };
+            println!(" {} lane {lane} {text}", st.yellow("↺"));
+            sum.lane_sync = Some(sync(mode, text, previous));
+            pr_resetting_lane(st, lane, target, message, opts, original, git, sum, guard, Some(&remote.hash))
+        }
+    }
+}
+
+/// The lane made anew from main with the branch's changes, under `hash` (the remote lane's, so its change request
+/// stays on it; a random one for a lane that never was): the snaps' parents are the versions the branch's `.bitmap`
+/// has - main's - and only what the branch changes is on it. Then, legacy's way to replace a lane on its remote
+/// (`bit ci pr` without `--keep-lane` does it on every commit): the remote lane archived and this one exported -
+/// a scope merges an exported lane into its own one (components it doesn't send stay, heads that don't build on its
+/// own are refused) and nothing forces it, but an archived lane's object is gone (legacy moves it to the trash), so
+/// the export starts the lane over. Retried when a concurrent run exported the lane in between.
+#[allow(clippy::too_many_arguments)]
+fn pr_resetting_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::Mirrored, message: &str, opts: &PrOptions, original: Option<&LaneId>, git: Option<&GitContext>, sum: &mut Summary, guard: &mut Rollback, hash: Option<&str>) -> Result<()> {
+    // the lane object is replaced: not checked out while it is (back to main, as legacy before re-creating a lane)
+    if current_lane()?.as_ref() == Some(lane) {
+        guard.capture_sources(&ws()?)?;
+        ci_switch(st, "main", false)?;
+    }
+    // this workspace's copy of the lane from an earlier run goes (a fresh CI clone has none)
+    if bit_core::lanes::get(&ws()?, Some(&lane.to_string())).is_ok() {
+        bit_core::lanes::remove(&ws()?, &[lane.to_string()], true)?;
+    }
+    let c = bit_core::lane::create_with_hash(&ws()?, &lane.name, Some(&lane.scope), hash)?;
+    note(st, &format!("created lane {} from main (hash: {})", c.id, c.hash));
+    let back = original.filter(|o| *o != lane).map(|l| l.to_string()).unwrap_or_else(|| "main".into());
+    sum.phase("snap");
+    let Some(snapped) = snap_all(st, message, sum, guard)? else {
+        sum.status = "no-changes";
+        sum.phase("cleanup");
+        ci_switch(st, &back, false)?;
+        bit_core::lanes::remove(&ws()?, &[lane.to_string()], true)?;
+        // the branch changes no component: its mirror is no lane at all
+        let previous = sum.lane_sync.as_ref().and_then(|l| l.previous.clone());
+        sum.lane_sync = Some(LaneSync { mode: "none", text: "no lane: the branch changes no component".into(), mirrors: Some(target.commit.clone()), previous: previous.clone() });
+        if !opts.dry_run && remote_has_lane(lane)? {
+            section(st, "🧹 Lane Cleanup");
+            if !archive_lane(st, lane)? && remote_has_lane(lane)? {
+                bail!("unable to delete remote lane {lane}: the remote still lists it");
+            }
+            println!(" {} lane '{lane}' archived: the branch no longer changes any component", st.green("✓"));
+            sum.lane_sync = Some(LaneSync { mode: "emptied", text: "archived: the branch no longer changes any component".into(), mirrors: Some(target.commit.clone()), previous });
+        }
+        return Ok(());
+    };
+    build_in_ci(st, sum, &snapped, opts.build, bit_core::build_pipeline::Deploy::Snap)?;
+    if opts.dry_run {
+        sum.status = "dry-run";
+        println!(" {} dry-run: skipping the remote lane's replacement and the export", st.yellow("◌"));
+        sum.phase("cleanup");
+        restore(st, original, opts.skip_cleanup);
+        return Ok(());
+    }
+    mark_mirrored(st, lane, target)?;
+    sum.phase("export");
+    section(st, "🔄 Finalizing Lane");
+    for attempt in 1..=3 {
+        if remote_has_lane(lane)? {
+            note(st, &format!("archiving the remote lane {lane} to replace it"));
+            if !archive_lane(st, lane)? && remote_has_lane(lane)? {
+                bail!("unable to delete remote lane {lane}: the remote reports it as \"not found\" when deleting but still lists it. maybe a remote issue on bit.cloud - delete it on bit.cloud before re-running CI");
+            }
+            guard.remote_lane_deleted = Some(lane.clone());
+        }
+        match export_once(st, git, sum, guard)? {
+            Ok(_) => break,
+            // a concurrent run exported the lane between the archive and the export: the branch's state wins
+            Err(_) if attempt < 3 => println!(" {} export attempt {attempt}/3 conflicted with the remote lane {lane} (likely a concurrent CI push): archiving it again and retrying", st.yellow("⚠")),
+            Err(msg) => bail!("{msg}"),
+        }
+    }
+    sum.phase("cleanup");
+    restore(st, original, opts.skip_cleanup);
+    Ok(())
+}
+
+/// The lane's newest history entry (this run's snap) marked as mirroring `m`: what the next run reads back.
+fn mark_mirrored(st: &Style, lane: &LaneId, m: &bit_core::lane_mirror::Mirrored) -> Result<()> {
+    let repo = bit_core::repo::Repository::open(&ws()?.scope_path)?;
+    if !bit_core::lane_mirror::mark(&repo, lane, m)? {
+        note(st, &format!("lane {lane} has no history entry to mark: the next run can't tell what it mirrors"));
+    }
+    Ok(())
+}
+
+/// Whether commit `a` is in `b`'s history (`git merge-base --is-ancestor`); None when git can't tell (a commit the
+/// checkout doesn't have - a force-push's old head usually isn't fetched).
+fn git_is_ancestor(a: &str, b: &str) -> Option<bool> {
+    let out = Command::new("git").args(["merge-base", "--is-ancestor", a, b]).output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the workspace's `.bitmap` differs between two commits: a base branch's new versions (a lane's snaps
+/// take their parents from `.bitmap`); None when git can't tell.
+fn bitmap_changed_between(a: &str, b: &str) -> Option<bool> {
+    let bitmap = ws().ok()?.root.join(bit_core::workspace::BITMAP);
+    let out = Command::new("git").args(["diff", "--quiet", a, b, "--"]).arg(&bitmap).output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => None,
+    }
 }
 
 /// A fresh CI checkout of the branch has the components an earlier run created on the lane as new (`ci pr` doesn't
@@ -1557,7 +1750,8 @@ fn sync_config_from_main(st: &Style, lane: &LaneId) -> Result<()> {
 
 /// legacy's `exportWithAdoptOnConflict`: a concurrent CI run exported the lane first (a lane hash mismatch, or a
 /// component it snapped too): the remote lane is adopted, our snaps rebased onto its heads, and exported again.
-fn export_with_adopt_on_conflict(st: &Style, lane: &LaneId, snapped: &[(bit_core::models::ComponentId, String)], git: Option<&GitContext>, sum: &mut Summary, guard: &mut Rollback) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn export_with_adopt_on_conflict(st: &Style, lane: &LaneId, snapped: &[(bit_core::models::ComponentId, String)], git: Option<&GitContext>, mirror: Option<&bit_core::lane_mirror::Mirrored>, sum: &mut Summary, guard: &mut Rollback) -> Result<()> {
     let msg = match export_once(st, git, sum, guard)? {
         Ok(_) => return Ok(()),
         Err(msg) => msg,
@@ -1567,6 +1761,10 @@ fn export_with_adopt_on_conflict(st: &Style, lane: &LaneId, snapped: &[(bit_core
     note(st, &format!("({msg})"));
     for line in bit_core::lane::adopt_remote_lane(&ws()?, &Remote::new(), lane, snapped)? {
         note(st, &format!("rebasing {line}"));
+    }
+    // the adopted lane's history is the remote's: the mirrored commit marked again
+    if let Some(m) = mirror {
+        mark_mirrored(st, lane, m)?;
     }
     note(st, "retrying export with rebased snaps");
     match export_once(st, git, sum, guard)? {

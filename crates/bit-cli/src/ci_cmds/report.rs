@@ -676,11 +676,19 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
     if let Some(e) = run_error {
         md.push_str(&failure(sum, e, &links));
     }
+    md.push_str(&lane_line(sum));
     md.push_str(&impact_section(sum));
     md.push_str(&build_section(sum, b, &links));
     md.push_str(&review_line(sum));
     md.push_str(&footer(sum, &links));
     redact(&md)
+}
+
+/// What this run did to the branch's lane: created, updated on top, reset to a force-pushed branch, ... - a reader
+/// of the pull request sees why the lane's history changed.
+fn lane_line(sum: &Summary) -> String {
+    let (Some(lane), Some(s)) = (&sum.lane, &sum.lane_sync) else { return String::new() };
+    format!("**Lane** {} {}.\n\n", imd::code(lane), s.text)
 }
 
 /// Where to review the change on Bit Cloud, when its lane is there: the lane's changes (its change request's page
@@ -1292,6 +1300,15 @@ mod tests {
         let mut s = summary();
         s.lane_url = None;
         assert!(!markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None).contains("Review on Bit Cloud"));
+    }
+
+    #[test]
+    fn the_comment_says_what_happened_to_the_lane() {
+        assert!(!markdown(&summary(), &with_job(job("RUNNING", "RUNNING"), None), None).contains("**Lane**"));
+        let mut s = summary();
+        s.lane_sync = Some(LaneSync { mode: "reset-rewritten", text: "reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`)".into(), mirrors: Some("2222222".into()), previous: Some("1111111".into()) });
+        let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
+        assert!(md.contains("**Lane** `acme.shop/fix-cart` reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`).\n"), "{md}");
     }
 
     #[test]
