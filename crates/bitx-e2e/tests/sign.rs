@@ -217,3 +217,47 @@ fn the_default_view_the_legacy_lines_and_the_report() {
     assert!(out.contains("- (1/3) [Compiler: TSCompiler]") && out.contains("✔ (1/3) [Compiler: TSCompiler] Completed successfully in"), "{out}");
     assert!(out.contains("✔ Running build pipeline using 1 environment(s), total 3 tasks."), "{out}");
 }
+
+/// my-env: an env component (`teambit.envs/env`) whose env.jsonc names a peer, `@ci/env-peer`, that the components on
+/// it don't depend on themselves.
+const MY_ENV: &str = "export class MyEnv {\n  name = 'my-env';\n}\n\nexport default new MyEnv();\n";
+
+/// One install, planned whole: comp1 (snapped without its build) depends on comp2 at its snap version and is on my-env,
+/// an env component that isn't installed anywhere yet - its env.jsonc peer and comp2's package are planned together
+/// (the env read from the package store before it's installed), not found by an install and installed by another.
+/// Every package is laid out with its dependencies (no "planned without" repair). Before: an install, a second one once
+/// the env was installed (its peers), and a third for the envs' peers sign adds, each laying out node_modules.
+#[test]
+fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
+    let h = Helper::with_remote(R);
+    let reg = h.npm_registry(&["@ci"]);
+    reg.publish(&h, &Package::new("@ci/env-peer", "1.0.0"));
+    reg.publish(&h, &Package::new("@ci/comp2-dep", "1.0.0"));
+    h.write("my-env/my-env.bit-env.ts", MY_ENV);
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
+    h.write("my-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "peers": [{ "name": "@ci/env-peer", "version": "1.0.0", "supportedRange": "^1.0.0" }] } })).unwrap());
+    h.bit("add my-env");
+    h.bit("env set my-env teambit.envs/env");
+    h.write("comp2/index.js", "module.exports = require('@ci/comp2-dep');\n");
+    h.write("comp1/index.js", &format!("module.exports = require('@{R}/comp2');\n"));
+    h.bit("add comp2");
+    h.bit("add comp1");
+    h.bit("install @ci/comp2-dep@1.0.0");
+    // the env and comp2 built (served by the remote as packages), then comp1 on both, snapped without its build
+    h.bit("snap my-env comp2 -m first");
+    h.bit(&format!("env set comp1 {R}/my-env"));
+    h.bit("install");
+    h.bit("snap comp1 --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let scope = signer(&h, "signer");
+    let (_, out) = bitx(&h, &scope, &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"));
+    let links: Vec<&str> = out.lines().filter(|l| l.starts_with("linking ")).collect();
+    assert_eq!(links.len(), 1, "one install lays out node_modules, once:\n{out}");
+    assert!(!out.contains("planned without"), "{out}");
+    // the build's workspace has the env's peer and comp1's component dependency, at its snap
+    let tmp = scope.join("tmp");
+    let ws = fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("sign-") && !p.file_name().unwrap().to_string_lossy().starts_with("sign-trash-")).unwrap_or_else(|| panic!("no kept workspace:\n{out}"));
+    assert!(ws.join("node_modules/@ci/env-peer/package.json").exists(), "the env's peer isn't installed:\n{out}");
+    assert!(ws.join(format!("node_modules/@{R}/comp2/package.json")).exists(), "comp2 isn't installed:\n{out}");
+}

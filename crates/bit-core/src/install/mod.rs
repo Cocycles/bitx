@@ -714,6 +714,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let (id, ver) = ComponentId::parse_scoped(env);
         let pkg = component_package_name(&id);
         if let (Some(ver), false) = (ver, crate::env_policy::is_core_env(env) || ws_packages.contains_key(&pkg)) {
+            // (an env snapped on a lane, `<hash>`: its package version is `0.0.0-<hash>`)
+            let ver = if crate::hash::is_hash(&ver) { format!("0.0.0-{ver}") } else { ver };
             env_versions.insert((pkg.clone(), ver.clone()));
             env_pkgs.entry(pkg).or_insert(ver);
         }
@@ -1025,7 +1027,16 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
     // aspects: one copy per workspace (aspects.rs) - before anything is wanted, so no other version of one is resolved
-    let aspect_detector = aspects::Detector::new();
+    // (a package not in the store yet is fetched to read it: whether it's an aspect is decided in this planning, as the
+    // install fetches it anyway - a fresh machine (a CI pod, bitx sign) plans once, not again once it's fetched)
+    let detector_downloader = Downloader::new();
+    let detector_store = Store::open().ok();
+    let aspect_detector = match (&detector_store, plan_only || lockfile_only) {
+        (Some(store), false) => aspects::Detector::fetching(Box::new(|name: &str, version: &str, integrity: &str| {
+            detector_downloader.fetch_into_store(&regs, store, name, version, integrity, false).is_ok()
+        })),
+        _ => aspects::Detector::new(),
+    };
     let aspect_exempt: HashSet<String> = env_versions
         .iter()
         .map(|(p, _)| p.clone())
@@ -1080,7 +1091,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // the env-declared versions nothing provides yet, then the envs' own peers (legacy's mergeEnvPeersToRoot), then
     // the workspace policy's
     let mut root_wanted: Vec<(String, String)> = env_wanted.clone();
-    let (env_peers, envs_unplanned) = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps);
+    // (an env this install installs: read from the store now, its peers planned with everything else)
+    let env_store_dir = |name: &str, version: &str| -> Option<PathBuf> {
+        let store = detector_store.as_ref()?;
+        let at = if crate::hash::is_hash(version) { format!("0.0.0-{version}") } else { version.to_string() };
+        let recorded = integrity.get(&format!("{name}@{at}")).cloned();
+        store_package_dir(&regs, &detector_downloader, store, name, version, recorded.as_deref())
+    };
+    let env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>> = if plan_only || lockfile_only { None } else { Some(&env_store_dir) };
+    let (env_peers, envs_unplanned) = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
     report.envs_unplanned = envs_unplanned;
     let peers_new: Vec<(String, String)> = env_peers.into_iter().filter(|(n, _)| !root_wanted.iter().any(|(w, _)| w == n)).collect();
     // an env peer the root has at another version only because a component's peer range resolved it (to the newest it
@@ -1556,6 +1575,35 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         cache_pkgs.retain(|id, _| !lock_before.contains(id) || lock_after.contains(id));
         lock_changed |= cache_pkgs.len() != before_len;
         report.overridden = overridden.into_inner().unwrap_or_default().into_iter().collect();
+    }
+    // every planned package in the store before the plan reads their manifests (which peer a package also depends on,
+    // whether a declared range allows the workspace's version, whether it's an aspect): the plan is the same on a cold
+    // machine as on a warm one, and made once - not corrected by a second planning once the install fetched them. The
+    // install fetches them anyway; one that can't be fetched here is the fetch step's to report
+    if !plan_only && !lockfile_only {
+        if let Some(store) = detector_store.as_ref() {
+            let wanted: BTreeSet<(String, String, String)> = edges
+                .iter()
+                .flat_map(|(n, deps)| std::iter::once(n).chain(deps.iter()))
+                .map(|n| peers::split_node_id(n).0)
+                .filter(|base| !foreign.contains(*base))
+                .filter_map(|base| {
+                    let (name, version) = parse_node_id(base)?;
+                    let i = integrity.get(base)?;
+                    (!ws_packages.contains_key(&name) && !store.has(i)).then(|| (name, version, i.clone()))
+                })
+                .collect();
+            if !wanted.is_empty() {
+                crate::progress::phase("downloading packages", wanted.len());
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(48).build()?;
+                pool.install(|| {
+                    wanted.par_iter().for_each(|(name, version, i)| {
+                        let _ = detector_downloader.fetch_into_store(&regs, store, name, version, i, accept_registry_integrity);
+                        crate::progress::tick();
+                    })
+                });
+            }
+        }
     }
     // aspects again, with what resolution and the overrides added (a new dependency on another version of one)
     aspect_rule = aspect_rule_for(ws, &aspect_detector, &comps, &status_report, &edges, &root_votes, &integrity, &foreign, &root_deps, &aspect_exempt);
@@ -4650,14 +4698,88 @@ pub const BIT_RUNTIME: &str = "@teambit/bit";
 /// BITX_INSTALL_CAPSULES=1 (bitx sign's build workspace): installed as legacy installs its capsules - Bit's core
 /// aspects linked for every component, the components' own peers installed, a recorded edge its package doesn't
 /// declare resolved from the root.
+/// `name@version`'s package directory in the store (`~/.bitx/store`), fetched into it when it isn't there: a package read
+/// before any install laid it out (an env's env.jsonc and dependencies, while the install that installs it plans).
+/// `integrity`: the one recorded for it, else the registry's.
+fn store_package_dir(regs: &Registries, downloader: &Downloader, store: &Store, name: &str, version: &str, integrity: Option<&str>) -> Option<PathBuf> {
+    // (a component's snap, `<hash>`, is the package version `0.0.0-<hash>`)
+    let snap_version;
+    let version = if crate::hash::is_hash(version) {
+        snap_version = format!("0.0.0-{version}");
+        snap_version.as_str()
+    } else {
+        version
+    };
+    let integrity = match integrity {
+        Some(i) => i.to_string(),
+        None => match downloader.dist_integrity(regs, name, version) {
+            Ok(i) => i,
+            Err(e) => {
+                crate::progress::log(&format!("install: reading {name}@{version} before it's installed: {e:#}"));
+                return None;
+            }
+        },
+    };
+    if !store.has(&integrity) {
+        if let Err(e) = downloader.fetch_into_store(regs, store, name, version, &integrity, true) {
+            crate::progress::log(&format!("install: reading {name}@{version} before it's installed: {e:#}"));
+            return None;
+        }
+    }
+    store.path_for(&integrity).ok().filter(|d| d.join("package.json").is_file())
+}
+
+/// The directory of the package `name@version` before the workspace's install lays it out (`bitx sign` reads its
+/// components' envs before installing): node_modules' copy at that version when there is one, else the package store's,
+/// fetched from the workspace's registries.
+pub fn package_dir_before_install(ws: &Workspace, name: &str, version: &str) -> Option<PathBuf> {
+    let at = if crate::hash::is_hash(version) { format!("0.0.0-{version}") } else { version.to_string() };
+    if let Some(d) = crate::compile::find_package_version(&ws.root.join("node_modules"), name, &at) {
+        return Some(d);
+    }
+    let regs = Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    store_package_dir(&regs, &Downloader::new(), &Store::open().ok()?, name, version, None)
+}
+
+/// An env.jsonc read from the package store (`dir`): the parent env it `extends` found next to it in node_modules, else
+/// at the version the env's package.json pins, from the store too (`dir_of`: name, version → its directory).
+pub fn env_jsonc_from_store(dir: &Path, dir_of: &dyn Fn(&str, &str) -> Option<PathBuf>) -> Option<Value> {
+    crate::env_policy::resolved_env_jsonc_with(dir, &|from: &Path, pkg: &str| {
+        let mut d = Some(from);
+        while let Some(cur) = d {
+            let p = cur.join("node_modules").join(pkg);
+            if p.join("package.json").is_file() {
+                return Some(p);
+            }
+            d = cur.parent();
+        }
+        crate::env_policy::pinned_dependency(from, pkg).and_then(|v| dir_of(pkg, &v))
+    })
+}
+
 /// The envs' own peers for the workspace root, as legacy merges them (WorkspaceManifestFactory.mergeEnvPeersToRoot):
 /// each env.jsonc `peers` entry at its `version` - what the env installs and runs with (a component gets the
 /// `supportedRange` as its peer). One version across the envs goes to the root; envs disagreeing: a peer marked
 /// `workspaceSingleton` or `overrides` gets the version most envs ask for, any other stays off the root. Not a
 /// workspace component's package (linked, not installed), the workspace policy's (it decides), Bit's own, nor a
 /// `+`/`-` version. Also: whether an env a component uses wasn't installed yet (its env.jsonc unread).
-fn env_peers_to_root(ws: &Workspace, report: &crate::status::StatusReport, comps: &[WsComponent], ws_packages: &HashMap<String, &WsComponent>, root_deps: &BTreeMap<String, String>) -> (Vec<(String, String)>, bool) {
+/// `env_dir`: an env package that isn't in node_modules yet (name, version) → its directory in the store, so the
+/// install that installs the env plans its peers in the same planning; None: the env is planned once it's installed.
+fn env_peers_to_root(
+    ws: &Workspace,
+    report: &crate::status::StatusReport,
+    comps: &[WsComponent],
+    ws_packages: &HashMap<String, &WsComponent>,
+    root_deps: &BTreeMap<String, String>,
+    env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>>,
+) -> (Vec<(String, String)>, bool) {
     let ids: HashSet<&ComponentId> = comps.iter().map(|c| &c.id).collect();
+    // (each env with the version its components use: an env not installed yet is read from the store at it)
+    // (the version status reads, else the one the component's Version records on its env's extension entry)
+    let mut env_versions: BTreeMap<String, String> = comps.iter().filter_map(|c| c.version.as_ref().and_then(env_with_version)).collect();
+    env_versions.extend(
+        report.components.iter().filter(|st| ids.contains(&st.id)).filter_map(|st| st.issues.env.clone()).filter_map(|e| e.rsplit_once('@').map(|(id, v)| (id.to_string(), v.to_string()))),
+    );
     let envs: BTreeSet<String> = report.components.iter().filter(|st| ids.contains(&st.id)).filter_map(|st| st.issues.env.clone()).map(|e| e.split('@').next().unwrap_or(&e).to_string()).collect();
     // package → version → the envs asking for it; and the flags any env sets
     let mut versions: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
@@ -4668,15 +4790,26 @@ fn env_peers_to_root(ws: &Workspace, report: &crate::status::StatusReport, comps
         if crate::env_policy::is_core_env(env) {
             continue;
         }
-        let pkg = crate::deps::detect::component_package_name(&ComponentId::parse(env).0);
+        // (scoped: a scope without a dot, `my-scope/env`, is the scope's, as the env's package is named)
+        let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env).0);
         let dir = match ws_packages.get(&pkg) {
             Some(c) => ws.root.join(&c.root_dir),
             None => ws.root.join("node_modules").join(&pkg),
         };
-        let Some(policy) = crate::env_policy::env_jsonc_policy(&dir) else {
-            unplanned |= !dir.join("package.json").exists();
-            continue;
+        let policy = if dir.join("package.json").exists() {
+            crate::env_policy::env_jsonc_policy(&dir)
+        } else {
+            // not installed yet: the store's copy, else planned once the install laid it out
+            let from_store = env_dir.zip(env_versions.get(env.as_str())).and_then(|(f, v)| f(&pkg, v).map(|d| (d, f)));
+            match from_store {
+                Some((d, f)) => env_jsonc_from_store(&d, f).map(|v| v["policy"].clone()),
+                None => {
+                    unplanned = true;
+                    None
+                }
+            }
         };
+        let Some(policy) = policy else { continue };
         for p in policy["peers"].as_array().into_iter().flatten() {
             let (Some(name), Some(version)) = (p["name"].as_str(), p["version"].as_str()) else { continue };
             if version.is_empty() || version.starts_with('+') || version == "-" || ws_packages.contains_key(name) || root_deps.contains_key(name) || bit_owns_root(name, false) {
@@ -4876,7 +5009,7 @@ fn uses_bit_framework(env: &str) -> bool {
 }
 
 /// The component's env as (`scope/name`, version), from the envs aspect data and the env's extension entry.
-pub(crate) fn env_with_version(v: &Version) -> Option<(String, String)> {
+pub fn env_with_version(v: &Version) -> Option<(String, String)> {
     let env = v.env()?.split('@').next()?.to_string();
     let ext = v.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(env.as_str()))?;
     let ver = ext["extensionId"]["version"].as_str()?;

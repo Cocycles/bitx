@@ -166,6 +166,16 @@ pub fn env_jsonc_policy(dir: &Path) -> Option<Value> {
     Some(resolved_env_jsonc(dir)?["policy"].clone())
 }
 
+/// The version `dir`'s package.json pins `pkg` to (dependencies, then peer and dev dependencies): an exact version only.
+pub fn pinned_dependency(dir: &Path, pkg: &str) -> Option<String> {
+    let manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+    ["dependencies", "peerDependencies", "devDependencies"]
+        .iter()
+        .find_map(|k| manifest[*k][pkg].as_str())
+        .map(|v| v.trim_start_matches('=').trim().to_string())
+        .filter(|v| crate::semver::Semver::parse(v).is_some())
+}
+
 /// Dev patterns declared in an env.jsonc (`patterns: { name: [globs] }`, with what it `extends`), flattened.
 pub fn env_jsonc_patterns(dir: &Path) -> Option<Vec<String>> {
     let v = resolved_env_jsonc(dir)?;
@@ -187,6 +197,12 @@ pub fn env_jsonc_named_patterns(dir: &Path) -> Option<serde_json::Map<String, Va
 /// recursivelyMergeWithParentManifest. The parent is the package installed for the extending env; a core
 /// env parent adds nothing.
 pub fn resolved_env_jsonc(dir: &Path) -> Option<Value> {
+    resolved_env_jsonc_with(dir, &|from: &Path, pkg: &str| package_dir_from(from, pkg))
+}
+
+/// [`resolved_env_jsonc`] of an env package that isn't installed (in the package store, before an install): a parent it
+/// `extends` found by `resolve` (the env package's directory, the parent's package name), where node_modules has none.
+pub fn resolved_env_jsonc_with(dir: &Path, resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>) -> Option<Value> {
     let src = std::fs::read_to_string(dir.join("env.jsonc")).ok()?;
     let mut v = parse_env_jsonc(&src)?;
     let mut from = dir.canonical().unwrap_or_else(|_| dir.to_path_buf());
@@ -200,7 +216,7 @@ pub fn resolved_env_jsonc(dir: &Path) -> Option<Value> {
             } else {
                 crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(&parent_ref).0)
             };
-            package_dir_from(&from, &pkg).and_then(|d| {
+            resolve(&from, &pkg).and_then(|d| {
                 let src = std::fs::read_to_string(d.join("env.jsonc")).ok()?;
                 Some((parse_env_jsonc(&src)?, d))
             })

@@ -179,12 +179,10 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
     phases.push(("import".into(), t_import.elapsed().as_millis(), format!("{} component{}", versions.len(), plural(versions.len()))));
     let t_install = std::time::Instant::now();
-    // the versions the snap recorded (its dependency graph): the build is the one the developer built and tested, and
-    // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
-    // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
-    let mut installed = crate::install::install(&ws, remote, false, false, false, false).context("installing the components' dependencies")?;
     // the envs' peers installed for their components, as legacy's sign installs its capsules (installPeersFromEnvs):
-    // an env's test runner's types (`@types/jest`) and the like, which the components' own dependencies don't name
+    // an env's test runner's types (`@types/jest`) and the like, which the components' own dependencies don't name.
+    // Read before the install (an env not installed yet from the package store), so one install plans the components'
+    // dependencies and the envs' peers together - not an install, then another one for the peers it found
     let mut peers = env_peers(&ws, repo, &versions)?;
     // (a peer the versions' dependency graphs record - the env root a snap resolved - at the graph's version: the
     // build installs what the snap did, never a newer version the range now allows)
@@ -196,9 +194,11 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     if !peers.is_empty() {
         add_root_policy(&ws, &peers)?;
-        // forced: this process read workspace.jsonc already, the policy it just changed isn't in that read
-        installed = crate::install::install(&ws, remote, true, false, false, false).context("installing the envs' peers")?;
     }
+    // the versions the snap recorded (its dependency graph): the build is the one the developer built and tested, and
+    // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
+    // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
+    let installed = crate::install::install(&ws, remote, false, false, false, false).context("installing the components' dependencies")?;
     // an install that couldn't fetch a package laid nothing out: the build would run against an empty node_modules
     if installed.fetch_failed {
         bail!("installing the components' dependencies failed:\n  {}", installed.failures.join("\n  "));
@@ -347,15 +347,20 @@ fn unsupported_tasks(ws: &Workspace, repo: &Repository, versions: &[(ComponentId
 /// What legacy installs at its capsules' root for the envs the signed versions use: their env.jsonc `peers` at
 /// `version` and the env package's own dependencies (core envs shipped inside Bit: their built-in policy's peers).
 fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String, String)]) -> Result<Vec<(String, String)>> {
-    let nm = ws.root.join("node_modules");
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen_envs = std::collections::BTreeSet::new();
     for (_, _, hash) in versions {
-        let Some(env) = Version::load(repo, hash)?.and_then(|v| v.env()) else { continue };
+        let Some(version) = Version::load(repo, hash)? else { continue };
+        let Some(env) = version.env() else { continue };
         if !seen_envs.insert(env.clone()) {
             continue;
         }
-        let (env_id, env_ver) = ComponentId::parse(&env);
+        // (scoped: a scope without a dot, `my-scope/env`, is the scope's, as the env's package is named)
+        let (env_id, mut env_ver) = ComponentId::parse_scoped(&env);
+        // (the envs aspect's data names the env without its version: the env's own extension entry has it)
+        if env_ver.is_none() {
+            env_ver = crate::install::env_with_version(&version).map(|(_, v)| v);
+        }
         let mut add = |name: &str, version: &str| {
             if !name.is_empty() && !version.is_empty() && !out.iter().any(|(n, _)| n == name) {
                 out.push((name.to_string(), version.to_string()));
@@ -370,8 +375,13 @@ fn env_peers(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
             continue;
         }
         let pkg = crate::deps::detect::component_package_name(&env_id);
-        let Some(dir) = crate::compile::find_package_version(&nm, &pkg, env_ver.as_deref().unwrap_or("")) else { continue };
-        if let Some(config) = crate::env_policy::resolved_env_jsonc(&dir) {
+        // (before the install: the store's copy of the env, fetched from the registry)
+        let Some(dir) = crate::install::package_dir_before_install(ws, &pkg, env_ver.as_deref().unwrap_or("")) else {
+            crate::progress::log(&format!("sign: the env {env} isn't readable before the install: its peers aren't installed"));
+            continue;
+        };
+        let dir_of = |name: &str, version: &str| crate::install::package_dir_before_install(ws, name, version);
+        if let Some(config) = crate::install::env_jsonc_from_store(&dir, &dir_of) {
             for e in config["policy"]["peers"].as_array().into_iter().flatten() {
                 add(e["name"].as_str().unwrap_or_default(), e["version"].as_str().unwrap_or_default());
             }

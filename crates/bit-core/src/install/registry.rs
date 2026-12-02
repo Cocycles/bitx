@@ -630,7 +630,12 @@ impl Downloader {
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
         let registry = regs.registry_for_version(name, version);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let mut v = self.get_json(regs, &registry, &url).with_context(|| format!("fetching metadata of {name}"))?;
+        let mut v = match self.get_json(regs, &registry, &url) {
+            Ok(v) => v,
+            // a package npm doesn't have at all (a Bit component's package, only on bit.cloud's registry): asked there below
+            Err(e) if registry == npm_registry() && format!("{e:#}").contains("HTTP 404") && regs.bit_fallback_for(name).is_some() => serde_json::Value::Null,
+            Err(e) => return Err(e).with_context(|| format!("fetching metadata of {name}")),
+        };
         // a version npm doesn't have: bit.cloud's registry's, when it has it (as legacy, installing through it, finds it)
         let mut registry = registry;
         if v["versions"][version].is_null() && registry == npm_registry() {

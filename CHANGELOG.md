@@ -6,22 +6,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
-## [0.1.0-alpha.12] - 2026-12-02
-
-### Changed
-
-- `ci run` / `ci pr`: the pull request's report says why it has no Ripple CI result. When bit.cloud refuses the
-  token's reads of Ripple CI (an access token, until bit.cloud accepts them there), it says "Ripple CI not checked"
-  with the reason and a link to the lane's builds on bit.cloud, instead of "Ripple CI unknown"; a run that exported
-  nothing new says "no new build: nothing new exported". The lane line reads "updated: mirrors `<commit>`".
-### Fixed
-
-- `install`, `link`, `snap`, `ci verify` and `ci run` on a machine without Bit's runtime (a CI runner): an env whose
-  code imports Bit's core aspects (bitdev's envs' tester imports `@teambit/workspace`) gets them linked from Bit's
-  runtime - installed for it - and is asked again, instead of failing to load for the rest of the command. Its
-  package.json props were lost: links and capsules had no `"type": "module"`, and an ES module build failed as
-  CommonJS (`TS1470`). A build from a version without the env's props whose env can't be asked says so,
-  once per env, and a snap says its new versions don't record them.
 ### Fixed
 
 - `install` reads npm's configuration wherever npm and pnpm read it, so a workspace behind an Artifactory registry
@@ -54,6 +38,34 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `doctor` has a "check npm registry config" diagnosis. It shows the registry, scoped registries, the kind of
   credentials sent (never the credentials themselves), the proxy, TLS and concurrency settings, and where each was
   set. It fails when a registry or credential setting names an unset `${VAR}`, or when a CA file can't be read.
+- `sign` installs once. It read the components' envs only after installing, so a build installed three times: once
+  without the envs, again once the env was in node_modules (its peers), and a third time for the env's own
+  dependencies, which also left packages "planned without" some of their dependencies. The envs are now read from
+  the package store before the install (fetched from the registry, bit.cloud's for a component's package), and one
+  install plans the components' dependencies, the snaps they depend on and the envs' peers together. The env's peers
+  are installed for an env snapped on a lane too (its version is `0.0.0-<hash>`).
+- `install`, and the install of `ci run`, on a fresh machine (a CI runner, a new clone): one pass instead of two
+  when the components' env comes from the registry. Its env.jsonc peers are read from the package store while the
+  install plans, and the planned packages are fetched before the plan reads their manifests (whether a package is
+  an aspect, which of its peers it also depends on), so the install doesn't lay out node_modules and then plan
+  everything again. The plan is the same on a cold machine as on a warm one.
+
+## [0.1.0-alpha.12] - 2026-12-02
+
+### Changed
+
+- `ci run` / `ci pr`: the pull request's report says why it has no Ripple CI result. When bit.cloud refuses the
+  token's reads of Ripple CI (an access token, until bit.cloud accepts them there), it says "Ripple CI not checked"
+  with the reason and a link to the lane's builds on bit.cloud, instead of "Ripple CI unknown"; a run that exported
+  nothing new says "no new build: nothing new exported". The lane line reads "updated: mirrors `<commit>`".
+### Fixed
+
+- `install`, `link`, `snap`, `ci verify` and `ci run` on a machine without Bit's runtime (a CI runner): an env whose
+  code imports Bit's core aspects (bitdev's envs' tester imports `@teambit/workspace`) gets them linked from Bit's
+  runtime - installed for it - and is asked again, instead of failing to load for the rest of the command. Its
+  package.json props were lost: links and capsules had no `"type": "module"`, and an ES module build failed as
+  CommonJS (`TS1470`). A build from a version without the env's props whose env can't be asked says so,
+  once per env, and a snap says its new versions don't record them.
 
 ## [0.1.0-alpha.11] - 2026-12-02
 
