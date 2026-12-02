@@ -1117,8 +1117,23 @@ fn local_parts(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
     (tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64, tm.tm_hour as i64, tm.tm_min as i64, tm.tm_sec as i64)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn local_parts(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let t = secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_s(&mut tm, &t) } != 0 {
+        return utc_parts(secs);
+    }
+    (tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64, tm.tm_hour as i64, tm.tm_min as i64, tm.tm_sec as i64)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_parts(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+    utc_parts(secs)
+}
+
+#[cfg(not(unix))]
+fn utc_parts(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
     let z = secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
