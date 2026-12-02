@@ -143,6 +143,10 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
         return out;
     }
     out.push_str(&format!(" {}\n", chips.join("   ")));
+    // the API couldn't be worked out: said once, so a row without a verdict isn't read as "no API change"
+    if let Some(e) = &report.api_error {
+        out.push_str(&format!(" {}\n", st.yellow(&format!("API not checked: {}", one_line_reason(e)))));
+    }
 
     let limit = if opts.all { usize::MAX } else { 8 };
     let name_w = c.iter().map(|s| name(&s.id).chars().count()).max().unwrap_or(10).min(40);
@@ -190,7 +194,10 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
                     Some("minor") => format!("{} ", st.green("+ api feature ·")),
                     _ => String::new(),
                 };
-                row(st.yellow("●"), &s.id, format!("{verdict}{}", st.dim(&modified_summary(s, opts.verbose))))
+                // an API change that's safe for consumers: still a change to its API, so it's shown (after what changed)
+                let compatible = api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
+                let compatible = if compatible { format!(" {}", st.dim("· api compatible")) } else { String::new() };
+                row(st.yellow("●"), &s.id, format!("{verdict}{}{compatible}", st.dim(&modified_summary(s, opts.verbose))))
             })
             .collect(),
     );
@@ -593,4 +600,9 @@ pub(crate) fn invalid_reason(s: &ComponentStatus) -> &'static str {
     } else {
         "main file is missing"
     }
+}
+
+/// An error's text on one line (its causes joined), for a status line.
+pub fn one_line_reason(e: &str) -> String {
+    e.split_whitespace().collect::<Vec<_>>().join(" ")
 }
