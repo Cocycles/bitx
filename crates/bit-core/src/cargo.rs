@@ -478,7 +478,27 @@ pub fn isolate(root: &Path, crates: &[String], out: &Path) -> Result<Vec<Isolate
         }
         copy_package(&root.join(dir), &cap)?;
         let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(root.join(dir).join("Cargo.toml"))?)?;
-        let standalone = standalone_manifest(manifest, &ws, root, dir, &done)?;
+        let mut standalone = standalone_manifest(manifest, &ws, root, dir, &done)?;
+        // the root's `[patch]` and `[profile]`, as the workspace builds with them (bitx patches dashmap, tar and
+        // node-semver to pnpm's forks): a path patch at the crate's copy when it's built here too, else its folder
+        for k in ["patch", "profile"] {
+            let Some(v) = root_manifest.get(k) else { continue };
+            let mut v = v.clone();
+            if k == "patch" {
+                for (_, reg) in v.as_table_mut().into_iter().flatten() {
+                    for (_, spec) in reg.as_table_mut().into_iter().flatten() {
+                        let Some(spec) = spec.as_table_mut() else { continue };
+                        let Some(p) = spec.get("path").and_then(|p| p.as_str()).map(String::from) else { continue };
+                        let target = match normalize(&root.join(&p), root).and_then(|rel| done.get(&rel).cloned()) {
+                            Some(sibling) => format!("../{sibling}"),
+                            None => root.join(&p).to_string_lossy().replace('\\', "/"),
+                        };
+                        spec.insert("path".into(), toml::Value::String(target));
+                    }
+                }
+            }
+            standalone.insert(k.into(), v);
+        }
         std::fs::write(cap.join("Cargo.toml"), toml::to_string_pretty(&standalone)?)?;
         if let Some(l) = &lock {
             std::fs::write(cap.join("Cargo.lock"), l)?;
