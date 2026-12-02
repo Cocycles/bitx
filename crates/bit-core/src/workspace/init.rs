@@ -88,6 +88,8 @@ pub struct InitOptions {
     /// a bitmap workspace whose .bitmap is gone while its local scope has objects: initialized anyway, with an empty
     /// .bitmap (legacy --force; without it, ObjectsWithoutConsumer)
     pub force: bool,
+    /// a .bitmap workspace without the package.json init otherwise writes (legacy --no-package-json)
+    pub no_package_json: bool,
 }
 
 /// The test external package managers run after installing (legacy's postinstall).
@@ -210,7 +212,7 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
         if !dir.join(BITMAP).exists() {
             fs::write(dir.join(BITMAP), BitMap::default().to_string()?)?;
         }
-        if !dir.join("package.json").exists() && !opts.external_package_manager {
+        if !dir.join("package.json").exists() && !opts.external_package_manager && !opts.no_package_json {
             fs::write(dir.join("package.json"), "{\n  \"type\": \"module\"\n}\n")?;
         }
     }

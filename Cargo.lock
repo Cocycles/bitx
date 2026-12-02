@@ -434,6 +434,7 @@ dependencies = [
  "libc",
  "notify",
  "p256 0.13.2",
+ "proc-macro2",
  "quote",
  "rand_core 0.6.4",
  "rayon",
