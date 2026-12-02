@@ -404,8 +404,11 @@ impl CoreEnv for Python {
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
             // (the component's version: a backend computing it from git gets it from bitx)
-            let version = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.root_dir() == dir.as_str()).map(|e| e.version().to_string())).filter(|v| crate::semver::Semver::parse(v).is_some());
-            let (ok, secs) = timed(|| crate::python::wheel(&ws.root, dir, &out.join(name), version.as_deref()))?;
+            let entry = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.root_dir() == dir.as_str()).cloned());
+            let version = entry.as_ref().map(|e| e.version().to_string()).filter(|v| crate::semver::Semver::parse(v).is_some());
+            // (the workspace components it depends on, at the versions its version recorded: the wheel requires those)
+            let pins = entry.as_ref().filter(|_| version.is_some()).map(|e| recorded_component_pins(ws, e)).unwrap_or_default();
+            let (ok, secs) = timed(|| crate::python::wheel(&ws.root, dir, &out.join(name), version.as_deref(), &pins))?;
             done(Built { name: name.clone(), ok, how: "wheel", secs });
         }
         Ok(())
@@ -791,6 +794,29 @@ impl CoreEnv for Cargo {
     fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
         crate::api_rust::crate_api(dir, main_file, problems)
     }
+}
+
+/// The workspace components a version's dependency graph says its component depends on directly, by package name
+/// (normalized) → the version they're at: from the graph's root node's edges to component nodes.
+fn recorded_component_pins(ws: &Workspace, e: &crate::workspace::BitMapEntry) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(repo) = crate::repo::Repository::open(&ws.scope_path) else { return out };
+    let id = e.id();
+    let Some(v) = crate::models::ModelComponent::load(&repo, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return out };
+    let Some(g) = v.value["dependenciesGraphRef"].as_str().and_then(|g| repo.load(g).ok().flatten()).and_then(|o| o.json_value().ok()) else { return out };
+    let Some(root) = g["root"].as_str() else { return out };
+    for edge in g["packages"][root]["dependencies"].as_array().into_iter().flatten() {
+        let Some(dep) = edge["id"].as_str() else { continue };
+        if g["packages"][dep]["component"].is_null() {
+            continue;
+        }
+        if let Some((name, version)) = dep.strip_prefix("pkg:pypi/").and_then(|r| r.rsplit_once('@')) {
+            if crate::semver::Semver::parse(version).is_some() {
+                out.insert(crate::python::normalize_name(name), version.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// `a/./b/../c/` → `a/c` (`.` for the root)

@@ -281,6 +281,46 @@ pub fn inherited_ignores(root: &Path, dir: &Path) -> Option<String> {
     (!out.is_empty()).then(|| out.join("\n") + "\n")
 }
 
+/// `src` (a pyproject.toml) with its requirements on `pins`' projects (normalized name → version) at exactly those
+/// versions - `acme-money` and `acme-money>=1.0 ; python_version >= '3.10'` become `acme-money==1.2.1` (extras and
+/// markers kept) - in `[project] dependencies` and its optional dependencies. None when none changes.
+pub fn pinned_pyproject(src: &str, pins: &std::collections::HashMap<String, String>) -> Option<String> {
+    if pins.is_empty() {
+        return None;
+    }
+    let v: toml::Value = toml::from_str(src).ok()?;
+    let project = v.get("project")?;
+    let mut reqs: Vec<String> = project.get("dependencies").and_then(|d| d.as_array()).into_iter().flatten().filter_map(|r| r.as_str().map(String::from)).collect();
+    for (_, list) in project.get("optional-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
+        reqs.extend(list.as_array().into_iter().flatten().filter_map(|r| r.as_str().map(String::from)));
+    }
+    let mut out = src.to_string();
+    let mut changed = false;
+    for req in reqs {
+        let (body, marker) = match req.split_once(';') {
+            Some((b, m)) => (b.trim(), Some(m.trim())),
+            None => (req.trim(), None),
+        };
+        let name_end = body.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '.')).unwrap_or(body.len());
+        let name = &body[..name_end];
+        let Some(version) = pins.get(&normalize_name(name)) else { continue };
+        let rest = &body[name_end..];
+        let extras = rest.trim_start().strip_prefix('[').and_then(|r| r.split_once(']')).map(|(e, _)| format!("[{e}]")).unwrap_or_default();
+        let pinned = format!("{name}{extras}=={version}{}", marker.map(|m| format!(" ; {m}")).unwrap_or_default());
+        if pinned == req {
+            continue;
+        }
+        for q in ['"', '\''] {
+            let from = format!("{q}{req}{q}");
+            if out.contains(&from) {
+                out = out.replace(&from, &format!("{q}{pinned}{q}"));
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 /// PEP 503: `Acme_Money.core` → `acme-money-core`
 pub fn normalize_name(n: &str) -> String {
     let mut out = String::new();
@@ -1171,9 +1211,30 @@ pub fn pytest(root: &Path) -> Result<PathBuf> {
 /// build`, else `pip wheel`), its dependencies not bundled.
 /// `version`: the component's version, handed to a backend that computes it from git (there may be no git history
 /// here: a build from a version).
-pub fn wheel(root: &Path, dir: &str, out: &Path, version: Option<&str>) -> Result<bool> {
+/// `pins`: the workspace components it depends on, at the versions its own version recorded (normalized name →
+/// version): the wheel requires exactly those (`acme-money==1.2.1`), as Bit writes component versions into a published
+/// package.json - built from its pyproject.toml with them written in, restored after.
+pub fn wheel(root: &Path, dir: &str, out: &Path, version: Option<&str>, pins: &std::collections::HashMap<String, String>) -> Result<bool> {
     std::fs::create_dir_all(out)?;
     let src = root.join(dir);
+    let manifest = src.join(PYPROJECT);
+    let original = std::fs::read_to_string(&manifest).ok();
+    // (put back however the build ends)
+    struct Restore(PathBuf, Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(s) = &self.1 {
+                let _ = std::fs::write(&self.0, s);
+            }
+        }
+    }
+    let _restore = match original.as_deref().and_then(|o| pinned_pyproject(o, pins)) {
+        Some(pinned) => {
+            std::fs::write(&manifest, pinned)?;
+            Some(Restore(manifest.clone(), original.clone()))
+        }
+        None => None,
+    };
     let git_versioned = read_pyproject(&src).and_then(|v| version_source(&src, &v)).is_some_and(|s| matches!(s, VersionSource::Git(_)));
     let overrides = match version.filter(|_| git_versioned) {
         Some(v) => git_version_overrides(v),
@@ -1379,6 +1440,18 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
         std::fs::write(d.join("python_modules/.gitignore"), "*.egg-info\ntags\n").unwrap();
         assert_eq!(inherited_ignores(&d, &d.join("python_modules/dagster")).as_deref(), Some("*.egg-info\ntags\n*.pyc\nnode_modules/\n"));
         assert_eq!(inherited_ignores(&d, &d), None);
+    }
+
+    /// a published wheel requires the workspace components at the versions its version recorded
+    #[test]
+    fn workspace_requirements_are_pinned_for_the_wheel() {
+        let src = "[project]\nname = \"billing\"\nversion = \"0.4.0\"\ndependencies = [\n    \"acme-money\",\n    \"fastapi>=0.110\",\n    'acme-core[fast]>=1.0 ; python_version >= \"3.10\"',\n]\n\n[project.optional-dependencies]\ncli = [\"acme-money[cli]\"]\n";
+        let pins: std::collections::HashMap<String, String> = [("acme-money", "1.2.1"), ("acme-core", "2.0.0")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let out = pinned_pyproject(src, &pins).unwrap();
+        assert!(out.contains("\"acme-money==1.2.1\"") && out.contains("\"fastapi>=0.110\""), "{out}");
+        assert!(out.contains("'acme-core[fast]==2.0.0 ; python_version >= \"3.10\"'"), "{out}");
+        assert!(out.contains("\"acme-money[cli]==1.2.1\""), "{out}");
+        assert_eq!(pinned_pyproject(src, &Default::default()), None);
     }
 
     #[test]
