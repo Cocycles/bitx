@@ -266,7 +266,9 @@ impl CoreEnv for Python {
         crate::python::uv_workspace(root).is_some()
     }
     fn read_version(&self, _root: &Path, dir: &Path) -> Option<String> {
-        crate::python::read_pyproject(dir).as_ref().and_then(crate::python::project_version)
+        // `[project] version`, else where a dynamic one lives (a file, git tags)
+        let v = crate::python::read_pyproject(dir)?;
+        crate::python::project_version(&v).or_else(|| crate::python::read_version_source(dir, &crate::python::version_source(dir, &v)?))
     }
     fn write_versions(&self, w: VersionWrite) -> Result<()> {
         crate::workspace::manifest_version::python_write(w)
@@ -369,7 +371,9 @@ impl CoreEnv for Python {
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
-            let (ok, secs) = timed(|| crate::python::wheel(&ws.root, dir, &out.join(name)))?;
+            // (the component's version: a backend computing it from git gets it from bitx)
+            let version = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.root_dir() == dir.as_str()).map(|e| e.version().to_string())).filter(|v| crate::semver::Semver::parse(v).is_some());
+            let (ok, secs) = timed(|| crate::python::wheel(&ws.root, dir, &out.join(name), version.as_deref()))?;
             done(Built { name: name.clone(), ok, how: "wheel", secs });
         }
         Ok(())

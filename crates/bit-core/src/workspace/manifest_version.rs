@@ -266,8 +266,9 @@ fn cargo_lock_versions(src: &str, locked: &[(String, String)]) -> String {
 /// Python projects: each one's own version (a dynamic one stays its build backend's), and the `==` / `~=` / Poetry
 /// pins on them in every project's (and the root's) pyproject.toml.
 pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
-    let VersionWrite { root, tagged, dirs_all, edits, .. } = w;
+    let VersionWrite { root, tagged, dirs_all, edits, notes, .. } = w;
     let mut python_names: HashMap<String, Semver> = HashMap::new();
+    let mut git_versioned: Vec<String> = Vec::new();
     for (_, dir, v, version) in &tagged {
         let version = version.clone();
         let pyproject_path = root.join(dir).join(crate::python::PYPROJECT);
@@ -275,10 +276,34 @@ pub(crate) fn python_write(w: VersionWrite) -> Result<()> {
         if let Some(name) = toml::from_str::<toml::Value>(&src).ok().as_ref().and_then(crate::python::project_name) {
             python_names.insert(normalize_python_name(&name), v.clone());
         }
-        // a dynamic version (the build backend's, from git or a file) stays the backend's
-        if let Some((_, span)) = pyproject_version(&src).filter(|(old, _)| *old != version) {
-            edits.set(&pyproject_path, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
+        if let Some((old, span)) = pyproject_version(&src) {
+            if old != version {
+                edits.set(&pyproject_path, format!("{}{version}{}", &src[..span.0], &src[span.1..]));
+            }
+            continue;
         }
+        // a dynamic version: written where the build backend reads it (a module's `__version__`, a VERSION file);
+        // one computed from git tags isn't written (the build gets it from bitx)
+        let source = toml::from_str::<toml::Value>(&src).ok().and_then(|v| crate::python::version_source(&root.join(dir), &v));
+        match source {
+            Some(crate::python::VersionSource::File { path, assign }) => {
+                let Some(file_src) = edits.load(&path) else { continue };
+                let edited = if assign {
+                    match crate::python::assigned_version_span(&file_src) {
+                        Some((a, b)) if file_src[a..b] != version => format!("{}{version}{}", &file_src[..a], &file_src[b..]),
+                        _ => continue,
+                    }
+                } else {
+                    format!("{version}\n")
+                };
+                edits.set(&path, edited);
+            }
+            Some(crate::python::VersionSource::Git(tool)) => git_versioned.push(format!("{dir} ({tool})")),
+            None => {}
+        }
+    }
+    if !git_versioned.is_empty() {
+        notes.push(format!("version computed from git tags, recorded by bitx and handed to the build (no git tag is created): {}", git_versioned.join(", ")));
     }
     if !python_names.is_empty() {
         for dir in dirs_all {

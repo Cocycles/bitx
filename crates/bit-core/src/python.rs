@@ -58,6 +58,148 @@ pub fn project_version(v: &toml::Value) -> Option<String> {
     project_table(v)?.get("version")?.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
 
+/// Where a project's version lives when `[project]` doesn't write it (`dynamic = ["version"]`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum VersionSource {
+    /// a file the build backend reads: `__version__ = "1.2.0"` in a module (`assign`), else the whole file (`VERSION`)
+    File { path: PathBuf, assign: bool },
+    /// computed from git tags at build time (hatch-vcs, setuptools-scm, uv-dynamic-versioning, pdm's scm,
+    /// poetry-dynamic-versioning): the tool's name
+    Git(&'static str),
+}
+
+/// The dynamic version's source of the project at `dir` (`v`: its pyproject.toml), as its build backend reads it:
+/// hatch's `[tool.hatch.version]`, pdm's `[tool.pdm.version]`, setuptools' `[tool.setuptools.dynamic] version`,
+/// setuptools-scm, flit's module `__version__`, poetry-dynamic-versioning. None when the version is static (or unknown).
+pub fn version_source(dir: &Path, v: &toml::Value) -> Option<VersionSource> {
+    let tool = |path: &[&str]| -> Option<&toml::Value> {
+        let mut cur = v.get("tool")?;
+        for k in path {
+            cur = cur.get(*k)?;
+        }
+        Some(cur)
+    };
+    let dynamic = v.get("project").and_then(|p| p.get("dynamic")).and_then(|d| d.as_array()).is_some_and(|d| d.iter().any(|x| x.as_str() == Some("version")));
+    if let Some(pd) = tool(&["poetry-dynamic-versioning"]).filter(|t| t.get("enable").and_then(|e| e.as_bool()) == Some(true)) {
+        let _ = pd;
+        return Some(VersionSource::Git("poetry-dynamic-versioning"));
+    }
+    if !dynamic {
+        return None;
+    }
+    let file = |rel: &str, assign: bool| Some(VersionSource::File { path: dir.join(rel), assign });
+    // hatch
+    if let Some(h) = tool(&["hatch", "version"]) {
+        if let Some(path) = h.get("path").and_then(|p| p.as_str()) {
+            return file(path, true);
+        }
+        match h.get("source").and_then(|s| s.as_str()) {
+            Some("vcs") => return Some(VersionSource::Git("hatch-vcs")),
+            Some("uv-dynamic-versioning") => return Some(VersionSource::Git("uv-dynamic-versioning")),
+            Some("versioningit") => return Some(VersionSource::Git("versioningit")),
+            _ => {}
+        }
+    }
+    // pdm
+    if let Some(p) = tool(&["pdm", "version"]) {
+        match p.get("source").and_then(|s| s.as_str()) {
+            Some("file") => {
+                if let Some(path) = p.get("path").and_then(|p| p.as_str()) {
+                    return file(path, true);
+                }
+            }
+            Some("scm") => return Some(VersionSource::Git("pdm-scm")),
+            _ => {}
+        }
+    }
+    // setuptools: `version = { attr = "pkg.__version__" }` or `{ file = "VERSION" }`
+    if let Some(sv) = tool(&["setuptools", "dynamic", "version"]) {
+        if let Some(attr) = sv.get("attr").and_then(|a| a.as_str()) {
+            let module = attr.rsplit_once('.').map(|(m, _)| m).unwrap_or(attr).replace('.', "/");
+            let candidates = [format!("src/{module}/__init__.py"), format!("src/{module}.py"), format!("{module}/__init__.py"), format!("{module}.py")];
+            if let Some(c) = candidates.iter().find(|c| dir.join(c).is_file()) {
+                return file(c, true);
+            }
+        }
+        let f = sv.get("file").and_then(|f| f.as_str().map(String::from).or_else(|| f.as_array()?.first()?.as_str().map(String::from)));
+        if let Some(f) = f {
+            return file(&f, false);
+        }
+    }
+    // setuptools-scm (its table, or the build's requirement)
+    let requires: Vec<String> = v.get("build-system").and_then(|b| b.get("requires")).and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.as_str().map(|s| normalize_name(s.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '.')).next().unwrap_or("")))).collect();
+    if tool(&["setuptools_scm"]).is_some() || requires.iter().any(|r| r == "setuptools-scm") {
+        return Some(VersionSource::Git("setuptools-scm"));
+    }
+    // flit: the module's `__version__`
+    let backend = v.get("build-system").and_then(|b| b.get("build-backend")).and_then(|b| b.as_str()).unwrap_or_default();
+    if backend.starts_with("flit_core") {
+        let module = tool(&["flit", "module", "name"]).and_then(|n| n.as_str()).map(String::from).or_else(|| project_name(v).map(|n| normalize_name(&n).replace('-', "_")))?;
+        let candidates = [format!("src/{module}/__init__.py"), format!("{module}/__init__.py"), format!("src/{module}.py"), format!("{module}.py")];
+        if let Some(c) = candidates.iter().find(|c| dir.join(c).is_file()) {
+            return file(c, true);
+        }
+    }
+    None
+}
+
+/// The byte span of the version in a module's `__version__ = "1.2.0"` (or `VERSION = …`, `__version__: str = …`,
+/// a leading `v` left out).
+pub fn assigned_version_span(src: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
+    for line in src.split_inclusive('\n') {
+        let t = line.trim_start();
+        let indent = line.len() - t.len();
+        for name in ["__version__", "VERSION", "version"] {
+            let Some(rest) = t.strip_prefix(name) else { continue };
+            let rest_trim = rest.trim_start();
+            let rest_trim = match rest_trim.strip_prefix(':') {
+                Some(r) => r.trim_start().strip_prefix("str").unwrap_or(r).trim_start(),
+                None => rest_trim,
+            };
+            let Some(after_eq) = rest_trim.strip_prefix('=') else { continue };
+            let value = after_eq.trim_start();
+            let Some(q) = value.chars().next().filter(|c| *c == '"' || *c == '\'') else { continue };
+            let body = &value[1..];
+            let Some(end) = body.find(q) else { continue };
+            let start_in_line = indent + (t.len() - value.len()) + 1;
+            let mut start = offset + start_in_line;
+            let mut len = end;
+            if body.starts_with('v') {
+                start += 1;
+                len -= 1;
+            }
+            return Some((start, start + len));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// The version a dynamic source holds now: a file's, else the latest version tag of the repository (`v1.2.0`,
+/// `pkg-1.2.0` → `1.2.0`).
+pub fn read_version_source(dir: &Path, source: &VersionSource) -> Option<String> {
+    match source {
+        VersionSource::File { path, assign: true } => {
+            let src = std::fs::read_to_string(path).ok()?;
+            assigned_version_span(&src).map(|(a, b)| src[a..b].to_string())
+        }
+        VersionSource::File { path, assign: false } => std::fs::read_to_string(path).ok().map(|s| s.trim().trim_start_matches('v').to_string()).filter(|s| !s.is_empty()),
+        VersionSource::Git(_) => {
+            let out = Command::new("git").args(["describe", "--tags", "--abbrev=0"]).current_dir(dir).output().ok().filter(|o| o.status.success())?;
+            let tag = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let at = tag.find(|c: char| c.is_ascii_digit())?;
+            Some(tag[at..].to_string())
+        }
+    }
+}
+
+/// The environment a build backend computing the version from git takes it from instead (a build from a version,
+/// with no git history): each tool's own override, all set to `version`.
+pub fn git_version_overrides(version: &str) -> Vec<(&'static str, String)> {
+    ["SETUPTOOLS_SCM_PRETEND_VERSION", "UV_DYNAMIC_VERSIONING_BYPASS", "POETRY_DYNAMIC_VERSIONING_BYPASS", "PDM_BUILD_SCM_VERSION"].into_iter().map(|k| (k, version.to_string())).collect()
+}
+
 /// PEP 503: `Acme_Money.core` → `acme-money-core`
 pub fn normalize_name(n: &str) -> String {
     let mut out = String::new();
@@ -445,6 +587,8 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
     use std::collections::BTreeMap;
     // purl → (name, version, hashes, source); purl → the markers of the edges reaching it (None: one without)
     let mut packages: BTreeMap<String, (String, String, Vec<String>, serde_json::Value)> = BTreeMap::new();
+    // purl → its forks' markers (uv's forked resolution: installed only where one holds)
+    let mut forks: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut markers: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
     for g in graphs {
         for (id, node) in g["packages"].as_object().into_iter().flatten() {
@@ -468,15 +612,26 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
             let Some((name, version)) = id.strip_prefix("pkg:pypi/").and_then(|r| r.rsplit_once('@')) else { continue };
             let hashes: Vec<String> = node["hashes"].as_array().into_iter().flatten().filter_map(|h| h.as_str().map(String::from)).collect();
             packages.insert(id.clone(), (name.to_string(), version.to_string(), hashes, node["source"].clone()));
+            let f: Vec<String> = node["resolutionMarkers"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)).collect();
+            if !f.is_empty() {
+                forks.insert(id.clone(), f);
+            }
         }
     }
     let mut hashed = String::new();
     let mut unhashed = String::new();
     let mut indexes: Vec<String> = Vec::new();
     for (id, (name, version, hashes, source)) in &packages {
-        let marker = match markers.get(id) {
-            Some(Some(list)) if !list.is_empty() => format!(" ; {}", if list.len() == 1 { list[0].clone() } else { list.iter().map(|m| format!("({m})")).collect::<Vec<_>>().join(" or ") }),
-            _ => String::new(),
+        let any_of = |list: &[String]| if list.len() == 1 { list[0].clone() } else { list.iter().map(|m| format!("({m})")).collect::<Vec<_>>().join(" or ") };
+        let edges = match markers.get(id) {
+            Some(Some(list)) if !list.is_empty() => Some(any_of(list)),
+            _ => None,
+        };
+        let fork = forks.get(id).map(|f| any_of(f));
+        let marker = match (edges, fork) {
+            (Some(e), Some(f)) => format!(" ; ({e}) and ({f})"),
+            (Some(m), None) | (None, Some(m)) => format!(" ; {m}"),
+            (None, None) => String::new(),
         };
         match source["type"].as_str() {
             Some("git") => unhashed.push_str(&format!("{name} @ git+{}{marker}\n", source["url"].as_str().unwrap_or_default())),
@@ -612,12 +767,19 @@ pub fn pytest(root: &Path) -> Result<PathBuf> {
 
 /// An isolated build: the project's wheel into `out`, built from its own directory by its own build backend (`uv
 /// build`, else `pip wheel`), its dependencies not bundled.
-pub fn wheel(root: &Path, dir: &str, out: &Path) -> Result<bool> {
+/// `version`: the component's version, handed to a backend that computes it from git (there may be no git history
+/// here: a build from a version).
+pub fn wheel(root: &Path, dir: &str, out: &Path, version: Option<&str>) -> Result<bool> {
     std::fs::create_dir_all(out)?;
     let src = root.join(dir);
+    let git_versioned = read_pyproject(&src).and_then(|v| version_source(&src, &v)).is_some_and(|s| matches!(s, VersionSource::Git(_)));
+    let overrides = match version.filter(|_| git_versioned) {
+        Some(v) => git_version_overrides(v),
+        None => Vec::new(),
+    };
     match uv() {
-        Some(uv) => run(Command::new(uv).args(["build", "--wheel", "--quiet", "--out-dir"]).arg(out).arg(&src), root, "uv build"),
-        None => run(Command::new(python(root)?).args(["-m", "pip", "wheel", "--no-deps", "--quiet", "--disable-pip-version-check", "--wheel-dir"]).arg(out).arg(&src), root, "pip wheel"),
+        Some(uv) => run(Command::new(uv).args(["build", "--wheel", "--quiet", "--out-dir"]).arg(out).arg(&src).envs(overrides), root, "uv build"),
+        None => run(Command::new(python(root)?).args(["-m", "pip", "wheel", "--no-deps", "--quiet", "--disable-pip-version-check", "--wheel-dir"]).arg(out).arg(&src).envs(overrides), root, "pip wheel"),
     }
 }
 
@@ -709,6 +871,73 @@ wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dd
         assert_eq!(g["packages"]["pkg:pypi/pytest@8.3.4"]["source"], serde_json::json!({ "type": "registry", "url": "https://pypi.acme.internal/simple" }));
     }
 
+    /// uv's forked resolution: a package locked at two versions, each for some Python versions - the graph keeps each
+    /// one's forks (`resolutionMarkers`), so an install picks the one for its Python, not both
+    #[test]
+    fn a_forked_lock_keeps_each_versions_markers() {
+        let d = tmp();
+        std::fs::write(d.join("uv.lock"), r#"version = 1
+requires-python = ">=3.11"
+resolution-markers = ["python_full_version >= '3.14'", "python_full_version < '3.14'"]
+
+[[package]]
+name = "app"
+version = "1.0.0"
+source = { editable = "." }
+dependencies = [
+    { name = "hf-xet", version = "1.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+    { name = "hf-xet", version = "1.4.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+]
+
+[[package]]
+name = "hf-xet"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["python_full_version >= '3.14'"]
+wheels = [{ url = "https://files.pythonhosted.org/a.whl", hash = "sha256:aaaa", size = 1 }]
+
+[[package]]
+name = "hf-xet"
+version = "1.4.3"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = ["python_full_version < '3.14'"]
+wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", size = 1 }]
+"#).unwrap();
+        let g = lock_graph(&d).unwrap();
+        assert_eq!(g["packages"]["pkg:pypi/hf-xet@1.2.0"]["resolutionMarkers"], serde_json::json!(["python_full_version >= '3.14'"]));
+        assert_eq!(g["packages"]["pkg:pypi/hf-xet@1.4.3"]["resolutionMarkers"], serde_json::json!(["python_full_version < '3.14'"]));
+    }
+
+    /// a dynamic version, wherever its backend reads it (fastapi: pdm from `fastapi/__init__.py`; pydantic-ai: git)
+    #[test]
+    fn dynamic_versions_are_found_where_the_backend_reads_them() {
+        let d = tmp();
+        let src = |t: &str| toml::from_str::<toml::Value>(t).unwrap();
+        std::fs::create_dir_all(d.join("fastapi")).unwrap();
+        std::fs::write(d.join("fastapi/__init__.py"), "\"\"\"FastAPI\"\"\"\n\n__version__ = \"0.115.6\"\n").unwrap();
+        let pdm = src("[project]\nname = \"fastapi\"\ndynamic = [\"version\"]\n[tool.pdm.version]\nsource = \"file\"\npath = \"fastapi/__init__.py\"\n");
+        let s = version_source(&d, &pdm).unwrap();
+        assert_eq!(s, VersionSource::File { path: d.join("fastapi/__init__.py"), assign: true });
+        assert_eq!(read_version_source(&d, &s).as_deref(), Some("0.115.6"));
+        let hatch_git = src("[project]\nname = \"x\"\ndynamic = [\"version\"]\n[tool.hatch.version]\nsource = \"uv-dynamic-versioning\"\n");
+        assert_eq!(version_source(&d, &hatch_git), Some(VersionSource::Git("uv-dynamic-versioning")));
+        let scm = src("[build-system]\nrequires = [\"setuptools>=64\", \"setuptools_scm>=8\"]\n[project]\nname = \"x\"\ndynamic = [\"version\"]\n");
+        assert_eq!(version_source(&d, &scm), Some(VersionSource::Git("setuptools-scm")));
+        std::fs::write(d.join("VERSION"), "2.0.1\n").unwrap();
+        let st_file = src("[project]\nname = \"x\"\ndynamic = [\"version\"]\n[tool.setuptools.dynamic]\nversion = { file = \"VERSION\" }\n");
+        assert_eq!(read_version_source(&d, &version_source(&d, &st_file).unwrap()).as_deref(), Some("2.0.1"));
+        std::fs::create_dir_all(d.join("src/acme_flit")).unwrap();
+        std::fs::write(d.join("src/acme_flit/__init__.py"), "__version__: str = 'v3.1.0'\n").unwrap();
+        let flit = src("[build-system]\nbuild-backend = \"flit_core.buildapi\"\n[project]\nname = \"acme-flit\"\ndynamic = [\"version\", \"description\"]\n");
+        assert_eq!(read_version_source(&d, &version_source(&d, &flit).unwrap()).as_deref(), Some("3.1.0"));
+        // static: none
+        assert_eq!(version_source(&d, &src("[project]\nname = \"x\"\nversion = \"1.0.0\"\n")), None);
+        // the span is the version alone (written back in place)
+        let m = "x = 1\n__version__ = \"0.1.0\"  # bumped by bitx\n";
+        let (a, b) = assigned_version_span(m).unwrap();
+        assert_eq!(&m[a..b], "0.1.0");
+    }
+
     #[test]
     fn imports_are_read_by_their_top_level_module() {
         let src = "import os, acme_money.fx as fx\nfrom billing.core import invoice  # comment\nfrom . import local\nfrom .sub import x\n    import json\nx = 'import nope'\n";
@@ -747,7 +976,8 @@ wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dd
 
 /// The workspace's resolved packages from its `uv.lock`, by package URL: `roots` (each workspace project's normalized
 /// name → its purl) and `packages` (purl → `hashes` (the sdist's and every wheel's), `source` (an index other than
-/// PyPI's, git, a path or URL), `workspace: true` for the workspace's own projects, `dependencies`: `{ id, markers?,
+/// PyPI's, git, a path or URL), `workspace: true` for the workspace's own projects, `resolutionMarkers` (a package
+/// locked at several versions: the forks this one is for), `dependencies`: `{ id, markers?,
 /// extras?, optional?, kind? }` - optional dependencies' edges `optional`, dependency groups' `kind: "dev"` (with
 /// `group` when it isn't `dev`)). None without a uv.lock.
 pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
@@ -818,6 +1048,12 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
         hashes.dedup();
         if !hashes.is_empty() {
             node.insert("hashes".into(), json!(hashes));
+        }
+        // (uv's forked resolution: a package locked at several versions, each for some Python versions or platforms -
+        // the markers of the forks this one is for)
+        let forks: Vec<&str> = p.get("resolution-markers").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|m| m.as_str()).collect();
+        if !forks.is_empty() {
+            node.insert("resolutionMarkers".into(), json!(forks));
         }
         let mut deps: Vec<serde_json::Value> = p.get("dependencies").and_then(|d| d.as_array()).into_iter().flatten().filter_map(|d| edge(d, Default::default())).collect();
         for (_, list) in p.get("optional-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
