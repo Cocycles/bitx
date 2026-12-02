@@ -1186,6 +1186,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let t_graphs = t_all.elapsed() - t_versions;
 
     // 4. the rest of each Version, in order
+    let mut unrecorded_pkg_envs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (((p, mut v), src), n_files) in preps.iter().zip(versions).zip(edge_sources).zip(file_counts) {
         v["flattenedEdgesRef"] = src.hash.clone().into();
         txn.object(src);
@@ -1359,6 +1360,17 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         e["data"]["resolvedEnvJsonc"] = j.clone();
                     }
                 }
+            }
+        }
+        // never silently: a version of a component on a non-core env without the env's package.json props (`type:
+        // module`, `exports`) - the env couldn't be asked - is reported, and a build from it refuses to guess them
+        // (local_build::package_json)
+        if let Some(env) = env_name.as_deref().filter(|e| !crate::env_policy::is_core_env(e.split('@').next().unwrap_or(e))) {
+            let has_pkg = v["extensions"].as_array().is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PKG_ASPECT) && e["data"]["packageJsonModification"].is_object()));
+            if !has_pkg && unrecorded_pkg_envs.insert(env.to_string()) {
+                crate::ui::console::get().line(&format!(
+                    " ⚠ {env}'s package.json props aren't known here (see ~/.bitx/logs/bitx.log): its components' new versions don't record them, and a build from them fails until they do (bitx install, then snap again)"
+                ));
             }
         }
         txn.object(RawObject::json(ObjectType::Version, p.hash.clone(), &reorder_version(v))?);

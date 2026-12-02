@@ -6,6 +6,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.12] - 2026-12-02
+
+### Changed
+
+- `ci run` / `ci pr`: the pull request's report says why it has no Ripple CI result. When bit.cloud refuses the
+  token's reads of Ripple CI (an access token, until bit.cloud accepts them there), it says "Ripple CI not checked"
+  with the reason and a link to the lane's builds on bit.cloud, instead of "Ripple CI unknown"; a run that exported
+  nothing new says "no new build: nothing new exported". The lane line reads "updated: mirrors `<commit>`".
+### Fixed
+
+- `install`, `link`, `snap`, `ci verify` and `ci run` on a machine without Bit's runtime (a CI runner): an env whose
+  code imports Bit's core aspects (bitdev's envs' tester imports `@teambit/workspace`) gets them linked from Bit's
+  runtime - installed for it - and is asked again, instead of failing to load for the rest of the command. Its
+  package.json props were lost: links and capsules had no `"type": "module"`, and an ES module build failed as
+  CommonJS (`TS1470`). A build from a version without the env's props whose env can't be asked says so,
+  once per env, and a snap says its new versions don't record them.
+
 ## [0.1.0-alpha.11] - 2026-12-02
 
 ### Added
@@ -372,7 +389,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.11...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.12...HEAD
+[0.1.0-alpha.12]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.8...v0.1.0-alpha.9

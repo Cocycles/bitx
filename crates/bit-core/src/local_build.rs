@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::models::{ext_id, ComponentId, Version};
@@ -571,7 +571,7 @@ fn version_capsules(ws: &Workspace, repo: &Repository, versions: &[(ComponentId,
             std::fs::create_dir_all(p.parent().unwrap_or(&dir))?;
             std::fs::write(&p, obj.body)?;
         }
-        let pj = package_json(id, &name, &version, &v, &ws.root);
+        let pj = package_json(id, &name, &version, &v, &ws.root)?;
         std::fs::write(dir.join("package.json"), format!("{}\n", crate::json::stringify_indent(&pj, 2)?))?;
         capsules.push(crate::build_pipeline::Capsule { id: id.clone(), dir, package: name });
     }
@@ -993,7 +993,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .into_iter()
         .map(|f| Ok((f.strip_prefix(&dist_dir)?.to_string_lossy().replace('\\', "/"), std::fs::read(&f)?)))
         .collect::<Result<_>>()?;
-    let pj = package_json(id, &name, &version, &v, &ws.root);
+    let pj = package_json(id, &name, &version, &v, &ws.root)?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
         if f.relative_path == "package.json" {
@@ -1179,10 +1179,25 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
     v.value["buildStatus"] = json!("succeed");
 }
 
+/// Whether `env`'s missing-props warning is the first this process: once per env, not per component.
+fn warn_once(env: &str) -> bool {
+    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    WARNED.lock().unwrap().get_or_insert_with(Default::default).insert(env.to_string())
+}
+
 /// The package.json a Version publishes: the workspace link's props, with the dependency-resolver's dependencies -
 /// packages, and component dependencies as their packages at their versions (a recorded range when there is one) -
 /// and peers as peers.
-pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Version, ws_root: &Path) -> Value {
+pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Version, ws_root: &Path) -> Result<Value> {
+    // a Version without the env's package.json props whose env can't give them (an env built in this same command,
+    // one that failed to load): said, once per env - most envs set none, and refusing broke builds legacy runs; one
+    // that does (`type: module`, `exports`) shows up as this build's own failure, under this warning
+    if !crate::env_aspects::records_package_json(&v.value) && crate::env_aspects::version_env_package_json(ws_root, &v.value).is_none() {
+        let env = crate::snap::env_of(&v.value).unwrap_or_else(|| "its env".into());
+        if !crate::env_policy::is_core_env(env.split('@').next().unwrap_or(&env)) && warn_once(&env) {
+            eprintln!(" ⚠ {env}'s package.json props couldn't be read (see ~/.bitx/logs/bitx.log): {id} and the other components on it build without them (`type`, `exports`)");
+        }
+    }
     let mut pj = crate::install::version_package_json(id, name, version, v, Some(ws_root));
     let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DR)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
     let (deps, dev, peers) = dependency_maps(v, &dr);
@@ -1191,7 +1206,7 @@ pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Vers
         o.insert("devDependencies".into(), dev);
         o.insert("peerDependencies".into(), peers);
     }
-    pj
+    Ok(pj)
 }
 
 /// (dependencies, devDependencies, peerDependencies) of a Version: the dependency-resolver's list (packages and

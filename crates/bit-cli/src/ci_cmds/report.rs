@@ -91,7 +91,7 @@ impl BuildState {
             BuildState::Stopped => "stopped",
             BuildState::TimedOut => "timed out",
             BuildState::NoJob => "no Ripple CI job",
-            BuildState::Unknown => "unknown",
+            BuildState::Unknown => "not checked",
         }
     }
 
@@ -465,9 +465,31 @@ fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportO
             }
             Err(e) => {
                 println!(" {} couldn't find the Ripple CI job: {e:#}", st.yellow("⚠"));
-                return Job::none(BuildState::Unknown, format!("{e:#}"));
+                let why = ripple_unreadable_reason(&format!("{e:#}"));
+                // nothing exported: no new build to report either way
+                let state = if exported { BuildState::Unknown } else { BuildState::NoJob };
+                return Job { url: Some(lane_ripple_url(client, &lane)), ..Job::none(state, why) };
             }
         }
+    }
+}
+
+/// Why Ripple CI couldn't be read, for the pull request: bit.cloud refusing the token is said plainly, with what fixes
+/// it; anything else is the error's first line.
+fn ripple_unreadable_reason(e: &str) -> String {
+    let l = e.to_ascii_lowercase();
+    if l.contains("access denied") || l.contains("unauthorized") || l.contains("forbidden") {
+        "bit.cloud didn't allow this token to read Ripple CI builds: the build itself isn't affected; see it on bit.cloud".into()
+    } else {
+        e.to_string()
+    }
+}
+
+/// The lane's Ripple CI page on bit.cloud (its builds), for a status bitx couldn't read itself.
+fn lane_ripple_url(client: &ripple::Client, lane: &str) -> String {
+    match lane.split_once('/') {
+        Some((scope, name)) => format!("https://{}/{}/~lane/{name}/~ripple-ci", client.cloud_domain(), scope.replace('.', "/")),
+        None => format!("https://{}/ripple-ci", client.cloud_domain()),
     }
 }
 
@@ -636,12 +658,13 @@ fn build_headline(sum: &Summary, b: &Build) -> String {
     match (overall(sum, b), sum.status) {
         (BuildState::Success, _) if local_only => "✅ built in CI".into(),
         (BuildState::Failed, _) if local_only => "❌ build failed in CI".into(),
-        (BuildState::NoJob, "no-changes") => "➖ no changes to build".into(),
+        (BuildState::NoJob | BuildState::Unknown, "no-changes") => "➖ no new build: nothing new exported".into(),
         (BuildState::NoJob, _) if sum.exported.is_empty() => "➖ no Ripple CI job".into(),
         (BuildState::NoJob, _) => "➖ exported, no Ripple CI job".into(),
         (BuildState::Running, _) => "⏳ running on Ripple CI".into(),
         (BuildState::Success, _) => "✅ Ripple CI passed".into(),
         (BuildState::Failed, _) => "❌ Ripple CI failed".into(),
+        (BuildState::Unknown, _) => "➖ Ripple CI not checked".into(),
         (s, _) => format!("{} Ripple CI {}", s.icon(), s.label()),
     }
 }
@@ -803,6 +826,7 @@ fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
         let Some(j) = j else { continue };
         let mut line = match (&j.url, j.job.is_some()) {
             (Some(u), true) => format!("**{label}** [{}]({u}) · {}", j.slug(), j.state.label()),
+            (Some(u), false) => format!("**{label}** {} · [builds on bit.cloud]({u})", j.state.label()),
             _ => format!("**{label}** {}", j.state.label()),
         };
         let counts = j.counts();

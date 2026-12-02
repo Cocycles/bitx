@@ -391,10 +391,18 @@ fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
 /// comp1 (using import.meta) → comp2, both on esm-env (compiled, installed), tagged and exported - comp1's Version
 /// without the pkg aspect's data, as an older bitx tagged it - then a branch changing comp2 only.
 fn esm_branch() -> Helper {
+    esm_branch_with(ESM_ENV, &[])
+}
+
+/// [`esm_branch`] with `env` as esm-env's source, and `files` of its own.
+fn esm_branch_with(env: &str, files: &[(&str, &str)]) -> Helper {
     let h = Helper::with_remote(R);
     // (the env's own files are CommonJS: no workspace package.json making them ES modules)
     h.remove("package.json");
-    h.write("esm-env/esm-env.bit-env.ts", ESM_ENV);
+    h.write("esm-env/esm-env.bit-env.ts", env);
+    for (path, content) in files {
+        h.write(&format!("esm-env/{path}"), content);
+    }
     h.write("esm-env/index.ts", "export { EsmEnv } from './esm-env.bit-env';\n");
     h.bit("add esm-env");
     h.bit("env set esm-env teambit.envs/env");
@@ -454,4 +462,37 @@ fn a_link_of_a_version_without_pkg_data_has_its_envs_package_json_props() {
     h.bit("link");
     let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
     assert_eq!(pj["type"], "module", "{pj}");
+}
+
+/// The CI condition: an install on a runner without Bit's runtime leaves Bit's core aspects unlinked (waiting for the
+/// runtime), and an env whose code imports one (as bitdev's envs' testers import `@teambit/workspace`) fails to load in
+/// the env host - here, `bitx link` asks it for a component whose Version records no package.json props while the core
+/// aspects aren't linked, and links them only afterwards. The env host links them from Bit's runtime and asks again: the
+/// link has the env's `type: module`, and `ci verify` builds the auto-tag dependent comp1 (comp2 changed) as an ES
+/// module package. Before, the failed answer was kept for the rest of the process: no `type`, TS1470.
+#[test]
+fn an_env_importing_core_aspects_before_they_are_linked_still_gives_its_package_json_props() {
+    let env = ESM_ENV.replace(
+        "import * as path from 'path';",
+        "import * as path from 'path';\n\ndeclare const require: any;\ndeclare const __dirname: string;\n// an ES module importing one of Bit's core aspects, as bitdev's envs' tester (@teambit/vite.vitest-tester) does\nrequire(path.join(__dirname, '..', 'esm-tester.mjs'));",
+    );
+    let h = esm_branch_with(&env, &[("esm-tester.mjs", "import '@teambit/workspace';\nexport const loaded = true;\n")]);
+    // as an install without Bit's runtime leaves the workspace: no core aspect links, waiting for the runtime
+    let nm = h.ws.join("node_modules");
+    for e in std::fs::read_dir(nm.join("@teambit")).unwrap().flatten() {
+        let into_runtime = std::fs::canonicalize(e.path()).is_ok_and(|t| t.to_string_lossy().contains(&format!(".bitx{}runtime", std::path::MAIN_SEPARATOR)));
+        if e.path().symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && into_runtime {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    assert!(!nm.join("@teambit/workspace").exists());
+    std::fs::write(nm.join(".bitx-core-aspects-pending"), "").unwrap();
+    // and nothing asked through Bit's runtime yet (a fresh runner's ~/.bitx)
+    let _ = std::fs::remove_dir_all(h.root.join("home/.bitx/env-data"));
+    h.bit("link");
+    let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
+    assert_eq!(pj["type"], "module", "{pj}");
+    let r = h.run("ci verify");
+    assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains("TS1470") && r.out.contains("ModuleCheck"), "{}", r.out);
 }
