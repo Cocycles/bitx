@@ -61,13 +61,34 @@ pub fn logout() -> Result<()> {
     Ok(())
 }
 
-pub fn version(json: bool) -> Result<()> {
+pub fn version(json: bool, verbose: bool) -> Result<()> {
     let v = env!("CARGO_PKG_VERSION");
-    if json {
-        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "bitx": v }))?);
-    } else {
-        println!("{v}");
+    if !verbose {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "bitx": v }))?);
+        } else {
+            println!("{v}");
+        }
+        return Ok(());
     }
+    // --verbose: how this copy was installed, and the command that upgrades it
+    let (exe, method) = crate::install_method::current();
+    let upgrade = method.upgrade(&crate::install_method::default_installer_dir());
+    if json {
+        let out = serde_json::json!({
+            "bitx": v,
+            "binary": exe.display().to_string(),
+            "installedBy": method.name(),
+            "upgrade": upgrade,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    let st = Style::detect();
+    println!("{v}");
+    println!("   {}  {}", st.dim("binary      "), exe.display());
+    println!("   {}  {}", st.dim("installed by"), method.describe());
+    println!("   {}  {}", st.dim("upgrade     "), upgrade);
     Ok(())
 }
 

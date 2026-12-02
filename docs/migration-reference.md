@@ -9,12 +9,18 @@ This is the reference for the [migration guide](migration-guide.md).
 | bvm | `bit` (replaces the legacy CLI) | `bvm install --next`, `bvm upgrade --next`, `bvm list --next`, `bvm use --next <version>` |
 | bvm, side by side | `bitx` | `bvm config set BITX_LINK bitx` before `bvm install --next` |
 | npm | `bitx` | `npm i -g @cocycles/bitx` |
+| installer (macOS, Linux) | `bitx` | `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh \| sh` (`--version`, `--dir`, `--modify-path`, `--quiet`) |
+| installer (Windows) | `bitx` | `irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 \| iex` (`-Version`, `-Dir`, `-ModifyPath`, `-Quiet`) |
+| Homebrew | `bitx` | `brew install cocycles/tap/bitx`, `brew upgrade bitx` |
 
 This page writes commands as `bitx`, as the generated CI files do. With bvm's default, type `bit`.
 With bvm, `bvm link bit-legacy <legacy version>` keeps the legacy CLI available as `bit-legacy`.
 
-Binaries are published for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64). The npm package has no install
-scripts.
+Binaries are published for macOS (arm64, x64), Linux (x64, arm64; static, so musl distributions work too) and
+Windows (x64). The npm package has no install scripts. Each GitHub release has the archives
+(`bitx-<version>-<target>.tar.gz`, `.zip` for Windows), `SHA256SUMS`, build provenance attestations
+(`gh attestation verify <archive> -R Cocycles/bitx`), and the installers. `bitx version --verbose` shows how the
+running copy was installed and how to upgrade it.
 
 | What | Needs |
 | --- | --- |

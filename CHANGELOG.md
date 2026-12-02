@@ -6,6 +6,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- Install without npm: `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh` on
+  macOS and Linux (into `~/.bitx/bin`), `irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 |
+  iex` on Windows (into `%LOCALAPPDATA%\bitx\bin`), and `brew install cocycles/tap/bitx`. The installers check the
+  download against the release's `SHA256SUMS`, upgrade in place when run again, take `--version`, `--dir`,
+  `--modify-path` and `--quiet`, edit no shell profile or PATH unless asked, and leave an npm install alone.
+- Each GitHub release has `bitx-<version>-<target>.tar.gz` (`.zip` for Windows) archives with build provenance
+  attestations, `SHA256SUMS`, `install.sh` and `install.ps1`; a release on npm's `latest` tag is GitHub's latest
+  release, so the installer URLs always serve the newest.
+- `bitx version --verbose`: the binary's path, how it was installed (npm, Homebrew, the installer) and the command
+  that upgrades it.
+
 ## [0.1.0-alpha.14] - 2026-12-02
 
 ### Fixed

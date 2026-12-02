@@ -371,10 +371,13 @@ enum Cmd {
     },
     /// Log out of bit.cloud (the token is removed from Bit's global config)
     Logout,
-    /// Print bitx's version
+    /// Print bitx's version (--verbose: how it was installed and how to upgrade it)
     Version {
         #[arg(short, long)]
         json: bool,
+        /// also the binary's path, how it was installed (npm, Homebrew, the installer) and how to upgrade it
+        #[arg(long)]
+        verbose: bool,
     },
     /// Bit's global config (shared with the classic bit CLI): list, get, set, del
     Config {
@@ -3092,7 +3095,7 @@ impl Cli {
                 crate::account_cmds::login(&bit_core::account::LoginOptions { port, no_browser, skip_config_update, machine_name, refresh_token })
             }
             Cmd::Logout => crate::account_cmds::logout(),
-            Cmd::Version { json } => crate::account_cmds::version(json),
+            Cmd::Version { json, verbose } => crate::account_cmds::version(json, verbose),
             Cmd::Config { action, json } => match action {
                 None => crate::account_cmds::config_list(None, json),
                 Some(ConfigCmd::List { origin, json: list_json }) => crate::account_cmds::config_list(origin.as_deref(), json || list_json),

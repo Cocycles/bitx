@@ -24,6 +24,24 @@ npm i -g @cocycles/bitx
 bitx init       # discover the software units in your repo
 ```
 
+Other ways to install the same binary (no Node needed to run it):
+
+```sh
+# macOS and Linux: into ~/.bitx/bin (it prints the line to add it to PATH; --modify-path does it)
+curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh
+
+# Windows (PowerShell): into %LOCALAPPDATA%\bitx\bin
+irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex
+
+# Homebrew (macOS, Linux)
+brew install cocycles/tap/bitx
+```
+
+npm suits JS teams (pin it as a devDependency, upgrade with the rest); the installers suit everyone else, CI
+included (`--version` pins one; each download is checked against the release's `SHA256SUMS`). Upgrade the way you
+installed: `npm i -g @cocycles/bitx@latest`, `brew upgrade bitx`, or run the installer again;
+`bitx version --verbose` says which one this copy came from.
+
 Then see them, with each unit's kind, version, API and dependents:
 
 ```
@@ -40,7 +58,7 @@ $ bitx status
 On a branch with changes, `bitx impact` shows what they do to the APIs, and to everything that uses them.
 
 Works with pnpm, npm, Yarn, Bun and Cargo workspaces. One native binary for macOS, Linux and Windows; no
-install scripts; Node 18+ only starts it.
+install scripts; from npm, Node 18+ only starts it.
 
 ## Understand your software
 
