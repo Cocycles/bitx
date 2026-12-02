@@ -41,7 +41,7 @@ fn signer(h: &Helper, name: &str) -> PathBuf {
 
 /// `bitx <line>` in `dir` as the case's user: (succeeded, stdout and stderr).
 fn bitx(h: &Helper, dir: &Path, line: &str) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
+    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
     (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
@@ -230,7 +230,14 @@ fn exported_unbuilt_python_with(source: &str) -> (Helper, String) {
 
 /// … with a uv.lock at the workspace root (`lock`): its snap records the dependency graph read from it.
 fn exported_unbuilt_python_locked(source: &str, lock: Option<&str>) -> (Helper, String) {
+    exported_unbuilt_python_files(source, lock, &[])
+}
+
+fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&str, &str)]) -> (Helper, String) {
     let h = Helper::with_remote(R);
+    for (p, c) in files {
+        h.write(p, c);
+    }
     let ws = h.read("workspace.jsonc");
     h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
     h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
@@ -263,6 +270,24 @@ fn sign_builds_a_python_project_with_its_own_toolchain() {
     assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
     let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
     assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+}
+
+/// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
+#[test]
+fn sign_runs_only_the_tasks_asked_for() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    // (a failing test: run, it would fail the build)
+    let (h, id) = exported_unbuilt_python_files("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n", None, &[("money/tests/test_fmt.py", "def test_fails():\n    assert False\n")]);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --tasks python:install,python:compile,python:wheel"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "{data}");
 }
 
 #[test]
