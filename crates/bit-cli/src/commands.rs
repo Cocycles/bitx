@@ -3359,7 +3359,7 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
     // Bit's clone only, from bit.cloud - a git repository is git's to clone (`bitx git clone` reaches git
     // explicitly) - and Bit's remote when the arguments are Bit's (else git's)
     if first == "clone" {
-        let name = crate::help_view::invoked_name(std::env::args_os().next().as_ref());
+        let name = crate::help_view::NAME.to_string();
         if crate::clone_cmds::wants_help(&args[1..]) {
             crate::clone_cmds::clone_help(&name);
             return Ok(());

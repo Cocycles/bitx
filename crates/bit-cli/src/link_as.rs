@@ -306,8 +306,7 @@ fn write_link(link: &Path, _name: &str, target: &Target) -> Result<()> {
     Ok(())
 }
 
-/// A `.cmd` shim: Windows symlinks need privileges, and npm's own `bitx` is a `.cmd` too. argv[0] is the target's
-/// there, so the name goes in `BITX_INVOKED_AS` (scoped to the shim by SETLOCAL).
+/// A `.cmd` shim: Windows symlinks need privileges, and npm's own `bitx` is a `.cmd` too.
 #[cfg(not(unix))]
 fn write_link(link: &Path, name: &str, target: &Target) -> Result<()> {
     std::fs::write(link, shim(name, target))?;
@@ -320,7 +319,7 @@ fn shim(name: &str, target: &Target) -> String {
         Target::Sibling(e) => format!("\"%~dp0{e}\""),
         Target::Exe(x) => format!("\"{}\"", x.display()),
     };
-    format!("@ECHO off\r\n{SHIM_MARK} {name}; bitx link --as {name} --remove removes it\r\nSETLOCAL\r\nSET \"BITX_INVOKED_AS={name}\"\r\n{run} %*\r\n")
+    format!("@ECHO off\r\n{SHIM_MARK} {name}; bitx link --as {name} --remove removes it\r\n{run} %*\r\n")
 }
 
 #[cfg(test)]
@@ -387,7 +386,7 @@ mod tests {
     #[test]
     fn the_windows_shim_names_itself_and_runs_the_sibling() {
         let s = shim("bit", &Target::Sibling("bitx.cmd".into()));
-        assert!(s.contains(SHIM_MARK) && s.contains("SET \"BITX_INVOKED_AS=bit\"") && s.contains("\"%~dp0bitx.cmd\" %*"), "{s}");
+        assert!(s.contains(SHIM_MARK) && !s.contains("BITX_INVOKED_AS") && s.contains("\"%~dp0bitx.cmd\" %*"), "{s}");
         assert_eq!(legacy_path(Path::new("/b/bit.cmd"), "bit"), Path::new("/b/bit-legacy.cmd"));
         assert_eq!(legacy_path(Path::new("/b/bit"), "bit"), Path::new("/b/bit-legacy"));
     }

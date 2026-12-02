@@ -35,9 +35,7 @@ try {
   process.stderr.write(`error: ${e.message}\n`);
   process.exit(1);
 }
-// the name it was run as (`bitx`, or `bit` linked to it by `bitx link --as bit`): bitx's help and messages use it
-const argv0 = path.basename(process.argv[1] || 'bitx').replace(/\.js$/, '');
-const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', windowsHide: false, argv0 });
+const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', windowsHide: false });
 if (r.error) {
   process.stderr.write(`error: running ${bin}: ${r.error.message}\n`);
   process.exit(1);

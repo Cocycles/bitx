@@ -163,7 +163,7 @@ fn run() -> Result<()> {
     // the top-level help is bitx's own (commands grouped by workflow, the workspace's mode); a command's is clap's
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(req) = help_view::request(args.get(1..).unwrap_or_default()) {
-        help_view::print(&req, &help_view::invoked_name(args.first()));
+        help_view::print(&req, help_view::NAME);
         return Ok(());
     }
     commands::Cli::parse_from(default_subcommands(args)).run()

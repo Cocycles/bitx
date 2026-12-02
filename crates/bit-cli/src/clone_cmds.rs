@@ -199,7 +199,7 @@ fn confirm_org(plan: &bit_core::clone::OrgPlan, yes: bool) -> Result<()> {
 }
 
 pub fn clone(args: Vec<OsString>) -> Result<()> {
-    let name = crate::help_view::invoked_name(std::env::args_os().next().as_ref());
+    let name = crate::help_view::NAME.to_string();
     let mut a = CloneArgs::try_parse_from(std::iter::once(OsString::from("clone")).chain(args)).map_err(|e| anyhow!("{e}"))?;
     // `--lane <lane> <x>`: x is the directory unless it is an id - a component's (a `/`) or a scope's (a dot, or a
     // remote's name); a lone name is the directory (an org as of a lane gives its directory too)

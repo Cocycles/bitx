@@ -16,7 +16,6 @@ fn run(h: &Helper, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, St
         .env("HOME", h.root.join("home"))
         .env("USERPROFILE", h.root.join("home"))
         .env("CI", "1")
-        .env_remove("BITX_INVOKED_AS")
         .envs(env.iter().copied())
         .output()
         .unwrap();
@@ -34,15 +33,18 @@ fn bin_dir(h: &Helper) -> PathBuf {
 
 #[cfg(unix)]
 #[test]
-fn bit_is_linked_next_to_the_bitx_that_ran_and_says_bit() {
+fn bit_is_linked_next_to_the_bitx_that_ran_and_behaves_exactly_as_bitx() {
     let h = Helper::new();
     let dir = bin_dir(&h);
     let (ok, out) = run(&h, &dir.join("bitx"), &["link", "--as", "bit"], &[]);
     assert!(ok, "{out}");
     assert_eq!(std::fs::read_link(dir.join("bit")).unwrap(), Path::new("bitx"));
-    // the help reads as the name it was run as
-    let (ok, help) = run(&h, &dir.join("bit"), &["--help"], &[]);
-    assert!(ok && help.starts_with("bit: ") && help.contains("bit help --all") && !help.contains("bitx help --all"), "{help}");
+    // the same program under another name: the same output, byte for byte
+    for args in [&["--help"][..], &["help", "--all"], &["clone", "--help"], &["status"], &["--version"]] {
+        let as_bit = run(&h, &dir.join("bit"), args, &[]);
+        let as_bitx = run(&h, &dir.join("bitx"), args, &[]);
+        assert_eq!(as_bit, as_bitx, "{args:?}");
+    }
     // again: nothing to do
     let (ok, out) = run(&h, &dir.join("bitx"), &["link", "--as", "bit"], &[]);
     assert!(ok && out.contains("already"), "{out}");
@@ -88,21 +90,12 @@ fn dir_names_where_the_command_goes() {
     assert!(r.ok, "{}", r.out);
     if cfg!(windows) {
         let shim = std::fs::read_to_string(dir.join("bit.cmd")).unwrap();
-        assert!(shim.contains("BITX_INVOKED_AS=bit"), "{shim}");
+        assert!(!shim.contains("BITX_INVOKED_AS"), "{shim}");
     } else {
         assert_eq!(std::fs::canonicalize(dir.join("bit")).unwrap(), std::fs::canonicalize(bin()).unwrap());
-        let (ok, help) = run(&h, &dir.join("bit"), &["--help"], &[]);
-        assert!(ok && help.contains("bit help --all"), "{help}");
+        assert_eq!(run(&h, &dir.join("bit"), &["--help"], &[]), run(&h, &bin(), &["--help"], &[]));
     }
     let r = h.run(&format!("link --as bit --remove --dir {}", dir.display()));
     assert!(r.ok, "{}", r.out);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-}
-
-/// the Windows shim names the command through `BITX_INVOKED_AS` (argv[0] is bitx's there)
-#[test]
-fn the_invoked_name_can_come_from_the_shim() {
-    let h = Helper::new();
-    let (ok, help) = run(&h, &bin(), &["--help"], &[("BITX_INVOKED_AS", "bit")]);
-    assert!(ok && help.contains("bit help --all") && !help.contains("bitx help --all"), "{help}");
 }

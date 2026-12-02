@@ -50,20 +50,9 @@ pub fn request(args: &[OsString]) -> Option<Request> {
     asked.then_some(Request { all, bare: false })
 }
 
-/// The name bitx was run as (`bitx`, or `bit` where bitx replaces the classic CLI): argv[0]'s file name, unless
-/// a shim says otherwise (`BITX_INVOKED_AS`): the Windows `bit.cmd` that `bitx link --as bit` writes runs
-/// `bitx.exe` or npm's `bitx.cmd`, so argv[0] can't carry the name there.
-pub fn invoked_name(argv0: Option<&OsString>) -> String {
-    if let Some(n) = std::env::var("BITX_INVOKED_AS").ok().filter(|n| !n.is_empty() && !n.contains(['/', '\\'])) {
-        return n;
-    }
-    argv0
-        .map(Path::new)
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().trim_end_matches(".exe").to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "bitx".into())
-}
+/// The name help and usage texts use: always `bitx`, whatever the command was run as (a `bit` linked by
+/// `bitx link --as bit` behaves and reads exactly the same).
+pub const NAME: &str = "bitx";
 
 /// Where the help runs, which picks the flow the page shows (found cheaply: no network, no workspace loading).
 pub enum Here {
@@ -404,14 +393,6 @@ mod tests {
         assert_eq!(request(&os(&["status", "--help"])), None);
         assert_eq!(request(&os(&["--all"])), None);
         assert_eq!(request(&os(&["status"])), None);
-    }
-
-    #[test]
-    fn invoked_name_is_argv0s_file_name() {
-        assert_eq!(invoked_name(Some(&OsString::from("/usr/local/bin/bit"))), "bit");
-        assert_eq!(invoked_name(Some(&OsString::from("bitx"))), "bitx");
-        assert_eq!(invoked_name(Some(&OsString::from(r"C:\tools\bitx.exe"))), if cfg!(windows) { "bitx" } else { r"C:\tools\bitx" });
-        assert_eq!(invoked_name(None), "bitx");
     }
 
     #[test]

@@ -34,7 +34,7 @@ fn run_in(h: &Helper, cwd: &Path, args: &[&str]) -> (bool, String) {
 
 fn ok_in(h: &Helper, cwd: &Path, args: &[&str]) -> String {
     let (ok, out) = run_in(h, cwd, args);
-    assert!(ok, "bit {} failed:\n{out}", args.join(" "));
+    assert!(ok, "bitx {} failed:\n{out}", args.join(" "));
     out
 }
 
@@ -87,7 +87,7 @@ fn clone_a_component() {
     let ws = fs::read_to_string(dir.join("workspace.jsonc")).unwrap();
     assert!(ws.contains(&format!("\"defaultScope\": \"{REMOTE}\"")), "{ws}");
     assert!(out.contains("cloned component remote-scope/comp1@") && out.contains("1 component from 1 scope"), "{out}");
-    for step in ["cd comp1", "bit status", "bit start"] {
+    for step in ["cd comp1", "bitx status", "bitx start"] {
         assert!(out.contains(step), "no \"{step}\" in:\n{out}");
     }
     // a nested name: the directory is its last segment
@@ -260,7 +260,7 @@ fn clone_refuses_git_urls_and_paths() {
         let (ok, out) = run_in(&h, &h.root, &["clone", arg]);
         assert!(!ok, "clone {arg} succeeded:\n{out}");
         assert!(
-            out.contains("bit clone clones from bit.cloud: bit clone <workspace | component | scope | org>. For a git repository: git clone <url>, then bit init (or bit install if it's already a Bit workspace)."),
+            out.contains("bitx clone clones from bit.cloud: bitx clone <workspace | component | scope | org>. For a git repository: git clone <url>, then bitx init (or bitx install if it's already a Bit workspace)."),
             "{arg}:\n{out}"
         );
     }
@@ -277,18 +277,18 @@ fn clone_help() {
     let h = Helper::new();
     let out = ok_in(&h, &h.root, &["clone", "--help"]);
     for s in [
-        "bit clone <org.scope/workspace> [DIR]",
-        "bit clone <org.scope/name[@version]> [DIR]",
-        "bit clone <org.scope> [DIR]",
-        "bit clone <org> [DIR]",
-        "bit clone --lane <org.scope/lane> [DIR]",
+        "bitx clone <org.scope/workspace> [DIR]",
+        "bitx clone <org.scope/name[@version]> [DIR]",
+        "bitx clone <org.scope> [DIR]",
+        "bitx clone <org> [DIR]",
+        "bitx clone --lane <org.scope/lane> [DIR]",
         "Examples:",
         "--pattern <PATTERN>",
         "--lane <LANE>",
         "--yes",
         "--remote <REMOTE>",
         "--skip-dependency-installation",
-        "A git repository: git clone <url>, then bit init (or bit install if it's already a Bit workspace).",
+        "A git repository: git clone <url>, then bitx init (or bitx install if it's already a Bit workspace).",
     ] {
         assert!(out.contains(s), "no \"{s}\" in:\n{out}");
     }

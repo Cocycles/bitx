@@ -36,8 +36,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   "reset to match the force-pushed branch".
 - `link --as bit`: creates a `bit` command that runs bitx, next to the `bitx` you ran (npm's global bin directory
   for the npm package, a `.cmd` shim on Windows). An existing `bit` that isn't bitx's is left alone unless
-  `--force`, which moves it aside as `bit-legacy`; `--remove` undoes it and puts `bit-legacy` back. bitx's help and
-  messages then say `bit`.
+  `--force`, which moves it aside as `bit-legacy`; `--remove` undoes it and puts `bit-legacy` back. `bit` is the same
+  program: it behaves and prints exactly as `bitx`.
 - Custom package names: a component whose package name Bit Cloud's registry doesn't map back to its id (e.g.
   `@slice/oven` in org `cocycles`) records its package name and target registry on its version (the pkg aspect's
   data, `customPackage`: from `publishConfig.registry`, else the .npmrc registry for its npm scope, else npmjs), and
