@@ -289,7 +289,16 @@ fn mini_status(pattern: Option<&str>) -> Result<Value> {
     let keep = |id: &str| only.as_deref().is_none_or(|o| o == id);
     let ids = |key: &str| -> Vec<Value> { status[key].as_array().into_iter().flatten().filter(|v| v.as_str().is_some_and(keep)).cloned().collect() };
     let issues: Vec<Value> = status["componentsWithIssues"].as_array().into_iter().flatten().filter(|c| c["id"].as_str().is_some_and(keep)).cloned().collect();
-    Ok(json!({ "modified": ids("modifiedComponents"), "newComps": ids("newComponents"), "compWithIssues": issues }))
+    // the modified components' public API changes (status's `modifiedDetails[].api`): the IDE marks breaking ones
+    // as they're saved, without a full status
+    let api_changes: Vec<Value> = status["modifiedDetails"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| d["id"].as_str().is_some_and(keep) && d.get("api").is_some())
+        .map(|d| json!({ "id": d["id"], "api": d["api"] }))
+        .collect();
+    Ok(json!({ "modified": ids("modifiedComponents"), "newComps": ids("newComponents"), "compWithIssues": issues, "apiChanges": api_changes }))
 }
 
 /// `import` (legacy ImportCmd.json): the components asked for (none: the .bitmap's) imported; which came, which

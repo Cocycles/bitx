@@ -85,6 +85,26 @@ fn mini_status_of_one_component() {
     assert_eq!(m["modified"], json!([]));
 }
 
+/// the IDE marks a component whose change breaks its API as it's saved: mini-status carries status's API verdict
+#[test]
+fn mini_status_carries_the_api_change() {
+    let h = Helper::new();
+    h.write("pay/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    h.write("money/index.ts", "export function format(n: number): string { return String(n); }\n");
+    h.bit("add pay");
+    h.bit("add money");
+    h.bit("tag -m first");
+    h.write("pay/index.ts", "export function retry(id: string, attempts: number): boolean { return id.length > attempts; }\n");
+    let pay = h.ide_ok("cli/mini-status", json!(["pay"]));
+    let api = &pay["apiChanges"][0]["api"];
+    assert_eq!(api["bump"], "major", "{pay}");
+    assert_eq!(api["changes"][0]["name"], "retry", "{pay}");
+    assert_eq!(api["changes"][0]["verdict"], "breaking", "{pay}");
+    // an unchanged component has none
+    let money = h.ide_ok("cli/mini-status", json!(["money"]));
+    assert_eq!(money["apiChanges"], json!([]), "{money}");
+}
+
 /// `bitx blame <file>` (legacy BlameCmd, not git's): the IDE's blame as legacy's table - each line with the version
 /// that last changed it; `-m` adds the version's message.
 #[test]
