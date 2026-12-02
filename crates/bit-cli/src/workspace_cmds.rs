@@ -113,6 +113,7 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             "pendingUpdatesFromMain": report.updates_from_main.iter().flatten().map(|u| json!({"id": u.id.to_string(), "divergeData": {"snapsOnSourceOnly": refs(&u.lane_snaps), "snapsOnTargetOnly": refs(&u.main_snaps), "commonSnapBeforeDiverge": u.common, "err": u.error.as_ref().map(|e| json!({"name": if e == bit_core::lane_merge::NO_COMMON_SNAP { e.as_str() } else { "Error" }, "message": e}))}})).collect::<Vec<_>>(),
             "updatesFromForked": forked_updates.iter().flatten().map(|u| json!({"id": u.id.to_string(), "divergeData": {"snapsOnSourceOnly": refs(&u.lane_snaps), "snapsOnTargetOnly": refs(&u.main_snaps), "commonSnapBeforeDiverge": u.common, "err": u.error.as_ref().map(|e| json!({"name": if e == bit_core::lane_merge::NO_COMMON_SNAP { e.as_str() } else { "Error" }, "message": e}))}})).collect::<Vec<_>>(),
             "circularDependencies": report.circular.iter().map(|cy| cy.iter().map(|i| i.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "allowedCycles": report.allowed_cycles.iter().map(|cy| cy.iter().map(|i| i.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "modifiedDetails": c.iter().filter(|s| s.is_modified()).map(|s| {
                 let mut d = json!({"id": s.id.to_string(), "files": s.file_changes.iter().map(change_str).collect::<Vec<_>>(), "reasons": s.modified_reasons});
                 // the API change: its bump and each change with its verdict

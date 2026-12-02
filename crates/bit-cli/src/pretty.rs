@@ -303,6 +303,8 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
         issue_rows.push(format!("   {} {}", st.red("✖"), format!("circular: {}", cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → "))));
     }
     section(&mut out, "ISSUES", issue_rows.len(), "", issue_rows);
+    let cycle_rows: Vec<String> = report.allowed_cycles.iter().map(|cy| format!("   {} {}", st.dim("↻"), st.dim(&cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → ")))).collect();
+    section(&mut out, "CYCLES", cycle_rows.len(), "Python allows them; their units are tagged together", cycle_rows);
     section(
         &mut out,
         "NEW VERSIONS TO IMPORT",

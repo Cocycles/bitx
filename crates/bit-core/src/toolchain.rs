@@ -213,9 +213,20 @@ fn facts(root: &Path, components: &[(ComponentId, String)], with_imports: bool) 
 /// once, in parallel.
 pub fn manifest_graph(root: &Path, components: &[(ComponentId, String)]) -> ManifestGraph {
     let facts = facts(root, components, true);
-    let (deps, dev_only) = graph(root, components, &facts);
-    let undeclared = undeclared(&facts, &deps);
-    ManifestGraph { deps, dev_only, undeclared }
+    let (mut deps, mut dev_only) = graph(root, components, &facts);
+    let (undeclared, test_only) = undeclared(&facts, &deps);
+    // what only tests import without declaring: dev dependencies (the version records them; nothing to fix)
+    for (id, list) in &test_only {
+        let d = deps.entry(id.clone()).or_default();
+        for c in list {
+            if !d.contains(c) {
+                d.push(c.clone());
+                dev_only.insert((id.clone(), c.clone()));
+            }
+        }
+        d.sort();
+    }
+    ManifestGraph { deps, dev_only, undeclared, test_only }
 }
 
 /// What the manifests say about the dependencies between core env components.
@@ -226,6 +237,9 @@ pub struct ManifestGraph {
     pub dev_only: std::collections::HashSet<(ComponentId, ComponentId)>,
     /// component → `file -> import (component)` lines its manifest doesn't declare
     pub undeclared: HashMap<ComponentId, Vec<String>>,
+    /// component → the workspace components only its tests import without its manifest declaring them (dev
+    /// dependencies, in `deps` and `dev_only` too)
+    pub test_only: HashMap<ComponentId, Vec<ComponentId>>,
 }
 
 type Graph = HashMap<ComponentId, Vec<ComponentId>>;
@@ -269,8 +283,23 @@ fn graph(_root: &Path, components: &[(ComponentId, String)], facts: &[Facts]) ->
     (out, dev_only)
 }
 
-fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) -> HashMap<ComponentId, Vec<String>> {
+/// A test or test-support file of a component (`tests/…`, `test_x.py`, `x_test.py`, `conftest.py`, Maven/Gradle's
+/// `src/test/…`): what only its tests need.
+pub fn is_test_path(rel: &str) -> bool {
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "integration_tests" | "testFixtures"))
+        || file.starts_with("test_")
+        || file.ends_with("_test.py")
+        || file == "conftest.py"
+}
+
+/// Undeclared imports of other workspace components: those in code (`file -> import (component)` lines, an issue),
+/// and those only tests make (component → the components they import: dev dependencies, recorded as such).
+type Undeclared = (HashMap<ComponentId, Vec<String>>, HashMap<ComponentId, Vec<ComponentId>>);
+
+fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) -> Undeclared {
     let mut out: HashMap<ComponentId, Vec<String>> = HashMap::new();
+    let mut test_only: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
     // (env, a provided name) → the components providing it
     let mut providers: HashMap<(Toolchain, &str), Vec<&ComponentId>> = HashMap::new();
     for f in facts {
@@ -279,7 +308,7 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
         }
     }
     if providers.is_empty() {
-        return out;
+        return (out, test_only);
     }
     for f in facts {
         // what it reaches through its declared dependencies, transitively
@@ -306,6 +335,13 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
                 continue;
             }
             let owner = owners[0];
+            if is_test_path(file) {
+                let list = test_only.entry(f.id.clone()).or_default();
+                if !list.contains(owner) {
+                    list.push(owner.clone());
+                }
+                continue;
+            }
             let line = format!("{file} -> {import} ({owner})");
             if !found.contains(&line) {
                 found.push(line);
@@ -315,7 +351,14 @@ fn undeclared(facts: &[Facts], deps: &HashMap<ComponentId, Vec<ComponentId>>) ->
             out.insert(f.id.clone(), found);
         }
     }
-    out
+    // (one also imported by code is an issue there, not only a test's)
+    for (id, lines) in &out {
+        if let Some(list) = test_only.get_mut(id) {
+            list.retain(|c| !lines.iter().any(|l| l.ends_with(&format!("({c})"))));
+        }
+    }
+    test_only.retain(|_, l| !l.is_empty());
+    (out, test_only)
 }
 
 /// The workspace components the core env component in `dir` (absolute) depends on by its manifest, and whether only
@@ -358,6 +401,29 @@ pub fn manifest_deps_of(root: &Path, components: &HashMap<ComponentId, (String, 
         match out.iter_mut().find(|(d, _)| *d == dep) {
             Some(e) => e.1 &= r.dev,
             None => out.push((dep, r.dev)),
+        }
+    }
+    // what only its tests import of other components without declaring it: dev dependencies (the workspace's graph,
+    // read once per workspace and process)
+    if let Some(own) = &own {
+        type TestOnly = HashMap<ComponentId, Vec<ComponentId>>;
+        static TEST_ONLY: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<TestOnly>)>>> = std::sync::OnceLock::new();
+        let test_only = {
+            let mut cache = TEST_ONLY.get_or_init(Default::default).lock().unwrap();
+            match cache.get(root).filter(|(n, _)| *n == components.len()) {
+                Some((_, m)) => m.clone(),
+                None => {
+                    let list: Vec<(ComponentId, String)> = components.iter().map(|(id, (_, d))| (id.clone(), d.clone())).collect();
+                    let m = std::sync::Arc::new(manifest_graph(root, &list).test_only);
+                    cache.insert(root.to_path_buf(), (components.len(), m.clone()));
+                    m
+                }
+            }
+        };
+        for c in test_only.get(own).into_iter().flatten() {
+            if !out.iter().any(|(d, _)| d == c) {
+                out.push((c.clone(), true));
+            }
         }
     }
     out

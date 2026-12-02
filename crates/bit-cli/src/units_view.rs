@@ -128,6 +128,13 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
             out.push('\n');
         }
     }
+    // cycles Python allows: information, not issues
+    if !report.allowed_cycles.is_empty() {
+        out.push_str(&format!("\n {} {}\n", st.bold("CYCLES"), st.dim(&format!("{} · Python allows them; their units are tagged together", report.allowed_cycles.len()))));
+        for cy in &report.allowed_cycles {
+            out.push_str(&format!("   {} {}\n", st.dim("↻"), st.dim(&cy.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(" → "))));
+        }
+    }
     let warned: Vec<&ComponentStatus> = c.iter().filter(|s| !s.warnings.is_empty()).collect();
     if !warned.is_empty() {
         if opts.warnings {

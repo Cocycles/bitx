@@ -802,14 +802,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 (dir, v)
             })
             .collect();
-        let mut locks: HashMap<crate::toolchain::Toolchain, Option<Value>> = HashMap::new();
-        // per env: a workspace package's lock purl → (`id@version`, its purl at that version)
-        let mut components: HashMap<crate::toolchain::Toolchain, HashMap<String, (String, String)>> = HashMap::new();
+        // per lock (its env, the directory it's in: a uv workspace's one, or an independent project's own)
+        type LockKey = (crate::toolchain::Toolchain, std::path::PathBuf);
+        let mut locks: HashMap<LockKey, Option<Value>> = HashMap::new();
+        // per lock: a workspace package's lock purl → (`id@version`, its purl at that version)
+        let mut components: HashMap<LockKey, HashMap<String, (String, String)>> = HashMap::new();
         for e in bitmap.entries.iter().filter(|e| e.is_available_on_current_lane()) {
             let dir = ws.root.join(e.root_dir());
             let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
-            let t = env.toolchain();
-            let lock = locks.entry(t).or_insert_with(|| env.lock_graph(&ws.root).map(|(_, g)| g));
+            let t = (env.toolchain(), env.lock_root(&ws.root, &dir));
+            let lock = locks.entry(t.clone()).or_insert_with(|| env.lock_graph(&t.1).map(|(_, g)| g));
             let (Some(lock), Some(name)) = (lock.as_ref(), env.lock_name(&dir)) else { continue };
             let Some(old) = lock["roots"][name.as_str()].as_str() else { continue };
             let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
@@ -826,8 +828,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
             let dir = ws.root.join(p.entry.root_dir());
             let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
+            let key = (env.toolchain(), env.lock_root(&ws.root, &dir));
             let t = env.toolchain();
-            let (Some(Some(lock)), Some(name)) = (locks.get(&t), env.lock_name(&dir)) else { continue };
+            let (Some(Some(lock)), Some(name)) = (locks.get(&key), env.lock_name(&dir)) else { continue };
             let Some(root) = lock["roots"][name.as_str()].as_str() else { continue };
             // (the toolchain's version, asked once per workspace; the requirement, the component's own)
             let tools = env.toolchains(&ws.root, &dir);
@@ -845,7 +848,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     workspace.insert("Cargo.toml".into(), Value::String(cfg));
                 }
             }
-            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&t).unwrap_or(&HashMap::new()), &tools, &manifests, &workspace) {
+            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&key).unwrap_or(&HashMap::new()), &tools, &manifests, &workspace) {
                 let src = RawObject::source(bytes);
                 b.v["dependenciesGraphRef"] = src.hash.clone().into();
                 b.sources.push(src);

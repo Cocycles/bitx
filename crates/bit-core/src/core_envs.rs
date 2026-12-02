@@ -76,6 +76,11 @@ pub trait CoreEnv: Sync {
     fn lock_graph(&self, _root: &Path) -> Option<(&'static str, serde_json::Value)> {
         None
     }
+    /// The directory whose lock resolves the component at `dir`: the workspace root, unless the language keeps one
+    /// lock per project (independent Python projects, each with its own uv.lock).
+    fn lock_root(&self, root: &Path, _dir: &Path) -> std::path::PathBuf {
+        root.to_path_buf()
+    }
     /// What builds its components here (for their dependency graphs): the toolchain's version and the declared
     /// requirement, e.g. `{ "python": { "used": "3.13.7", "requires": ">=3.11" } }`.
     fn toolchains(&self, _root: &Path, _dir: &Path) -> serde_json::Value {
@@ -257,6 +262,11 @@ impl CoreEnv for Python {
         if !root.join("package.json").is_file() {
             out.push(".".into());
         }
+        // no uv workspace and no project at the root: a repository of independent projects (langchain's libs/*,
+        // dagster's python_modules/*), each with its own lock - every project in it
+        if crate::python::uv_workspace(root).is_none() && !crate::python::is_project(root) {
+            out.extend(crate::python::independent_projects(root));
+        }
         Ok(out)
     }
     fn component(&self, root: &Path, dir: &str) -> Result<Option<Discovered>> {
@@ -283,7 +293,7 @@ impl CoreEnv for Python {
         let abs = root.join(dir);
         let mut reqs = crate::python::requirements(&abs);
         let own = crate::python::read_pyproject(&abs).as_ref().and_then(crate::python::project_name).map(|n| crate::python::normalize_name(&n));
-        for (n, dev) in own.map(|o| crate::python::lock_requirements(root, &o)).unwrap_or_default() {
+        for (n, dev) in own.map(|o| crate::python::lock_requirements(&crate::python::lock_root(root, &abs), &o)).unwrap_or_default() {
             match reqs.iter_mut().find(|(r, _)| *r == n) {
                 Some(r) => r.1 &= dev,
                 None => reqs.push((n, dev)),
@@ -319,6 +329,9 @@ impl CoreEnv for Python {
     fn lock_graph(&self, root: &Path) -> Option<(&'static str, serde_json::Value)> {
         crate::python::lock_graph(root).map(|g| ("pypi", g))
     }
+    fn lock_root(&self, root: &Path, dir: &Path) -> std::path::PathBuf {
+        crate::python::lock_root(root, dir)
+    }
     fn toolchains(&self, root: &Path, dir: &Path) -> serde_json::Value {
         let requires = crate::python::read_pyproject(dir).and_then(|v| v.get("project")?.get("requires-python")?.as_str().map(String::from));
         let mut t = serde_json::Map::new();
@@ -331,7 +344,9 @@ impl CoreEnv for Python {
         if t.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "python": t }) }
     }
     fn imports(&self, dir: &Path) -> Vec<(String, String)> {
-        source_files(dir, &["py"], &PYTHON).into_iter().flat_map(|(rel, src)| crate::python::imported_modules(&src).into_iter().map(move |m| (rel.clone(), m))).collect()
+        // (what each file requires: its module-level imports - optional ones, under TYPE_CHECKING, in a try or a
+        // function, aren't dependencies its manifest must declare)
+        source_files(dir, &["py"], &PYTHON).into_iter().flat_map(|(rel, src)| crate::python::required_modules(&src).into_iter().map(move |m| (rel.clone(), m))).collect()
     }
     fn install(&self, ws: &Workspace, dirs: &[String], force: bool) -> Result<Installed> {
         crate::python::install(&ws.root, dirs, force)

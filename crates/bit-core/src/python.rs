@@ -203,6 +203,60 @@ pub fn git_version_overrides(version: &str) -> Vec<(&'static str, String)> {
     ["SETUPTOOLS_SCM_PRETEND_VERSION", "UV_DYNAMIC_VERSIONING_BYPASS", "POETRY_DYNAMIC_VERSIONING_BYPASS", "PDM_BUILD_SCM_VERSION"].into_iter().map(|k| (k, version.to_string())).collect()
 }
 
+/// The projects of a repository with no workspace: every tracked `pyproject.toml` with a project table (git's list;
+/// a walk where there's no git), relative to `root` - none under tests, fixtures, templates or generated folders.
+pub fn independent_projects(root: &Path) -> Vec<String> {
+    let skip = |rel: &str| {
+        rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "fixtures" | "testdata" | "test_data" | "templates" | "template" | "node_modules" | "site-packages") || seg.starts_with('.') || seg.contains("{{") || generated_dir(seg))
+    };
+    let files: Vec<String> = match Command::new("git").args(["ls-files", "-z", "--", "*pyproject.toml", "pyproject.toml"]).current_dir(root).output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).split('\0').filter(|f| !f.is_empty()).map(String::from).collect(),
+        _ => {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                    let p = e.path();
+                    let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        if !skip(&rel) {
+                            stack.push(p);
+                        }
+                    } else if e.file_name() == PYPROJECT {
+                        out.push(rel);
+                    }
+                }
+            }
+            out
+        }
+    };
+    let mut dirs: Vec<String> = files
+        .iter()
+        .filter_map(|f| f.strip_suffix(PYPROJECT).map(|d| d.trim_end_matches('/').to_string()))
+        // (a folder with a package.json is a JS project's: its pyproject.toml is tooling - tox, a docs build)
+        .filter(|d| !d.is_empty() && !skip(d) && is_project(&root.join(d)) && !root.join(d).join("package.json").is_file())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// The directory whose `uv.lock` resolves the project at `dir`: the nearest one up to `root` that has a uv.lock, else
+/// `root` (a uv workspace's single lock).
+pub fn lock_root(root: &Path, dir: &Path) -> PathBuf {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.join("uv.lock").is_file() {
+            return d.to_path_buf();
+        }
+        if d == root {
+            break;
+        }
+        cur = d.parent().filter(|p| p.starts_with(root));
+    }
+    root.to_path_buf()
+}
+
 /// PEP 503: `Acme_Money.core` → `acme-money-core`
 pub fn normalize_name(n: &str) -> String {
     let mut out = String::new();
@@ -419,6 +473,16 @@ pub fn top_level_modules(dir: &Path) -> Vec<String> {
 /// The top-level modules a Python file imports (`import a.b, c as d` → a, c; `from a.b import x` → a), not its
 /// relative imports (`from . import x`).
 pub fn imported_modules(src: &str) -> Vec<String> {
+    modules_imported(src, false)
+}
+
+/// The modules a source requires: its module-level imports only - one indented under `if TYPE_CHECKING:`, in a
+/// `try:` (an optional dependency: `except ImportError`) or in a function (loaded when that runs) isn't required.
+pub fn required_modules(src: &str) -> Vec<String> {
+    modules_imported(src, true)
+}
+
+fn modules_imported(src: &str, module_level_only: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |m: &str| {
         let top = m.trim().split('.').next().unwrap_or("").trim();
@@ -442,6 +506,9 @@ pub fn imported_modules(src: &str) -> Vec<String> {
             rest = &rest[i + 3..];
         }
         if started_in_string {
+            continue;
+        }
+        if module_level_only && t.len() != line.len() {
             continue;
         }
         if let Some(rest) = t.strip_prefix("import ") {
@@ -1232,6 +1299,29 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
         assert_eq!(pip_git_url("https://github.com/o/r?tag=v1"), "git+https://github.com/o/r@v1");
     }
 
+    /// a repository of independent projects (langchain's libs/*): each project, by git's list, none under tests or
+    /// templates; each resolved by its own uv.lock
+    #[test]
+    fn independent_projects_and_their_locks() {
+        let d = tmp();
+        let proj = |rel: &str| {
+            std::fs::create_dir_all(d.join(rel)).unwrap();
+            std::fs::write(d.join(rel).join(PYPROJECT), format!("[project]\nname = \"{}\"\nversion = \"1.0.0\"\n", rel.replace('/', "-"))).unwrap();
+        };
+        proj("libs/core");
+        proj("libs/partners/openai");
+        proj("libs/core/tests/fixtures/sample");
+        proj("templates/{{cookiecutter.name}}");
+        std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::write(d.join("tools").join(PYPROJECT), "[tool.ruff]\nline-length = 100\n").unwrap();
+        std::fs::write(d.join("libs/core/uv.lock"), "version = 1\n").unwrap();
+        let _ = Command::new("git").args(["init", "-q"]).current_dir(&d).status();
+        let _ = Command::new("git").args(["add", "-A"]).current_dir(&d).status();
+        assert_eq!(independent_projects(&d), vec!["libs/core", "libs/partners/openai"]);
+        assert_eq!(lock_root(&d, &d.join("libs/core")), d.join("libs/core"));
+        assert_eq!(lock_root(&d, &d.join("libs/partners/openai")), d);
+    }
+
     #[test]
     fn markers_are_evaluated_like_pip() {
         let env: std::collections::HashMap<String, String> = [("sys_platform", "darwin"), ("platform_machine", "arm64"), ("python_full_version", "3.13.7"), ("python_version", "3.13"), ("implementation_name", "cpython"), ("platform_system", "Darwin")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
@@ -1272,6 +1362,13 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
         let mut got: Vec<String> = reachable_packages(&[g], &env).into_iter().collect();
         got.sort();
         assert_eq!(got, vec!["pkg:pypi/app", "pkg:pypi/h2@4", "pkg:pypi/httpx@0.27", "pkg:pypi/pytest@8"]);
+    }
+
+    #[test]
+    fn only_module_level_imports_are_required() {
+        let src = "import os\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from dagster_snowflake import Conn\ntry:\n    import dagster_dbt\nexcept ImportError:\n    pass\ndef f():\n    from dagster_cloud import x\n";
+        assert_eq!(required_modules(src), vec!["os", "typing"]);
+        assert!(imported_modules(src).contains(&"dagster_dbt".to_string()));
     }
 
     #[test]

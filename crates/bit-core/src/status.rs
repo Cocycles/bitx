@@ -202,6 +202,9 @@ pub struct StatusReport {
     pub lane_merge: bool,
     /// dependency cycles among workspace components
     pub circular: Vec<Vec<ComponentId>>,
+    /// dependency cycles Python allows (every member a Python project: pip and uv install them), shown, not blocking;
+    /// their members are tagged together
+    pub allowed_cycles: Vec<Vec<ComponentId>>,
     /// local versions not exported yet (workspace-tracked or on the lane)
     pub staged: Vec<Staged>,
     /// hidden lane updateDependents pending export
@@ -383,7 +386,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     // come from their imports, above)
     let dirs: Vec<(ComponentId, String)> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
     // (and what they import of each other without declaring it)
-    let crate::toolchain::ManifestGraph { deps: manifest_deps, dev_only, mut undeclared } = crate::toolchain::manifest_graph(&ws.root, &dirs);
+    let crate::toolchain::ManifestGraph { deps: manifest_deps, dev_only, mut undeclared, .. } = crate::toolchain::manifest_graph(&ws.root, &dirs);
     for c in components.iter_mut() {
         for d in manifest_deps.get(&c.id).into_iter().flatten() {
             if !c.fs_component_deps.contains(d) {
@@ -512,6 +515,11 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             c.removed_deps.extend(removed);
         }
     }
+    // (a cycle of Python projects: Python's packaging allows it - airflow's apache-airflow, core and providers -
+    // shown, not an issue)
+    let dir_of: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
+    let python = |id: &ComponentId| dir_of.get(id).is_some_and(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)) == Some(crate::toolchain::Toolchain::Python));
+    let (allowed_cycles, circular): (Vec<Vec<ComponentId>>, Vec<Vec<ComponentId>>) = circular.into_iter().partition(|cy| cy.iter().all(python));
     // a component in a cycle has the CircularDependencies issue (legacy: a tag blocker, --ignore-issues lifts it)
     for cycle in &circular {
         for c in components.iter_mut().filter(|c| cycle.contains(&c.id)) {
@@ -590,7 +598,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let mut during_merge: Vec<ComponentId> = unmerged.into_iter().collect();
     during_merge.sort();
     let lane_merge = ws.scope_path.join("last-merged").is_dir();
-    Ok(StatusReport { components, during_merge, lane_merge, circular, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None })
+    Ok(StatusReport { components, during_merge, lane_merge, circular, allowed_cycles, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None })
 }
 
 /// Whether `version` of a component is soft-removed in its scope, as legacy's ModelComponent.isRemoved decides it:
