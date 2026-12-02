@@ -6,6 +6,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.13] - 2026-12-02
+
 ### Fixed
 
 - `install` reads npm's configuration wherever npm and pnpm read it, so a workspace behind an Artifactory registry
@@ -439,7 +441,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.12...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.13...HEAD
+[0.1.0-alpha.13]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
 [0.1.0-alpha.12]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
