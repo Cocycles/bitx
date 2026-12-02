@@ -123,6 +123,9 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             }).collect::<Vec<_>>(),
         });
         let mut out = out;
+        if let Some(e) = &report.api_error {
+            out["apiError"] = json!(e);
+        }
         // manifest mode: each unit, as the units view lists it
         if let Some(view) = &units {
             out["units"] = crate::units_view::units_json(view);

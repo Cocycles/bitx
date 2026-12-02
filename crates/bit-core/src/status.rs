@@ -202,6 +202,8 @@ pub struct StatusReport {
     pub updates_from_main: Option<Vec<crate::lane_merge::PendingUpdate>>,
     /// the API changes of the components with changes of their own, by id (None: not asked)
     pub api: Option<std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>>,
+    /// why the API changes couldn't be worked out, when asked for and they couldn't (`api` stays None)
+    pub api_error: Option<String>,
 }
 
 impl StatusReport {
@@ -213,7 +215,14 @@ impl StatusReport {
             self.api = Some(Default::default());
             return self;
         }
-        self.api = crate::api::workspace_changes(ws, &ids).ok().map(|v| v.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
+        match crate::api::workspace_changes(ws, &ids) {
+            Ok(v) => self.api = Some(v.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect()),
+            // said, not swallowed: no verdict on a row isn't "no API change"
+            Err(e) => {
+                self.api = None;
+                self.api_error = Some(format!("{e:#}"));
+            }
+        }
         self
     }
 
@@ -554,7 +563,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let mut during_merge: Vec<ComponentId> = unmerged.into_iter().collect();
     during_merge.sort();
     let lane_merge = ws.scope_path.join("last-merged").is_dir();
-    Ok(StatusReport { components, during_merge, lane_merge, circular, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None })
+    Ok(StatusReport { components, during_merge, lane_merge, circular, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None, api_error: None })
 }
 
 /// Whether `version` of a component is soft-removed in its scope, as legacy's ModelComponent.isRemoved decides it:

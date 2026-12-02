@@ -6,6 +6,32 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `api --diff`, `status`, `impact` and the CI report: a member removed from an exported object type is breaking,
+  even when the old and new types are assignable both ways (`{ a?: X; b?: Y }` and `{ a?: X }`) - code reading `b`,
+  and object literals or JSX props setting it, no longer compile. It was "compatible · equivalent type". TypeScript
+  now compares members by name and each member's type where it's used: a function's parameters as inputs (every
+  value they took still taken - a literal dropped from a union breaks), its return as an output, an exported type
+  alias or interface both ways (narrowed is breaking, not review).
+- The same: the exports whose types name a changed declaration (`type ButtonProps = WithIcons | WithoutIcon`, a
+  component taking `ButtonProps`) are compared too, their text unchanged - each listed with the declaration it leads
+  back to ("through `WithoutIcon`: …") when its type changed.
+- The same: a type that changed in another workspace component or package (`tooltip?: Omit<TooltipProps, …>` when
+  `TooltipProps` narrowed) reaches the exports that name it, and the old version is now compared against the old
+  versions of the components it imports - it read their edited files, so the two sides were always the same.
+- TypeScript's verdicts that read a breaking change as compatible or review: a property made required when its
+  type already holds `undefined` (`content?: ReactNode` → `content: ReactNode`) was "same type"; an enum member's
+  value change was "same type" (its literal prints by name); a method's narrowed parameter was "equivalent"
+  (methods are compared both ways by TypeScript, so each parameter is compared on its own now); a generic's
+  narrowed constraint was review; and any type intersecting React's HTML attributes, or naming one of an installed
+  package's classes, was "with `any` in it" or "compared by identity" review. A required prop made optional or a
+  prop's values widened on a props type consumers create is a feature, no longer compatible.
+- A package with its own node_modules (pnpm's isolated layout): its old version resolves its imports through them
+  - they were unresolved, so types holding them read as `any`.
+- `status`: a component whose API changed in a way that's safe for consumers says "· api compatible", and an API
+  that couldn't be worked out says "API not checked: <reason>" instead of showing no verdict.
+
 ## [0.1.0-alpha.13] - 2026-12-02
 
 ### Fixed

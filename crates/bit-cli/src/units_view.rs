@@ -45,6 +45,9 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
     let right = st.dim(&format!("{} unit{} · {} ms", units.len(), if units.len() == 1 { "" } else { "s" }, elapsed.as_millis()));
     let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
     out.push_str(&format!("{left}{}{right}\n", " ".repeat(pad)));
+    if let Some(e) = &report.api_error {
+        out.push_str(&format!("   {}\n", st.yellow(&format!("API not checked: {}", crate::pretty::one_line_reason(e)))));
+    }
     if units.is_empty() {
         out.push_str(&format!("   {}\n", st.dim("no units: none of the workspace's manifests declares a package (package.json workspaces, pnpm-workspace.yaml, Cargo.toml members)")));
         return out;
@@ -78,6 +81,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
                 Some("major") => format!(" {}", st.red("· ⚠ breaking")),
                 Some("review") => format!(" {}", st.yellow("· ? api review")),
                 Some("minor") => format!(" {}", st.green("· + api feature")),
+                Some("patch") if report.api.as_ref().and_then(|a| a.get(&u.id)).is_some_and(|c| !c.is_empty()) => format!(" {}", st.dim("· api compatible")),
                 _ => String::new(),
             };
             cells.push(format!("{}{verdict}", st.yellow("~ modified")));

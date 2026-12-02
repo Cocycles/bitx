@@ -470,6 +470,16 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         return Err(anyhow!("extracting {base}: {e}"));
     }
     let before_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&tmp, &bitmap.entries));
+    // the changed components as they were at base, as packages of the base tree (`<tree>/node_modules/<name>`): one
+    // importing another resolves it there, not to the workspace's edited files
+    for (name, dir) in &before_packages.dirs {
+        let Some(e) = bitmap.entries.iter().find(|e| seed_ids.contains(&e.id()) && tmp.join(e.root_dir()) == *dir) else { continue };
+        let to = tmp.join("node_modules").join(name);
+        if copy_tree(dir, &to).is_ok() {
+            let pj: Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+            crate::api::before_package_json(&to, name, &crate::api::entry_file_at(dir, e.main_file(), &pj));
+        }
+    }
     let now_packages = std::sync::Arc::new(crate::api::workspace_packages_at(&ws.root, &bitmap.entries));
     let mut api_changes: BTreeMap<String, Vec<crate::api::ApiChange>> = BTreeMap::new();
     // the type changes syntax can't judge, for the workspace's TypeScript
@@ -494,7 +504,8 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
             // crate's, a Python project's or a Java module's types are read from their own sources)
             let js_package = now_dir.join("package.json").is_file() || !now_dir.join("Cargo.toml").is_file();
             if js_package {
-                changes.extend(crate::api::inferred_probes(&before, &now));
+                let probes = crate::api::typescript_probes(&before, &now, &changes, true);
+                changes.extend(probes);
                 typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
             }
             changes
@@ -740,4 +751,22 @@ pub fn add_first_tags(ws: &Workspace, api: &mut BTreeMap<ComponentId, Vec<crate:
         }
     }
     no_release
+}
+
+/// `from` copied to `to`, its node_modules, dist and .git left out.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let name = e.file_name();
+        if matches!(name.to_str(), Some("node_modules" | "dist" | ".git")) {
+            continue;
+        }
+        let p = e.path();
+        if p.is_dir() {
+            copy_tree(&p, &to.join(&name))?;
+        } else {
+            std::fs::copy(&p, to.join(&name))?;
+        }
+    }
+    Ok(())
 }
