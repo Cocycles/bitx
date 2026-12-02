@@ -286,10 +286,31 @@ function legacyMerge(target, source) {
 function aspectEnv(job) {
   const key = `aspect:${job.envId}:${job.aspectEnvDir}`;
   if (cache.has(key)) return cache.get(key);
-  const core = {
-    getLinter: (ctx, t = []) => coreReactService(job, 'linter', ctx, t),
-    getFormatter: (ctx, t = []) => coreReactService(job, 'formatter', ctx, t),
+  // the core envs' build pipelines as Bit 2.2.164 builds them, as tasks (aspectId, name) - all a sign reads of them:
+  // ReactEnv.getBuildPipe (NodeEnv's is React's) is its TypeScript compile and Jest; AspectEnv's adds a Babel compile.
+  // An env written against the getter API calls them on the core env it was handed (`this.react.getBuildPipe(...)`,
+  // with a reactEnv from `react.reactEnv`), or gets them through envs.merge
+  const task = (aspectId, name) => ({ aspectId, name });
+  const compilerTask = (name = 'TSCompiler') => task('teambit.compilation/compiler', name);
+  const jestTask = (m) => task('teambit.defender/tester', (m && m.name) || 'JestTest');
+  const coreEnv = (kind) => {
+    const pipe = (modifiers = {}) =>
+      kind === 'aspect' ? [compilerTask('BabelCompiler'), compilerTask(), jestTask()] : [compilerTask(), jestTask(modifiers && modifiers.jestModifier)];
+    const withoutCompiler = () => pipe().filter((t) => t.aspectId !== 'teambit.compilation/compiler');
+    return {
+      getLinter: (ctx, t = []) => coreReactService(job, 'linter', ctx, t),
+      getFormatter: (ctx, t = []) => coreReactService(job, 'formatter', ctx, t),
+      getBuildPipe: pipe,
+      createBuildPipeWithoutCompiler: withoutCompiler,
+      getBuildPipeWithoutCompiler: withoutCompiler,
+      getCjsCompilerTask: () => compilerTask(),
+      createCjsCompilerTask: () => compilerTask(),
+      getEsmCompilerTask: () => compilerTask(),
+      createEsmCompilerTask: () => compilerTask(),
+      getJestTesterTask: (m) => jestTask(m),
+    };
   };
+  const core = coreEnv('react');
   const lintish = /eslint|prettier|linter|formatter/i;
   const envs = {
     merge: legacyMerge,
@@ -299,7 +320,7 @@ function aspectEnv(job) {
   };
   let registered = null;
   // a core aspect's main: its env, compose/merge, and env transformers - useEslint/usePrettier as ReactMain has them
-  const coreMain = (envProp) => new Proxy({ [envProp]: core }, {
+  const coreMain = (envProp, kind = 'react') => new Proxy({ [envProp]: kind === 'react' ? core : coreEnv(kind) }, {
     get(t, prop) {
       if (prop in t) return t[prop];
       if (prop === 'compose') return (transformers = [], target = {}) => envs.compose(legacyMerge(target, core), transformers);
@@ -309,7 +330,7 @@ function aspectEnv(job) {
       return () => (env) => env; // other env transformers (TypeScript, webpack, jest): not lint/format
     },
   });
-  const stubs = { react: coreMain('reactEnv'), node: coreMain('nodeEnv'), aspect: coreMain('aspectEnv'), env: coreMain('envEnv'), envs };
+  const stubs = { react: coreMain('reactEnv'), node: coreMain('nodeEnv', 'node'), aspect: coreMain('aspectEnv', 'aspect'), env: coreMain('envEnv', 'env'), envs };
   const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
   // the core aspects' packages: just their aspect objects, tagged, so the provider's dependencies map to the stand-ins
   const Module = require('module');

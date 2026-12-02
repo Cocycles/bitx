@@ -49,6 +49,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   install plans, and the planned packages are fetched before the plan reads their manifests (whether a package is
   an aspect, which of its peers it also depends on), so the install doesn't lay out node_modules and then plan
   everything again. The plan is the same on a cold machine as on a warm one.
+- `sign` reads the build pipeline of an aspect-based env written against the getter env API, whose env class calls
+  the React env it was handed (`this.react.getBuildPipe(...)`): the core envs it gets now have their Bit 2.2.164
+  pipelines (React's and Node's TypeScript compile and Jest, the aspect env's Babel compile too), so the env's tasks
+  are known and its Jest runs, instead of "the env's build pipeline can't be read (TypeError: this.react.getBuildPipe
+  is not a function)". An aspect-based env that doesn't define its own pipeline gets the React env's, as in Bit.
+- `--log` printed a command's error twice.
 
 ## [0.1.0-alpha.12] - 2026-12-02
 
