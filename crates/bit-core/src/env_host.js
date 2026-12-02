@@ -603,7 +603,14 @@ function compilerDistDir(compiler) {
 }
 async function envCompilerProbe(job) {
   const compiler = await envCompiler(job);
-  return { compiler: !!compiler, distDir: compiler ? compilerDistDir(compiler) : undefined };
+  if (!compiler) return { compiler: false };
+  // a dist dir that isn't one (absolute, `..`) is left out: the compile itself fails with why, rather than the probe
+  // failing and the env looking like it has no compiler
+  let distDir;
+  try {
+    distDir = compilerDistDir(compiler);
+  } catch {}
+  return { compiler: true, distDir };
 }
 /**
  * one component through the env's own compiler, as legacy's ComponentCompiler does: each file the compiler supports

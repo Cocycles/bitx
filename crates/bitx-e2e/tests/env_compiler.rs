@@ -153,6 +153,7 @@ class OutCompiler {
 class OutEnv {
   constructor() { this.name = 'out-env'; }
   compiler() { return new OutCompiler(); }
+  getPackageJsonProps() { return { main: 'out/extension.js' }; }
 }
 module.exports.default = new OutEnv();
 "#;
@@ -176,6 +177,32 @@ fn an_env_compiler_with_its_own_dist_dir_compiles_into_it() {
     h.write("comp1/util.js", "module.exports = 2;\n");
     h.bit("compile");
     assert_eq!(std::fs::read_to_string(pkg.join("out/extension.js")).unwrap(), "module.exports = [\"index.js\",\"util.js\"];\n");
+    // compiled: status has no MissingDists for a package whose output is `out` (its main, from the env's package.json
+    // props once linked with the env set), not `dist`
+    h.bit("link");
+    assert!(h.read("node_modules/@my-scope/comp1/package.json").contains("\"main\": \"out/extension.js\""));
+    let s = h.status();
+    assert!(!s.to_string().contains("MissingDists"), "{s}");
+    h.remove("node_modules/@my-scope/comp1/out");
+    let s = h.status();
+    assert!(s.to_string().contains("MissingDists"), "{s}");
+}
+
+/// An env compiler whose dist dir isn't a directory inside the package (`../out`), in an env bitx can't read (its
+/// compiler() inherited from a file of its own): the compile fails with why, the component isn't skipped as having no
+/// compiler.
+#[test]
+fn an_env_compiler_with_a_dist_dir_outside_the_package_is_an_error_not_a_skip() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let base = OUT_DIR_ENV.replace("this.distDir = 'out';", "this.distDir = '../out';").replace("class OutEnv {", "class BaseEnv {").replace("module.exports.default = new OutEnv();", "module.exports = { BaseEnv };");
+    let env = "const { BaseEnv } = require('./base-env');\nclass DerivedEnv extends BaseEnv {}\nmodule.exports.default = new DerivedEnv();\n";
+    let h = env_and_component("escape-env", env, &[("base-env.js", &base)], &[("index.js", "module.exports = 1;\n")]);
+    let r = h.run("compile");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("not a directory inside the component's package"), "{}", r.out);
+    assert!(!r.out.contains("comp1 ... not compiled"), "{}", r.out);
 }
 
 /// An env inheriting its compiler() from a base class in a file of its own (`require('./base-env')`), which reading the
