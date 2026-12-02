@@ -152,6 +152,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   also links a workspace component under its current name before it's snapped again.
 - `tag` / `api`: an unchanged `exports` subpath isn't an added entry point. A released version's package.json isn't
   one of its files, so its subpaths were missed and every release of a package with one bumped minor.
+- `snap` / `tag` record the env's package.json props (the `teambit.pkg/pkg` aspect's `packageJsonModification`, such
+  as `"type": "module"` and `exports`) on every component, as Bit does, also when the env can't be asked through
+  Bit's runtime (a CI runner). Such versions had no pkg aspect, so a build from them (`ci pr --build` building an
+  auto-tagged dependent, Ripple, `sign`) wrote a capsule package.json without `"type": "module"`, and an ES module
+  component failed as CommonJS (`TS1470`). A version already exported without the props gets them on its next
+  snap, and builds and workspace links of it use the env's props meanwhile.
 
 ## [0.1.0-alpha.10] - 2026-12-01
 

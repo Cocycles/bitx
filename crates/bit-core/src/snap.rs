@@ -1213,6 +1213,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 exts.push(json!({ "name": WORKSPACE_ROOT_ASPECT, "config": {}, "data": data }));
             }
         }
+        let env_name = obj.get("extensions").and_then(|e| e.as_array()).and_then(|a| env_of_extensions(a));
         if let Some(exts) = obj.get_mut("extensions").and_then(|e| e.as_array_mut()) {
             // a new component whose env data came without a build plan (asking the env alone failed) still records the
             // env's plan once the batch probe has it: the builder entry where the env's aspects put it, after docs
@@ -1239,6 +1240,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                     if let Some(recorded) = e["data"].get("packageJsonModification") {
                         let merged = crate::env_aspects::merge_package_json_props(env_pkg.as_ref().unwrap_or(recorded), &e["config"]["packageJson"]);
                         e["data"]["packageJsonModification"] = merged;
+                    } else if let Some(m) = env_pkg.clone().or_else(|| {
+                        // an entry without it (only the component's `packageJson` config): legacy computes it on load
+                        let env = env_name.clone()?;
+                        let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
+                        crate::env_aspects::env_package_json(&ws.root, &env, workspace, p.entry.main_file())
+                    }) {
+                        if e["data"].is_object() || e["data"].is_null() {
+                            e["data"]["packageJsonModification"] = crate::env_aspects::merge_package_json_props(&m, &e["config"]["packageJson"]);
+                        }
                     }
                     crate::package_naming::record(e, &ws.root, p.entry.root_dir(), &p.s.id);
                 }
@@ -2431,7 +2441,10 @@ pub(crate) fn fill_env_aspects(base: &mut Version, repo: &Repository, ctx: &crat
     // a version without the schema aspect (an older Bit's, also one of schema "2.0.0"): legacy adds the aspects its load
     // computes after the stored ones, in the order it computes them
     let appends = older_bit || !has(base, SCHEMA_ASPECT);
-    if !lacks_env_aspects && !appends {
+    // a version without the pkg aspect's data (an older bitx's, its env data from a source without it): legacy records
+    // it on every component, upserted after the stored aspects when it loads one that lacks it
+    let lacks_pkg = !has(base, crate::env_aspects::PKG_ASPECT);
+    if !lacks_env_aspects && !appends && !lacks_pkg {
         return;
     }
     let Some(env) = base.env() else { return };
@@ -2445,7 +2458,11 @@ pub(crate) fn fill_env_aspects(base: &mut Version, repo: &Repository, ctx: &crat
             }
             continue;
         }
-        let at = if appends {
+        // (only the missing pkg data, the env aspects all there: appended, as legacy's upsert adds it)
+        if !lacks_env_aspects && !appends && name != crate::env_aspects::PKG_ASPECT {
+            continue;
+        }
+        let at = if appends || !lacks_env_aspects {
             exts.len()
         } else {
             exts.iter().position(|e| ext_id(e).as_deref() == Some(crate::env_aspects::BUILDER_ASPECT)).unwrap_or(exts.len())
@@ -2472,8 +2489,11 @@ fn older_bit_major(v: &Value) -> bool {
     v["bitVersion"].as_str().is_some_and(|b| b.starts_with("0.") || b.starts_with("1."))
 }
 
-fn env_of(v: &Value) -> Option<String> {
-    let exts = v["extensions"].as_array()?;
+pub(crate) fn env_of(v: &Value) -> Option<String> {
+    env_of_extensions(v["extensions"].as_array()?)
+}
+
+fn env_of_extensions(exts: &[Value]) -> Option<String> {
     let id = exts.iter().find(|e| ext_id(e).as_deref() == Some("teambit.envs/envs"))?["data"]["id"].as_str()?.to_string();
     let ver = exts.iter().find_map(|e| {
         let x = &e["extensionId"];

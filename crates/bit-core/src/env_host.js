@@ -924,7 +924,22 @@ async function devPatterns(job) {
   else if (!job.coreReactDir) env = envWriters(job.envId, job.envMain).env;
   const component = { mainFile: { relative: job.mainFile }, id: { toString: () => job.envId } };
   const ask = (method) => (typeof env[method] === 'function' ? env[method](component) || [] : null);
-  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns') };
+  // an aspect-based env stands on Bit's core envs, whose package.json props aren't here: unknown (null)
+  const packageJson = job.aspectEnvDir || job.coreReactDir ? null : packageJsonProps(env, job.envId);
+  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson };
+}
+
+/** the env's package.json props as legacy's pkg aspect reads them (PkgService.transform: `env.package()(context)`'s
+ * packageJsonProps, else an older env's own getPackageJsonProps; none: `{}`, what mergePackageJsonProps records) */
+function packageJsonProps(env, envId) {
+  if (typeof env.package === 'function') {
+    let generator = env.package();
+    if (typeof generator === 'function') generator = generator({ envId, createLogger: () => logger, getAspect: () => undefined });
+    const props = generator && generator.packageJsonProps;
+    return props && typeof props === 'object' ? JSON.parse(JSON.stringify(props)) : {};
+  }
+  if (typeof env.getPackageJsonProps === 'function') return JSON.parse(JSON.stringify(env.getPackageJsonProps() || {}));
+  return {};
 }
 
 // legacy's code docs (consumer-component: each non-test file through @teambit/semantics.doc-parser, react-docgen

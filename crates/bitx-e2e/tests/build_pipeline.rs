@@ -323,3 +323,135 @@ fn build_recomputes_dependency_cache_entries_another_bit_wrote_with_core_aspects
     let _ = h.run_with("build comp1", &[("BITX_BIT_CLOUD", "off")]);
     assert_deps_cache_guarded(&h);
 }
+
+// ---------------------------------------------------------------- an ESM env's package.json, built from the model
+
+/// An env as bitdev's React env is for the build: its `package()` sets `type: module` (its components' package.json is
+/// an ES module package), and its build task fails a component using `import.meta` whose capsule package.json isn't -
+/// what TypeScript reports compiling it as CommonJS (TS1470).
+const ESM_ENV: &str = r#"import * as fs from 'fs';
+import * as path from 'path';
+
+/** fails a component whose sources use import.meta in a capsule that isn't an ES module package */
+class ModuleCheck {
+  readonly aspectId = 'pipe-scope/esm-env';
+  readonly name = 'ModuleCheck';
+  readonly description = 'checks the capsules are ES module packages';
+  async execute(context: any) {
+    const componentsResults = context.capsuleNetwork.seedersCapsules.map((c: any) => {
+      const type = JSON.parse(fs.readFileSync(path.join(c.path, 'package.json'), 'utf8')).type;
+      const sources = fs.readdirSync(c.path).filter((f: string) => f.endsWith('.js'));
+      const meta = sources.some((f: string) => fs.readFileSync(path.join(c.path, f), 'utf8').includes('import.meta'));
+      if (meta && type !== 'module') return { component: c.component, errors: [new Error(`TS1470: The 'import.meta' meta-property is not allowed in files which will build into CommonJS output (package.json type: ${type})`)] };
+      return { component: c.component };
+    });
+    return { componentsResults };
+  }
+}
+
+export class EsmEnv {
+  name = 'esm-env';
+  package() {
+    return () => ({ packageJsonProps: { type: 'module', main: 'dist/{main}.js', types: '{main}.ts' }, npmIgnore: [] });
+  }
+  build() {
+    return { compute: () => [new ModuleCheck()] };
+  }
+}
+
+export default new EsmEnv();
+"#;
+
+/// Rewrite a JSON object of the local scope (in place, under its hash) with `edit`.
+fn edit_object(h: &Helper, hash: &str, edit: impl FnOnce(&mut Value)) {
+    use std::io::{Read, Write};
+    let path = h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..]);
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut raw).unwrap();
+    let nul = raw.iter().position(|b| *b == 0).unwrap();
+    let kind = String::from_utf8(raw[..nul].to_vec()).unwrap().split(' ').next().unwrap().to_string();
+    let mut value: Value = serde_json::from_slice(&raw[nul + 1..]).unwrap();
+    edit(&mut value);
+    let body = serde_json::to_string(&value).unwrap();
+    let mut out = format!("{kind} {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&out).unwrap();
+    std::fs::write(&path, enc.finish().unwrap()).unwrap();
+}
+
+/// The Version `.bitmap` points `name` at, through `edit` (in place): what an older bitx would have recorded.
+fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
+    let v = h.bitmap()[name]["version"].as_str().unwrap().to_string();
+    let comp = h.json(&format!("cat-component {R}/{name}"));
+    let hash = comp["versions"][&v].as_str().map(String::from).unwrap_or(v);
+    edit_object(h, &hash, edit);
+}
+
+/// comp1 (using import.meta) → comp2, both on esm-env (compiled, installed), tagged and exported - comp1's Version
+/// without the pkg aspect's data, as an older bitx tagged it - then a branch changing comp2 only.
+fn esm_branch() -> Helper {
+    let h = Helper::with_remote(R);
+    // (the env's own files are CommonJS: no workspace package.json making them ES modules)
+    h.remove("package.json");
+    h.write("esm-env/esm-env.bit-env.ts", ESM_ENV);
+    h.write("esm-env/index.ts", "export { EsmEnv } from './esm-env.bit-env';\n");
+    h.bit("add esm-env");
+    h.bit("env set esm-env teambit.envs/env");
+    h.populate_in(R, 2);
+    h.write("comp1/where.js", "export const here = import.meta.url;\n");
+    h.bit("install");
+    h.bit("compile");
+    h.bit(&format!("env set comp1 {R}/esm-env"));
+    h.bit(&format!("env set comp2 {R}/esm-env"));
+    h.bit("install");
+    h.bit("tag --skip-build -m initial");
+    edit_current_version(&h, "comp1", |v| v["extensions"].as_array_mut().unwrap().retain(|e| e["name"] != "teambit.pkg/pkg"));
+    h.bit("export");
+    h.write(".gitignore", ".bit/\nnode_modules/\n");
+    let origin = h.root.join("origin.git");
+    Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    git(&h, &["init", "-q", "-b", "main"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "initial"]);
+    git(&h, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&h, &["push", "-q", "-u", "origin", "main"]);
+    git(&h, &["checkout", "-q", "-b", "feature/comp2"]);
+    h.write("comp2/index.js", "module.exports = () => 'comp2, changed';\n");
+    git(&h, &["commit", "-q", "-am", "feat: change comp2"]);
+    h
+}
+
+/// The CI failure: comp1, exported without the pkg aspect's data, is an auto-snapped dependent in a pull request's
+/// `ci pr --build`, built in a capsule from its Version. Its capsule package.json has the env's `type: module` (the
+/// new Version records the env's package.json props, as legacy recomputes them when it loads a Version without
+/// them), so its ES module build passes - before, it had none and failed as CommonJS (TS1470).
+#[test]
+fn an_auto_snapped_dependent_exported_without_pkg_data_builds_as_its_envs_es_module_package() {
+    let h = esm_branch();
+    let r = h.run("ci pr --build");
+    assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains("TS1470"), "{}", r.out);
+    // comp1's snap on the pull request's lane, as exported
+    let lane = h.json(&format!("cat-lane feature-comp2 --scope {}", h.root.join(R).display()));
+    let head = lane["components"].as_array().into_iter().flatten().find(|c| c["id"]["name"] == "comp1").and_then(|c| c["head"].as_str()).unwrap_or_else(|| panic!("comp1 isn't on the lane: {lane}"));
+    let v: Value = serde_json::from_str(&h.bit(&format!("cat-object {head}"))).unwrap();
+    let exts = v["extensions"].as_array().unwrap();
+    let pkg = exts.iter().find(|e| e["name"] == "teambit.pkg/pkg").unwrap_or_else(|| panic!("no pkg aspect: {v}"));
+    assert_eq!(pkg["data"]["packageJsonModification"], json!({ "type": "module", "main": "dist/{main}.js", "types": "{main}.ts" }), "{v}");
+    let data = exts.iter().find(|e| e["name"] == "teambit.pipelines/builder").map(|e| e["data"].clone()).unwrap_or_else(|| panic!("no builder data: {v}"));
+    let tasks = task_ids(&data);
+    assert!(tasks.contains(&format!("{R}/esm-env:ModuleCheck")), "{tasks:?}");
+    let pj = data["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").map(|a| a["data"]["pkgJson"].clone()).unwrap_or_else(|| panic!("no pkg aspectsData: {data}"));
+    assert_eq!(pj["type"], "module", "{pj}");
+}
+
+/// A workspace link of a component whose Version has no pkg aspect data (an older bitx's) gets the env's package.json
+/// props, as legacy computes them when it loads the component: `type: module`.
+#[test]
+fn a_link_of_a_version_without_pkg_data_has_its_envs_package_json_props() {
+    let h = esm_branch();
+    h.bit("link");
+    let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();
+    assert_eq!(pj["type"], "module", "{pj}");
+}

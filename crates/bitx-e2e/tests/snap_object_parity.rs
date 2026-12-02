@@ -13,7 +13,11 @@
 //!   FlattenedEdgesGetter), not only the component's own;
 //! - the env's descriptor (the envs aspect's type, name, icon) is the env's current one;
 //! - with no env on the envs aspect's config, the env is the first env among the component's aspects (legacy's
-//!   calculateEnvId), not the fallback env an older snap recorded.
+//!   calculateEnvId), not the fallback env an older snap recorded;
+//! - the pkg aspect's data is recorded on every component: the env's package.json props (an env's `package()`, as
+//!   bitdev's envs set `type: module` and `exports`), also when only bitx's env host can ask the env (no Bit
+//!   runtime), placed where legacy places it - after the dev files, before the compositions on a new component, appended
+//!   to a Version an older bitx made without it, and given to a new component whose sibling's Version lacks it.
 
 mod common;
 
@@ -375,3 +379,95 @@ fn an_older_bits_env_descriptor_is_recomputed() {
     let v = version_of(&h, "comp1");
     assert_eq!(ext(&v, "teambit.envs/envs")["data"]["type"], "node", "{v}");
 }
+
+// ---- the pkg aspect's data ----
+
+/// The package.json props of `my-env`, as bitdev's React env sets them (`type: module`, `exports`).
+const ENV_PACKAGE_JSON: &str = r#"{"type":"module","main":"dist/{main}.js","types":"{main}.ts","exports":{".":{"types":"./{main}.ts","default":"./dist/{main}.js"},"./*":"./*.ts"}}"#;
+
+/// my-env - plain JS, its own env the core empty env, its `package()` setting [`ENV_PACKAGE_JSON`] - and comp1 on it,
+/// installed. Without `runtime`, the workspace has no Bit runtime to ask my-env through (a CI runner's, offline): what
+/// the snap records about it comes from bitx's env host.
+fn env_with_package_json(runtime: bool) -> Helper {
+    let h = Helper::with_remote(R);
+    // (a plain CommonJS env: no workspace package.json making its .js files ES modules)
+    h.remove("package.json");
+    h.write(
+        "my-env/my-env.bit-env.js",
+        &format!("class MyEnv {{\n  constructor() {{\n    this.name = 'my-env';\n  }}\n  package() {{\n    return () => ({{ packageJsonProps: {ENV_PACKAGE_JSON}, npmIgnore: [] }});\n  }}\n}}\nmodule.exports.default = new MyEnv();\n"),
+    );
+    h.write("my-env/index.js", "module.exports = require('./my-env.bit-env');");
+    h.bit("add my-env");
+    h.bit("envs set my-env teambit.harmony/empty-env");
+    h.write("comp1/index.js", "module.exports = 1;");
+    h.bit("add comp1");
+    h.bit(&format!("envs set comp1 {R}/my-env"));
+    h.bit("install");
+    if !runtime {
+        let nm = h.ws.join("node_modules");
+        let _ = fs::remove_file(nm.join("@teambit/bit"));
+        let _ = fs::remove_file(nm.join(".bitx-core-aspects-pending"));
+    }
+    h
+}
+
+/// The pkg aspect's entry as legacy records it for a component on my-env (PkgMain's onComponentLoad).
+fn legacy_pkg_entry() -> String {
+    format!(r#"{{"name":"teambit.pkg/pkg","config":{{}},"data":{{"packageJsonModification":{ENV_PACKAGE_JSON}}}}}"#)
+}
+
+fn ext_names(v: &Value) -> Vec<String> {
+    v["extensions"].as_array().unwrap().iter().map(|e| e["name"].as_str().map(String::from).unwrap_or_else(|| e["extensionId"]["name"].as_str().unwrap_or_default().to_string())).collect()
+}
+
+/// comp1's first Version: its pkg aspect's entry is legacy's, byte for byte, between the dev files (and the schema, when
+/// recorded) and the compositions (and the preview)
+fn assert_new_component_pkg_entry(runtime: bool) {
+    let h = env_with_package_json(runtime);
+    snap(&h, "");
+    let v = version_of(&h, "comp1");
+    assert_eq!(serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v}");
+    let names = ext_names(&v);
+    let at = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("no {n}: {names:?}"));
+    assert!(at("teambit.component/dev-files") < at("teambit.pkg/pkg") && at("teambit.pkg/pkg") < at("teambit.compositions/compositions"), "{names:?}");
+    for before in ["teambit.semantics/schema"] {
+        assert!(names.iter().position(|x| x == before).is_none_or(|i| i < at("teambit.pkg/pkg")), "{names:?}");
+    }
+    for after in ["teambit.preview/preview"] {
+        assert!(names.iter().position(|x| x == after).is_none_or(|i| i > at("teambit.pkg/pkg")), "{names:?}");
+    }
+}
+
+/// the env asked through Bit's runtime (legacy's own load of it): what legacy records
+#[test]
+fn a_new_component_records_its_envs_package_json_props() {
+    assert_new_component_pkg_entry(true);
+}
+
+/// no Bit runtime to ask the env through (a CI runner): the env loaded by bitx's env host gives the same entry - before,
+/// the Version had no pkg aspect at all, and a build from it lost the env's `type: module`
+#[test]
+fn a_new_component_records_its_envs_package_json_props_without_bits_runtime() {
+    assert_new_component_pkg_entry(false);
+}
+
+/// a Version an older bitx made without the pkg aspect's data gets it on its next snap, appended after its stored
+/// aspects as legacy's upsert adds it; and a new component copying its env data from that Version (a sibling on the
+/// same env) records it too
+#[test]
+fn a_version_without_the_pkg_data_gets_it_and_so_does_a_sibling() {
+    let h = env_with_package_json(false);
+    snap(&h, "");
+    edit_current_version(&h, "comp1", |v| v["extensions"].as_array_mut().unwrap().retain(|e| e["name"] != "teambit.pkg/pkg"));
+    assert!(ext(&version_of(&h, "comp1"), "teambit.pkg/pkg").is_null());
+    h.write("comp2/index.js", "module.exports = 2;");
+    h.bit("add comp2");
+    h.bit(&format!("envs set comp2 {R}/my-env"));
+    snap(&h, "--unmodified");
+    let v = version_of(&h, "comp1");
+    assert_eq!(serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v}");
+    assert_eq!(ext_names(&v).last().map(String::as_str), Some("teambit.pkg/pkg"), "{v}");
+    let v2 = version_of(&h, "comp2");
+    assert_eq!(serde_json::to_string(ext(&v2, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v2}");
+}
+

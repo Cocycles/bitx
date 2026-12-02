@@ -2827,13 +2827,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for dir in &root_dirs {
         remove_dangling_links(&ws.root.join(dir).join("node_modules"))?;
     }
-    // components not snapped yet: the env's package.json changes come from the env itself
+    // components not snapped yet, or snapped without their package.json changes recorded (an older bitx): the env's
+    // changes come from the env itself
     let env_pkg: HashMap<ComponentId, Value> = comps
         .iter()
-        .filter(|c| c.version.is_none())
+        .filter(|c| c.version.as_ref().is_none_or(|v| !crate::env_aspects::records_package_json(&v.value)))
         .filter_map(|c| {
             let env = status_report.components.iter().find(|st| st.id == c.id)?.issues.env.clone()?;
-            Some((c.id.clone(), crate::env_aspects::pkg_modification(&ws.root, &env, &c.main_file)?))
+            Some((c.id.clone(), env_package_json_for_link(ws, c, &env)?))
         })
         .collect();
     comps.par_iter().try_for_each(|c| -> Result<()> { link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id)) })?;
@@ -5701,15 +5702,16 @@ pub fn link(ws: &Workspace, patterns: &[String], target: Option<&Path>) -> Resul
     let nm = target.map(|t| t.join("node_modules")).unwrap_or_else(|| ws.root.join("node_modules"));
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
-    // an unsnapped component's package.json takes its env's changes (a snapped one's are recorded)
-    let env_pkg: HashMap<ComponentId, Value> = if comps.iter().any(|c| c.version.is_none()) {
+    // an unsnapped component's package.json takes its env's changes (a snapped one's are recorded, unless an older bitx
+    // snapped it without them)
+    let env_pkg: HashMap<ComponentId, Value> = if comps.iter().any(|c| c.version.as_ref().is_none_or(|v| !crate::env_aspects::records_package_json(&v.value))) {
         let status_report = crate::status::status(ws)?;
         comps
             .iter()
-            .filter(|c| c.version.is_none())
+            .filter(|c| c.version.as_ref().is_none_or(|v| !crate::env_aspects::records_package_json(&v.value)))
             .filter_map(|c| {
                 let env = status_report.components.iter().find(|st| st.id == c.id)?.issues.env.clone()?;
-                Some((c.id.clone(), crate::env_aspects::pkg_modification(&ws.root, &env, &c.main_file)?))
+                Some((c.id.clone(), env_package_json_for_link(ws, c, &env)?))
             })
             .collect()
     } else {
@@ -5777,6 +5779,16 @@ pub fn link_peers(ws: &Workspace, patterns: &[String], target: &Path) -> Result<
 /// A file link (symlink; on Windows symlink → hard link → copy).
 fn symlink_absolute(target: &Path, link: &Path) -> Result<()> {
     crate::platform::link_file(target, link)
+}
+
+/// The env's package.json changes for a component's link that has none recorded: an unsnapped component's from the
+/// env itself (asked through Bit's runtime when nothing else knows it), a snapped one's - an older bitx recorded none -
+/// from what's known without Bit's runtime (Bit's core envs, the env's cached answer, the env loaded natively).
+fn env_package_json_for_link(ws: &Workspace, c: &WsComponent, env: &str) -> Option<Value> {
+    match &c.version {
+        None => crate::env_aspects::pkg_modification(&ws.root, env, &c.main_file),
+        Some(_) => crate::env_aspects::env_package_json(&ws.root, env, false, &c.main_file),
+    }
 }
 
 /// The package.json legacy generates for a linked workspace component (pkg aspect): the base props, the
@@ -5850,7 +5862,9 @@ fn component_package_json(c: &WsComponent, env_pkg: Option<&Value>) -> Value {
 /// (base props, the env's changes, the component's `packageJson` config), without what only the link has
 /// (`pack::WORKSPACE_LINK_ONLY`).
 /// Dependencies are the caller's: a published package lists its component dependencies too.
-pub(crate) fn version_package_json(id: &ComponentId, name: &str, version: &str, v: &Version) -> Value {
+/// `ws_root`: the workspace whose env answers for a Version that recorded no package.json changes (an older bitx's):
+/// the env's props then, as legacy recomputes them when it loads the component.
+pub(crate) fn version_package_json(id: &ComponentId, name: &str, version: &str, v: &Version, ws_root: Option<&Path>) -> Value {
     let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(aspect)).map(|e| e["config"].clone()).unwrap_or(Value::Null);
     let c = WsComponent {
         id: id.clone(),
@@ -5862,7 +5876,8 @@ pub(crate) fn version_package_json(id: &ComponentId, name: &str, version: &str, 
         pkg_config: ext("teambit.pkg/pkg"),
         dep_resolver_config: ext("teambit.dependencies/dependency-resolver"),
     };
-    let mut pj = component_package_json(&c, None);
+    let env_pkg = ws_root.filter(|_| !crate::env_aspects::records_package_json(&v.value)).and_then(|root| crate::env_aspects::version_env_package_json(root, &v.value));
+    let mut pj = component_package_json(&c, env_pkg.as_ref());
     if let Some(o) = pj.as_object_mut() {
         for k in crate::pack::WORKSPACE_LINK_ONLY {
             o.shift_remove(k);
@@ -5915,6 +5930,25 @@ mod tests {
     }
 
     use super::*;
+
+    /// A Version with no pkg aspect data (an older bitx's) packs with its env's package.json props when a workspace can
+    /// answer for the env (here Bit's core aspect env, whose `exports` only the env adds), as legacy recomputes them
+    /// on load; one that recorded them keeps what it recorded.
+    #[test]
+    fn a_version_without_pkg_data_packs_with_its_envs_props() {
+        let id = ComponentId::new("acme.tools", "my-aspect");
+        let envs = json!({ "name": "teambit.envs/envs", "config": {}, "data": { "id": "teambit.harmony/aspect" } });
+        let v = Version { hash: "a".repeat(40), value: json!({ "mainFile": "index.ts", "extensions": [envs.clone()] }) };
+        let root = std::env::temp_dir();
+        let pj = version_package_json(&id, "@acme/tools.my-aspect", "1.0.0", &v, Some(&root));
+        assert_eq!(pj["exports"]["default"], "./dist/index.js", "{pj}");
+        assert!(version_package_json(&id, "@acme/tools.my-aspect", "1.0.0", &v, None).get("exports").is_none());
+        let recorded = json!({ "name": "teambit.pkg/pkg", "config": {}, "data": { "packageJsonModification": { "type": "module" } } });
+        let v = Version { hash: "a".repeat(40), value: json!({ "mainFile": "index.ts", "extensions": [envs, recorded] }) };
+        let pj = version_package_json(&id, "@acme/tools.my-aspect", "1.0.0", &v, Some(&root));
+        assert_eq!(pj["type"], "module", "{pj}");
+        assert!(pj.get("exports").is_none(), "{pj}");
+    }
 
     /// A version the registry doesn't have (a graph-pinned private package, 404) leaves the plan - its node, the edges
     /// to it and the root votes for it - the way a range the registry can't resolve never enters it; other failures
