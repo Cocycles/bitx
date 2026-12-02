@@ -42,21 +42,24 @@ enum Cmd {
         #[arg(short, long)]
         json: bool,
     },
-    /// Find workspace components by keyword (case-insensitive; several queries are unioned)
+    /// Find components by keyword, in the workspace and on bit.cloud
+    ///
+    /// Case-insensitive; several queries are unioned.
     Search {
         #[arg(required = true)]
         queries: Vec<String>,
-        /// search the workspace (bitx's search is local only)
+        /// only search the workspace, skip bit.cloud
         #[arg(short, long)]
         local_only: bool,
-        /// search bit.cloud only (not in bitx yet)
+        /// only search bit.cloud, skip the workspace
         #[arg(short, long)]
         remote_only: bool,
-        /// (remote search's owners filter: accepted, bitx searches locally)
-        #[arg(short, long, hide = true)]
+        /// comma-separated owners (orgs) to filter bit.cloud's results by (default: the owner of the workspace's
+        /// defaultScope)
+        #[arg(short, long)]
         owners: Option<String>,
-        /// (remote search's: accepted, bitx searches locally)
-        #[arg(long, hide = true)]
+        /// don't filter bit.cloud's results by the owner of the workspace's defaultScope
+        #[arg(long)]
         skip_auto_owner: bool,
         #[arg(short, long)]
         json: bool,
@@ -2490,7 +2493,7 @@ impl Cli {
                 Ok(())
             }
             Cmd::Cat { id, file, config, all, json } => crate::info_view::cat(&id, file.as_deref(), config, all, json),
-            Cmd::Search { queries, local_only, remote_only, json, .. } => crate::info_view::search(&queries, local_only, remote_only, json),
+            Cmd::Search { queries, local_only, remote_only, owners, skip_auto_owner, json } => crate::info_view::search(&queries, local_only, remote_only, owners.as_deref(), skip_auto_owner, json),
             Cmd::CatObject { hash, raw, scope } => cat_object(&open_scope(scope)?, &hash, raw),
             Cmd::Pattern { pattern, remote, json } => {
                 let ids = if remote {
