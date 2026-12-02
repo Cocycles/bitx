@@ -106,7 +106,8 @@ pub fn compile(ws: &Workspace, only: &[String], force: bool) -> Result<CompileRe
 pub fn warm_host(ws: &Workspace, host: &crate::env_host::EnvHost) {
     let (Ok(repo), Ok(bitmap)) = (Repository::open(&ws.scope_path), ws.bitmap()) else { return };
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, &[]);
     // (one job per compiler: envs of different versions often share one package)
     let mut sent = std::collections::HashSet::new();
@@ -460,7 +461,8 @@ fn select(ws: &Workspace, e: &crate::workspace::BitMapEntry, only: &[String]) ->
 pub(crate) fn component_envs(ws: &Workspace) -> Result<Vec<(ComponentId, String, Option<(String, String)>)>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     Ok(make_targets(ws, &repo, &entries, &[]).into_iter().map(|t| (t.id, t.root_dir, t.env)).collect())
 }
 
@@ -967,7 +969,8 @@ pub(crate) fn typescript_targets(ws: &Workspace, only: &[String]) -> Result<Vec<
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets
@@ -988,7 +991,8 @@ pub(crate) fn env_compilers(ws: &Workspace, only: &[String]) -> Result<Vec<EnvCo
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets

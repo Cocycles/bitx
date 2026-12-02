@@ -236,6 +236,31 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     if versions.is_empty() {
         return Ok(report);
     }
+    // crates, Python projects, Java modules: built by their own toolchains (`build_core`), never through a JavaScript
+    // env's pipeline - the rest as before
+    let bitmap = ws.bitmap()?;
+    let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let (core, versions): (Vec<(ComponentId, String)>, Vec<(ComponentId, String)>) =
+        versions.into_iter().partition(|(id, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+    if !core.is_empty() {
+        let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+        // (a pipeline skipping tests: every task but the tests)
+        let only: Vec<String> = match &opts.pipeline {
+            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate"].iter().map(|s| s.to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let mut core_report = build_core(ws, &items, &only)?;
+        if versions.is_empty() {
+            core_report.ms = t0.elapsed().as_millis();
+            return Ok(core_report);
+        }
+        let mut rest = build(ws, &versions, opts)?;
+        rest.built.extend(core_report.built);
+        rest.failed.extend(core_report.failed);
+        rest.tasks.extend(core_report.tasks);
+        rest.ms = t0.elapsed().as_millis();
+        return Ok(rest);
+    }
     if let Some(p) = &opts.pipeline {
         let mut report = full_pipeline(ws, &repo, &versions, p)?;
         report.ms = t0.elapsed().as_millis();
