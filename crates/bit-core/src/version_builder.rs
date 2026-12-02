@@ -89,9 +89,9 @@ pub fn build(
         }
         None => recompute_dev_patterns(parent, env_id.as_deref()),
     };
-    // a workspace env's env.jsonc patterns, as the env has them now: each name's aspect group (the env's own names
-    // keyed by the env)
-    if let (Some(env), Some(named)) = (env_bare.as_deref(), env_id.as_deref().and_then(|e| crate::fs_version::workspace_env_jsonc_named_patterns(ctx, e))) {
+    // the env's env.jsonc patterns (a workspace env's, or the installed env's at its version), as the env has them
+    // now: each name's aspect group (the env's own names keyed by the env)
+    if let (Some(env), Some(named)) = (env_bare.as_deref(), env_id.as_deref().and_then(|e| crate::fs_version::env_jsonc_named_patterns_of(ctx, e))) {
         // keyed by the env as it's loaded (dev-files: the env's id with its version - a workspace env at its .bitmap
         // version, before this run versions it)
         let keyed = match env_id.as_deref().filter(|e| e.contains('@')) {

@@ -52,7 +52,58 @@ pub fn for_new_component(
             insert_in_order(&mut data, PKG_ASPECT, json!({ "packageJsonModification": m }));
         }
     }
+    // the schema aspect's data, legacy's on every component whatever the env (SchemaMain.calcSchemaData)
+    if !data.iter().any(|(n, _)| *n == SCHEMA_ASPECT) {
+        insert_in_order(&mut data, SCHEMA_ASPECT, schema_data(root));
+    }
+    // the preview data of a component on an env loaded natively (legacy's calcPreviewData): the env's preview config
+    // and what the env component's own Version says it supports
+    if !data.iter().any(|(n, _)| *n == PREVIEW_ASPECT) {
+        if let Some(p) = native_preview_data(root, repo, components, env, main_file) {
+            insert_in_order(&mut data, PREVIEW_ASPECT, p);
+        }
+    }
     data
+}
+
+/// The schema aspect's data as legacy records it on load (SchemaMain.calcSchemaData: `{ disabled }`, its config's -
+/// workspace.jsonc's `teambit.semantics/schema` over the default `false`).
+pub fn schema_data(root: &Path) -> Value {
+    let configured = crate::workspace::Workspace::find(root).ok().and_then(|ws| ws.config().ok().flatten()).and_then(|c| c[SCHEMA_ASPECT]["disabled"].as_bool());
+    json!({ "disabled": configured.unwrap_or(false) })
+}
+
+/// legacy's calcPreviewData for a component on a non-core env, with the env loaded natively: `doesScaling` (true for an
+/// env bundling its own template, else what the env component's Version records as `isScaling`), `onlyOverview` and
+/// `useNameParam` (the env component's `supportsOnlyOverview` / `supportsUseNameParam`), then the env's preview config's
+/// `strategyName` and `splitComponentBundle` (false when unset). None when either part isn't known here.
+fn native_preview_data(root: &Path, repo: &Repository, components: &std::collections::HashMap<ComponentId, (String, String)>, env: &str, main_file: &str) -> Option<Value> {
+    let bare = env.split('@').next().unwrap_or(env);
+    if crate::env_policy::is_core_env(bare) {
+        return None;
+    }
+    let _ = main_file;
+    let config = env_host_answer_any(root, env)?.get("previewConfig").filter(|c| c.is_object()).cloned()?;
+    let cid = ComponentId::parse_scoped(bare).0;
+    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty())?;
+    let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
+    let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+    // what the env component's Version records it supports; a Version without it (bitx records no preview data on a
+    // component of a core env without a preview, the core empty env among them) gets what legacy computes for any env
+    // component (calculateDataForEnvComponent: isScaling by its preview config, true by default; the rest true)
+    let recorded = env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some());
+    let env_preview = recorded.unwrap_or_else(|| json!({ "isScaling": true, "supportsOnlyOverview": true, "supportsUseNameParam": true }));
+    let strategy = config.get("strategyName").filter(|s| !s.is_null()).cloned();
+    let does_scaling = strategy.as_ref().and_then(|s| s.as_str()) != Some("component") || env_preview["isScaling"] == true;
+    let mut out = Map::new();
+    out.insert("doesScaling".into(), does_scaling.into());
+    out.insert("onlyOverview".into(), (env_preview["supportsOnlyOverview"] == true).into());
+    out.insert("useNameParam".into(), (env_preview["supportsUseNameParam"] == true).into());
+    if let Some(s) = strategy {
+        out.insert("strategyName".into(), s);
+    }
+    out.insert("splitComponentBundle".into(), config.get("splitComponentBundle").filter(|v| !v.is_null()).cloned().unwrap_or(json!(false)));
+    Some(Value::Object(out))
 }
 
 /// The env aspects in legacy's extension order (the order its onComponentLoad slot computes them in).
@@ -77,7 +128,8 @@ pub fn env_package_json(root: &Path, env: &str, workspace: bool, main_file: &str
     if let Some(m) = env_pkg_modification(root, env, workspace).or_else(|| env_pkg_modification(root, env, !workspace)) {
         return Some(m);
     }
-    env_host_answer(root, env, main_file)?.get("packageJson").filter(|m| m.is_object()).cloned()
+    let _ = main_file;
+    env_host_answer_any(root, env)?.get("packageJson").filter(|m| m.is_object()).cloned()
 }
 
 /// The package.json props of a Version's env, for a Version that recorded none (an older bitx's, whose env data
@@ -132,7 +184,12 @@ fn from_env_host(root: &Path, env: &str, main_file: &str) -> Option<Vec<(&'stati
         }
         v => add(env.to_string(), &if v.is_array() { v.clone() } else { json!([]) }),
     }
-    let mut out = vec![(DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) }))];
+    let mut out = Vec::new();
+    // the env's descriptor (legacy's getEnvDescriptorFromEnvDef: type, id without the version, name, icon, description)
+    if let Some(d) = answer.get("descriptor").and_then(|d| d.as_object()) {
+        out.push((ENVS_ASPECT, descriptor_of(d, env)));
+    }
+    out.push((DEV_FILES_ASPECT, json!({ "devPatterns": Value::Object(patterns) })));
     // the env's package.json props (unknown for an aspect-based env: Bit's core envs it stands on aren't here)
     if let Some(m) = answer.get("packageJson").filter(|m| m.is_object()) {
         out.push((PKG_ASPECT, json!({ "packageJsonModification": m })));
@@ -141,17 +198,43 @@ fn from_env_host(root: &Path, env: &str, main_file: &str) -> Option<Vec<(&'stati
     Some(out)
 }
 
+/// An env's descriptor as the envs aspect records it, from the env host's `descriptor` (its keys in legacy's order).
+fn descriptor_of(d: &Map<String, Value>, env: &str) -> Value {
+    let mut m = Map::new();
+    if let Some(t) = d.get("type") {
+        m.insert("type".into(), t.clone());
+    }
+    m.insert("id".into(), json!(env.split('@').next().unwrap_or(env)));
+    for k in ["name", "icon", "description"] {
+        if let Some(v) = d.get(k).filter(|v| !v.is_null()) {
+            m.insert(k.into(), v.clone());
+        }
+    }
+    Value::Object(m)
+}
+
 /// The env host's answer for `env` ([`ask_env_host`]), kept for the process.
+/// The env host's answer for `env` for any main file already asked, else for `index.ts` (what doesn't depend on the
+/// main file: its package.json props, descriptor, preview config).
+fn env_host_answer_any(root: &Path, env: &str) -> Option<Value> {
+    let known = ENV_HOST_ASKED.lock().unwrap().as_ref().and_then(|a| a.iter().find(|((e, _), _)| e == env).map(|(_, v)| v.clone()));
+    match known {
+        Some(a) => a,
+        None => env_host_answer(root, env, "index.ts"),
+    }
+}
+
+type EnvHostAnswers = std::collections::HashMap<(String, String), Option<Value>>;
+static ENV_HOST_ASKED: std::sync::Mutex<Option<EnvHostAnswers>> = std::sync::Mutex::new(None);
+
 fn env_host_answer(root: &Path, env: &str, main_file: &str) -> Option<Value> {
-    type Answers = std::collections::HashMap<(String, String), Option<Value>>;
-    static ASKED: std::sync::Mutex<Option<Answers>> = std::sync::Mutex::new(None);
     let key = (env.to_string(), main_file.to_string());
-    let cached = ASKED.lock().unwrap().get_or_insert_with(Default::default).get(&key).cloned();
+    let cached = ENV_HOST_ASKED.lock().unwrap().get_or_insert_with(Default::default).get(&key).cloned();
     match cached {
         Some(a) => a,
         None => {
             let a = ask_env_host(root, env, main_file);
-            ASKED.lock().unwrap().get_or_insert_with(Default::default).insert(key, a.clone());
+            ENV_HOST_ASKED.lock().unwrap().get_or_insert_with(Default::default).insert(key, a.clone());
             a
         }
     }
@@ -644,7 +727,11 @@ pub fn env_descriptor(root: &Path, env: &str, workspace: bool) -> Option<Value> 
     let bare = env.split('@').next().unwrap_or(env);
     let data = match core_defaults(bare) {
         Some(core) => core.into_iter().find(|(n, _)| *n == ENVS_ASPECT).map(|(_, d)| d)?,
-        None => cached(root, &env_key(root, env, workspace)?)?["aspects"][ENVS_ASPECT].clone(),
+        None => match env_key(root, env, workspace).and_then(|k| cached(root, &k)) {
+            Some(c) => c["aspects"][ENVS_ASPECT].clone(),
+            // not cached (no Bit runtime to ask it through): the env loaded natively
+            None => descriptor_of(env_host_answer_any(root, env)?.get("descriptor")?.as_object()?, env),
+        },
     };
     let mut out = Map::new();
     for k in ["type", "id", "name", "icon", "description"] {
@@ -988,6 +1075,11 @@ pub fn apply_env_jsonc_patterns(groups: &mut Vec<(String, Vec<String>)>, named: 
         }
     }
     let bare = |k: &str| k.split('@').next().unwrap_or(k).to_string();
+    // env.jsonc patterns stand for the env's own (legacy asks getDevPatterns only without them): none of its names the
+    // env's, no group of the env
+    if !from_env.iter().any(|(k, _)| bare(k) == bare(env)) {
+        groups.retain(|(k, _)| bare(k) != bare(env));
+    }
     for (key, pats) in from_env {
         match groups.iter_mut().find(|(k, _)| bare(k) == bare(&key)) {
             Some(g) => {
@@ -1129,6 +1221,11 @@ mod tests {
         apply_env_jsonc_patterns(&mut stale, &named, "acme.envs/my-env@def");
         assert_eq!(stale.iter().find(|(k, _)| k.starts_with("acme.envs/my-env")).unwrap().0, "acme.envs/my-env@def");
         assert_eq!(stale.iter().filter(|(k, _)| k.starts_with("acme.envs/my-env")).count(), 1);
+        // env.jsonc patterns naming nothing of the env's own: legacy doesn't ask its getDevPatterns, no group of it
+        let tests_only: Map<String, Value> = serde_json::from_value(json!({ "tests": ["**/*.spec.*"] })).unwrap();
+        let mut with_env = vec![("teambit.defender/tester".to_string(), vec![]), ("acme.envs/my-env@abc".to_string(), vec![])];
+        apply_env_jsonc_patterns(&mut with_env, &tests_only, "acme.envs/my-env@abc");
+        assert_eq!(with_env, vec![("teambit.defender/tester".to_string(), vec!["**/*.spec.*".to_string()])]);
     }
     #[test]
     fn core_env_defaults_follow_legacy() {

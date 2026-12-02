@@ -413,7 +413,7 @@ fn env_with_package_json(runtime: bool) -> Helper {
 
 /// The pkg aspect's entry as legacy records it for a component on my-env (PkgMain's onComponentLoad).
 fn legacy_pkg_entry() -> String {
-    format!(r#"{{"name":"teambit.pkg/pkg","config":{{}},"data":{{"packageJsonModification":{ENV_PACKAGE_JSON}}}}}"#)
+    format!(r#"{{"config":{{}},"data":{{"packageJsonModification":{ENV_PACKAGE_JSON}}},"name":"teambit.pkg/pkg"}}"#)
 }
 
 fn ext_names(v: &Value) -> Vec<String> {
@@ -466,8 +466,145 @@ fn a_version_without_the_pkg_data_gets_it_and_so_does_a_sibling() {
     snap(&h, "--unmodified");
     let v = version_of(&h, "comp1");
     assert_eq!(serde_json::to_string(ext(&v, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v}");
-    assert_eq!(ext_names(&v).last().map(String::as_str), Some("teambit.pkg/pkg"), "{v}");
+    // (after the stored aspects; the preview data the version also lacked follows it, in legacy's order)
+    let tail: Vec<String> = ext_names(&v).into_iter().skip_while(|n| n != "teambit.pkg/pkg").collect();
+    assert!(tail.first().is_some_and(|n| n == "teambit.pkg/pkg") && tail[1..].iter().all(|n| n == "teambit.preview/preview"), "{v}");
     let v2 = version_of(&h, "comp2");
     assert_eq!(serde_json::to_string(ext(&v2, "teambit.pkg/pkg")).unwrap(), legacy_pkg_entry(), "{v2}");
 }
 
+
+// ---- the env's data without Bit's runtime, as legacy records it ----
+
+/// my-env as bitdev's envs are: its type, icon, package.json props, preview config and env.jsonc `patterns` (tests,
+/// compositions with `*.preview.*`, docs and its own fixtures).
+const FULL_ENV: &str = r#"class MyEnv {
+  constructor() {
+    this.name = 'my-env';
+    this.type = 'my-type';
+    this.icon = 'https://static.example.com/my-env.svg';
+  }
+  package() {
+    return () => ({ packageJsonProps: { type: 'module', main: 'dist/{main}.js', types: '{main}.ts' }, npmIgnore: [] });
+  }
+  preview() {
+    return () => ({
+      getHostDependencies: () => [],
+      getMounter: () => '',
+      getDocsTemplate: () => '',
+      getPreviewConfig: () => ({ strategyName: 'component', splitComponentBundle: true }),
+    });
+  }
+}
+module.exports.default = new MyEnv();
+"#;
+
+const FULL_ENV_JSONC: &str = r#"{
+  "policy": {},
+  "patterns": {
+    "compositions": ["**/*.composition.*", "**/*.preview.*", "**/*.compositions.*"],
+    "docs": ["**/*.docs.*"],
+    "tests": ["**/*.spec.*", "**/*.test.*", "!**/__snapshots__/**/*"],
+    "dev": ["**/*.fixture.*", "**/*.fixtures.*", "**/__snapshots__/**/*"]
+  }
+}
+"#;
+
+/// my-env ([`FULL_ENV`]) tagged, then comp1 on it - a spec, a fixture and a preview file each requiring a package of
+/// its own - snapped with Bit's runtime (`runtime`), or without it (a CI runner: the env is loaded by bitx's env host).
+/// Then comp1's Version as an older bitx left it (no schema, pkg or preview data, Bit's default dev patterns) is snapped
+/// again. Returns comp1's two Versions, and with the runtime, what Bit's runtime answered about my-env for a component
+/// on it (legacy's own data: the env's cached answer).
+fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
+    let h = Helper::with_remote(R);
+    h.remove("package.json");
+    h.write("my-env/my-env.bit-env.js", FULL_ENV);
+    h.write("my-env/index.js", "module.exports = require('./my-env.bit-env');");
+    h.write("my-env/env.jsonc", FULL_ENV_JSONC);
+    h.bit("add my-env");
+    h.bit("envs set my-env teambit.harmony/empty-env");
+    for p in ["pkg-main", "pkg-spec", "pkg-fixture", "pkg-preview"] {
+        installed(&h, p, "1.0.0", json!({}));
+    }
+    h.bit("install");
+    h.bit("tag --skip-build my-env -m env");
+    h.write("comp1/index.js", "module.exports = require('pkg-main');");
+    h.write("comp1/comp1.spec.js", "require('pkg-spec');");
+    h.write("comp1/comp1.fixture.js", "require('pkg-fixture');");
+    h.write("comp1/comp1.preview.js", "require('pkg-preview');");
+    h.bit("add comp1");
+    h.bit(&format!("envs set comp1 {R}/my-env"));
+    h.bit("install");
+    if !runtime {
+        let nm = h.ws.join("node_modules");
+        let _ = fs::remove_file(nm.join("@teambit/bit"));
+        let _ = fs::remove_file(nm.join(".bitx-core-aspects-pending"));
+    }
+    snap(&h, "comp1");
+    let first = version_of(&h, "comp1");
+    edit_current_version(&h, "comp1", |v| {
+        let exts = v["extensions"].as_array_mut().unwrap();
+        exts.retain(|e| !["teambit.semantics/schema", "teambit.pkg/pkg", "teambit.preview/preview"].contains(&e["name"].as_str().unwrap_or_default()));
+        for e in exts.iter_mut() {
+            if e["name"] == "teambit.component/dev-files" {
+                e["data"]["devPatterns"] = json!({ "config": [], "teambit.defender/tester": ["**/*.spec.+(js|ts|jsx|tsx)", "**/*.test.+(js|ts|jsx|tsx)"], "teambit.compositions/compositions": ["**/*.composition?(s).*"], "teambit.docs/docs": ["**/*.docs.*"] });
+            }
+        }
+    });
+    snap(&h, "comp1 --unmodified");
+    let answer = if runtime {
+        let cache = h.root.join("home/.bitx/env-data").join(format!("{}_my-env_0.0.1_.v4.json", R));
+        serde_json::from_str(&fs::read_to_string(&cache).unwrap_or_else(|e| panic!("Bit's runtime didn't answer for my-env ({e}): {}", cache.display()))).unwrap()
+    } else {
+        Value::Null
+    };
+    (first, version_of(&h, "comp1"), answer)
+}
+
+/// Without Bit's runtime, a component on a bitdev-like env records what Bit's runtime (legacy) computes for it: the
+/// env's descriptor, its env.jsonc dev patterns (so a fixture's and a preview's packages are dev dependencies), the
+/// schema data, the package.json props and the preview data - on a new component in legacy's order, and appended (in
+/// legacy's order) to a Version an older bitx made without them; its dependencies as with the runtime. Every entry is
+/// written as legacy 2.2.164 writes it: extensionId, config, data, legacyId, name.
+#[test]
+fn without_bits_runtime_the_envs_data_is_what_legacy_records() {
+    let (with_runtime, with_runtime_again, legacy) = comp1_on_full_env(true);
+    let (native_new, native_again) = {
+        let (a, b, _) = comp1_on_full_env(false);
+        (a, b)
+    };
+    let legacy = &legacy["aspects"];
+    for v in [&native_new, &native_again] {
+        assert_eq!(ext(v, "teambit.envs/envs")["data"], legacy["teambit.envs/envs"], "{v}");
+        assert_eq!(ext(v, "teambit.component/dev-files")["data"]["devPatterns"], legacy["teambit.component/dev-files"]["devPatterns"].as_object().map(|p| {
+            // (bitx's own `*.preview.*` pattern for a component with a preview file: in both paths, see crate::previews)
+            let mut p = p.clone();
+            p["teambit.compositions/compositions"].as_array_mut().unwrap().push(json!("**/*.preview.+(ts|tsx|js|jsx)"));
+            Value::Object(p)
+        }).unwrap(), "{v}");
+        for a in ["teambit.semantics/schema", "teambit.pkg/pkg", "teambit.preview/preview"] {
+            assert_eq!(ext(v, a)["data"], legacy[a], "{a}: {v}");
+            assert_eq!(ext(v, a)["config"], json!({}), "{a}: {v}");
+        }
+        // (legacy 2.2.164's toModelObject: extensionId, config, data, legacyId, name)
+        for e in v["extensions"].as_array().unwrap() {
+            let keys: Vec<&str> = e.as_object().unwrap().keys().map(String::as_str).collect();
+            assert!(keys == ["extensionId", "config", "data"] || keys == ["config", "data", "name"], "{e}");
+        }
+    }
+    let names = |v: &Value| ext_names(v).into_iter().filter(|n| n != "teambit.pipelines/builder").collect::<Vec<_>>();
+    // a new component: legacy's onComponentLoad order
+    let new_order = names(&native_new);
+    let at = |n: &str| new_order.iter().position(|x| x == n).unwrap_or_else(|| panic!("no {n}: {new_order:?}"));
+    let env_aspects = ["teambit.envs/envs", "teambit.component/dev-files", "teambit.semantics/schema", "teambit.pkg/pkg", "teambit.preview/preview", "teambit.compositions/compositions", "teambit.docs/docs"];
+    assert!(env_aspects.windows(2).all(|w| at(w[0]) < at(w[1])), "{new_order:?}");
+    // a Version without them: appended after the stored aspects, in that order (legacy's upsert)
+    assert!(names(&native_again).ends_with(&["teambit.semantics/schema".to_string(), "teambit.pkg/pkg".to_string(), "teambit.preview/preview".to_string()]), "{:?}", names(&native_again));
+    // the same dependencies, by kind, as with the runtime; the fixture's, spec's and preview's packages are dev
+    for (native, runtime) in [(&native_new, &with_runtime), (&native_again, &with_runtime_again)] {
+        for k in ["packageDependencies", "devPackageDependencies", "peerPackageDependencies"] {
+            assert_eq!(native[k], runtime[k], "{k}\nwithout the runtime: {native}\nwith it: {runtime}");
+        }
+        assert_eq!(native["packageDependencies"], json!({ "pkg-main": "1.0.0" }), "{native}");
+    }
+}

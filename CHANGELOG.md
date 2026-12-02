@@ -158,6 +158,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   auto-tagged dependent, Ripple, `sign`) wrote a capsule package.json without `"type": "module"`, and an ES module
   component failed as CommonJS (`TS1470`). A version already exported without the props gets them on its next
   snap, and builds and workspace links of it use the env's props meanwhile.
+- `snap` / `tag` without Bit's runtime (a CI runner) record the rest of what Bit records about a component's env,
+  too: the dev-file patterns from the env's env.jsonc `patterns` (its tests, compositions with `*.preview.*`, docs and
+  its own fixtures; an installed env's as well as a workspace env's), so a fixture's or a preview's packages are dev
+  dependencies; the schema aspect's data; the env's descriptor (type, name, icon) on a new component; and the preview
+  data (the env's preview config and what the env component supports). A version an older bitx made without them
+  gets them on its next snap. Bit's builder plan (`plannedTasks`) still needs Bit's runtime.
+- A new version's extension entries are written as Bit 2.2.164 writes them (`extensionId`, `config`, `data`,
+  `legacyId`, `name`), whatever order the parent version had them in.
 
 ## [0.1.0-alpha.10] - 2026-12-01
 

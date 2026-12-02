@@ -925,8 +925,27 @@ async function devPatterns(job) {
   const component = { mainFile: { relative: job.mainFile }, id: { toString: () => job.envId } };
   const ask = (method) => (typeof env[method] === 'function' ? env[method](component) || [] : null);
   // an aspect-based env stands on Bit's core envs, whose package.json props aren't here: unknown (null)
-  const packageJson = job.aspectEnvDir || job.coreReactDir ? null : packageJsonProps(env, job.envId);
-  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson };
+  const plugin = !(job.aspectEnvDir || job.coreReactDir);
+  const packageJson = plugin ? packageJsonProps(env, job.envId) : null;
+  // a *.bit-env's descriptor as legacy's EnvPlugin gives it (transformToLegacyEnv: `type` the env's type, else its name)
+  const descriptor = plugin ? JSON.parse(JSON.stringify({ type: env.type || env.name, name: env.name, icon: env.icon, description: env.description })) : null;
+  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson, descriptor, previewConfig: plugin ? previewConfig(env, job.envId) : null };
+}
+
+/** the env's preview config as legacy's preview aspect reads it (PreviewService.transform: `env.preview()(context)`'s
+ * getPreviewConfig()): `{}` for an env without a preview, null when it can't be read here */
+function previewConfig(env, envId) {
+  if (typeof env.preview !== 'function') return {};
+  try {
+    const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
+    const context = new Proxy({ envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
+    let preview = env.preview();
+    if (typeof preview === 'function') preview = preview(context);
+    if (!preview || typeof preview.getPreviewConfig !== 'function') return null;
+    return JSON.parse(JSON.stringify(preview.getPreviewConfig() || {}));
+  } catch (e) {
+    return null;
+  }
 }
 
 /** the env's package.json props as legacy's pkg aspect reads them (PkgService.transform: `env.package()(context)`'s

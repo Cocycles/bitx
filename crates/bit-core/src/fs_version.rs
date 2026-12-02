@@ -760,18 +760,36 @@ fn stored_policy(v: &Version) -> Vec<PolicyEntry> {
     out
 }
 
-/// A workspace env component's env.jsonc dev `patterns` (all groups, flattened), if it has any.
-pub fn workspace_env_jsonc_patterns(ctx: &WorkspaceContext, env_id: &str) -> Option<Vec<String>> {
-    let bare = env_id.split('@').next().unwrap_or(env_id);
-    let (_, root_dir) = ctx.components.get(&ctx.parse_id(bare).0)?;
-    crate::env_policy::env_jsonc_patterns(&ctx.root.join(root_dir)).filter(|p| !p.is_empty())
+/// The env's env.jsonc `patterns` by name (with what it extends), as legacy's dev-files reads them from the env
+/// component's manifest (computeDevPatternsFromEnvJsoncFile): a workspace env's, else the installed env package's at
+/// the env's version (`id@version`). None for a core env, or an env without patterns.
+pub fn env_jsonc_named_patterns_of(ctx: &WorkspaceContext, env: &str) -> Option<Map<String, Value>> {
+    let (bare, ver) = match env.split_once('@') {
+        Some((b, v)) => (b, Some(v)),
+        None => (env, None),
+    };
+    let cid = ctx.parse_id(bare).0;
+    if let Some((_, root_dir)) = ctx.components.get(&cid) {
+        return crate::env_policy::env_jsonc_named_patterns(&ctx.root.join(root_dir));
+    }
+    if crate::env_policy::is_core_env(bare) {
+        return None;
+    }
+    let dir = ctx.installed_package_at(&ctx.root, &component_package_name(&cid), ver?)?;
+    crate::env_policy::env_jsonc_named_patterns(&dir)
 }
 
-/// A workspace env's env.jsonc `patterns` by name (with what it extends).
-pub fn workspace_env_jsonc_named_patterns(ctx: &WorkspaceContext, env_id: &str) -> Option<Map<String, Value>> {
-    let bare = env_id.split('@').next().unwrap_or(env_id);
-    let (_, root_dir) = ctx.components.get(&ctx.parse_id(bare).0)?;
-    crate::env_policy::env_jsonc_named_patterns(&ctx.root.join(root_dir))
+/// Dev patterns recorded in a Version, by group with its key.
+pub fn stored_dev_pattern_groups(v: &Version) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for ext in v.value["extensions"].as_array().into_iter().flatten() {
+        if ext_id(ext).as_deref() == Some(DEV_FILES_ASPECT) {
+            for (k, pats) in ext["data"]["devPatterns"].as_object().into_iter().flatten() {
+                out.push((k.clone(), pats.as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect()));
+            }
+        }
+    }
+    out
 }
 
 /// The env's current policy for its users: workspace env.jsonc → the installed env package at the
@@ -1181,10 +1199,12 @@ pub fn from_filesystem(
         Some(v) => format!("{e}@{v}"),
         None => e.clone(),
     });
-    // a workspace env's env.jsonc `patterns` make dev files as they are now (legacy reads the env's current
-    // manifest), on top of what the version recorded
-    if let Some(p) = env_id.as_deref().and_then(|e| workspace_env_jsonc_patterns(ctx, e)) {
-        dev_groups.push(p);
+    // the env's env.jsonc `patterns` (a workspace env's, or the installed env's) make dev files as they are now:
+    // legacy reads the env's current manifest, its groups replacing the ones the version recorded
+    if let Some((env, named)) = issues.env.as_deref().and_then(|e| Some((e, env_jsonc_named_patterns_of(ctx, e)?))) {
+        let mut groups = stored_dev_pattern_groups(model);
+        crate::env_aspects::apply_env_jsonc_patterns(&mut groups, &named, env);
+        dev_groups = groups.into_iter().map(|(_, p)| p).collect();
     }
     let dev = dev_globs_groups(&dev_groups);
     let stored = stored_policy(model);

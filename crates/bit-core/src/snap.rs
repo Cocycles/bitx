@@ -2447,7 +2447,8 @@ pub(crate) fn fill_env_aspects(base: &mut Version, repo: &Repository, ctx: &crat
     if !lacks_env_aspects && !appends && !lacks_pkg {
         return;
     }
-    let Some(env) = base.env() else { return };
+    // (the env at the version the Version pins: what the env component's own Version and the env's cache are keyed by)
+    let Some(env) = env_of(&base.value).or_else(|| base.env()) else { return };
     let wanted = crate::env_aspects::for_new_component(&ctx.root, repo, &ctx.components, id, &env, main_file);
     let Some(exts) = base.value["extensions"].as_array_mut() else { return };
     for (name, data) in wanted {
@@ -2626,6 +2627,22 @@ fn reorder_version(v: Value) -> Value {
     }
     if m.get("flattenedDependencies").is_some_and(|f| f.is_array()) {
         m.shift_remove("flattenedDependenciesRef");
+    }
+    // each extension entry as legacy 2.2.164's ExtensionDataEntry.toModelObject writes it, whatever order its parent's
+    // had: extensionId, config, data, legacyId, name, newExtensionId (the absent ones left out)
+    if let Some(exts) = m.get_mut("extensions").and_then(|e| e.as_array_mut()) {
+        for e in exts.iter_mut() {
+            if let Value::Object(entry) = e {
+                let mut ordered = Map::new();
+                for k in ["extensionId", "config", "data", "legacyId", "name", "newExtensionId"] {
+                    if let Some(val) = entry.shift_remove(k) {
+                        ordered.insert(k.to_string(), val);
+                    }
+                }
+                ordered.append(entry);
+                *entry = ordered;
+            }
+        }
     }
     // only what legacy's toObject writes: a key it doesn't know (an older schema's) isn't carried on
     let mut out = Map::new();
