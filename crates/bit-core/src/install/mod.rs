@@ -2787,6 +2787,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         })
         .collect();
     comps.par_iter().try_for_each(|c| -> Result<()> { link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id)) })?;
+    remove_renamed_component_dirs(&nm, &comps);
     // a component whose own graph wants another version than the root's gets it in its own node_modules
     // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement
     let graph_of: HashMap<&ComponentId, &Value> = graphs.iter().map(|(id, g)| (id, g)).collect();
@@ -4314,6 +4315,29 @@ fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str) ->
 }
 
 /// A `node_modules`' top-level entries (`name`, `@scope/name`) with their paths; hidden ones (`.pnpm`, `.bin`) left out.
+/// A linked component's package under a name it has no more (its package was renamed): the directory an earlier link
+/// wrote (`_bit_local`, the component's id) goes, as pnpm drops a workspace package's old link - left there, its old
+/// name still resolves to the component's files, and tools find the component twice.
+fn remove_renamed_component_dirs(nm: &Path, comps: &[WsComponent]) {
+    let current: HashMap<(&str, &str), &str> = comps.iter().map(|c| ((c.id.scope.as_str(), c.id.name.as_str()), c.package_name.as_str())).collect();
+    for (name, p) in top_level_entries(nm) {
+        if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Some(pj) = fs::read_to_string(p.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+        let (Some(scope), Some(cname)) = (pj["componentId"]["scope"].as_str(), pj["componentId"]["name"].as_str()) else { continue };
+        if pj["_bit_local"].as_bool() != Some(true) || current.get(&(scope, cname)).is_none_or(|now| *now == name) {
+            continue;
+        }
+        if fs::remove_dir_all(&p).is_ok() {
+            // (its `@scope` directory too, when it was the last package there)
+            if let Some(parent) = p.parent().filter(|d| d != &nm) {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
 fn top_level_entries(nm: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for e in fs::read_dir(nm).into_iter().flatten().flatten() {
@@ -5559,7 +5583,8 @@ fn workspace_components(ws: &Workspace, repo: &Repository, bitmap: &crate::works
         .map(|e| {
             let id = e.id();
             let version = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(repo, &h).ok().flatten());
-            let package_name = version.as_ref().and_then(recorded_package_name).unwrap_or_else(|| component_package_name(&id));
+            // (the workspace's current name first: the recorded one is the last snap's, before a rename)
+            let package_name = crate::deps::detect::workspace_package_name(&id).or_else(|| version.as_ref().and_then(recorded_package_name)).unwrap_or_else(|| component_package_name(&id));
             // (a component.json is the component's own config too, after .bitmap's)
             let config_file = crate::component_json::ComponentJson::load(&ws.root.join(e.root_dir())).ok().flatten();
             let from_file = |aspect: &str| config_file.as_ref().and_then(|c| c.get(aspect).cloned());
@@ -5631,6 +5656,7 @@ pub fn link(ws: &Workspace, patterns: &[String], target: Option<&Path>) -> Resul
     let mut report = LinkReport::default();
     // (each component's package in its own directory: linked in parallel)
     comps.par_iter().map(|c| link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id))).collect::<Result<Vec<()>>>()?;
+    remove_renamed_component_dirs(&nm, &comps);
     for c in &comps {
         let id = if c.bitmap_version.is_empty() { c.id.to_string() } else { format!("{}@{}", c.id, c.bitmap_version) };
         report.components.push((id, c.package_name.clone(), nm.join(&c.package_name)));

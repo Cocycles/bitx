@@ -205,12 +205,16 @@ pub fn build(
             }
             match name.as_str() {
                 DEP_RESOLVER_ASPECT => {
-                    // (an extension entry rebuilt from config - a merged `deps set` policy - has no data yet: the
-                    // component's default package name)
-                    let pkg_name = match &e["data"]["packageName"] {
-                        Value::Null => Value::from(crate::deps::detect::component_package_name(&entry.id())),
-                        p => p.clone(),
-                    };
+                    // computed on every snap from the component's current config, like legacy's workspace loader
+                    // (calcPackageName), never carried from the version before: a package renamed in its
+                    // package.json or pkg config records the new name, which install links and dependents use
+                    let id = entry.id();
+                    let pkg_cfg = issues.extensions.iter().find(|(k, _, _)| k == "teambit.pkg/pkg").map(|(_, c, _)| c);
+                    let pkg_name = Value::from(
+                        pkg_cfg
+                            .and_then(|c| crate::deps::detect::configured_package_name(&id, c))
+                            .unwrap_or_else(|| crate::deps::detect::component_package_name(&id)),
+                    );
                     let deps = dr_dependencies(&issues, env_dependency(ctx, &issues, env_bare.as_deref()));
                     let policy = record_policy(&issues.ordered.policy, &deps);
                     e["data"] = dep_resolver_data(&e["data"], pkg_name, deps, policy);

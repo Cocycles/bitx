@@ -97,6 +97,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   its package name. It planned only the packages below the root, found none, and said "already up to date" while
   `status` listed the dependencies as missing.
 
+- `snap` / `tag`: a renamed package records its new name. The package name a version records was carried from the
+  version before, so after a rename (package.json `name`, pkg config `packageJson.name`) install linked the
+  component under its old name, looked for the new one in the registry, and dependents kept the old name. `install`
+  also links a workspace component under its current name before it's snapped again.
+- `tag` / `api`: an unchanged `exports` subpath isn't an added entry point. A released version's package.json isn't
+  one of its files, so its subpaths were missed and every release of a package with one bumped minor.
 
 ## [0.1.0-alpha.10] - 2026-12-01
 
