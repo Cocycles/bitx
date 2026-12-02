@@ -214,6 +214,8 @@ pub struct WorkspaceContext {
     /// components during a merge: their merged config (unmerged.json + the resolved merge-conflict file),
     /// or why it can't be used (conflict markers left)
     pub merge_configs: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>>,
+    /// the imports found in the files before, by content (`status` sets it): an unchanged file isn't parsed again
+    pub scan_cache: Option<crate::deps::ScanCache>,
 }
 
 impl WorkspaceContext {
@@ -331,6 +333,7 @@ impl WorkspaceContext {
             exclude_component_json: false,
             aspect_configs: workspace_config.and_then(|c| c.as_object().cloned()).unwrap_or_default(),
             merge_configs: load_merge_configs(root),
+            scan_cache: None,
         }
     }
 
@@ -1298,8 +1301,12 @@ pub fn from_filesystem(
     let mut walk: Vec<_> = if entry.is_workspace_root() || is_crate { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
     for f in walk {
-        let Ok(src) = std::fs::read_to_string(&f.abs) else { continue };
-        let Some(specs) = scan_file(&f.relative_path, &src) else { continue };
+        let cached = ctx.scan_cache.as_ref().zip(file_hashes.get(&f.relative_path).filter(|h| !h.is_empty()));
+        let specs = match cached {
+            Some((cache, hash)) => cache.scan(&f.relative_path, &f.abs, hash),
+            None => std::fs::read_to_string(&f.abs).ok().and_then(|src| scan_file(&f.relative_path, &src)),
+        };
+        let Some(specs) = specs else { continue };
         let is_dev = dev.is_match(&f.relative_path);
         let is_ts = f.relative_path.ends_with(".ts") || f.relative_path.ends_with(".tsx");
         let file_dir = match f.relative_path.rsplit_once('/') {

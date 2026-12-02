@@ -1327,7 +1327,10 @@ enum Cmd {
         cmd: Option<RippleCmd>,
     },
     /// Show workspace component status
-    #[command(alias = "s")]
+    #[command(
+        alias = "s",
+        after_help = "Environment:\n  BITX_NO_CACHE=1     don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_STATUS_LIVE=0  in a terminal, print once with the API verdicts instead of adding them when they're ready"
+    )]
     Status {
         /// output JSON
         #[arg(short, long)]
@@ -1353,11 +1356,12 @@ enum Cmd {
         /// exit with code 1 only for issues that block snap/tag (CI)
         #[arg(long)]
         fail_on_error: bool,
-        /// legacy's speed switches: accepted (bitx's status is already fast, and always checks everything)
+        /// new and modified components from their files alone: much faster, no dependency, config or API check
+        #[arg(long)]
+        quick: bool,
+        /// legacy's speed switch: accepted (bitx's status is already fast, and always checks everything)
         #[arg(short = 'c', long, hide = true)]
         ignore_circular_dependencies: bool,
-        #[arg(long, hide = true)]
-        quick: bool,
     },
     /// List workspace components
     #[command(alias = "ls")]
@@ -2640,9 +2644,9 @@ impl Cli {
                 println!("{summary}");
                 Ok(())
             }
-            Cmd::Status { json, verbose, expand, warnings, classic, updates, strict, fail_on_error, .. } => {
+            Cmd::Status { json, verbose, expand, warnings, classic, updates, strict, fail_on_error, quick, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
-                crate::workspace_cmds::status(json, verbose, expand, warnings, classic, updates, strict, fail_on_error)
+                crate::workspace_cmds::status(json, verbose, expand, warnings, classic, updates, strict, fail_on_error, quick)
             }
             Cmd::List { patterns, env, scope, changed, outdated, new, sort, json, local_scope, namespace, ids } => {
                 crate::list_view::list(crate::list_view::ListOptions { patterns, env, scope, changed, outdated, new, sort, json, local_scope, namespace, ids })

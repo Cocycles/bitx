@@ -230,10 +230,23 @@ impl StatusReport {
     /// judges them - so `bitx status` shows the verdict `api --diff` gives. Only the components with a change to
     /// review go to TypeScript, and an unchanged workspace's verdicts come from the cache.
     pub fn with_judged_api(self, ws: &Workspace) -> Self {
+        self.with_judged_api_live(ws, &mut |_, _| {})
+    }
+
+    /// `with_judged_api`, showing the report to `before_judging` once the verdicts that are ready are in (the cached
+    /// ones, and syntax's where it settles them) and before TypeScript judges the rest - with the components it's
+    /// about to judge, whose verdicts are syntax's until then. Not called when there's nothing to judge. The report
+    /// it returns is `with_judged_api`'s.
+    pub fn with_judged_api_live(self, ws: &Workspace, before_judging: &mut dyn FnMut(&StatusReport, &std::collections::BTreeSet<ComponentId>)) -> Self {
         let mut me = self.with_api(ws);
         if let Some(api) = me.api.take() {
             let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
-            crate::api::refine_reviews_with_typescript(ws, &mut list);
+            let mut standing = |api: &std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>, judging: &std::collections::BTreeSet<ComponentId>| {
+                me.api = Some(api.clone());
+                before_judging(&me, judging);
+                me.api = None;
+            };
+            crate::api::refine_reviews_live(ws, &mut list, &mut standing);
             me.api = Some(list.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
         }
         me
@@ -278,9 +291,15 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
                 }
             }
         }
-        // a version the scope doesn't have (a reset dropped it, .bitmap kept): back to the scope's head (legacy)
-        for e in bitmap.entries.iter_mut().filter(|e| !e.is_new() && !e.version().is_empty()) {
-            let Some(model) = ModelComponent::load(r, &e.id()).ok().flatten() else {
+        // a version the scope doesn't have (a reset dropped it, .bitmap kept): back to the scope's head (legacy) - the
+        // models read in parallel, the entries checked in order
+        let models: Vec<Option<ModelComponent>> =
+            bitmap.entries.par_iter().map(|e| if !e.is_new() && !e.version().is_empty() { ModelComponent::load(r, &e.id()).ok().flatten() } else { None }).collect();
+        for (e, model) in bitmap.entries.iter_mut().zip(models) {
+            if e.is_new() || e.version().is_empty() {
+                continue;
+            }
+            let Some(model) = model else {
                 // tagged here, never exported, and the scope lost it (re-initialized): new again (legacy)
                 if e.scope().is_empty() {
                     if let Some(o) = e.value.as_object_mut() {
@@ -366,6 +385,9 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let mut ctx = WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     ctx.lock_first = lock_first;
+    if ws.scope_path.is_dir() {
+        ctx.scan_cache = crate::deps::ScanCache::load(ws.scope_path.join("cache").join("nbit").join("scan-cache.json"));
+    }
     let unmerged: HashSet<ComponentId> = repo.as_ref().map(read_unmerged).transpose()?.unwrap_or_default();
     lap("setup");
 
@@ -395,8 +417,11 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             }
         }
     }
-    // the cache is an optimization; failing to persist it must not fail status
+    // the caches are an optimization; failing to persist them must not fail status
     let _ = cache.save();
+    if let Some(scans) = &ctx.scan_cache {
+        scans.save();
+    }
     lap("stat cache saved");
 
     // auto-tag pending: components (not modified themselves) with a modified transitive dependency
@@ -908,11 +933,8 @@ fn component_status(
     st.deprecated = model.deprecated()
         || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
 
-    // files: relativePath → sha1(content) against the Version's file refs
-    let prefix = format!("{}/", entry.root_dir());
-    let nested: Vec<String> =
-        root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
-    let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
+    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
+    st.file_changes = file_changes;
     if on_disk.is_empty() {
         st.ignored_dir = true;
         st.no_files = !dir_has_any_file(&ws.root.join(entry.root_dir()));
@@ -920,37 +942,6 @@ fn component_status(
     if !entry.main_file().is_empty() && !on_disk.iter().any(|f| f.relative_path == entry.main_file()) {
         st.main_file_missing = true;
     }
-    let mut hashes = std::collections::BTreeMap::new();
-    for f in &on_disk {
-        // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
-        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
-            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(std::fs::read(&f.abs)?))).hash
-        } else {
-            cache.hash(&format!("{prefix}{}", f.relative_path), &f.abs)?
-        };
-        hashes.insert(f.relative_path.clone(), h);
-    }
-    let mut stored: HashMap<String, String> =
-        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
-    // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
-    if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
-        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running bitx import --all-history to fix the corrupted objects", repo.object_path(h).display());
-    }
-    // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
-    // (a nested map makes a broken nested workspace), so its absence isn't a change
-    if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
-        stored.remove(".bitmap");
-    }
-    for (path, hash) in &hashes {
-        match stored.remove(path) {
-            None => st.file_changes.push(FileChange::Added(path.clone())),
-            Some(h) if &h != hash => st.file_changes.push(FileChange::Modified(path.clone())),
-            Some(_) => {}
-        }
-    }
-    let mut removed: Vec<String> = stored.into_keys().collect();
-    removed.sort();
-    st.file_changes.extend(removed.into_iter().map(FileChange::Removed));
 
     // everything else Version.id() hashes: deps, packages, env/extensions, main file (components that
     // exist only on a lane have no main head, and need it as much)
@@ -1072,6 +1063,89 @@ fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::fil
     let Some((dir, _)) = main.split_once('/') else { return false };
     let is_source_dir = files.iter().any(|f| f.relative_path.split_once('/').is_some_and(|(top, _)| top == dir));
     !is_source_dir && pkg_dir.join(&main).is_file()
+}
+
+/// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
+/// content, as versioned), and what was added, modified or removed since the version.
+type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>);
+fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
+    let prefix = format!("{}/", entry.root_dir());
+    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+    let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
+    let mut hashes = std::collections::BTreeMap::new();
+    let mut changes = Vec::new();
+    for f in &on_disk {
+        // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
+        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
+            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(std::fs::read(&f.abs)?))).hash
+        } else {
+            cache.hash(&format!("{prefix}{}", f.relative_path), &f.abs)?
+        };
+        hashes.insert(f.relative_path.clone(), h);
+    }
+    let mut stored: HashMap<String, String> =
+        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+    // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
+    if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
+        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running bitx import --all-history to fix the corrupted objects", repo.object_path(h).display());
+    }
+    // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
+    // (a nested map makes a broken nested workspace), so its absence isn't a change
+    if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
+        stored.remove(".bitmap");
+    }
+    for (path, hash) in &hashes {
+        match stored.remove(path) {
+            None => changes.push(FileChange::Added(path.clone())),
+            Some(h) if &h != hash => changes.push(FileChange::Modified(path.clone())),
+            Some(_) => {}
+        }
+    }
+    let mut removed: Vec<String> = stored.into_keys().collect();
+    removed.sort();
+    changes.extend(removed.into_iter().map(FileChange::Removed));
+    Ok((on_disk, hashes, changes))
+}
+
+/// `status --quick` (legacy's `statusMini`): the components whose files differ from their versions, and the new ones
+/// (not versioned yet), by file contents only - no dependency, config, scope or API check. A component's files are
+/// compared as `status` compares them, so one `status --quick` lists as modified is one `status` lists with file
+/// changes. Writes nothing but the file-hash cache.
+pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId>)> {
+    let bitmap = ws.bitmap()?;
+    let repo = Repository::open(&ws.scope_path).ok();
+    let ignore = WorkspaceIgnore::new(&ws.root, false)?;
+    let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    // (legacy's workspace.listIds: the entries available on the current lane)
+    let found: Vec<(ComponentId, bool, bool)> = bitmap
+        .entries
+        .par_iter()
+        .filter(|e| e.is_available_on_current_lane())
+        .map(|e| -> Result<(ComponentId, bool, bool)> {
+            let id = e.id();
+            if e.version().is_empty() {
+                return Ok((id, true, false));
+            }
+            // (legacy: no version in the scope - nothing to compare with - isn't modified)
+            let version = repo.as_ref().and_then(|r| {
+                ModelComponent::load(r, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(r, &h).ok().flatten()).map(|v| (r, v))
+            });
+            let Some((r, version)) = version else { return Ok((id, false, false)) };
+            if !ws.root.join(e.root_dir()).is_dir() {
+                return Ok((id, false, false));
+            }
+            let (_, _, changes) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
+            Ok((id, false, !changes.is_empty()))
+        })
+        .collect::<Result<_>>()?;
+    let _ = cache.save();
+    let mut modified: Vec<ComponentId> = found.iter().filter(|(_, _, m)| *m).map(|(id, _, _)| id.clone()).collect();
+    let mut new: Vec<ComponentId> = found.iter().filter(|(_, n, _)| *n).map(|(id, _, _)| id.clone()).collect();
+    let by_name = |a: &ComponentId, b: &ComponentId| crate::collate::locale_compare(&a.to_string(), &b.to_string());
+    modified.sort_by(by_name);
+    new.sort_by(by_name);
+    Ok((modified, new))
 }
 
 /// Whether bitx's compile record has the package: compiled before, so a missing dist went missing.

@@ -18,6 +18,39 @@ version this file doesn't describe, and the section becomes the GitHub release's
   release, so the installer URLs always serve the newest.
 - `bitx version --verbose`: the binary's path, how it was installed (npm, Homebrew, the installer) and the command
   that upgrades it.
+- `status --quick`, legacy's flag: the new components, and those whose files changed, from their files alone - no
+  dependency, config or API check (legacy's description). Its `--json` is legacy's `{ modified, newComponents }`,
+  and `--classic` prints legacy's text. On a 134-component workspace it takes about 0.1 s.
+
+### Changed
+
+- `status` in a terminal prints right away. A modified component whose API change the workspace's TypeScript still
+  has to judge shows "checking API…", and the status is redrawn with the verdict when it's ready. When the status
+  is taller than the terminal, the verdicts are added below it instead. The verdicts are the same as before.
+  Redirected output and `--json` still print once, with every verdict. `BITX_STATUS_LIVE=0` or `1` turns the live
+  output off or on.
+- `status`, `api --diff` and the other API checks start TypeScript faster on large workspaces: reading the
+  tsconfig no longer lists every file it would include. That listing took about 0.5 s on a 134-component
+  workspace.
+- `status` no longer reads the components a changed component imports when its verdict comes from the cache.
+- `status` keeps the imports it finds in each file, by the file's content, so unchanged files aren't parsed again.
+  It also reads the components' models in parallel when it checks `.bitmap` against the scope.
+- `BITX_NO_CACHE=1`: `status` and the API checks skip their caches and compute everything again.
+
+### Fixed
+
+- `compile` writes into an env compiler's own output directory (its `getDistDir()`, e.g. `out` for an esbuild
+  compiler whose package.json `main` is `out/extension.js`), as legacy does, instead of refusing anything but `dist`;
+  `status` reads that output when it checks for missing builds.
+- The IDE API (the VS Code extension): absolute paths in Windows form on Windows, local dates on Windows, and deleting
+  components on a lane (`--lane`, `--update-main`, `--range`, as legacy's `deleteComponents`).
+- `status` re-ran TypeScript after an install that rewrote the components' generated linter configs, such as
+  `.eslintrc.json` pointing at a new hash after a bitx upgrade. Cached API verdicts now depend on the content of the
+  files TypeScript reads (code, declarations, JSON), not on their modification times. A rewrite with the same
+  content, or a change to a style, doc or linter config, keeps them.
+- The file-hash cache also compares each file's change time (ctime), as git does, so a change that keeps the size
+  and modification time is still seen. The cached APIs, imports and verdicts are tied to the bitx build that
+  computed them.
 
 ## [0.1.0-alpha.14] - 2026-12-02
 

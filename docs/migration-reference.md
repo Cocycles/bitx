@@ -70,7 +70,7 @@ The legacy aliases work: `s`, `a`, `e`, `t`, `at`, `d`, `E`, `U`, `i`, `c`. Ever
 
 | Legacy | bitx | Difference |
 | --- | --- | --- |
-| `bit status` | `bitx status` | New layout (`--classic` gives legacy's), API verdicts, `--strict` and `--fail-on-error` for CI, `--updates` |
+| `bit status` | `bitx status` | New layout (`--classic` gives legacy's), API verdicts, `--strict` and `--fail-on-error` for CI, `--updates`, `--quick` |
 | `bit install` | `bitx install` | Writes `bit.lock`, and repeat installs are no-ops. Adds `--frozen`, `--lockfile-only`, `--add-missing-deps`, `--accept-registry-integrity`. |
 | `bit outdated` | `bitx update` | Choose packages interactively, or `--yes` for all |
 | `bit tag` | `bitx tag` | The default bump comes from the API (`--from-api`). Builds locally only for `file://` scopes, or with `--build`. |
@@ -195,6 +195,8 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | `BITX_TASK_CACHE=0` | Turns off the build and lint cache |
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |
+| `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
+| `BITX_STATUS_LIVE` | `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
 | `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
 | `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs) |
