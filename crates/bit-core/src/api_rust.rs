@@ -20,7 +20,7 @@ use crate::api::{ApiItem, ApiMember};
 /// The public API of the crate whose root is `main_file` in `dir`; files that couldn't be read or parsed go to
 /// `problems`.
 pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
-    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new() };
+    let mut x = Walk { dir: dir.to_path_buf(), defs: Vec::new(), uses: Vec::new(), impls: Vec::new(), imports: Vec::new(), exporting_wrappers: HashMap::new(), exporting: false, problems: Vec::new(), generated: Vec::new(), hidden: false, mods: Vec::new() };
     x.file(&dir.join(main_file), "", true, true);
     // the type names a macro call is handed (`define!(signed => I256, …)`), where no item of that name is declared:
     // likely what the call defines - recorded as generated, so a type moved into a macro isn't read as removed
@@ -56,6 +56,10 @@ pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String
                 }
                 x.defs.retain(|(i, _)| i.name != name);
                 item.name = name;
+                // (a `pub use` of a hidden item from a public module, itself not hidden, makes it API)
+                if u.public && !u.hidden {
+                    item.release = None;
+                }
                 x.defs.push((item, u.public));
                 added = true;
             }
@@ -64,6 +68,17 @@ pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String
             break;
         }
     }
+    // a glob that resolved in the crate: its items are listed under their names here - its own line (keyed by the
+    // module it came from) would read a moved module (`self::parser::*` → `self::impls::*`) as a removal; only a glob
+    // of another crate's, unread, keeps one
+    let mod_defs: Vec<(ApiItem, bool)> = x.mods.iter().map(|m| (ApiItem { name: m.clone(), ..Default::default() }, false)).collect();
+    let resolved_globs: Vec<String> = x
+        .uses
+        .iter()
+        .filter(|u| u.name == "*" && (resolve(&u.module, &u.target, &x.defs).is_some() || resolve(&u.module, &u.target, &mod_defs).is_some()))
+        .map(|u| format!("{}* from {}", u.module, u.target))
+        .collect();
+    x.defs.retain(|(i, _)| !(i.kind == "module" && resolved_globs.contains(&i.name)));
     problems.extend(x.problems);
     let mut out: Vec<ApiItem> = Vec::new();
     for (item, public) in x.defs {
@@ -71,6 +86,44 @@ pub fn crate_api(dir: &Path, main_file: &str, problems: &mut Vec<(String, String
             out.push(item);
         }
     }
+    out
+}
+
+/// Item tokens without the attributes a macro takes in type position (openssl-sys's
+/// `fn f(a: #[const_ptr_if(ossl300)] X509)`), which aren't Rust until it expands them: an attribute right after
+/// `:`, `(`, `,`, `->`, `*`, `&`, `mut` or `const`.
+fn without_type_attrs(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(at) = rest.find("# [") {
+        let before = rest[..at].trim_end();
+        let word = before.rsplit(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
+        let in_type = ([":", "(", ",", ">", "*", "&"].iter().any(|t| before.ends_with(t)) && !before.ends_with("::")) || matches!(word, "mut" | "const" | "dyn" | "impl");
+        if !in_type {
+            out.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+            continue;
+        }
+        out.push_str(&rest[..at]);
+        // to the attribute's closing bracket
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (i, c) in rest[at + 2..].char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + 2 + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -150,6 +203,12 @@ struct Walk {
     problems: Vec<(String, String)>,
     /// (full name, macro, file, public): type-like names handed to item-position macro calls that aren't items
     generated: Vec<(String, String, String, bool)>,
+    /// walking a `#[doc(hidden)]` item reachable from the crate's root: what it defines is recorded as internal (it
+    /// still compiles for anyone naming it, so becoming hidden isn't a removal)
+    hidden: bool,
+    /// every module the crate declares, by full path (`a::b`): a glob of one is the crate's own, even when nothing
+    /// in it can be read (items a macro generates)
+    mods: Vec<String>,
 }
 
 /// `pub use target as name;` in `module`; `name` is `*` for a glob.
@@ -158,6 +217,8 @@ struct Use {
     name: String,
     target: String,
     public: bool,
+    /// written in (or as) a `#[doc(hidden)]` item
+    hidden: bool,
 }
 
 impl Walk {
@@ -195,15 +256,24 @@ impl Walk {
 
     fn push(&mut self, name: String, kind: &str, signature: String, file: &str, members: Vec<ApiMember>, public: bool) {
         if !self.defs.iter().any(|(i, _)| i.name == name) {
-            self.defs.push((ApiItem { summary: signature.clone(), name, kind: kind.into(), signature, file: file.to_string(), type_only: false, members, ..Default::default() }, public));
+            let release = self.hidden.then(|| "internal".to_string());
+            self.defs.push((ApiItem { summary: signature.clone(), name, kind: kind.into(), signature, file: file.to_string(), type_only: false, members, release, ..Default::default() }, public));
         }
     }
 
     fn item(&mut self, item: &Item, prefix: &str, public_mod: bool, sub_dir: Option<&Path>, file: &str) {
+        // `#[doc(hidden)]`: not API by Rust's convention, but it compiles for anyone naming it - recorded as internal
+        // (a `pub use` can still make it API), so an item becoming hidden is a change to review, never a removal
+        let was = self.hidden;
+        if public_mod && doc_hidden(item_attrs(item)) {
+            self.hidden = true;
+        }
+        self.item_inner(item, prefix, public_mod, sub_dir, file);
+        self.hidden = was;
+    }
+
+    fn item_inner(&mut self, item: &Item, prefix: &str, public_mod: bool, sub_dir: Option<&Path>, file: &str) {
         let named = |ident: &syn::Ident| format!("{prefix}{ident}");
-        // `#[doc(hidden)]`: public for the crate's own macros, not API by Rust's convention - recorded (a `pub use`
-        // can still name it) but never API as it is
-        let public_mod = public_mod && !doc_hidden(item_attrs(item));
         match item {
             Item::Fn(f) if public(&f.vis) => {
                 let sig = tidy(&f.sig.to_token_stream().to_string());
@@ -220,11 +290,48 @@ impl Walk {
                 // ` { .. }`: it has private fields, so code elsewhere can't build it with a literal or match all of it
                 let private_fields = s.fields.iter().any(|f| !public(&f.vis));
                 let sig = format!("{}struct {}{}{}", if non_exhaustive(&s.attrs) { "#[non_exhaustive] " } else { "" }, s.ident, tidy(&s.generics.to_token_stream().to_string()), if private_fields { " { .. }" } else { "" });
+                let mut members: Vec<ApiMember> = members;
+                members.extend(derived_impls(&s.attrs, &s.ident.to_string()));
                 self.push(named(&s.ident), "struct", sig, file, members, public_mod);
             }
             Item::Enum(e) if public(&e.vis) => {
                 let kind = if non_exhaustive(&e.attrs) { "member" } else { "variant" };
-                let members = e.variants.iter().map(|v| member(v.ident.to_string(), kind, tidy(&strip_attrs(&v.to_token_stream().to_string())))).collect();
+                // (a discriminant by its value: `Nil = 0u8` and an implicit first variant are the same `Nil`; one
+                // the counting would give anyway isn't written)
+                let mut next: Option<i128> = Some(0);
+                let members = e
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        let sig = match (&v.fields, &v.discriminant) {
+                            (Fields::Unit, Some((_, expr))) => match int_value(&expr.to_token_stream().to_string()) {
+                                Some(n) if Some(n) == next => {
+                                    next = n.checked_add(1);
+                                    v.ident.to_string()
+                                }
+                                Some(n) => {
+                                    next = n.checked_add(1);
+                                    format!("{} = {n}", v.ident)
+                                }
+                                None => {
+                                    next = None;
+                                    tidy(&strip_attrs(&v.to_token_stream().to_string()))
+                                }
+                            },
+                            (Fields::Unit, None) => {
+                                next = next.and_then(|n| n.checked_add(1));
+                                v.ident.to_string()
+                            }
+                            _ => {
+                                next = next.and_then(|n| n.checked_add(1));
+                                tidy(&strip_attrs(&v.to_token_stream().to_string()))
+                            }
+                        };
+                        member(v.ident.to_string(), kind, sig)
+                    })
+                    .collect();
+                let mut members: Vec<ApiMember> = members;
+                members.extend(derived_impls(&e.attrs, &e.ident.to_string()));
                 let sig = format!("{}enum {}{}", if non_exhaustive(&e.attrs) { "#[non_exhaustive] " } else { "" }, e.ident, tidy(&e.generics.to_token_stream().to_string()));
                 self.push(named(&e.ident), "enum", sig, file, members, public_mod);
             }
@@ -254,6 +361,25 @@ impl Walk {
                 let sig = tidy(&format!("static {}: {}", s.ident, s.ty.to_token_stream()));
                 self.push(named(&s.ident), "variable", sig, file, Vec::new(), public_mod);
             }
+            Item::ForeignMod(fm) => {
+                // `extern "C" { pub fn …; pub static …; }`: bindings crates (`-sys`) export these
+                for fi in &fm.items {
+                    match fi {
+                        syn::ForeignItem::Fn(f) if public(&f.vis) => {
+                            let sig = tidy(&f.sig.to_token_stream().to_string());
+                            self.push(named(&f.sig.ident), "function", sig, file, Vec::new(), public_mod);
+                        }
+                        syn::ForeignItem::Static(s) if public(&s.vis) => {
+                            let sig = tidy(&format!("static {}: {}", s.ident, s.ty.to_token_stream()));
+                            self.push(named(&s.ident), "variable", sig, file, Vec::new(), public_mod);
+                        }
+                        syn::ForeignItem::Type(t) if public(&t.vis) => {
+                            self.push(named(&t.ident), "type", format!("type {}", t.ident), file, Vec::new(), public_mod);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Item::Macro(m) if m.ident.is_some() => {
                 let ident = m.ident.as_ref().expect("ident");
                 // a macro's definition: exported ones live at the crate root, whatever module defines them - also one
@@ -270,7 +396,22 @@ impl Walk {
                 // a macro wrapping items, as crates gate modules by feature (`cfg_net! { pub mod net; }`): its body,
                 // when it parses as items, is what it expands to
                 let mac = m.mac.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
-                if let Ok(body) = syn::parse2::<syn::File>(m.mac.tokens.clone()) {
+                if mac == "cfg_if" {
+                    // `cfg_if! { if #[cfg(…)] { items } else { items } }`: every branch's items (the first of a name
+                    // wins: which branch builds depends on the target)
+                    for tt in m.mac.tokens.clone() {
+                        if let proc_macro2::TokenTree::Group(g) = tt {
+                            if g.delimiter() == proc_macro2::Delimiter::Brace {
+                                if let Ok(body) = syn::parse2::<syn::File>(g.stream()) {
+                                    self.items(&body.items, prefix, public_mod, sub_dir, file);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                let body = syn::parse2::<syn::File>(m.mac.tokens.clone()).or_else(|e| syn::parse_str::<syn::File>(&without_type_attrs(&m.mac.tokens.to_string())).map_err(|_| e));
+                if let Ok(body) = body {
                     let was = std::mem::replace(&mut self.exporting, self.exporting_wrappers.get(&mac).copied().unwrap_or(false));
                     self.items(&body.items, prefix, public_mod, sub_dir, file);
                     self.exporting = was;
@@ -278,7 +419,11 @@ impl Walk {
                     // a macro generating items from its arguments (`define!(signed => I256, …)`): the type-like names
                     // it's handed (no expansion here: what it defines can't be read)
                     let mut names = Vec::new();
-                    type_like_idents(&m.mac.tokens.to_string(), &mut names);
+                    // (macros that never define an item: a compile-time error, an assertion, a log line)
+                    const NOT_ITEMS: &[&str] = &["compile_error", "assert", "assert_eq", "assert_ne", "debug_assert", "static_assertions", "const_assert", "println", "eprintln", "include", "include_str", "include_bytes", "concat", "env", "option_env", "cfg"];
+                    if !NOT_ITEMS.contains(&mac.as_str()) {
+                        type_like_idents(&m.mac.tokens.to_string(), &mut names);
+                    }
                     for n in names {
                         self.generated.push((format!("{prefix}{n}"), mac.clone(), file.to_string(), public_mod));
                     }
@@ -300,7 +445,7 @@ impl Walk {
                     } else {
                         self.push(format!("{prefix}{name}"), "re-export", format!("pub use {path}"), file, Vec::new(), public_mod);
                     }
-                    self.uses.push(Use { module: prefix.to_string(), name, target: path, public: public_mod });
+                    self.uses.push(Use { module: prefix.to_string(), name, target: path, public: public_mod, hidden: self.hidden });
                 }
             }
             Item::Mod(m) => {
@@ -308,6 +453,7 @@ impl Walk {
                 // convention, a `_module`'s (documentation and macro support: `_tutorial`, `_private`)
                 let public_mod = public_mod && public(&m.vis) && !m.ident.to_string().starts_with('_');
                 let inner = format!("{prefix}{}::", m.ident);
+                self.mods.push(format!("{prefix}{}", m.ident));
                 match &m.content {
                     Some((_, items)) => {
                         let dir = sub_dir.map(|d| d.join(m.ident.to_string()));
@@ -418,7 +564,17 @@ fn type_like_idents(tokens: &str, out: &mut Vec<String>) {
     let mut word = String::new();
     let mut qualifier = false;
     let chars: Vec<char> = tokens.chars().collect();
+    // (a string literal's words name nothing: `compile_error!("The … Please …")`)
+    let mut in_string = false;
     for (i, &c) in chars.iter().enumerate() {
+        if c == '"' && (i == 0 || chars[i - 1] != '\\') {
+            in_string = !in_string;
+            word.clear();
+            continue;
+        }
+        if in_string {
+            continue;
+        }
         if c.is_alphanumeric() || c == '_' {
             word.push(c);
             continue;
@@ -436,6 +592,36 @@ fn type_like_idents(tokens: &str, out: &mut Vec<String>) {
     if !word.is_empty() && word.chars().next().is_some_and(char::is_uppercase) && word != "Self" && !out.contains(&word) {
         out.push(word);
     }
+}
+
+/// The trait impls a `#[derive(…)]` writes (`impl Copy`, `impl Clone`…), keyed like a written impl's, so a manual
+/// impl replaced by a derive (or the other way) isn't a removal.
+fn derived_impls(attrs: &[Attribute], ty: &str) -> Vec<ApiMember> {
+    let mut out = Vec::new();
+    for a in attrs.iter().filter(|a| a.path().is_ident("derive")) {
+        let Ok(list) = a.meta.require_list() else { continue };
+        for t in list.tokens.to_string().split(',') {
+            let t = t.trim().rsplit("::").next().unwrap_or("").trim().to_string();
+            if !t.is_empty() {
+                out.push(member(format!("impl {t}"), "impl", format!("impl {t} for {ty}")));
+            }
+        }
+    }
+    out
+}
+
+/// An integer literal's value, whatever its suffix or base (`0u8`, `0x1F`, `1_000`, `-1`); None for anything else.
+fn int_value(lit: &str) -> Option<i128> {
+    let t: String = lit.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(r) => (true, r.to_string()),
+        None => (false, t),
+    };
+    let (radix, digits) = if let Some(h) = t.strip_prefix("0x") { (16, h) } else if let Some(b) = t.strip_prefix("0b") { (2, b) } else if let Some(o) = t.strip_prefix("0o") { (8, o) } else { (10, t.as_str()) };
+    // (a type suffix: `u8`, `i32`, `usize`)
+    let digits = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"].iter().find_map(|s| digits.strip_suffix(s)).unwrap_or(digits);
+    let n = i128::from_str_radix(digits, radix).ok()?;
+    Some(if neg { -n } else { n })
 }
 
 /// A path with its named lifetimes left out, as elision writes it: `From<&'a Fields>` → `From<&Fields>`,
@@ -572,6 +758,10 @@ mod tests {
         let mut names = Vec::new();
         type_like_idents("unsigned => U256, signed => I256, unsigned_wide => u128, bits => 256, path => crate::Thing", &mut names);
         assert_eq!(names, vec!["U256", "I256", "Thing"]);
+        let mut names = Vec::new();
+        type_like_idents("\"The `zerocopy` feature is unstable. Please pass RUSTFLAGS\"", &mut names);
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!((int_value("0u8"), int_value("0x1F"), int_value("1_000"), int_value("-1"), int_value("A + 1")), (Some(0), Some(31), Some(1000), Some(-1), None));
         assert_eq!(elide_lifetimes("From<&'a Fields>"), "From<&Fields>");
         assert_eq!(elide_lifetimes("PartialEq<&'a str>"), "PartialEq<&str>");
         assert_eq!(elide_lifetimes("Into<Cow<'a, str>>"), "Into<Cow<str>>");
@@ -622,7 +812,9 @@ mod tests {
         // defined inside a wrapper that exports it
         assert!(items.iter().any(|i| i.name == "join" && i.kind == "macro"), "{items:#?}");
         let hidden = api(&[("src/lib.rs", "#[doc(hidden)]\npub mod support { pub fn poll_fn() {} }\n#[doc(hidden)]\npub fn internal() {}\npub fn open() {}\n")]);
-        assert_eq!(hidden.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["open"], "doc(hidden) isn't API");
+        // doc(hidden) isn't API: kept, as internal (it still compiles for anyone naming it, so hiding it isn't a removal)
+        assert_eq!(hidden.iter().filter(|i| i.release.is_none()).map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["open"], "doc(hidden) isn't API");
+        assert!(hidden.iter().filter(|i| i.name != "open").all(|i| i.release.as_deref() == Some("internal")), "{hidden:#?}");
         let underscored = api(&[("src/lib.rs", "pub mod _tutorial { pub fn chapter() {} }\npub fn open() {}\n")]);
         assert_eq!(underscored.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), vec!["open"], "a _module isn't API");
     }
@@ -633,6 +825,23 @@ mod tests {
         let new = api(&[("src/lib.rs", "use std::fmt::Debug;\npub struct Str;\nimpl From<String> for Str { fn from(_: String) -> Self { Str } }\nimpl Debug for Str {}\n")]);
         assert_eq!(crate::api::diff(&old, &new), vec![], "the same impls");
         assert_eq!(short_paths("From<&'_ std::string::String>"), "From<&'_ String>");
+    }
+
+    /// a bindings crate's `extern "C"` functions and statics, also inside `cfg_if!` and inside a macro whose body
+    /// takes attributes in type position (openssl-sys's `const_ptr_api!`), and a glob of a module only macros fill
+    #[test]
+    fn reads_foreign_items_and_macro_wrapped_ones() {
+        let items = api(&[
+            ("src/lib.rs", "pub use stack::*;\nmod stack;\nextern \"C\" { pub fn PEM_read(bio: *mut u8) -> i32; pub static ERR: i32; fn hidden(); }\ncfg_if::cfg_if! { if #[cfg(ossl300)] { pub struct Sha1(u8); } else { pub struct Sha1(u16); } }\nconst_ptr_api! { extern \"C\" { pub fn i2d_X509(x: #[const_ptr_if(ossl300)] X509, buf: *mut #[const_ptr_if(ossl110)] u8) -> i32; } }\n"),
+            ("src/stack.rs", "stack!(stack_st_X509);\n"),
+        ]);
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        for n in ["PEM_read", "ERR", "Sha1", "i2d_X509"] {
+            assert!(names.contains(&n), "{n} in {names:?}");
+        }
+        assert!(!names.contains(&"hidden") && !names.iter().any(|n| n.starts_with("* from")), "{names:?}");
+        assert_eq!(without_type_attrs("fn f (x : # [a (b)] X , y : * mut # [c] Y) ;"), "fn f (x :  X , y : * mut  Y) ;");
+        assert_eq!(without_type_attrs("# [cfg (x)] pub fn f () ;"), "# [cfg (x)] pub fn f () ;");
     }
 
     #[test]

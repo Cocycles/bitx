@@ -142,7 +142,28 @@ fn root_package_main(root: &Path) -> Option<String> {
     npm_main_file(root, &pj, pj["name"].as_str())
 }
 
-/// The repo's own package: a root package.json with a name, not `private`, whose entry exists. A root that also
+/// Whether a package.json's package gets published: not `private`, or private only so that nobody runs `npm publish`
+/// from the source folder - published from a build folder (`dist/`, `lib/`, `npm/`) by a script instead: it has a
+/// `publishConfig`, or a script that publishes, deploys, releases or packages it (typeorm's `gulp package`,
+/// apollo-client's `deploy.sh`, `prepdist`) - not one deploying an app (to Vercel, Netlify, Firebase, a container) or
+/// packaging a desktop app.
+pub fn publishes(pj: &Value) -> bool {
+    if pj["private"].as_bool() != Some(true) {
+        return true;
+    }
+    if pj.get("publishConfig").is_some_and(|c| !c.is_null()) {
+        return true;
+    }
+    let app_tools = ["vercel", "netlify", "firebase", "wrangler", "docker", "heroku", "gh-pages", "surge", "electron-builder", "electron-forge", "vsce", "expo ", "eas ", "next ", "serverless", "sls "];
+    pj["scripts"].as_object().into_iter().flatten().any(|(name, cmd)| {
+        let cmd = cmd.as_str().unwrap_or_default();
+        let by_name = ["deploy", "publish", "release", "package", "prepdist", "dist:publish"].contains(&name.as_str()) || name.starts_with("publish:") || name.starts_with("release:");
+        let by_command = cmd.contains("npm publish") || cmd.contains("yarn publish") || cmd.contains("pnpm publish") || cmd.contains("changeset publish") || cmd.contains("release-it") || cmd.contains("semantic-release");
+        (by_name || by_command) && !app_tools.iter().any(|t| cmd.contains(t))
+    })
+}
+
+/// The repo's own package: a root package.json with a name, published (`publishes`), whose entry exists. A root that also
 /// declares a workspace (npm/yarn `workspaces`, pnpm-workspace.yaml - often only pnpm settings, or a demo/examples
 /// list - a Cargo workspace) counts only when its package.json declares an entry of its own (`exports`, `main`,
 /// `module`, `types`, `source`): a monorepo's root without one is just the workspace. Its path is "." - the one
@@ -151,7 +172,7 @@ fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Disco
     let Ok(src) = fs::read_to_string(root.join("package.json")) else { return Ok(None) };
     let Ok(pj) = serde_json::from_str::<Value>(&src) else { return Ok(None) };
     let Some(package) = pj["name"].as_str().filter(|n| !n.is_empty()).map(String::from) else { return Ok(None) };
-    if pj["private"].as_bool() == Some(true) {
+    if !publishes(&pj) {
         return Ok(None);
     }
     let declares_entry = ["exports", "main", "module", "types", "typings", "source"].iter().any(|k| !pj[*k].is_null());
@@ -1290,6 +1311,11 @@ mod tests {
         assert_eq!(found(&named)[0].1, "utils");
         // private, a monorepo root, no entry, no name: not a component
         assert!(found(&repo(json!({ "name": "app", "private": true, "main": "index.js" }), &["index.js"])).is_empty());
+        // private only against publishing the source folder: published by a script or with a publishConfig (typeorm,
+        // @apollo/client); an app's deploy script doesn't count
+        assert_eq!(found(&repo(json!({ "name": "typeorm", "private": true, "main": "./index.js", "scripts": { "package": "gulp package" } }), &["index.js"])).len(), 1);
+        assert_eq!(found(&repo(json!({ "name": "@apollo/client", "private": true, "main": "./index.js", "publishConfig": { "access": "public" } }), &["index.js"])).len(), 1);
+        assert!(found(&repo(json!({ "name": "site", "private": true, "main": "index.js", "scripts": { "deploy": "vercel --prod" } }), &["index.js"])).is_empty());
         // a monorepo root (workspaces) is just the workspace unless its package.json declares an entry of its own
         assert!(found(&repo(json!({ "name": "mono", "workspaces": ["packages/*"] }), &["index.js"])).is_empty());
         assert_eq!(found(&repo(json!({ "name": "both", "workspaces": ["demo"], "exports": { ".": { "default": "./dist/both.mjs" } } }), &["src/index.ts"]))[0].0, ".");

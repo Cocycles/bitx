@@ -197,7 +197,7 @@ fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std:
         crate::progress::log(&format!("api: {id}: {NOT_FULLY_ANALYSED} - {why}"));
         x.problems.push((main.clone(), format!("{NOT_FULLY_ANALYSED}: {why}")));
     }
-    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: pj["private"].as_bool() == Some(true) }
+    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: !crate::workspace::manifest::publishes(&pj) }
 }
 
 /// The problem a package's API carries when reading it went over the extractor's budget: what it inherits from bases
@@ -284,8 +284,25 @@ fn mark_consumer_implemented(items: &mut [ApiItem], entries: &mut [EntryApi]) {
         }
         taken = next;
     }
+    // what the package hands out (a function's, a class's or an API object's method's result: stripe's
+    // `elements(): StripeElements`): consumers get it from the package, so it isn't theirs to implement, even when
+    // they hand it back (`confirmPayment({ elements })`) - a member added is to review, not breaking
+    let mut handed_out: HashSet<String> = HashSet::new();
+    let returns_of = |sig: &str, out: &mut HashSet<String>| {
+        if let Some((_, _, ret)) = callable(sig) {
+            out.extend(taken_idents(&ret));
+        }
+    };
+    for i in &all {
+        match i.kind.as_str() {
+            "function" => returns_of(&i.summary, &mut handed_out),
+            "class" => i.members.iter().filter(|m| !m.internal && m.kind == "method").for_each(|m| returns_of(&m.signature, &mut handed_out)),
+            "interface" if !taken.contains(&i.name) => i.members.iter().filter(|m| !m.internal && m.kind == "method").for_each(|m| returns_of(&m.signature, &mut handed_out)),
+            _ => {}
+        }
+    }
     for i in items.iter_mut().chain(entries.iter_mut().flat_map(|e| e.items.iter_mut())) {
-        if (i.kind == "interface" || (i.kind == "type" && !i.members.is_empty())) && !i.implemented && taken.contains(&i.name) {
+        if (i.kind == "interface" || (i.kind == "type" && !i.members.is_empty())) && !i.implemented && taken.contains(&i.name) && !handed_out.contains(&i.name) {
             i.consumer_implemented = true;
         }
     }
@@ -318,10 +335,16 @@ fn taken_idents(ty: &str) -> Vec<String> {
 /// package.json's `types`/`typings` for the main entry, else the `.d.ts` beside it), when they're there.
 fn typed_entry(dir: &Path, main_file: &str, pj: &Value) -> String {
     let js = [".js", ".cjs", ".mjs", ".jsx"].iter().any(|e| main_file.ends_with(e));
-    if !js {
-        return main_file.to_string();
-    }
     let declared = ["types", "typings"].iter().filter_map(|k| pj[*k].as_str()).map(|t| t.trim_start_matches("./").to_string());
+    if !js {
+        // a TypeScript source entry whose package ships hand-written declarations instead (`"types":
+        // "types/index.d.ts"`, checked in, outside the build's output): those are what consumers compile against
+        const BUILD_DIRS: &[&str] = &["dist", "lib", "build", "out", "es", "esm", "cjs", "umd", "dts", "typings-out"];
+        let hand_written = declared
+            .filter(|t| t.ends_with(".d.ts") && !BUILD_DIRS.contains(&t.split('/').next().unwrap_or_default()) && t.contains('/'))
+            .find(|t| dir.join(t).is_file());
+        return hand_written.unwrap_or_else(|| main_file.to_string());
+    }
     declaration_beside(main_file).into_iter().chain(declared).find(|f| dir.join(f).is_file()).unwrap_or_else(|| main_file.to_string())
 }
 
@@ -1818,6 +1841,24 @@ mod tests {
         assert_eq!(generics_verdict("interface Box<T>", "interface Box<T, U = string>").map(|v| v.0), Some(FEATURE));
         assert_eq!(generics_verdict("struct A<T>", "struct A<T>"), None);
         assert_eq!(generics_verdict("struct A<'a, T>", "struct A<T>").map(|v| v.0), Some(REVIEW));
+        // by position: a renamed parameter is the same one; one added with a default is compatible
+        assert_eq!(generics_verdict("type Newable<T> = X", "type Newable<TInstance = unknown> = X").map(|v| v.0), Some(FEATURE));
+        assert_eq!(generics_verdict("class ObservableQuery<T>", "class ObservableQuery<TData = any, TVariables = OperationVariables>").map(|v| v.0), Some(FEATURE));
+        assert_eq!(generics_verdict("class A<T>", "class A<U>").map(|v| v.0), Some(COMPATIBLE));
+        assert_eq!(generics_verdict("class A<T = string>", "class A<T>").map(|v| v.0), Some(BREAKING));
+        // fewer type parameters: the one gone by name (@apollo/client 3.4: `<V, K extends keyof V, D = any>` → `<V, D = any>`)
+        assert_eq!(generics_verdict("interface F<V, K extends keyof V, D = any>", "interface F<V, D = any>"), Some((BREAKING, "type parameter `K` removed".into())));
+        // a Rust function's type parameter the arguments don't determine: every call names it (fastlanes 0.6.2)
+        let call = |b: &str, a: &str| callable_verdict(b, a).map(|v| v.0);
+        assert_eq!(call("fn t(input: &[u64; 16])", "fn t<T: FastLanes>(input: &[u64; 16])"), Some(BREAKING));
+        assert_eq!(call("fn t<T: FastLanes>(input: &[u64; 16])", "fn t(input: &[u64; 16])"), Some(BREAKING));
+        assert_eq!(call("fn t(input: &[u64])", "fn t<T: AsRef<[u64]>>(input: T)"), Some(REVIEW));
+        assert_eq!(call("fn t<T>(x: T)", "fn t(x: u32)"), Some(REVIEW));
+        assert_eq!(call_shapes_accepted("fn t<T: X>(a: u32)", &["fn t(a: u32)".into()]), None);
+        // a callback called with fewer arguments (class-transformer 0.3.2), a closure with another arity
+        assert_eq!(call("Transform(transformFn: (value: any, obj: any, type: TransformationType) => any)", "Transform(transformFn: (params: TransformFnParams) => any)"), Some(BREAKING));
+        assert_eq!(call("on(cb: (a: string) => void)", "on(cb: (a: string, b: number) => void)"), Some(REVIEW));
+        assert_eq!(call("fn each(f: impl Fn(u32))", "fn each(f: impl Fn(u32, u32))"), Some(BREAKING));
         // redundant parentheses aren't a different type; a function type's own parameter list stays
         assert_eq!(unwrap_parens("(A | B)"), "A | B");
         assert_eq!(unwrap_parens("((A))"), "A");
@@ -1829,6 +1870,10 @@ mod tests {
         let mut c = ApiChange { name: "postConstruct".into(), kind: "variable".into(), change: "changed".into(), before: Some("const postConstruct = propertyEventDecorator(…)".into()), after: Some("const postConstruct: () => (target: { constructor: NewableFunction }, propertyKey: string) => void".into()), verdict: String::new(), reason: None, probe: false };
         classify(&mut c, None);
         assert_eq!(c.verdict, REVIEW, "{c:?}");
+        // an exhaustive enum variant gaining a field breaks building and matching it
+        assert_eq!(variant_verdict("Typescript { options: Value, esm: bool }", "Typescript { options: Value, esm: bool, ts: TsFrom }").0, BREAKING);
+        assert_eq!(variant_verdict("A(u32)", "A(u64)").0, REVIEW);
+        assert_eq!(variant_verdict("A(u32)", "A(u32, String)").0, BREAKING);
         // a required trait item's new signature breaks implementors; renamed parameters alone don't
         let req = |b: &str, a: &str| {
             let mut c = ApiChange { name: "Guard.check".into(), kind: "required".into(), change: "changed".into(), before: Some(b.into()), after: Some(a.into()), verdict: String::new(), reason: None, probe: false };
@@ -2760,6 +2805,24 @@ mod tests {
         assert_eq!(c.verdict, REVIEW);
     }
 
+    /// private but published by a script (apollo-client 2.3.3's deploy.sh): its changes keep their verdicts; a
+    /// TypeScript entry whose package ships hand-written declarations (stripe-js's `types/index.d.ts`) is read from them
+    #[test]
+    fn published_private_packages_and_hand_written_declarations() {
+        let dir = std::env::temp_dir().join(format!("bitx-api-published-{}", uuid::Uuid::new_v4().simple()));
+        for (side, decl) in [("old", "export interface Options { a: string }\nexport declare const load: () => void;\n"), ("new", "export declare const load: () => void;\n")] {
+            std::fs::create_dir_all(dir.join(side).join("types")).unwrap();
+            std::fs::write(dir.join(side).join("index.ts"), "export const load = () => {};\n").unwrap();
+            std::fs::write(dir.join(side).join("types/index.d.ts"), decl).unwrap();
+            std::fs::write(dir.join(side).join("package.json"), r#"{ "name": "lib", "private": true, "types": "types/index.d.ts", "scripts": { "deploy": "./scripts/deploy.sh" } }"#).unwrap();
+        }
+        let (old, new) = (package_api("x", &dir.join("old"), "index.ts"), package_api("x", &dir.join("new"), "index.ts"));
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!new.private);
+        let d = package_diff(&old, &new);
+        assert_eq!(summary(&d), vec![("Options".to_string(), "removed".to_string(), BREAKING.to_string())], "{d:#?}");
+    }
+
     /// required type parameters added to a class, interface or type alias break references written without them; ones
     /// with defaults, or a function's (inferred at calls), don't. An object alias that became an alias of a generic
     /// base type leaves its members to review (TypeScript looks them up through the alias)
@@ -3361,6 +3424,8 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
         }
         if o.ty.is_empty() && !n.ty.is_empty() && o.rest == n.rest {
             found.push((REVIEW, format!("parameter {} type now written out (was inferred): likely the same", name(n))));
+        } else if let Some(reason) = callback_arity_change(&o.ty, &n.ty) {
+            found.push((BREAKING, format!("parameter {}: {reason}", name(n))));
         } else if unwrap_parens(&o.ty) != unwrap_parens(&n.ty) || o.rest != n.rest {
             found.push((REVIEW, format!("parameter {} type changed", name(n))));
         } else if !o.optional && n.optional {
@@ -3408,7 +3473,9 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
         found.push((REVIEW, "return type changed".into()));
     }
     if og != ng {
-        found.push((REVIEW, "type parameters changed".into()));
+        let rust = one_line(before).split('(').next().is_some_and(|h| h.starts_with("fn ") || h.contains(" fn "));
+        let types = |ps: &[Param]| ps.iter().map(|p| p.ty.clone()).collect::<Vec<_>>().join(",");
+        found.extend(fn_generics_changes(&og, &ng, &types(&op), &types(&np), &nr, rust));
     }
     if found.is_empty() {
         return Some((COMPATIBLE, "parameter names only".into()));
@@ -3416,6 +3483,97 @@ fn callable_verdict(before: &str, after: &str) -> Option<(&'static str, String)>
     let worst = found.iter().map(|(v, _)| verdict_rank(v)).max().unwrap_or(0);
     let reasons: Vec<String> = found.iter().filter(|(v, _)| verdict_rank(v) == worst).map(|(_, r)| r.clone()).collect();
     Some((found.iter().find(|(v, _)| verdict_rank(v) == worst).unwrap().0, reasons.join("; ")))
+}
+
+/// A function-typed parameter (a callback the caller passes) whose calls changed arity: in TypeScript, called with
+/// fewer arguments than before rejects every callback using the ones gone (`(value, obj, type) => …` →
+/// `(params) => …`); a Rust closure (`impl Fn(A, B)`, `Box<dyn FnMut(A)>`) must take exactly what it's called with,
+/// so any change breaks them. None when it isn't a callback or the arity is the same.
+fn callback_arity_change(old: &str, new: &str) -> Option<String> {
+    let (o, n) = (unwrap_parens(old), unwrap_parens(new));
+    let rust_fn = |t: &str| ["Fn(", "FnMut(", "FnOnce(", "fn("].iter().find_map(|k| t.find(k).map(|i| t[i..].to_string()));
+    let (o_fn, n_fn, rust) = match (rust_fn(&o), rust_fn(&n)) {
+        (Some(a), Some(b)) => (a, b, true),
+        _ if o.starts_with('(') && n.starts_with('(') && o.contains("=>") && n.contains("=>") => (o.clone(), n.clone(), false),
+        _ => return None,
+    };
+    let (_, op, _) = callable(&o_fn)?;
+    let (_, np, _) = callable(&n_fn)?;
+    let (was, now) = (op.len(), np.len());
+    let plural = |k: usize| if k == 1 { "argument" } else { "arguments" };
+    match () {
+        _ if rust && was != now => Some(format!("the closure is now called with {now} {}, was {was}: closures written for it stop compiling", plural(now))),
+        _ if !rust && now < was && !op.iter().any(|p| p.rest) => Some(format!("the callback is now called with {now} {}, was {was}: callbacks using the others stop compiling", plural(now))),
+        _ => None,
+    }
+}
+
+/// How a function's type parameters changed for its calls (`og`/`ng` as written, `<T: Bound>`). In Rust a call
+/// either lets every type parameter be inferred or names them all (`f::<T>(…)`), so: one removed that the arguments
+/// didn't determine was named by every call, and one added that neither the arguments nor the result determine must
+/// be named by every call - both break them. The rest (TypeScript's defaults to `unknown`) is to review.
+fn fn_generics_changes(og: &str, ng: &str, old_params: &str, new_params: &str, new_ret: &str, rust: bool) -> Vec<(&'static str, String)> {
+    let names = |g: &str| type_generics(&format!("f{g}")).unwrap_or_default().into_iter().map(|(n, _)| n).filter(|n| !n.starts_with('\'') && !n.is_empty()).collect::<Vec<_>>();
+    let (old, new) = (names(og), names(ng));
+    let uses = |s: &str, w: &str| replace_word(s, w, "\u{0}") != s;
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    if old.len() == new.len() {
+        return vec![(REVIEW, "type parameters changed".into())];
+    }
+    for o in old.iter().filter(|o| !new.contains(o)) {
+        if rust && !uses(old_params, o) {
+            out.push((BREAKING, format!("type parameter `{o}` removed: the arguments didn't determine it, so every call named it (`::<…>`)")));
+        } else {
+            out.push((REVIEW, format!("type parameter `{o}` removed: calls naming the type parameters (`::<…>`) stop compiling")));
+        }
+    }
+    for n in new.iter().filter(|n| !old.contains(n)) {
+        if rust && !uses(new_params, n) && !uses(new_ret, n) {
+            out.push((BREAKING, format!("type parameter `{n}` added that the arguments don't determine: every call must name it (`::<…>`)")));
+        } else {
+            out.push((REVIEW, format!("type parameter `{n}` added: calls naming the type parameters (`::<…>`) must name it too")));
+        }
+    }
+    if out.is_empty() {
+        out.push((REVIEW, "type parameters changed".into()));
+    }
+    out
+}
+
+/// How an exhaustive enum variant's fields changed: `A { x: T }` / `A(T, U)` - fields added, removed or reordered (a
+/// tuple variant's arity) break building and matching it; only a type changed is to review.
+fn variant_verdict(before: &str, after: &str) -> (&'static str, Option<String>) {
+    let fields = |sig: &str| -> Option<(bool, Vec<(String, String)>)> {
+        let s = one_line(sig);
+        let (open, close, named) = match (s.find('{'), s.find('(')) {
+            (Some(b), p) if p.is_none_or(|p| b < p) => (b, s.rfind('}')?, true),
+            (_, Some(p)) => (p, s.rfind(')')?, false),
+            _ => return Some((true, Vec::new())),
+        };
+        let inner = &s[open + 1..close];
+        let parts: Vec<(String, String)> = split_top(inner, ',')
+            .into_iter()
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty())
+            .enumerate()
+            .map(|(i, f)| if named { let (n, t) = f.split_once(':').unwrap_or((&f, "")); (n.trim().trim_start_matches("pub ").to_string(), t.trim().to_string()) } else { (i.to_string(), f) })
+            .collect();
+        Some((named, parts))
+    };
+    let (Some((_, old)), Some((_, new))) = (fields(before), fields(after)) else { return (REVIEW, Some("variant's fields changed".into())) };
+    let added: Vec<&str> = new.iter().filter(|(n, _)| !old.iter().any(|(o, _)| o == n)).map(|(n, _)| n.as_str()).collect();
+    let removed: Vec<&str> = old.iter().filter(|(o, _)| !new.iter().any(|(n, _)| n == o)).map(|(o, _)| o.as_str()).collect();
+    if !added.is_empty() || !removed.is_empty() {
+        let mut parts = Vec::new();
+        if !added.is_empty() {
+            parts.push(format!("field{} {} added", if added.len() == 1 { "" } else { "s" }, added.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+        }
+        if !removed.is_empty() {
+            parts.push(format!("field{} {} removed", if removed.len() == 1 { "" } else { "s" }, removed.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")));
+        }
+        return (BREAKING, Some(format!("{}: building it or matching it without `..` elsewhere no longer compiles", parts.join(", "))));
+    }
+    (REVIEW, Some("variant's field types changed".into()))
 }
 
 /// The generic parameters of a type's declaration (`struct ZipFile<'a, R: Read>`, `interface Box<T = string>`):
@@ -3457,35 +3615,59 @@ fn type_generics(sig: &str) -> Option<Vec<(String, bool)>> {
     )
 }
 
-/// How a type's generic parameters changed for code naming it: a type or const parameter added without a default, or
-/// one removed, breaks it; a lifetime added or removed is to review. None when they didn't change.
+/// How a type's generic parameters changed for code naming it, matched by position (a parameter renamed - `T` to
+/// `TInstance` - is the same one): a type or const parameter added without a default, one removed, or a default
+/// taken away breaks it; one added with a default, or a default given, is compatible; lifetimes added or removed are
+/// to review. None when they didn't change.
 fn generics_verdict(before: &str, after: &str) -> Option<(&'static str, String)> {
     let old = type_generics(before).unwrap_or_default();
     let new = type_generics(after).unwrap_or_default();
     if old == new {
         return None;
     }
-    let lifetime = |n: &str| n.starts_with('\'');
+    let lifetime = |n: &String| n.starts_with('\'');
+    let (old_lt, old_ty): (Vec<&(String, bool)>, Vec<&(String, bool)>) = old.iter().partition(|(n, _)| lifetime(n));
+    let (new_lt, new_ty): (Vec<&(String, bool)>, Vec<&(String, bool)>) = new.iter().partition(|(n, _)| lifetime(n));
     let mut found: Vec<(&'static str, String)> = Vec::new();
-    for (n, default) in &new {
-        if old.iter().any(|(o, _)| o == n) {
-            continue;
-        }
-        if lifetime(n) {
-            found.push((REVIEW, format!("lifetime `{n}` added")));
-        } else if *default {
-            found.push((FEATURE, format!("type parameter `{n}` added, with a default")));
-        } else {
-            found.push((BREAKING, format!("type parameter `{n}` added without a default: every use naming the type must pass it")));
+    for (i, (n, default)) in new_ty.iter().enumerate() {
+        match old_ty.get(i) {
+            // the same position: renamed or not, the same parameter to its users
+            Some((_, old_default)) => {
+                if *old_default && !*default {
+                    found.push((BREAKING, format!("type parameter `{n}` lost its default: every use naming the type must pass it")));
+                } else if !*old_default && *default {
+                    found.push((FEATURE, format!("type parameter `{n}` got a default")));
+                }
+            }
+            None if *default => found.push((FEATURE, format!("type parameter `{n}` added, with a default"))),
+            None => found.push((BREAKING, format!("type parameter `{n}` added without a default: every use naming the type must pass it"))),
         }
     }
-    for (o, _) in &old {
-        if !new.iter().any(|(n, _)| n == o) {
-            found.push(if lifetime(o) { (REVIEW, format!("lifetime `{o}` removed")) } else { (BREAKING, format!("type parameter `{o}` removed")) });
+    // (fewer of them: the one gone by name when the others kept theirs - `<V, K, D = any>` → `<V, D = any>` lost `K`)
+    let gone: Vec<&String> = old_ty.iter().map(|(n, _)| n).filter(|n| !new_ty.iter().any(|(m, _)| m == *n)).collect();
+    let by_name = old_ty.len() > new_ty.len() && gone.len() == old_ty.len() - new_ty.len();
+    if by_name {
+        found.retain(|(_, r)| !r.starts_with("type parameter `"));
+        for (n, default) in &new_ty {
+            match old_ty.iter().find(|(o, _)| o == n) {
+                Some((_, true)) if !*default => found.push((BREAKING, format!("type parameter `{n}` lost its default: every use naming the type must pass it"))),
+                Some((_, false)) if *default => found.push((FEATURE, format!("type parameter `{n}` got a default"))),
+                _ => {}
+            }
         }
+        for o in gone {
+            found.push((BREAKING, format!("type parameter `{o}` removed")));
+        }
+    } else {
+        for (o, _) in old_ty.iter().skip(new_ty.len()) {
+            found.push((BREAKING, format!("type parameter `{o}` removed")));
+        }
+    }
+    if old_lt.len() != new_lt.len() {
+        found.push((REVIEW, format!("lifetime parameters {}", if new_lt.len() > old_lt.len() { "added" } else { "removed" })));
     }
     if found.is_empty() {
-        return None;
+        return Some((COMPATIBLE, "type parameters renamed".into()));
     }
     let worst = found.iter().map(|(v, _)| verdict_rank(v)).max().unwrap_or(0);
     let reasons: Vec<String> = found.iter().filter(|(v, _)| verdict_rank(v) == worst).map(|(_, r)| r.clone()).collect();
@@ -3521,6 +3703,82 @@ fn unwrap_parens(t: &str) -> String {
     t
 }
 
+/// Both sides' items with the newer side's in-crate type aliases followed: an alias item takes its target's kind and
+/// members (its own line stays, so becoming an alias is still a change), and every signature on both sides has the
+/// alias's name written as its target's (when the alias passes its parameters through as they are).
+fn through_aliases(old: &[ApiItem], new: &[ApiItem]) -> (Vec<ApiItem>, Vec<ApiItem>) {
+    // alias leaf name → target leaf name, for `type A<…> = B<…>` whose B is a struct, enum or trait of the crate
+    let leaf = |n: &str| n.rsplit("::").next().unwrap_or(n).to_string();
+    let rust_type = |k: &str| matches!(k, "struct" | "enum" | "trait" | "union");
+    let mut aliases: Vec<(String, String, &ApiItem)> = Vec::new();
+    for i in new.iter().filter(|i| i.kind == "type") {
+        let line = one_line(&i.summary);
+        let Some((head, target)) = line.split_once(" = ") else { continue };
+        let target = target.trim().trim_end_matches(';');
+        let (tname, targs) = target.split_once('<').map(|(n, a)| (n.trim(), Some(a.trim_end_matches('>')))).unwrap_or((target, None));
+        let hargs = head.split_once('<').map(|(_, a)| a.trim_end_matches('>'));
+        // (only an alias passing its parameters through as they are: `A<T> = B<T>`)
+        let names = |a: Option<&str>| a.map(|a| split_top(a, ',').iter().map(|p| p.trim().split([':', '=']).next().unwrap_or("").trim().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        if names(hargs) != names(targs) {
+            continue;
+        }
+        let tleaf = leaf(tname);
+        if let Some(t) = new.iter().find(|x| leaf(&x.name) == tleaf && rust_type(&x.kind)) {
+            aliases.push((leaf(&i.name), tleaf, t));
+        }
+    }
+    if aliases.is_empty() {
+        return (old.to_vec(), new.to_vec());
+    }
+    let rewrite = |sig: &str| -> String {
+        let mut out = sig.to_string();
+        for (a, t, _) in &aliases {
+            out = replace_word(&out, a, t);
+        }
+        out
+    };
+    let map = |items: &[ApiItem], follow: bool| -> Vec<ApiItem> {
+        items
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                if follow && i.kind == "type" {
+                    if let Some((_, _, t)) = aliases.iter().find(|(a, _, _)| *a == leaf(&i.name)) {
+                        i.kind = t.kind.clone();
+                        i.members = t.members.clone();
+                        return i;
+                    }
+                }
+                for m in i.members.iter_mut() {
+                    m.signature = rewrite(&m.signature);
+                    // (an impl's key names its trait's arguments: `impl Offset<<Located<I> as Stream>…>`)
+                    m.name = rewrite(&m.name);
+                }
+                if i.kind != "type" {
+                    i.signature = rewrite(&i.signature);
+                }
+                i
+            })
+            .collect()
+    };
+    (map(old, false), map(new, true))
+}
+
+/// `s` with the whole word `from` written as `to`.
+fn replace_word(s: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(from) {
+        let before_ok = !rest[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after_ok = !rest[i + from.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
+        out.push_str(&rest[..i]);
+        out.push_str(if before_ok && after_ok { to } else { from });
+        rest = &rest[i + from.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A variable signature whose type is only what set it: `const x = make(…)`, `let y = new X(…)`, `const z = 1` - no
 /// `: T` before the ` = `.
 fn inferred_from_init(sig: &str) -> bool {
@@ -3539,6 +3797,11 @@ fn property_optional(sig: &str) -> bool {
 fn classify(c: &mut ApiChange, parent: Option<&str>) {
     let callable_kind = matches!(c.kind.as_str(), "function" | "method" | "constructor" | "variable" | "overload" | "required");
     let (verdict, reason): (&str, Option<String>) = match c.change.as_str() {
+        // (Rust) an auto trait's impl (Send, Sync…) written out no more: the compiler implements it whenever the
+        // fields allow, so it's to review, not a removal
+        "removed" if c.kind == "impl" && ["impl Send", "impl Sync", "impl Unpin", "impl UnwindSafe", "impl RefUnwindSafe"].iter().any(|t| c.name.rsplit('.').next() == Some(*t)) => {
+            (REVIEW, Some("auto trait: still implemented when the type's fields are (check they are)".into()))
+        }
         "removed" => (BREAKING, Some(format!("{} removed", match (parent, c.kind.as_str()) {
             (_, "overload") => "overload",
             (None, _) => "export",
@@ -3560,6 +3823,17 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
         // the same declaration, its paths written differently (`std::io::Result<T>`, `io::Result<T>`)
         "changed" if crate::api_rust::short_paths(&one_line(c.before.as_deref().unwrap_or(""))) == crate::api_rust::short_paths(&one_line(c.after.as_deref().unwrap_or(""))) => {
             (COMPATIBLE, Some("same declaration, its paths written differently".into()))
+        }
+        // (Rust) a type that became an alias of another (`enum LocalResult<T>` → `type LocalResult<T> =
+        // MappedLocalTime<T>`): what it had comes with the target, but an enum's variants can't be imported through an
+        // alias - `use LocalResult::*` stops compiling
+        "changed" if c.after.as_deref().is_some_and(|a| one_line(a).starts_with("type ") && a.contains(" = ")) && c.before.as_deref().is_some_and(|b| { let b = one_line(b); b.contains("enum ") || b.contains("struct ") }) => {
+            let target = c.after.as_deref().and_then(|a| a.split_once(" = ")).map(|(_, t)| one_line(t).trim_end_matches(';').to_string()).unwrap_or_default();
+            if one_line(c.before.as_deref().unwrap_or("")).contains("enum ") {
+                (BREAKING, Some(format!("now an alias of `{target}`: its variants can't be imported through it (`use {}::*` stops compiling)", c.name.rsplit("::").next().unwrap_or(&c.name))))
+            } else {
+                (REVIEW, Some(format!("now an alias of `{target}`: what it had comes with it")))
+            }
         }
         // (Rust) a trait item every implementor writes (no default) with another signature: each implementation must
         // change to match (async-graphql 7.0.2: `async fn check` → `fn check(…) -> impl Future…` broke every guard)
@@ -3591,10 +3865,10 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
                 }
                 // (Rust) a struct whose fields were all public gets a private one: struct literals and full patterns
                 // elsewhere no longer compile
-                None if c.kind == "struct" && after.contains(" { .. }") && !before.contains(" { .. }") && !before.contains("#[non_exhaustive]") => {
+                None if c.kind == "struct" && before.contains("struct ") && after.contains("struct ") && after.contains(" { .. }") && !before.contains(" { .. }") && !before.contains("#[non_exhaustive]") => {
                     (BREAKING, Some("private field added: code elsewhere can no longer build it with a struct literal or match all its fields".into()))
                 }
-                None if c.kind == "struct" && before.contains(" { .. }") && !after.contains(" { .. }") && generics_verdict(before, after).is_none() => {
+                None if c.kind == "struct" && before.contains("struct ") && after.contains("struct ") && before.contains(" { .. }") && !after.contains(" { .. }") && generics_verdict(before, after).is_none() => {
                     (FEATURE, Some("every field now public: code elsewhere can build it with a struct literal".into()))
                 }
                 // a type's generic parameters: one added without a default breaks every use naming the type
@@ -3605,7 +3879,9 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
                 }
                 None if c.kind == "member" => (REVIEW, Some("value changed".into())),
                 None if c.kind == "field" => (REVIEW, Some("field type changed".into())),
-                None if c.kind == "variant" => (REVIEW, Some("variant's fields changed".into())),
+                // (Rust) an exhaustive enum's variant: a field added or removed breaks building it and matching it
+                // without `..` elsewhere; a field's type changed is to review
+                None if c.kind == "variant" => variant_verdict(before, after),
                 // `const v = value` → `const v: string`
                 None if c.kind == "variable" && before.contains(" = ") && !before.contains(": ") && after.contains(": ") => {
                     (REVIEW, Some("type now written out (was inferred): likely the same".into()))
@@ -3804,7 +4080,12 @@ fn signatures_of<'a>(items: &'a [ApiItem], name: &str) -> Vec<String> {
 /// type for each argument and the same return type; `Some(false)` when some argument count is taken by none (those
 /// calls break, whatever the types); `None` when the counts fit but the types differ (TypeScript's call).
 fn call_shapes_accepted(old: &str, new: &[String]) -> Option<bool> {
-    let (_, op, or) = callable(old)?;
+    let (og, op, or) = callable(old)?;
+    // (a Rust function's type parameters changed: whether calls still compile turns on them - `fn_generics_changes`)
+    let rust = one_line(old).split('(').next().is_some_and(|h| h.starts_with("fn ") || h.contains(" fn "));
+    if rust && new.iter().any(|n| callable(n).is_some_and(|(g, _, _)| g != og)) {
+        return None;
+    }
     let news: Vec<(Vec<Param>, String)> = new.iter().filter_map(|n| callable(n).map(|(_, p, r)| (p, r))).collect();
     if news.is_empty() {
         return Some(false);
@@ -3871,7 +4152,12 @@ fn soften_reexported_removals(out: &mut [ApiChange], new: &[ApiItem]) {
     // export removed" (its exports, when they were read, are compared one by one)
     for c in out.iter_mut().filter(|c| c.change == "removed" && c.kind == "module" && c.name.starts_with("* from ")) {
         c.verdict = REVIEW.into();
-        c.reason = Some(format!("an `export *` whose module couldn't be read is gone: `{}` - what it exported may be gone too", c.name.trim_start_matches("* from ")));
+        let from = c.name.trim_start_matches("* from ");
+        c.reason = Some(if c.before.as_deref().is_some_and(|b| b.starts_with("pub use")) {
+            format!("a glob re-export of another crate (`pub use {from}::*`) is gone: what it brought in may be gone too")
+        } else {
+            format!("an `export *` whose module couldn't be read is gone: `{from}` - what it exported may be gone too")
+        });
     }
     let stars: Vec<&ApiItem> = new.iter().filter(|i| i.kind == "module" && i.name.starts_with("* from ")).collect();
     for c in out.iter_mut().filter(|c| c.change == "removed" && c.verdict == BREAKING && !c.name.contains('.') && !c.name.contains(':')) {
@@ -3880,7 +4166,12 @@ fn soften_reexported_removals(out: &mut [ApiChange], new: &[ApiItem]) {
             c.reason = Some(format!("now re-exported from `{}` (export *): the same export if its type is", star.name.trim_start_matches("* from ")));
         } else if let Some(star) = stars.iter().find(|s| s.members.is_empty()) {
             c.verdict = REVIEW.into();
-            c.reason = Some(format!("may be re-exported through `export * from '{}'`, whose exports aren't installed here", star.name.trim_start_matches("* from ")));
+            let from = star.name.trim_start_matches("* from ");
+            c.reason = Some(if star.signature.starts_with("pub use") {
+                format!("may be re-exported through `pub use {from}::*`, another crate's (not read here)")
+            } else {
+                format!("may be re-exported through `export * from '{from}'`, whose exports aren't installed here")
+            });
         }
     }
 }
@@ -3893,7 +4184,7 @@ fn classify_type_parameters(out: &mut [ApiChange]) {
     let required = |s: &str| -> usize {
         let s = one_line(s);
         let mut rest = s.as_str();
-        for kw in ["export ", "default ", "declare ", "abstract ", "class ", "interface ", "type "] {
+        for kw in ["export ", "default ", "declare ", "abstract ", "#[non_exhaustive] ", "pub ", "class ", "interface ", "type ", "struct ", "enum ", "union ", "trait "] {
             rest = rest.strip_prefix(kw).unwrap_or(rest);
         }
         let name_len = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
@@ -4170,7 +4461,11 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
 }
 
 pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
-    let mut out = diff(&before.items, &now.items);
+    // (Rust) a type alias of another type of the crate (`type Located<I> = LocatingSlice<I>`, chrono's
+    // `type LocalResult<T> = MappedLocalTime<T>`) is that type: compared through it, and a signature written with the
+    // alias or its target is the same signature
+    let (before_items, now_items) = through_aliases(&before.items, &now.items);
+    let mut out = diff(&before_items, &now_items);
     // (Rust) what a macro call generates can't be read: its own line says so once - no line per member it had, no
     // line for each name a call is handed
     let mut generated: std::collections::HashSet<&str> = now.items.iter().filter(|i| i.kind == "generated").map(|i| i.name.as_str()).collect();
@@ -4572,7 +4867,11 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
 pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Value>, changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) -> TypesPass {
     let mut pass = TypesPass::default();
     if items.is_empty() {
-        if changes.values().flatten().any(|c| c.verdict == REVIEW) && !ws.root.join("node_modules").is_dir() {
+        // (only a JS/TS package's review is TypeScript's to settle: a crate's isn't helped by installing the workspace)
+        let dirs: std::collections::HashMap<String, String> = ws.bitmap().map(|b| b.entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect()).unwrap_or_default();
+        let is_crate = |d: &String| ws.root.join(d).join("Cargo.toml").is_file() && !ws.root.join(d).join("package.json").is_file();
+        let typescript_review = changes.iter().any(|(id, cs)| cs.iter().any(|c| c.verdict == REVIEW) && dirs.get(id).is_none_or(|d| !is_crate(d)));
+        if typescript_review && !ws.root.join("node_modules").is_dir() {
             pass.skipped = Some("the workspace isn't installed (bitx install)".into());
         }
         return pass;
@@ -4711,7 +5010,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v13";
+const API_CACHE_VERSION: &str = "v14";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {
