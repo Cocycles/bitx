@@ -33,6 +33,7 @@ pub mod sign;
 pub mod snap;
 pub mod version_builder;
 pub mod api;
+pub mod api_locate;
 pub mod api_rust;
 pub mod units;
 pub mod account;

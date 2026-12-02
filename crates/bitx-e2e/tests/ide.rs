@@ -105,6 +105,38 @@ fn mini_status_carries_the_api_change() {
     assert_eq!(money["apiChanges"], json!([]), "{money}");
 }
 
+/// for the IDE to mark in the code: each API change where it's declared, and where the dependents use what broke
+#[test]
+fn api_impact_locates_the_changes_and_the_uses_they_break() {
+    let h = Helper::new();
+    h.write("pay/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\nexport class Box {\n  size: number = 1;\n}\n");
+    h.write("checkout/index.ts", "import { retry } from '@my-scope/pay';\nexport const go = () => retry('a');\n");
+    h.bit("add pay");
+    h.bit("add checkout");
+    h.bit("tag -m first");
+    assert_eq!(h.ide_ok("ide/getApiImpact", json!([])), json!({ "components": [] }));
+
+    h.write("pay/index.ts", "// v2\nexport function retry(id: string, attempts: number): boolean { return id.length > attempts; }\nexport class Box {\n  size: string = '1';\n}\n");
+    let r = h.ide_ok("ide/getApiImpact", json!([]));
+    let pay = &r["components"][0];
+    assert_eq!(pay["id"], "my-scope/pay", "{r}");
+    assert_eq!(pay["bump"], "major", "{r}");
+    let change = |name: &str| pay["changes"].as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap_or_else(|| panic!("{name}: {r}"));
+    let retry = change("retry");
+    assert_names(&h, &retry["file"], "pay/index.ts");
+    assert_eq!((retry["line"].clone(), retry["column"].clone()), (json!(2), json!(17)), "{r}");
+    // a member: its own line in the class
+    let size = change("Box.size");
+    assert_eq!((size["line"].clone(), size["column"].clone()), (json!(4), json!(3)), "{r}");
+    assert_eq!(pay["dependents"], json!(["my-scope/checkout"]), "{r}");
+    // the call passing one argument, in the dependent
+    let uses = pay["uses"].as_array().unwrap();
+    let call = uses.iter().find(|u| u["export"] == "retry" && u["verdict"] == "breaks").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(call["dependent"], "my-scope/checkout", "{r}");
+    assert_names(&h, &call["file"], "checkout/index.ts");
+    assert_eq!(call["line"], 2, "{r}");
+}
+
 /// `bitx blame <file>` (legacy BlameCmd, not git's): the IDE's blame as legacy's table - each line with the version
 /// that last changed it; `-m` adds the version's message.
 #[test]

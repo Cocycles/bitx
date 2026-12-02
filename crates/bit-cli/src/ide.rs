@@ -359,6 +359,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             Ok(json!(reader.status(e)?.0))
         }
         "getDataToInitSCM" => data_to_init_scm(),
+        "getApiImpact" => api_impact(args.first().and_then(|o| o["remote"].as_bool()).unwrap_or(false)),
         "getModifiedByConfig" => modified_by_config(),
         "getConfigForDiff" => {
             let ws = workspace()?;
@@ -646,6 +647,82 @@ fn data_to_init_scm() -> Result<Value> {
         out.insert(e.id().to_string(), json!({ "filesStatus": status, "pathsFromLastSnap": {}, "objectPathsFromLastSnap": object_paths, "compDir": comp_dir }));
     }
     Ok(Value::Object(out))
+}
+
+/// What the modified components' public API changes do, for the IDE to mark in the code: each change where it's
+/// declared now, the workspace components that use the component (transitively), and each place a direct dependent
+/// uses what changed in a way that breaks it or needs a look. `remote`: also bit.cloud's dependents (a network call).
+/// Paths are absolute, lines and columns 1-based.
+fn api_impact(remote: bool) -> Result<Value> {
+    let ws = workspace()?;
+    let bitmap = ws.bitmap()?;
+    let st = bit_core::status::status(&ws)?.with_judged_api(&ws);
+    let api: BTreeMap<ComponentId, Vec<bit_core::api::ApiChange>> = st.api.clone().unwrap_or_default().into_iter().filter(|(_, c)| !c.is_empty()).collect();
+    if api.is_empty() {
+        return Ok(json!({ "components": [] }));
+    }
+    let seeds: Vec<ComponentId> = api.keys().cloned().collect();
+    // dependent → the changed components it reaches; and each changed component's direct users (they import it:
+    // the ones whose code can use what changed)
+    let dependents = bit_core::impact::workspace_dependents(&st, &seeds);
+    let mut direct: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();
+    for c in &st.components {
+        for d in c.fs_component_deps.iter().filter(|d| api.contains_key(*d)) {
+            direct.entry(d.clone()).or_default().push(c.id.clone());
+        }
+    }
+    let by_id: HashMap<ComponentId, &BitMapEntry> = bitmap.entries.iter().map(|e| (e.id(), e)).collect();
+    let remote_impact: Option<Result<bit_core::impact::Impact>> = remote.then(|| bit_core::impact::impact(&ws, None, false));
+    let mut components = Vec::new();
+    for (id, changes) in &api {
+        let Some(e) = by_id.get(id) else { continue };
+        let dir = comp_dir(&ws, e);
+        let now = bit_core::api::package_api(&id.to_string(), &dir, e.main_file());
+        let located = bit_core::api_locate::locate(&dir, &now, changes);
+        let changes_json: Vec<Value> = changes
+            .iter()
+            .zip(located)
+            .map(|(c, at)| {
+                let mut v = json!(c);
+                if let Some(at) = at {
+                    v["file"] = json!(path_str(&dir.join(&at.file)));
+                    v["line"] = json!(at.line);
+                    v["column"] = json!(at.column);
+                }
+                v
+            })
+            .collect();
+        // where the direct dependents use what changed (what breaks them, or needs a look)
+        let targets = bit_core::consumers::targets(&ws, &BTreeMap::from([(id.to_string(), changes.clone())]));
+        let mut uses = Vec::new();
+        if !targets.is_empty() {
+            for dependent in direct.get(id).into_iter().flatten() {
+                let Some(de) = by_id.get(dependent) else { continue };
+                let ddir = comp_dir(&ws, de);
+                let report = bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets);
+                uses.extend(report.uses.iter().map(|u| json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note })));
+            }
+        }
+        let mut comp = json!({
+            "id": id.to_string(),
+            "bump": bit_core::api::bump(changes),
+            "changes": changes_json,
+            "dependents": dependents.iter().filter(|(_, reached)| reached.contains(&id.to_string())).map(|(d, _)| d.to_string()).collect::<Vec<_>>(),
+            "uses": uses,
+        });
+        if let Some(Ok(r)) = &remote_impact {
+            let count = r.changes.iter().find(|c| c.component_id.split('@').next() == Some(id.to_string().as_str())).map(|c| c.count).unwrap_or(0);
+            comp["remoteDependents"] = json!(count);
+        }
+        components.push(comp);
+    }
+    let mut out = json!({ "components": components });
+    match remote_impact {
+        Some(Ok(r)) => out["remote"] = json!({ "total": r.total, "publicOnly": r.public_only, "error": r.remote_error }),
+        Some(Err(e)) => out["remote"] = json!({ "error": e.to_string() }),
+        None => {}
+    }
+    Ok(out)
 }
 
 fn join_linux(dir: &str, rel: &str) -> String {

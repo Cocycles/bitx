@@ -160,7 +160,7 @@ pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&
 }
 
 /// Workspace dependents of each seed, transitively: dependent → the seeds it reaches.
-fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[ComponentId]) -> BTreeMap<ComponentId, BTreeSet<String>> {
+pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[ComponentId]) -> BTreeMap<ComponentId, BTreeSet<String>> {
     // reverse edges: dependency → its workspace dependents (the component dependencies status works with)
     let mut users: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
     for c in &st.components {
