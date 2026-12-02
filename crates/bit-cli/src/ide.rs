@@ -131,8 +131,16 @@ fn comp_dir(ws: &Workspace, e: &BitMapEntry) -> PathBuf {
     }
 }
 
+/// An absolute path for the IDE, with the platform's separators (legacy's `path.join`): a rootDir from the
+/// .bitmap is linux-style, and on Windows `root\ui/button` wouldn't prefix-match the paths VS Code
+/// reports (`root\ui\button\index.ts`), so the extension wouldn't see the component's changes.
 fn path_str(p: &Path) -> String {
-    p.to_string_lossy().to_string()
+    let s = p.to_string_lossy().to_string();
+    if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
 }
 
 fn stored_version(repo: Option<&Repository>, e: &BitMapEntry) -> Option<Version> {
@@ -1110,4 +1118,21 @@ fn changed_files_from_parent(id: &str) -> Result<Value> {
     parent_only.sort();
     out.extend(parent_only.into_iter().map(|(p, h)| json!({ "filePath": p, "parentHash": h })));
     Ok(Value::Array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_str_uses_the_platform_separators_for_a_linux_style_root_dir() {
+        let p = std::env::temp_dir().join("ws").join("ui/button").join("index.ts");
+        let s = path_str(&p);
+        if cfg!(windows) {
+            assert!(!s.contains('/'), "{s}");
+            assert!(s.ends_with(r"ws\ui\button\index.ts"), "{s}");
+        } else {
+            assert!(s.ends_with("ws/ui/button/index.ts"), "{s}");
+        }
+    }
 }
