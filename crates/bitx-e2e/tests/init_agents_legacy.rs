@@ -382,7 +382,8 @@ fn init_under_bitx_dir_writes_no_agent_files() {
 
 /// A repository with packages (manifest mode): plain `init` writes none of the user's files - no agent instructions,
 /// no .mcp.json (as `init --manifest`; `--agent` / `--mcp` still write them) - and lists each package under the id
-/// `status` shows (`@slice/oven` → `slice/oven`, not the default scope's).
+/// `status` shows (`@slice/oven` → `slice.general/oven`: bit.cloud's mapping of an owner-only npm name to the owner's
+/// default scope, as no defaultScope is set explicitly).
 #[test]
 fn manifest_mode_init_writes_no_agent_files_and_lists_status_ids() {
     let h = bare();
@@ -393,7 +394,7 @@ fn manifest_mode_init_writes_no_agent_files_and_lists_status_ids() {
     h.write("packages/oven/src/index.ts", "export const heat = 1;\n");
     let out = h.bit("init --skip-interactive");
     assert!(out.contains("1 component from manifests"), "{out}");
-    assert!(out.contains("+ slice/oven"), "{out}");
+    assert!(out.contains("+ slice.general/oven"), "{out}");
     assert!(!h.path(".mcp.json").exists(), "{out}");
     assert!(!h.path("AGENTS.md").exists() && !h.path("CLAUDE.md").exists(), "{out}");
     assert!(!out.contains("Created"), "{out}");

@@ -41,8 +41,14 @@ fn bit_is_linked_next_to_the_bitx_that_ran_and_behaves_exactly_as_bitx() {
     assert_eq!(std::fs::read_link(dir.join("bit")).unwrap(), Path::new("bitx"));
     // the same program under another name: the same output, byte for byte
     for args in [&["--help"][..], &["help", "--all"], &["clone", "--help"], &["status"], &["--version"]] {
-        let as_bit = run(&h, &dir.join("bit"), args, &[]);
-        let as_bitx = run(&h, &dir.join("bitx"), args, &[]);
+        // timings (`8 ms`) differ run to run
+        let timeless = |(ok, out): (bool, String)| {
+            let w: Vec<&str> = out.split_whitespace().collect();
+            let timing = |i: usize| w[i].chars().all(|c| c.is_ascii_digit() || c == '.') && matches!(w.get(i + 1), Some(&"ms") | Some(&"s"));
+            (ok, (0..w.len()).map(|i| if timing(i) { "<t>" } else { w[i] }).collect::<Vec<_>>().join(" "))
+        };
+        let as_bit = timeless(run(&h, &dir.join("bit"), args, &[]));
+        let as_bitx = timeless(run(&h, &dir.join("bitx"), args, &[]));
         assert_eq!(as_bit, as_bitx, "{args:?}");
     }
     // again: nothing to do

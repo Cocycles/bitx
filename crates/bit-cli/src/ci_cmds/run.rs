@@ -133,6 +133,11 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     if !undelivered.is_empty() {
         note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
     }
+    // a pull request's run reports to it from here on, so a failure below (no token, a bad --lane) is on its
+    // comment and check run too
+    if let Action::UpdateLane { change_request: Some(p), .. } = &action {
+        sum.pull = Some(report::PullTarget { number: p.number, head_sha: p.head_sha.clone() });
+    }
     // a step that exports to bit.cloud needs a token: none fails now, before the install, verify and snap
     if !opts.dry_run {
         match &action {
