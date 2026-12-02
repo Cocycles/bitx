@@ -273,6 +273,24 @@ fn tag_export_and_a_lane_round_trip() {
 }
 
 #[test]
+fn delete_components_on_an_exported_lane_deletes_from_the_lane() {
+    // legacy's API calls deleteComps directly: no "--lane or --update-main" question as the CLI asks
+    let h = exported();
+    h.ide_ok("ide/createLane", json!(["dev"]));
+    h.write("comp2/index.js", "module.exports = () => 'comp2 on dev';\n");
+    h.ide_ok("ide/snap", json!(["on dev"]));
+    h.bit("export");
+    let deleted = h.ide_ok("ide/deleteComponents", json!([format!("{R}/comp2")]));
+    assert_eq!(deleted.as_array().unwrap().len(), 1, "{deleted}");
+    assert!(deleted[0].as_str().unwrap().starts_with(&format!("{R}/comp2@")), "{deleted}");
+    let removed = h.status()["locallySoftRemoved"].clone();
+    assert_eq!(removed.as_array().map(|a| a.len()), Some(1), "{removed}");
+    // still on main once the lane is merged: only --update-main deletes it there
+    let entry = fs::read_to_string(h.path(".bitmap")).unwrap();
+    assert!(!entry.contains("removeOnMain"), "{entry}");
+}
+
+#[test]
 fn default_scope_and_remove() {
     let h = exported();
     assert_eq!(h.ide_ok("ide/getDefaultScope", json!([])), R);
