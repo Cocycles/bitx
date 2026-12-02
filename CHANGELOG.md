@@ -12,8 +12,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   code imports Bit's core aspects (bitdev's envs' tester imports `@teambit/workspace`) gets them linked from Bit's
   runtime - installed for it - and is asked again, instead of failing to load for the rest of the command. Its
   package.json props were lost: links and capsules had no `"type": "module"`, and an ES module build failed as
-  CommonJS (`TS1470`). A build from a version without the env's props whose env can't be asked now fails, naming the
-  env, rather than packing without them, and a snap says so.
+  CommonJS (`TS1470`). A build from a version without the env's props whose env can't be asked says so,
+  once per env, and a snap says its new versions don't record them.
 
 ## [0.1.0-alpha.11] - 2026-12-02
 
