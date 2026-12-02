@@ -34,6 +34,13 @@ pub fn configured_package_name(id: &ComponentId, pkg_config: &serde_json::Value)
     )
 }
 
+/// The name the workspace configures for one of its components now (pkg config, package.json `name`),
+/// if any: it wins over the name the component's last version recorded, so a renamed package links
+/// under its new name before it's snapped again.
+pub fn workspace_package_name(id: &ComponentId) -> Option<String> {
+    CONFIGURED.read().unwrap().as_ref().and_then(|m| m.get(id)).cloned()
+}
+
 pub fn component_package_name(id: &ComponentId) -> String {
     if let Some(n) = CONFIGURED.read().unwrap().as_ref().and_then(|m| m.get(id)) {
         return n.clone();

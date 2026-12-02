@@ -50,15 +50,9 @@ pub fn request(args: &[OsString]) -> Option<Request> {
     asked.then_some(Request { all, bare: false })
 }
 
-/// The name bitx was run as (`bitx`, or `bit` where bitx replaces the classic CLI): argv[0]'s file name.
-pub fn invoked_name(argv0: Option<&OsString>) -> String {
-    argv0
-        .map(Path::new)
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().trim_end_matches(".exe").to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "bitx".into())
-}
+/// The name help and usage texts use: always `bitx`, whatever the command was run as (a `bit` linked by
+/// `bitx link --as bit` behaves and reads exactly the same).
+pub const NAME: &str = "bitx";
 
 /// Where the help runs, which picks the flow the page shows (found cheaply: no network, no workspace loading).
 pub enum Here {
@@ -360,31 +354,40 @@ fn grouped() -> Vec<(&'static str, Vec<(String, String)>)> {
 mod tests {
     use super::*;
 
+    /// clap's full command tree is deep: building it overflows a test thread's default 2 MB stack in debug builds
+    fn on_big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(32 << 20).spawn(f).unwrap().join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
     }
 
     #[test]
     fn every_visible_command_is_in_exactly_one_group() {
-        let cli = crate::commands::Cli::command();
-        for c in cli.get_subcommands().filter(|c| !c.is_hide_set() && c.get_name() != "help") {
-            let n = GROUPS.iter().filter(|(_, names)| names.contains(&c.get_name())).count();
-            assert_eq!(n, 1, "`{}` is in {n} help groups (GROUPS in help_view.rs)", c.get_name());
-        }
-        for (g, names) in GROUPS {
-            for n in *names {
-                assert!(cli.find_subcommand(n).is_some_and(|c| !c.is_hide_set()), "help group {g} names `{n}`, not a visible command");
+        on_big_stack(|| {
+            let cli = crate::commands::Cli::command();
+            for c in cli.get_subcommands().filter(|c| !c.is_hide_set() && c.get_name() != "help") {
+                let n = GROUPS.iter().filter(|(_, names)| names.contains(&c.get_name())).count();
+                assert_eq!(n, 1, "`{}` is in {n} help groups (GROUPS in help_view.rs)", c.get_name());
             }
-        }
+            for (g, names) in GROUPS {
+                for n in *names {
+                    assert!(cli.find_subcommand(n).is_some_and(|c| !c.is_hide_set()), "help group {g} names `{n}`, not a visible command");
+                }
+            }
+        });
     }
 
     #[test]
     fn one_line_descriptions_stay_short() {
-        for c in crate::commands::Cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
-            let about = c.get_about().map(|a| a.to_string()).unwrap_or_default();
-            assert!(!about.is_empty(), "`{}` has no description", c.get_name());
-            assert!(about.chars().count() <= 90, "`{}`'s description is {} chars (keep the first line ≤ 90, details after a blank `///` line): {about}", c.get_name(), about.chars().count());
-        }
+        on_big_stack(|| {
+            for c in crate::commands::Cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
+                let about = c.get_about().map(|a| a.to_string()).unwrap_or_default();
+                assert!(!about.is_empty(), "`{}` has no description", c.get_name());
+                assert!(about.chars().count() <= 90, "`{}`'s description is {} chars (keep the first line ≤ 90, details after a blank `///` line): {about}", c.get_name(), about.chars().count());
+            }
+        });
     }
 
     #[test]
@@ -402,23 +405,17 @@ mod tests {
     }
 
     #[test]
-    fn invoked_name_is_argv0s_file_name() {
-        assert_eq!(invoked_name(Some(&OsString::from("/usr/local/bin/bit"))), "bit");
-        assert_eq!(invoked_name(Some(&OsString::from("bitx"))), "bitx");
-        assert_eq!(invoked_name(Some(&OsString::from(r"C:\tools\bitx.exe"))), if cfg!(windows) { "bitx" } else { r"C:\tools\bitx" });
-        assert_eq!(invoked_name(None), "bitx");
-    }
-
-    #[test]
     fn debug_group_only_with_all() {
-        let st = crate::pretty::Style { color: false, width: 100 };
-        let short = render("bitx", &Here::Nothing, &st);
-        let all = render_all("bitx", &st);
-        assert!(!short.contains("cat-object") && !short.contains("\nAdvanced & debug:\n"));
-        assert!(all.contains("\nStart:\n") && all.contains("\nVersion & release:\n"));
-        assert!(all.contains("\nAdvanced & debug:\n") && all.contains("cat-object"));
-        assert!(short.contains("No workspace here.") && short.contains("bitx help --all for every command"));
-        assert!(short.starts_with("bitx: software is a graph. Build it that way.\nUnderstand and manage your software: every app, service and library, how they connect, and what each change breaks.\n\n"), "{short}");
+        on_big_stack(|| {
+            let st = crate::pretty::Style { color: false, width: 100 };
+            let short = render("bitx", &Here::Nothing, &st);
+            let all = render_all("bitx", &st);
+            assert!(!short.contains("cat-object") && !short.contains("\nAdvanced & debug:\n"));
+            assert!(all.contains("\nStart:\n") && all.contains("\nVersion & release:\n"));
+            assert!(all.contains("\nAdvanced & debug:\n") && all.contains("cat-object"));
+            assert!(short.contains("No workspace here.") && short.contains("bitx help --all for every command"));
+            assert!(short.starts_with("bitx: software is a graph. Build it that way.\nUnderstand and manage your software: every app, service and library, how they connect, and what each change breaks.\n\n"), "{short}");
+        });
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! |---------------------------------------------|----------------------------------------------------------------|
 //! | push to a branch other than the default     | the branch's lane snapped and exported (one lane per branch)   |
 //! | pull request opened / reopened / synchronize | the same lane update, then the lane's change request opened    |
+//! |   (a force-push or rebase of the branch)    |   the lane reset to the branch (bit_core::lane_mirror)         |
 //! | pull request edited                         | the change request's title and description updated             |
 //! | pull request closed, merged                 | nothing: the push to the default branch releases it            |
 //! | push to the default branch                  | `ci merge`, then the pull request's change request marked done |

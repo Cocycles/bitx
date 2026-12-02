@@ -1,7 +1,7 @@
 # Bit CI, written by `bitx ci init`. `bitx ci run` reads the GitHub event and runs the matching step:
 #   - a push to a branch, a pull request opened / synchronized / reopened: the branch's lane snapped and exported;
 #     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
-#     (the "Bit" comment and check run)
+#     (the "bitx" comment and check run)
 #   - a pull request's title or description edited: its change request updated
 #   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci]
 #   - a pull request closed without merging, a branch deleted: its lane archived
@@ -17,8 +17,8 @@ on:
 
 permissions:
   contents: write # the .bitmap commit `bitx ci merge` pushes to {{default-branch}}
-  pull-requests: write # the "Bit" comment on the pull request
-  checks: write # the "Bit" check run
+  pull-requests: write # the "bitx" comment on the pull request
+  checks: write # the "bitx" check run
 
 concurrency:
   # one run per branch at a time (a pull request's push and its pull_request event share it), never cancelled
@@ -47,9 +47,20 @@ jobs:
           restore-keys: bitx-store-${{ runner.os }}-
       - name: Install bitx
         run: npm i -g @cocycles/bitx
+      - name: bitx version
+        id: bitx
+        run: echo "version=$(bitx --version | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
+      - name: Cache Bit's runtime
+        # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx version, fetched once instead of every run
+        uses: actions/cache@v4
+        with:
+          path: ~/.bitx/runtime
+          key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
+          restore-keys: bitx-runtime-${{ runner.os }}-
       - name: bitx ci run
-        # --wait: the pull request's "Bit" check waits for the Ripple CI build and fails with it
+        # --wait: the pull request's "bitx" check waits for the Ripple CI build and fails with it
         run: bitx ci run --wait
         env:
-          BIT_CONFIG_USER_TOKEN: ${{ secrets.BIT_CONFIG_USER_TOKEN }}
+          # a bit.cloud access token with write access to the workspace's scopes (the repository secret)
+          {{token-env}}: ${{ secrets.{{token-secret}} }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

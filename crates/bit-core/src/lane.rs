@@ -217,7 +217,17 @@ pub fn rename(ws: &Workspace, new_name: &str, lane_name: Option<&str>) -> Result
 }
 
 pub fn create(ws: &Workspace, name: &str, scope: Option<&str>) -> Result<CreatedLane> {
+    create_with_hash(ws, name, scope, None)
+}
+
+/// [`create`], the Lane object under `hash` when given (else a random one, as legacy's Lane.create). A CI lane that
+/// mirrors a git branch is re-created under the hash it had: bit.cloud binds a change request to its source lane's
+/// hash when it's created, so the same lane object is what keeps the change request on the lane.
+pub fn create_with_hash(ws: &Workspace, name: &str, scope: Option<&str>, hash: Option<&str>) -> Result<CreatedLane> {
     validate_name(name)?;
+    if let Some(h) = hash.filter(|h| !crate::hash::is_hash(h)) {
+        bail!("\"{h}\" isn't a lane hash");
+    }
     let repo = Repository::open(&ws.scope_path)?;
     let mut bitmap = ws.bitmap()?;
     // like legacy: forked from a lane, the new lane goes to that lane's scope (its history is there); from main,
@@ -266,7 +276,7 @@ pub fn create(ws: &Workspace, name: &str, scope: Option<&str>) -> Result<Created
 
     let who = Identity::load(&ws.root);
     let date = now_ms();
-    let hash = random_hash();
+    let hash = hash.map(String::from).unwrap_or_else(random_hash);
     // key order and pickBy(!!v) as in Lane.toObject
     let mut lane = serde_json::Map::new();
     lane.insert("name".into(), name.into());
@@ -370,7 +380,8 @@ pub fn create(ws: &Workspace, name: &str, scope: Option<&str>) -> Result<Created
     bitmap.lane = Some(json!({ "id": { "name": name, "scope": scope }, "exported": false }));
 
     let mut txn = Transaction::new();
-    txn.object(lane_obj).object(history_obj);
+    // (replaced: a lane re-created under its hash may find that hash's objects from before in the local scope)
+    txn.replace_object(lane_obj).replace_object(history_obj);
     for o in moved_objects {
         txn.replace_object(o);
     }

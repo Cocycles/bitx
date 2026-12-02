@@ -12,7 +12,7 @@ use std::process::Command;
 fn bit_in(h: &Helper, dir: &Path, args: &[&str]) -> String {
     let home = h.root.join("home");
     let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", &home).env("USERPROFILE", &home).env("NO_COLOR", "1").env("BITX_BIT_CLOUD", "off").output().unwrap();
-    assert!(out.status.success(), "bit {} failed:\n{}{}", args.join(" "), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "bitx {} failed:\n{}{}", args.join(" "), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -44,20 +44,20 @@ fn in_a_bitmap_workspace_the_workspace_flow() {
     let h = Helper::new();
     git(&h.ws, &["init", "-q"]);
     let out = bit_in(&h, &h.ws, &["--help"]);
-    assert!(out.starts_with("bit: software is a graph. Build it that way.\n\n"), "the title (the invoked name), alone in a workspace:\n{out}");
+    assert!(out.starts_with("bitx: software is a graph. Build it that way.\n\n"), "the title, alone in a workspace:\n{out}");
     assert!(out.contains("\nws\n"), "header: the workspace's name alone on main:\n{out}");
     for line in ["Get going", "Run an app", "Check changes", "Check it works", "Start a change", "Ship", "Stay in sync", "CI"] {
         assert!(out.contains(&format!("\n  {line} ")), "no {line} row:\n{out}");
     }
-    assert!(out.contains("bit lane create <name>") && out.contains("bit snap") && out.contains("(or straight to main: bit tag  bit export)"), "on main without bitx CI, a change starts on a lane:\n{out}");
-    assert!(out.contains("bit checkout head") && out.contains("(bit app list)") && out.contains("checks every pull request"), "{out}");
-    assert!(out.contains("bit validate") && out.contains("bit lint · bit check-types · bit test · bit build"), "{out}");
-    assert!(out.contains("bit <command> --help · bit help --all for every command"), "{out}");
+    assert!(out.contains("bitx lane create <name>") && out.contains("bitx snap") && out.contains("(or straight to main: bitx tag  bitx export)"), "on main without bitx CI, a change starts on a lane:\n{out}");
+    assert!(out.contains("bitx checkout head") && out.contains("(bitx app list)") && out.contains("checks every pull request"), "{out}");
+    assert!(out.contains("bitx validate") && out.contains("bitx lint · bitx check-types · bitx test · bitx build"), "{out}");
+    assert!(out.contains("bitx <command> --help · bitx help --all for every command"), "{out}");
     assert!(!out.contains("cat-object") && !out.contains("Start:"), "the default page lists no groups:\n{out}");
     // on a lane: snap, and merging main
     h.bit("lane create dev");
     let out = bit_in(&h, &h.ws, &["--help"]);
-    assert!(out.contains("ws · lane my-scope/dev\n") && out.contains("bit snap") && !out.contains("bit tag") && out.contains("bit lane merge main"), "{out}");
+    assert!(out.contains("ws · lane my-scope/dev\n") && out.contains("bitx snap") && !out.contains("bitx tag") && out.contains("bitx lane merge main"), "{out}");
     // `bit help` is the same page; a command's help is still clap's
     assert_eq!(bit_in(&h, &h.ws, &["help"]), out);
     // (`bit.exe` on Windows)
@@ -77,7 +77,7 @@ fn in_a_manifest_workspace_manifest_mode() {
     let out = bit_in(&h, &h.ws.join("packages/a/sub"), &["--help"]);
     assert!(out.contains("\nws · manifest mode\nNew packages in the workspace are picked up automatically.\n"), "{out}");
     assert!(out.contains("(versions written to your package.json)"), "{out}");
-    assert!(out.contains("bit tag") && !out.contains("bit snap"), "{out}");
+    assert!(out.contains("bitx tag") && !out.contains("bitx snap"), "{out}");
 }
 
 #[test]
@@ -85,9 +85,9 @@ fn in_a_repo_with_packages_impact_and_init() {
     let h = Helper::new();
     let repo = npm_repo(&h);
     let out = bit_in(&h, &repo.join("packages/a"), &["--help"]);
-    assert!(out.contains("This repo isn't a Bit workspace yet. bit found 2 packages."), "{out}");
-    assert!(out.contains("See what your changes break") && out.contains("bit impact") && out.contains("(no setup needed)"), "{out}");
-    assert!(out.contains("bit init") && out.contains("keeps your package.json") && out.contains("bit ci init") && out.contains("checks every pull request (after bit init)"), "{out}");
+    assert!(out.contains("This repo isn't a Bit workspace yet. bitx found 2 packages."), "{out}");
+    assert!(out.contains("See what your changes break") && out.contains("bitx impact") && out.contains("(no setup needed)"), "{out}");
+    assert!(out.contains("bitx init") && out.contains("keeps your package.json") && out.contains("bitx ci init") && out.contains("checks every pull request (after bitx init)"), "{out}");
     assert!(!out.contains("No workspace here."), "{out}");
 }
 
@@ -110,9 +110,9 @@ fn outside_a_workspace_init_new_clone() {
     let outside = h.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     let out = bit_in(&h, &outside, &["--help"]);
-    assert!(out.starts_with("bit: software is a graph. Build it that way.\nUnderstand and manage your software: every app, service and library, how they connect, and what each change breaks.\n"), "{out}");
+    assert!(out.starts_with("bitx: software is a graph. Build it that way.\nUnderstand and manage your software: every app, service and library, how they connect, and what each change breaks.\n"), "{out}");
     assert!(out.contains("No workspace here."), "{out}");
-    let cells = ["bit init", "(here, in this folder)", "bit new", "(bit templates)", "bit clone <workspace | component | scope | org>", "bit clone --lane <org.scope/lane>"];
+    let cells = ["bitx init", "(here, in this folder)", "bitx new", "(bitx templates)", "bitx clone <workspace | component | scope | org>", "bitx clone --lane <org.scope/lane>"];
     let at: Vec<usize> = cells.iter().map(|c| out.find(c).unwrap_or_else(|| panic!("no {c}:\n{out}"))).collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "init first, then new, then the clones:\n{out}");
     assert!(!out.contains("This repo isn't") && !out.contains("Ship"), "{out}");
@@ -144,7 +144,7 @@ fn not_a_workspace_errors_follow_the_flow() {
     let home = h.root.join("home");
     let fails_in = |dir: &Path, args: &[&str]| {
         let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", &home).env("NO_COLOR", "1").env("BITX_BIT_CLOUD", "off").output().unwrap();
-        assert!(!out.status.success(), "bit {} succeeded", args.join(" "));
+        assert!(!out.status.success(), "bitx {} succeeded", args.join(" "));
         String::from_utf8_lossy(&out.stderr).to_string()
     };
     let repo = npm_repo(&h);
@@ -166,17 +166,17 @@ fn ci_rows_follow_the_ci_set_up() {
     let page = |h: &Helper| bit_in(h, &h.ws, &["--help"]);
     h.write(".github/workflows/test.yml", "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n");
     let out = page(&h);
-    assert!(out.contains("bit ci init") && out.contains("adds checks to your existing pipeline"), "CI without Bit steps:\n{out}");
+    assert!(out.contains("bitx ci init") && out.contains("adds checks to your existing pipeline"), "CI without Bit steps:\n{out}");
     h.write(".github/workflows/bit.yml", "on: pull_request\njobs:\n  pr:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: bit-tasks/init@v2\n      - run: bit ci pr\n");
     let out = page(&h);
-    assert!(out.contains("bit ci init --migrate") && out.contains("move your Bit CI to bitx"), "the classic Bit CI:\n{out}");
+    assert!(out.contains("bitx ci init --migrate") && out.contains("move your Bit CI to bitx"), "the classic Bit CI:\n{out}");
     h.write(".github/workflows/bit.yml", "on: pull_request\njobs:\n  bit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bitx ci run\n");
     let out = page(&h);
     assert!(!out.contains("\n  CI "), "bitx's CI is set up: no CI row:\n{out}");
-    assert!(out.contains("git checkout -b <branch>") && out.contains("push and open a pull request") && !out.contains("bit snap"), "on main with bitx's CI, a git branch:\n{out}");
+    assert!(out.contains("git checkout -b <branch>") && out.contains("push and open a pull request") && !out.contains("bitx snap"), "on main with bitx's CI, a git branch:\n{out}");
     h.bit("lane create dev");
     let out = page(&h);
-    assert!(out.contains("bit snap") && out.contains("When ready") && out.contains("CI merges and tags"), "on a lane with bitx's CI:\n{out}");
+    assert!(out.contains("bitx snap") && out.contains("When ready") && out.contains("CI merges and tags"), "on a lane with bitx's CI:\n{out}");
 }
 
 /// A workspace outside any git repository: lanes are the branches; no CI or pull-request rows.
@@ -185,7 +185,7 @@ fn without_git_lanes_only() {
     let h = Helper::new();
     assert!(!h.ws.ancestors().any(|d| d.join(".git").exists()), "the case's workspace is in a git repository");
     let out = bit_in(&h, &h.ws, &["--help"]);
-    assert!(out.contains("bit lane create <name>") && out.contains("(or straight to main: bit tag  bit export)"), "{out}");
+    assert!(out.contains("bitx lane create <name>") && out.contains("(or straight to main: bitx tag  bitx export)"), "{out}");
     assert!(!out.contains("\n  CI ") && !out.contains("pull request\n") && !out.contains("git checkout -b"), "{out}");
     assert!(!out.contains("git init") && !out.contains("No git"), "no extra text without git:\n{out}");
     // with git, the CI row is back

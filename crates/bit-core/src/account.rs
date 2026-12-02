@@ -250,6 +250,12 @@ pub fn config_list_layered(ws: Option<&crate::workspace::Workspace>) -> Result<V
 
 /// A config's value: `BIT_CONFIG_<KEY>` first, then the scope's, the workspace's and the global one.
 pub fn config_get_layered(key: &str, ws: Option<&crate::workspace::Workspace>) -> Result<Option<String>> {
+    // the token's environment variables: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN (remote::env_token)
+    if key == TOKEN_KEY {
+        if let Some((t, _)) = crate::remote::env_token() {
+            return Ok(Some(t));
+        }
+    }
     let env_key = format!("BIT_CONFIG_{}", key.replace('.', "_").to_uppercase());
     if let Ok(v) = std::env::var(env_key) {
         return Ok(Some(v));

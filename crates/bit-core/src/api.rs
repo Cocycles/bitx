@@ -4551,6 +4551,16 @@ fn write_version(repo: &crate::repo::Repository, v: &crate::models::Version, dir
         }
         let _ = std::fs::write(&path, &obj.body);
     }
+    // a package's package.json isn't one of its files (Bit generates it): the fields it carries are in the pkg
+    // config. Its `exports` subpaths are entry points, so without them every subpath reads as added since the
+    // version, on every release
+    if !dir.join("package.json").is_file() {
+        let pkg = v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some("teambit.pkg/pkg"));
+        if let Some(pj) = pkg.map(|e| &e["config"]["packageJson"]).filter(|p| p.is_object()) {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(pj).unwrap_or_default());
+        }
+    }
     Some(main)
 }
 

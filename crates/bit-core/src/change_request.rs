@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const FIELDS: &str = "id changeRequestId slug name description status source { laneId }";
+const FIELDS: &str = "id changeRequestId slug name description status source { laneId hash }";
 
 fn list_query() -> String {
     format!("query listChangeRequests($filters: ChangeRequestsFilters, $limit: Int) {{ listChangeRequests(filters: $filters, limit: $limit) {{ {FIELDS} }} }}")
@@ -41,6 +41,9 @@ pub struct ChangeRequest {
     pub status: String,
     /// the source lane, `scope/name`
     pub lane: String,
+    /// the source lane's object hash: bit.cloud binds a change request to it when it's created (`sourceLaneHash`,
+    /// never updated), so a lane re-created under another hash leaves its change request on the archived one
+    pub lane_hash: Option<String>,
 }
 
 impl ChangeRequest {
@@ -53,6 +56,7 @@ impl ChangeRequest {
             description: s("description"),
             status: v["status"].as_str().filter(|s| !s.is_empty()).unwrap_or("OPEN").to_string(),
             lane: v["source"]["laneId"].as_str().unwrap_or_default().to_string(),
+            lane_hash: v["source"]["hash"].as_str().filter(|h| crate::hash::is_hash(h)).map(String::from),
         })
     }
 
@@ -160,7 +164,7 @@ impl ChangeRequests {
                     (Some(true), ..) => format!("bit.cloud says this user may create change requests on {scope}; the refusal came from another check"),
                     (_, Some(p), Some(r)) => format!("the {} org's change request permission is \"{p}\": {r}", scope.split('.').next().unwrap_or(scope)),
                     (_, Some(p), None) => format!("the org's change request permission is \"{p}\", and this user doesn't meet it"),
-                    _ => "bit.cloud didn't recognize the token as a user (check that BIT_CONFIG_USER_TOKEN is a bit.cloud user token)".to_string(),
+                    _ => "bit.cloud didn't recognize the token as a user (check that BIT_CLOUD_TOKEN - or the legacy BIT_CONFIG_USER_TOKEN - is a bit.cloud user token)".to_string(),
                 }
             }
             Err(_) => return e,
@@ -202,6 +206,10 @@ mod tests {
         assert!(cr.is_open());
         assert_eq!(cr.scope(), "acme.shop");
         assert_eq!(cr.url("bit.cloud"), "https://bit.cloud/acme/shop/~change-requests/3");
+        assert_eq!(cr.lane_hash, None);
+        let h = "a".repeat(40);
+        let bound = ChangeRequest::from_value(&json!({ "changeRequestId": 4, "source": { "laneId": "acme.shop/fix-cart", "hash": h } })).unwrap();
+        assert_eq!(bound.lane_hash.as_deref(), Some(h.as_str()));
         assert_eq!(ChangeRequest::from_value(&json!({ "name": "no number" })), None);
     }
 }

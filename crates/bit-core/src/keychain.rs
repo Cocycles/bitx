@@ -7,7 +7,7 @@
 //! plain-text token stays in its config anyway. On by default once release binaries are signed.
 //!
 //! Off - the secrets go to files in bitx's config dir - without the opt-in, on Linux (no store without D-Bus), in CI
-//! (`CI` set: a token comes from `BIT_CONFIG_USER_TOKEN` there, and a test's private HOME must never see the user's own
+//! (`CI` set: a token comes from `BIT_CLOUD_TOKEN` / `BIT_CONFIG_USER_TOKEN` there, and a test's private HOME must never see the user's own
 //! secrets), with an isolated globals dir (`BIT_GLOBALS_DIR`), and with `BITX_NO_KEYCHAIN=1`.
 
 use std::collections::HashMap;

@@ -1,7 +1,13 @@
-//! The pull request's report of a `ci run` (and `ci pr --wait`): one "Bit" comment and one "Bit" check run on the
-//! pull request's head commit, posted with GitHub's REST API (GITHUB_TOKEN; GITHUB_API_URL for an enterprise host).
-//! GitLab, Azure DevOps and Bitbucket jobs get the same comment and a "Bit" commit or pull request status through
+//! The pull request's report of a `ci run` (and `ci pr --wait`): one comment and one check run named [`PRODUCT`] on
+//! the pull request's head commit, posted with GitHub's REST API (GITHUB_TOKEN; GITHUB_API_URL for an enterprise
+//! host). GitLab, Azure DevOps and Bitbucket jobs get the same comment and a commit or pull request status through
 //! their own APIs (`hosts.rs`), all behind [`hosts::PrHost`].
+//!
+//! The report leads with what the change does: its API changes and who they reach (`impact_markdown`, the same
+//! report as `bitx impact --markdown`), then how it built, then where to review it on Bit Cloud. The check run
+//! carries the same markdown, concludes by `--fail-on` (a breaking change fails it by default, one to review is
+//! neutral) and annotates the lines a reviewer should look at (`annotate.rs`); `$GITHUB_STEP_SUMMARY` gets the
+//! report too. Every run of a pull request updates them, a run that had nothing new to export or that failed too.
 //!
 //! After the export, the Ripple CI job that builds it is found (the export's own job, else the lane's latest).
 //! Without `--wait` the pull request gets the lane, the change request, the changed components and the job's link,
@@ -11,7 +17,8 @@
 //!
 //! The comment is found again by its hidden marker, so every run of the pull request edits the same one. Nothing is
 //! posted on `--dry-run`, without the host's token or outside CI; the run's summary and `$GITHUB_STEP_SUMMARY` show
-//! the build either way. A failure to post is a warning, never the run's failure.
+//! the report either way. A failure to post is a warning, never the run's failure. Nothing posted carries the
+//! environment's secrets ([`redact`]); an error of the setup is one sentence, its raw text left to the job log.
 
 use std::time::{Duration, Instant};
 
@@ -19,15 +26,18 @@ use anyhow::{anyhow, Result};
 use bit_core::ripple::{self, JobBuildReport, RippleJob};
 use serde_json::{json, Value};
 
+use super::annotate;
 use super::hosts::{PrHost, StatusPost};
 use super::*;
+use crate::impact_markdown::{self as imd, Level};
 
 /// The comment's hidden marker: the run finds its own comment by it.
 pub(super) const MARKER: &str = "<!-- bitx-ci -->";
 /// The check run's name (what branch protection requires).
-const CHECK_NAME: &str = "Bit";
-/// Error lines shown per failed container, and the most a comment carries (GitHub's limit is 65536 characters).
-const MAX_ERROR_LINES: usize = 40;
+const CHECK_NAME: &str = PRODUCT;
+/// Error lines shown per failure (the whole log is a link away), and the most a comment or a check run's summary
+/// carries (GitHub's limits are 65536 and 65535 characters).
+const MAX_ERROR_LINES: usize = 10;
 const MAX_BODY: usize = 60_000;
 
 pub struct ReportOptions {
@@ -85,7 +95,7 @@ impl BuildState {
         }
     }
 
-    fn icon(self) -> &'static str {
+    pub(super) fn icon(self) -> &'static str {
         match self {
             BuildState::Running => "⏳",
             BuildState::Success => "✅",
@@ -123,7 +133,7 @@ pub(super) struct Job {
 }
 
 impl Job {
-    fn none(state: BuildState, note: impl Into<String>) -> Self {
+    pub(super) fn none(state: BuildState, note: impl Into<String>) -> Self {
         Job { state, job: None, url: None, report: None, failed_tasks: Vec::new(), note: Some(note.into()) }
     }
 
@@ -131,7 +141,7 @@ impl Job {
         Job { state: BuildState::of(&job), url: Some(client.job_url(&job)), job: Some(job), report: None, failed_tasks: Vec::new(), note: None }
     }
 
-    fn slug(&self) -> String {
+    pub(super) fn slug(&self) -> String {
         self.job.as_ref().map(|j| j.slug.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| j.id().to_string())).unwrap_or_default()
     }
 
@@ -279,26 +289,26 @@ impl LocalBuild {
         self.report.tasks.iter().any(|t| t.components.iter().any(|(c, _)| c.to_string() == id)).then(|| if failed.is_empty() { "❌ failed".into() } else { format!("❌ failed: {}", failed.join(", ")) })
     }
 
-    /// The comment's section: where the build ran, its tasks with their results and timings.
+    /// The comment's section: where the build ran, and its tasks with their results and timings, folded.
     fn markdown(&self, command: &str) -> String {
         let mut md = format!("**Build** ran in this CI job (`bitx ci {command} --build`), not on Ripple CI: {}\n\n", self.line());
-        md.push_str("| Task | Result |\n|---|---|\n");
+        let mut table = String::from("| Task | Result |\n|---|---|\n");
         for t in &self.report.tasks {
             let env = t.env.as_deref().map(|e| format!(" ({e})")).unwrap_or_default();
-            md.push_str(&format!("| `{}`{env} | {} |\n", t.id(), self.task_result(t)));
+            table.push_str(&format!("| `{}`{env} | {} |\n", t.id(), self.task_result(t)));
         }
-        md.push('\n');
+        md.push_str(&format!("<details><summary>{}</summary>\n\n{table}\n</details>\n\n", if self.report.tasks.len() == 1 { "1 task".to_string() } else { format!("{} tasks", self.report.tasks.len()) }));
         md
     }
 
-    /// Each component's failed tasks with their error logs, folded.
-    pub fn failure_details(&self) -> String {
+    /// Each unit's failed tasks: an excerpt of the errors, folded, and where the whole log is.
+    pub fn failure_details(&self, full_log: Option<&str>) -> String {
         let mut md = String::new();
         for t in &self.report.tasks {
             for (id, errors) in t.failed() {
                 let lines: Vec<String> = errors.iter().flat_map(|e| e.lines().map(String::from)).collect();
-                let allowed = if self.loose && t.is_loose_task() { " (allowed by --loose)" } else { "" };
-                md.push_str(&details(&format!("❌ {id} · {}{allowed} - error log", t.id()), &lines));
+                let (mark, allowed) = if self.loose && t.is_loose_task() { ("⚠️", " (allowed by --loose)") } else { ("❌", "") };
+                md.push_str(&excerpt(&format!("{mark} {} · {}{allowed}", imd::code(&id.to_string()), imd::code(&t.id())), &lines, full_log.map(|u| ("the job log", u))));
             }
         }
         md
@@ -559,62 +569,205 @@ fn print_build(st: &Style, b: &Build) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// the policy
+
+/// `--fail-on`: the API change that fails the "bitx" check run. The run itself never fails on an API change - its
+/// lane is exported either way, and the check run is what branch protection reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FailOn {
+    #[default]
+    Breaking,
+    Review,
+    Never,
+}
+
+impl FailOn {
+    fn fails(self, l: Level) -> bool {
+        match self {
+            FailOn::Breaking => l >= Level::Breaking,
+            FailOn::Review => l >= Level::Review,
+            FailOn::Never => false,
+        }
+    }
+}
+
+/// `breaking`, `review` or `never`.
+pub fn parse_fail_on(s: &str) -> std::result::Result<FailOn, String> {
+    match s.trim() {
+        "breaking" => Ok(FailOn::Breaking),
+        "review" => Ok(FailOn::Review),
+        "never" => Ok(FailOn::Never),
+        other => Err(format!("\"{other}\" isn't a --fail-on: breaking, review or never")),
+    }
+}
+
+/// The worst API change the run measured.
+fn api_level(sum: &Summary) -> Level {
+    sum.impact.as_ref().map(imd::level).unwrap_or(Level::None)
+}
+
+/// The check run's conclusion (None: in progress): a failed run or build, then the API policy, then a build still
+/// running, then neutral when changes need a review, else the build's.
+fn conclusion(sum: &Summary, b: &Build, run_error: Option<&str>) -> Option<&'static str> {
+    if run_error.is_some() {
+        return Some("failure");
+    }
+    let build = overall(sum, b).conclusion();
+    if matches!(build, Some("failure" | "timed_out" | "cancelled")) {
+        return build;
+    }
+    let level = api_level(sum);
+    if sum.fail_on.fails(level) {
+        return Some("failure");
+    }
+    let build = build?;
+    if level == Level::Review {
+        return Some("neutral");
+    }
+    Some(build)
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // the markdown
 
-/// The comment's body (and the check run's summary, without the marker): the lane and change request, the changed
-/// components with their build results, the dependents, the Ripple CI job and timings, the errors folded away.
+/// The build's part of the heading: `⏳ running on Ripple CI`, `✅ built in CI`, ...
+fn build_headline(sum: &Summary, b: &Build) -> String {
+    let local_only = sum.local_build.is_some() && b.build.job.is_none();
+    match (overall(sum, b), sum.status) {
+        (BuildState::Success, _) if local_only => "✅ built in CI".into(),
+        (BuildState::Failed, _) if local_only => "❌ build failed in CI".into(),
+        (BuildState::NoJob, "no-changes") => "➖ no changes to build".into(),
+        (BuildState::NoJob, _) if sum.exported.is_empty() => "➖ no Ripple CI job".into(),
+        (BuildState::NoJob, _) => "➖ exported, no Ripple CI job".into(),
+        (BuildState::Running, _) => "⏳ running on Ripple CI".into(),
+        (BuildState::Success, _) => "✅ Ripple CI passed".into(),
+        (BuildState::Failed, _) => "❌ Ripple CI failed".into(),
+        (s, _) => format!("{} Ripple CI {}", s.icon(), s.label()),
+    }
+}
+
+/// The comment's heading after `Bit · `: what the change does to the API, and its build - a failure first.
+fn heading(sum: &Summary, b: &Build, run_error: Option<&str>) -> String {
+    let api = sum.impact.as_ref().map(imd::headline);
+    if run_error.is_some() {
+        return [Some(format!("❌ `bitx ci {}` failed", sum.command)), api].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    }
+    let build = Some(build_headline(sum, b));
+    let failed = matches!(overall(sum, b), BuildState::Failed | BuildState::TimedOut | BuildState::Stopped);
+    let parts = if failed { [build, api] } else { [api, build] };
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// The check run's title: the heading as plain text.
+fn check_title(sum: &Summary, b: &Build, run_error: Option<&str>) -> String {
+    let t = imd::plain(&heading(sum, b, run_error));
+    if t.chars().count() > 200 {
+        format!("{}…", t.chars().take(199).collect::<String>())
+    } else {
+        t
+    }
+}
+
+/// The comment's body (and the check run's summary and the job summary, without the marker): the verdict, the lane
+/// and change request, what failed when the run did, the impact, the build, and where the run's log is.
 pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> String {
-    let state = if run_error.is_some() { BuildState::Failed } else { overall(sum, b) };
+    let links = RunLinks::from_env();
+    let mut md = format!("{MARKER}\n### {PRODUCT} · {}\n\n", heading(sum, b, run_error));
+    if let Some(e) = run_error {
+        md.push_str(&failure(sum, e, &links));
+    }
+    md.push_str(&lane_line(sum));
+    md.push_str(&impact_section(sum));
+    md.push_str(&build_section(sum, b, &links));
+    md.push_str(&review_line(sum));
+    md.push_str(&footer(sum, &links));
+    redact(&md)
+}
+
+/// What this run did to the branch's lane: created, updated on top, reset to a force-pushed branch, ... - a reader
+/// of the pull request sees why the lane's history changed.
+fn lane_line(sum: &Summary) -> String {
+    let (Some(lane), Some(s)) = (&sum.lane, &sum.lane_sync) else { return String::new() };
+    format!("**Lane** {} {}.\n\n", imd::code(lane), s.text)
+}
+
+/// Where to review the change on Bit Cloud, when its lane is there: the lane's changes (its change request's page
+/// when it has one), the visual compare of its units, and the lane's page with its impact panel.
+fn review_line(sum: &Summary) -> String {
+    let Some(lane) = &sum.lane_url else { return String::new() };
+    let api = sum.change_request.as_ref().and_then(|c| c.url.clone()).unwrap_or_else(|| format!("{lane}/~changes"));
+    format!("**Review on Bit Cloud:** [API]({api}) · [Visual compare]({lane}/~compare) · [Impact]({lane})\n\n")
+}
+
+/// What failed, for a reader of the pull request: the build's failures are its own section; an error of the setup
+/// (credentials, permissions, the registry, the network) is one sentence, its raw text left to the job log; any
+/// other error its first line.
+fn failure(sum: &Summary, e: &str, links: &RunLinks) -> String {
+    let see = match &links.job_log {
+        Some(u) => format!(" [See the job log]({u})."),
+        None => " See the job log.".into(),
+    };
+    if sum.local_build.as_ref().is_some_and(|l| !l.ok()) {
+        return format!("The build in this job failed: its failed tasks are below.{see}\n\n");
+    }
+    match setup_error(e) {
+        Some(sentence) => format!("{sentence}{see}\n\n"),
+        None => {
+            let during = sum.current.as_ref().map(|(p, _)| format!(" during {p}")).unwrap_or_default();
+            format!("The run failed{during}: {}{see}\n\n", imd::text(&super::short_reason(e)))
+        }
+    }
+}
+
+/// An error of the run's setup rather than of the code, as one sentence: credentials, permissions, the package
+/// registry, the network.
+fn setup_error(e: &str) -> Option<&'static str> {
+    let l = e.to_lowercase();
+    let words: std::collections::HashSet<&str> = l.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let any = |phrases: &[&str]| phrases.iter().any(|p| l.contains(p));
+    if words.contains("401") || any(&["unauthorized", "not logged in", "invalid token", "token expired", "expired token", "authentication failed", "bad credentials", "unauthenticated"]) {
+        Some("Bit couldn't authenticate with bit.cloud: check the `BIT_CONFIG_USER_TOKEN` secret.")
+    } else if words.contains("403") || any(&["forbidden", "permission denied", "not allowed to", "access denied", "insufficient permission", "no permission"]) {
+        Some("The CI job's token doesn't have permission for this: check its access to the scope, the registry or the repository.")
+    } else if any(&["npm err", "e404", "etarget", "no matching version", "registry"]) {
+        Some("Installing the workspace's dependencies failed: a package registry couldn't provide a package.")
+    } else if any(&["enotfound", "econnrefused", "econnreset", "etimedout", "eai_again", "network", "dns", "connection refused", "could not resolve", "certificate", "tls handshake"]) {
+        Some("A network request failed: bit.cloud or a package registry couldn't be reached.")
+    } else {
+        None
+    }
+}
+
+/// The impact's sections (or why it's missing): the same report as `bitx impact --markdown`.
+fn impact_section(sum: &Summary) -> String {
+    let Some(i) = &sum.impact else {
+        return sum.impact_note.as_ref().map(|n| format!("> ⚠️ Impact unavailable: {}\n\n", imd::text(n))).unwrap_or_default();
+    };
+    let links = ws().ok().map(|w| imd::cloud_links(&w));
+    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, ..Default::default() };
+    let mut md = imd::body(i, &o);
+    if let Some(n) = &sum.impact_note {
+        md.push_str(&format!("<sub>⚠️ API changes compared with the components' last versions: {}.</sub>\n\n", imd::text(n)));
+    }
+    md
+}
+
+/// What was snapped and how it built: in this job (`--build`), on Ripple CI, or both.
+fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
     let local = sum.local_build.as_ref();
     // built in this job, Ripple CI not waited for
     let local_only = local.is_some() && b.build.job.is_none();
-    let headline = match (run_error, state, sum.status) {
-        (Some(_), _, _) => format!("❌ `bitx ci {}` failed", sum.command),
-        (None, BuildState::Success, _) if local_only => "✅ built in CI".into(),
-        (None, BuildState::NoJob, "no-changes") => "➖ no changes to build".into(),
-        (None, BuildState::NoJob, _) => "➖ exported, no Ripple CI job".into(),
-        (None, BuildState::Running, _) => "⏳ running on Ripple CI".into(),
-        (None, BuildState::Success, _) => "✅ Ripple CI passed".into(),
-        (None, BuildState::Failed, _) => "❌ Ripple CI failed".into(),
-        (None, s, _) => format!("{} Ripple CI {}", s.icon(), s.label()),
-    };
-    let mut md = format!("{MARKER}\n### Bit · {headline}\n\n");
-    let mut links = Vec::new();
-    if let Some(l) = &sum.lane {
-        links.push(match &sum.lane_url {
-            Some(u) => format!("**Lane** [`{l}`]({u})"),
-            None => format!("**Lane** `{l}`"),
-        });
+    let ripple = b.build.job.is_some() || b.build.report.is_some();
+    if sum.components.is_empty() && local.is_none() && !ripple && b.simulation.is_none() {
+        return if sum.status == "no-changes" { "Nothing new to snap: the lane already has this pull request's changes.\n\n".into() } else { String::new() };
     }
-    if let Some(c) = &sum.change_request {
-        links.push(match (&c.url, c.number) {
-            (Some(u), Some(n)) => format!("**Change request** [#{n}]({u})"),
-            _ => format!("**Change request** {}", c.line()),
-        });
-    }
-    if !links.is_empty() {
-        md.push_str(&links.join(" · "));
-        md.push_str("\n\n");
-    }
-    if let Some(e) = run_error {
-        md.push_str(&details("Error", &e.lines().map(String::from).collect::<Vec<_>>()));
-    }
+    let mut md = "#### Build\n\n".to_string();
     if let Some(l) = local {
         md.push_str(&l.markdown(sum.command));
     }
     if !sum.components.is_empty() {
         let built = b.build.report.is_some() || b.build.state == BuildState::Running;
-        let mut head = vec!["Component", "Version"];
-        // what each change means for consumers, when any component's API changed
-        let api = !sum.api.is_empty();
-        // (what it's compared with: the pull request's base, else the components' last versions)
-        let api_head = match &sum.api_base {
-            Some(b) => format!("API (vs {b})"),
-            None => "API".to_string(),
-        };
-        if api {
-            head.push(&api_head);
-        }
+        let mut head = vec!["Unit", "Version"];
         if local.is_some() {
             head.push("Built in CI");
         }
@@ -623,13 +776,7 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
         }
         md.push_str(&format!("| {} |\n|{}\n", head.join(" | "), "---|".repeat(head.len())));
         for r in &sum.components {
-            let mut cells = vec![format!("`{}`", r.id), format!("`{}`", r.version)];
-            if api {
-                cells.push(match sum.api.get(&r.id) {
-                    Some((bump, line)) => format!("{} {}", super::api_icon(bump), line.replace('|', "\\|")),
-                    None => "➖ no API change".into(),
-                });
-            }
+            let mut cells = vec![imd::code(&r.id), imd::code(&r.version)];
             if let Some(l) = local {
                 cells.push(l.component_result(&r.id).unwrap_or_else(|| "➖ not built".into()));
             }
@@ -639,13 +786,15 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
             md.push_str(&format!("| {} |\n", cells.join(" | ")));
         }
         md.push('\n');
+    } else if sum.status == "no-changes" {
+        md.push_str("Nothing new to snap: the lane already has this pull request's changes.\n\n");
     }
     if !sum.dependents.is_empty() {
-        let deps: Vec<String> = sum.dependents.iter().map(|r| format!("`{}`", r.label())).collect();
+        let deps: Vec<String> = sum.dependents.iter().map(|r| imd::code(&r.label())).collect();
         md.push_str(&format!("**Dependents** snapped with them: {}\n\n", deps.join(", ")));
     }
     if let Some(l) = local {
-        md.push_str(&l.failure_details());
+        md.push_str(&l.failure_details(links.job_log.as_deref()));
     }
     if local_only {
         md.push_str("**Ripple CI** not waited for (`--wait` waits for it too)\n\n");
@@ -661,7 +810,7 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
             line.push_str(&format!(" · {counts}"));
         }
         if let Some(n) = &j.note {
-            line.push_str(&format!(" ({n})"));
+            line.push_str(&format!(" ({})", imd::text(&super::short_reason(n))));
         }
         md.push_str(&line);
         md.push_str("\n\n");
@@ -669,22 +818,65 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
             if let Some(r) = &j.report {
                 let failed = r.failed_components();
                 if !failed.is_empty() {
-                    md.push_str(&format!("Dependents that break: {}\n\n", failed.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")));
+                    md.push_str(&format!("Dependents that break: {}\n\n", failed.iter().map(|c| imd::code(c)).collect::<Vec<_>>().join(", ")));
                 }
             }
         }
         md.push_str(&job_failures(j));
     }
-    let mut foot = vec![format!("bitx ci {}", sum.command)];
+    md
+}
+
+/// The last line: the command and event, the commit, when, how long, and the job's log.
+fn footer(sum: &Summary, links: &RunLinks) -> String {
+    let mut foot = vec![format!("{PRODUCT} {}", env!("CARGO_PKG_VERSION")), format!("ci {}", sum.command)];
     if let Some(e) = &sum.event {
         foot.push(e.clone());
     }
-    if let Some(sha) = sum.pull.as_ref().and_then(|p| p.head_sha.as_deref()) {
-        foot.push(sha[..7.min(sha.len())].to_string());
+    if let Some(l) = &sum.lane {
+        foot.push(format!("lane {}", imd::code(l)));
     }
-    foot.push(format!("total {}", crate::progress_view::duration(sum.started.elapsed())));
-    md.push_str(&format!("<sub>{}</sub>\n", foot.join(" · ")));
-    truncate(md)
+    // (the review line links the change request when the lane is on Bit Cloud)
+    if let Some(c) = sum.change_request.as_ref().filter(|_| sum.lane_url.is_none()) {
+        foot.push(match (&c.url, c.number) {
+            (Some(u), Some(n)) => format!("[change request #{n}]({u})"),
+            _ => format!("change request {}", c.line()),
+        });
+    }
+    if let Some(sha) = sum.pull.as_ref().and_then(|p| p.head_sha.as_deref()) {
+        let short = &sha[..7.min(sha.len())];
+        foot.push(match &links.commit {
+            Some(base) => format!("[{short}]({base}{sha})"),
+            None => short.to_string(),
+        });
+    }
+    foot.push(utc_now());
+    foot.push(format!("took {}", crate::progress_view::duration(sum.started.elapsed())));
+    if let Some(u) = &links.job_log {
+        foot.push(format!("[job log]({u})"));
+    }
+    format!("<sub>{}</sub>\n", foot.join(" · "))
+}
+
+/// Now, as `2026-12-01 10:22 UTC`.
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    utc(secs)
+}
+
+fn utc(secs: u64) -> String {
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rest / 3600, rest % 3600 / 60)
 }
 
 /// The failed containers' error logs of the build and the simulation, folded (the step summary's).
@@ -696,44 +888,130 @@ fn job_failures(j: &Job) -> String {
     let mut md = String::new();
     for f in j.report.iter().flat_map(|r| &r.failed) {
         let lines = f.error_lines(false);
-        let title = format!("❌ {} - {}", f.component_ids.join(", "), if lines.is_empty() { "no error log" } else { "error log" });
-        md.push_str(&details(&title, &lines));
+        let ids = f.component_ids.iter().map(|c| imd::code(c)).collect::<Vec<_>>().join(", ");
+        let tasks = f.component_ids.iter().find_map(|c| j.failed_tasks.iter().find(|(id, _)| ripple::strip_component_version(id) == ripple::strip_component_version(c)).map(|(_, t)| t.clone())).filter(|t| !t.is_empty());
+        let title = format!("❌ {ids} · {}", tasks.map(|t| t.join(", ")).unwrap_or_else(|| if lines.is_empty() { "no error log".into() } else { "error log".into() }));
+        md.push_str(&excerpt(&title, &lines, j.url.as_deref().map(|u| ("the Ripple CI job", u))));
     }
     md
 }
 
-/// A collapsed block of log lines (the first `MAX_ERROR_LINES`).
-fn details(summary: &str, lines: &[String]) -> String {
-    if lines.is_empty() {
-        return format!("<details><summary>{summary}</summary>\n\n</details>\n\n");
-    }
-    let mut shown: Vec<String> = lines.iter().take(MAX_ERROR_LINES).map(|l| l.replace("```", "'''")).collect();
+/// A failure folded: its first `MAX_ERROR_LINES` lines, and where the whole log is.
+fn excerpt(summary: &str, lines: &[String], full: Option<(&str, &str)>) -> String {
+    let shown: Vec<String> = lines.iter().take(MAX_ERROR_LINES).map(|l| redact(l)).collect();
+    let mut body = if shown.is_empty() { "No error output.\n".to_string() } else { imd::fenced("", &shown.join("\n")) };
     if lines.len() > MAX_ERROR_LINES {
-        shown.push(format!("… {} more lines (see the job's page)", lines.len() - MAX_ERROR_LINES));
+        body.push_str(&format!("… {} more lines\n", lines.len() - MAX_ERROR_LINES));
     }
-    format!("<details><summary>{summary}</summary>\n\n```\n{}\n```\n\n</details>\n\n", shown.join("\n"))
+    if let Some((what, url)) = full {
+        body.push_str(&format!("\nThe full log: [{what}]({url})\n"));
+    }
+    format!("<details><summary>{summary}</summary>\n\n{body}\n</details>\n\n")
 }
 
-fn truncate(mut md: String) -> String {
-    if md.len() > MAX_BODY {
-        let mut cut = MAX_BODY;
-        while !md.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        md.truncate(cut);
-        md.push_str("\n\n… (truncated: see the Ripple CI job's page)\n");
+/// The comment or check summary cut to GitHub's limit: at a paragraph, its open code block and folds closed, and
+/// where the whole report is.
+fn truncate(md: String, full: Option<&str>) -> String {
+    if md.len() <= MAX_BODY {
+        return md;
     }
-    md
+    let mut cut = MAX_BODY - 400;
+    while !md.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut s = md[..cut].to_string();
+    if let Some(i) = s.rfind("\n\n") {
+        s.truncate(i);
+    }
+    if s.matches("\n```").count() % 2 == 1 {
+        s.push_str("\n```");
+    }
+    let open = s.matches("<details>").count().saturating_sub(s.matches("</details>").count());
+    for _ in 0..open {
+        s.push_str("\n\n</details>");
+    }
+    let where_ = match full {
+        Some(u) => format!("the whole report is in [the job summary]({u})"),
+        None => "the whole report is in the job summary".into(),
+    };
+    s.push_str(&format!("\n\n… cut short: {where_}\n"));
+    s
+}
+
+/// `text` without the environment's secrets: the values of variables named like a token, secret, password or key,
+/// and the credentials of a URL (`https://user:secret@host`).
+pub(super) fn redact(text: &str) -> String {
+    let mut out = text.to_string();
+    for (k, v) in std::env::vars() {
+        let k = k.to_uppercase();
+        let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "ACCESS_KEY"].iter().any(|w| k.contains(w)) || (k.contains("AUTH") && !k.contains("AUTHOR"));
+        let v = v.trim();
+        if secret && v.len() >= 6 && out.contains(v) {
+            out = out.replace(v, "***");
+        }
+    }
+    // `scheme://user:secret@host`
+    let mut s = String::new();
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        s.push_str(head);
+        let end = tail.find(|c: char| c == '/' || c.is_whitespace() || c == ')' || c == '"' || c == '\'').unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) if tail[..at].contains(':') => {
+                s.push_str("***@");
+                rest = &tail[at + 1..];
+            }
+            _ => rest = tail,
+        }
+    }
+    s.push_str(rest);
+    s
+}
+
+/// Where a reader goes from the report: the CI job's log (and summary), and a commit's page.
+#[derive(Default)]
+pub(super) struct RunLinks {
+    pub job_log: Option<String>,
+    /// a commit's page, the sha appended
+    pub commit: Option<String>,
+}
+
+impl RunLinks {
+    fn from_env() -> Self {
+        let v = |k: &str| std::env::var(k).ok().map(|x| x.trim().trim_end_matches('/').to_string()).filter(|x| !x.is_empty());
+        if let Some(repo) = v("GITHUB_REPOSITORY") {
+            let server = v("GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".into());
+            return RunLinks { job_log: v("GITHUB_RUN_ID").map(|id| format!("{server}/{repo}/actions/runs/{id}")), commit: Some(format!("{server}/{repo}/commit/")) };
+        }
+        if v("GITLAB_CI").is_some() {
+            return RunLinks { job_log: v("CI_JOB_URL"), commit: v("CI_PROJECT_URL").map(|p| format!("{p}/-/commit/")) };
+        }
+        if v("TF_BUILD").is_some() {
+            let job_log = match (v("SYSTEM_COLLECTIONURI"), v("SYSTEM_TEAMPROJECT"), v("BUILD_BUILDID")) {
+                (Some(c), Some(p), Some(id)) => Some(format!("{c}/{}/_build/results?buildId={id}", p.replace(' ', "%20"))),
+                _ => None,
+            };
+            return RunLinks { job_log, commit: v("BUILD_REPOSITORY_URI").filter(|u| u.starts_with("http")).map(|u| format!("{u}/commit/")) };
+        }
+        if let Some(n) = v("BITBUCKET_BUILD_NUMBER") {
+            let origin = v("BITBUCKET_GIT_HTTP_ORIGIN");
+            return RunLinks { job_log: origin.as_ref().map(|o| format!("{o}/pipelines/results/{n}")), commit: origin.map(|o| format!("{o}/commits/")) };
+        }
+        RunLinks::default()
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------
 // GitHub
 
-/// The comment and check run this run posted, updated in place on the next post.
+/// The comment and check run this run posted, updated in place on the next post, and the annotations the check
+/// run has (GitHub appends a check run's annotations on each update: each is sent once).
 #[derive(Default)]
 struct Posted {
     comment: Option<String>,
     check: Option<String>,
+    annotated: std::collections::HashSet<String>,
 }
 
 /// The pull request host of this CI job (GitHub's, else GitLab's, Azure DevOps' or Bitbucket's); Err: why nothing
@@ -749,9 +1027,34 @@ fn pr_host() -> std::result::Result<Box<dyn PrHost>, String> {
     }
 }
 
+/// The most annotations a check run gets: GitHub takes 50 per request, so this is at most four requests.
+const MAX_ANNOTATIONS: usize = 200;
+
+/// The check run's annotations: the API changes that can break (their level by `--fail-on`), then the build's
+/// failures with a file and line.
+fn annotations(sum: &Summary, b: &Build) -> Vec<annotate::Site> {
+    let mut out: Vec<annotate::Site> = sum
+        .api_sites
+        .iter()
+        .map(|s| {
+            let level = if sum.fail_on.fails(if s.verdict == bit_core::api::BREAKING { Level::Breaking } else { Level::Review }) { "failure" } else { "warning" };
+            annotate::Site { path: s.path.clone(), line: s.line, level, title: s.title.clone(), message: s.message.clone() }
+        })
+        .collect();
+    if let Ok(w) = ws() {
+        let jobs: Vec<&Job> = [Some(&b.build), b.simulation.as_ref()].into_iter().flatten().collect();
+        out.extend(annotate::build_sites(&w, sum.local_build.as_ref(), &jobs));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|s| seen.insert(s.key()));
+    out.truncate(MAX_ANNOTATIONS);
+    out
+}
+
 /// Post (or update) the comment and the check run; failures are warnings.
 fn post(st: &Style, gh: &dyn PrHost, sum: &Summary, target: &PullTarget, b: &mut Build, posted: &mut Posted, run_error: Option<&str>) {
-    let body = markdown(sum, b, run_error);
+    let links = RunLinks::from_env();
+    let body = truncate(markdown(sum, b, run_error), links.job_log.as_deref());
     match target.number {
         Some(n) => match gh.upsert_comment(n, &gh.adapt(&body), posted.comment.as_deref()) {
             Ok((id, verb)) => {
@@ -770,20 +1073,21 @@ fn post(st: &Style, gh: &dyn PrHost, sum: &Summary, target: &PullTarget, b: &mut
         b.check = Some("skipped: no head commit".into());
         return;
     };
-    let state = if run_error.is_some() { BuildState::Failed } else { overall(sum, b) };
-    let title = match (run_error, state) {
-        (Some(_), _) => format!("bitx ci {} failed", sum.command),
-        (None, s) if sum.local_build.is_some() && b.build.job.is_none() => format!("Built in CI: {}", s.label()),
-        (None, BuildState::Running) => "Building on Ripple CI".into(),
-        (None, s) => format!("Ripple CI: {}", s.label()),
-    };
+    let title = check_title(sum, b, run_error);
     let summary = body.replacen(MARKER, "", 1).trim_start().to_string();
-    let details_url = b.build.url.clone();
-    let status = StatusPost { sha, number: target.number, conclusion: state.conclusion(), title: &title, summary: &summary, url: details_url.as_deref() };
+    let details_url = b.build.url.clone().or(links.job_log.clone());
+    let sites: Vec<annotate::Site> = annotations(sum, b).into_iter().filter(|s| posted.check.is_none() || !posted.annotated.contains(&s.key())).collect();
+    let notes: Vec<Value> = sites.iter().map(annotate::Site::to_json).collect();
+    let status = StatusPost { sha, number: target.number, conclusion: conclusion(sum, b, run_error), title: &title, summary: &summary, url: details_url.as_deref(), annotations: &notes };
     match gh.upsert_status(&status, posted.check.as_deref()) {
         Ok((id, verb, what)) => {
+            if posted.check.as_deref() != Some(id.as_str()) {
+                posted.annotated.clear();
+            }
             posted.check = Some(id);
-            println!(" {} {} {verb} ({what})", st.green("✓"), gh.status_label());
+            posted.annotated.extend(sites.iter().map(annotate::Site::key));
+            let noted = if notes.is_empty() { String::new() } else { format!(", {} annotation{}", notes.len(), if notes.len() == 1 { "" } else { "s" }) };
+            println!(" {} {} {verb} ({what}{noted})", st.green("✓"), gh.status_label());
             b.check = Some(format!("{verb}: {what}"));
         }
         Err(e) => {
@@ -866,9 +1170,16 @@ impl GitHub {
         }
     }
 
-    /// The run's check run created on the commit, or updated: in progress, or completed with `conclusion`.
-    fn upsert_check(&self, sha: &str, known: Option<u64>, conclusion: Option<&str>, title: &str, summary: &str, details_url: Option<&str>) -> Result<(u64, &'static str)> {
-        let mut body = json!({ "name": CHECK_NAME, "output": { "title": title, "summary": summary } });
+    /// The run's check run created on the commit, or updated: in progress, or completed with `conclusion`. Its
+    /// annotations go 50 per request (GitHub's limit): the first with the run, the rest in updates after it.
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_check(&self, sha: &str, known: Option<u64>, conclusion: Option<&str>, title: &str, summary: &str, details_url: Option<&str>, annotations: &[Value]) -> Result<(u64, &'static str)> {
+        let mut batches = annotations.chunks(50);
+        let mut output = json!({ "title": title, "summary": summary });
+        if let Some(first) = batches.next() {
+            output["annotations"] = Value::Array(first.to_vec());
+        }
+        let mut body = json!({ "name": CHECK_NAME, "output": output });
         match conclusion {
             Some(c) => {
                 body["status"] = "completed".into();
@@ -879,17 +1190,22 @@ impl GitHub {
         if let Some(u) = details_url {
             body["details_url"] = u.into();
         }
-        match known {
+        let (id, verb) = match known {
             Some(id) => {
                 self.send("PATCH", &format!("/check-runs/{id}"), Some(&body))?;
-                Ok((id, "updated"))
+                (id, "updated")
             }
             None => {
                 body["head_sha"] = sha.into();
                 let v = self.send("POST", "/check-runs", Some(&body))?;
-                Ok((v["id"].as_u64().ok_or_else(|| anyhow!("GitHub created a check run without an id"))?, "created"))
+                (v["id"].as_u64().ok_or_else(|| anyhow!("GitHub created a check run without an id"))?, "created")
             }
+        };
+        for batch in batches {
+            let more = json!({ "output": { "title": title, "summary": summary, "annotations": batch } });
+            self.send("PATCH", &format!("/check-runs/{id}"), Some(&more))?;
         }
+        Ok((id, verb))
     }
 }
 
@@ -908,7 +1224,7 @@ impl PrHost for GitHub {
     }
 
     fn upsert_status(&self, s: &StatusPost, known: Option<&str>) -> Result<(String, &'static str, String)> {
-        let (id, verb) = self.upsert_check(s.sha, known.and_then(|k| k.parse().ok()), s.conclusion, s.title, s.summary, s.url)?;
+        let (id, verb) = self.upsert_check(s.sha, known.and_then(|k| k.parse().ok()), s.conclusion, s.title, s.summary, s.url, s.annotations)?;
         Ok((id.to_string(), verb, s.conclusion.unwrap_or("in progress").to_string()))
     }
 }
@@ -931,6 +1247,7 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bit_core::api::ApiChange;
 
     fn summary() -> Summary {
         let mut s = Summary::new("run");
@@ -957,40 +1274,99 @@ mod tests {
         Build { build: Job { state, url: Some(ripple::job_url("bit.cloud", &j)), job: Some(j), report: Some(report), failed_tasks, note: None }, simulation: None, comment: None, check: None }
     }
 
+    fn change(name: &str, verdict: &str, reason: &str) -> ApiChange {
+        ApiChange { name: name.into(), kind: "function".into(), change: "changed".into(), before: Some(format!("export function {name}(a: number): string")), after: Some(format!("export function {name}(a: number, b: string): string")), verdict: verdict.into(), reason: Some(reason.into()), probe: false }
+    }
+
+    /// The summary with `changes` as the pull request's API changes, measured from its base.
+    fn with_api(changes: Vec<ApiChange>) -> Summary {
+        let mut s = summary();
+        let api_changes: std::collections::BTreeMap<String, Vec<ApiChange>> = [("acme.shop/cart".to_string(), changes)].into_iter().filter(|(_, c)| !c.is_empty()).collect();
+        s.impact = Some(bit_core::impact::Impact { seeds: vec!["acme.shop/cart".into()], lane_scope: "acme.shop".into(), base: Some("main @ 0123456".into()), api_changes, ..Default::default() });
+        s.impact_dependents = true;
+        s
+    }
+
     #[test]
     fn running_comment_links_the_lane_change_request_and_job() {
         let md = markdown(&summary(), &with_job(job("RUNNING", "RUNNING"), None), None);
         assert!(md.starts_with(MARKER), "{md}");
-        assert!(md.contains("### Bit · ⏳ running on Ripple CI"), "{md}");
-        assert!(md.contains("**Lane** [`acme.shop/fix-cart`](https://bit.cloud/acme/shop/~lane/fix-cart) · **Change request** [#3]"), "{md}");
+        assert!(md.contains(&format!("### {PRODUCT} · ⏳ running on Ripple CI")), "{md}");
+        assert!(md.contains("**Review on Bit Cloud:** [API](https://bit.cloud/acme/shop/~change-requests/3) · [Visual compare](https://bit.cloud/acme/shop/~lane/fix-cart/~compare) · [Impact](https://bit.cloud/acme/shop/~lane/fix-cart)"), "{md}");
         assert!(md.contains("| `acme.shop/cart` | `a1b2c3d` | ⏳ building |"), "{md}");
         assert!(md.contains("**Ripple CI** [job-1](https://bit.cloud/acme/shop/~lane/fix-cart/~ripple-ci/job/job-1) · running"), "{md}");
-    }
-
-    #[test]
-    fn the_components_table_says_what_each_api_change_means() {
+        assert!(md.contains(&format!("<sub>{PRODUCT} {} · ci run · pull_request.synchronize · lane `acme.shop/fix-cart` · 0123456 · ", env!("CARGO_PKG_VERSION"))), "{md}");
+        // without a Bit Cloud lane: no review links
         let mut s = summary();
-        s.components.push(Released { id: "acme.shop/price".into(), version: "b2c3d4e".into(), hash: "b2c3d4e5".into() });
-        s.api.insert("acme.shop/cart".into(), ("major", "breaking: `Cart.total` property removed".into()));
-        let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
-        assert!(md.contains("| Component | Version | API | Ripple CI |"), "{md}");
-        assert!(md.contains("| `acme.shop/cart` | `a1b2c3d` | ⚠️ breaking: `Cart.total` property removed | ⏳ building |"), "{md}");
-        assert!(md.contains("| `acme.shop/price` | `b2c3d4e` | ➖ no API change |"), "{md}");
-        // compared with the pull request's base: the column says so
-        s.api_base = Some("main @ 0123456".into());
-        assert!(markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None).contains("| Component | Version | API (vs main @ 0123456) | Ripple CI |"));
-        // no API column when no component's API changed
-        assert!(!markdown(&summary(), &with_job(job("RUNNING", "RUNNING"), None), None).contains("| API |"));
+        s.lane_url = None;
+        assert!(!markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None).contains("Review on Bit Cloud"));
     }
 
     #[test]
-    fn finished_comments_show_each_components_result_and_fold_the_errors() {
+    fn the_comment_says_what_happened_to_the_lane() {
+        assert!(!markdown(&summary(), &with_job(job("RUNNING", "RUNNING"), None), None).contains("**Lane**"));
+        let mut s = summary();
+        s.lane_sync = Some(LaneSync { mode: "reset-rewritten", text: "reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`)".into(), mirrors: Some("2222222".into()), previous: Some("1111111".into()) });
+        let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
+        assert!(md.contains("**Lane** `acme.shop/fix-cart` reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`).\n"), "{md}");
+    }
+
+    #[test]
+    fn the_impact_leads_the_report_and_the_heading() {
+        let s = with_api(vec![change("formatPrice", bit_core::api::BREAKING, "required parameter `b` added")]);
+        let b = with_job(job("SUCCESS", "SUCCESS"), None);
+        let md = markdown(&s, &b, None);
+        assert!(md.contains(&format!("### {PRODUCT} · 🔴 1 API change · 1 breaking (major) · ✅ Ripple CI passed")), "{md}");
+        assert!(md.contains("#### API changes · since `main @ 0123456`") && md.contains("| Unit | Change | Verdict | Bump |"), "{md}");
+        assert!(md.find("#### API changes").unwrap() < md.find("#### Build").unwrap(), "{md}");
+        assert!(md.contains("```diff\n- export function formatPrice(a: number): string\n+ export function formatPrice(a: number, b: string): string\n```"), "{md}");
+        assert_eq!(check_title(&s, &b, None), "🔴 1 API change · 1 breaking (major) · ✅ Ripple CI passed");
+        // a failed build comes first
+        let md = markdown(&s, &with_job(job("FAILURE", "FAILURE"), None), None);
+        assert!(md.contains(&format!("### {PRODUCT} · ❌ Ripple CI failed · 🔴 1 API change")), "{md}");
+        // no API change at all
+        let md = markdown(&with_api(vec![]), &b, None);
+        assert!(md.contains("✅ No public API changes · ✅ Ripple CI passed") && md.contains("1 unit changed since `main @ 0123456`, with no public API change."), "{md}");
+        // impact that couldn't be measured is said, not the run's failure
+        let mut s = summary();
+        s.impact_note = Some("`main` isn't in this checkout (check out with `fetch-depth: 0`)".into());
+        assert!(markdown(&s, &b, None).contains("> ⚠️ Impact unavailable: `main` isn't in this checkout (check out with `fetch-depth: 0`)"));
+    }
+
+    #[test]
+    fn the_check_concludes_by_the_api_policy_and_the_build() {
+        let ok = with_job(job("SUCCESS", "SUCCESS"), None);
+        let running = with_job(job("RUNNING", "RUNNING"), None);
+        let breaking = with_api(vec![change("f", bit_core::api::BREAKING, "required parameter `b` added")]);
+        let review = with_api(vec![change("f", bit_core::api::REVIEW, "type changed")]);
+        let feature = with_api(vec![change("f", bit_core::api::FEATURE, "optional parameter `b` added")]);
+        assert_eq!(conclusion(&breaking, &ok, None), Some("failure"));
+        assert_eq!(conclusion(&breaking, &running, None), Some("failure"), "known before the build is");
+        assert_eq!(conclusion(&review, &ok, None), Some("neutral"));
+        assert_eq!(conclusion(&review, &running, None), None);
+        assert_eq!(conclusion(&feature, &ok, None), Some("success"));
+        assert_eq!(conclusion(&feature, &with_job(job("FAILURE", "FAILURE"), None), None), Some("failure"));
+        assert_eq!(conclusion(&feature, &ok, Some("boom")), Some("failure"));
+        let mut s = breaking;
+        s.fail_on = FailOn::Never;
+        assert_eq!(conclusion(&s, &ok, None), Some("success"));
+        let mut s = review;
+        s.fail_on = FailOn::Review;
+        assert_eq!(conclusion(&s, &ok, None), Some("failure"));
+        assert_eq!(parse_fail_on("review"), Ok(FailOn::Review));
+        assert!(parse_fail_on("sometimes").is_err());
+    }
+
+    #[test]
+    fn finished_comments_show_each_units_result_and_fold_an_excerpt() {
         let md = markdown(&summary(), &with_job(job("SUCCESS", "SUCCESS"), None), None);
         assert!(md.contains("✅ Ripple CI passed") && md.contains("| ✅ built |") && md.contains("1/1 built"), "{md}");
         assert!(!md.contains("<details>"), "{md}");
-        let md = markdown(&summary(), &with_job(job("FAILURE", "FAILURE"), Some(vec!["error TS2322: Type 'string' is not assignable".into()])), None);
+        let log: Vec<String> = (1..=15).map(|i| format!("error TS2322: line {i}")).collect();
+        let md = markdown(&summary(), &with_job(job("FAILURE", "FAILURE"), Some(log)), None);
         assert!(md.contains("❌ Ripple CI failed") && md.contains("| ❌ failed: TypeScript |"), "{md}");
-        assert!(md.contains("<details><summary>❌ acme.shop/cart - error log</summary>") && md.contains("error TS2322"), "{md}");
+        assert!(md.contains("<details><summary>❌ `acme.shop/cart` · TypeScript</summary>") && md.contains("error TS2322: line 10\n```"), "{md}");
+        assert!(!md.contains("line 11") && md.contains("… 5 more lines") && md.contains("The full log: [the Ripple CI job](https://bit.cloud/"), "{md}");
     }
 
     #[test]
@@ -1003,16 +1379,49 @@ mod tests {
         s.local_build = Some(LocalBuild { report, loose: false, tests: true });
         let b = Build { build: Job::none(BuildState::NoJob, "not waited for"), simulation: None, comment: None, check: None };
         let md = markdown(&s, &b, None);
-        assert!(md.contains("### Bit · ✅ built in CI"), "{md}");
+        assert!(md.contains(&format!("### {PRODUCT} · ✅ built in CI")), "{md}");
         assert!(md.contains("**Build** ran in this CI job (`bitx ci run --build`), not on Ripple CI: success · 1/1 built · took 2.4s"), "{md}");
-        assert!(md.contains("| `teambit.pkg/pkg:PackComponents` | ✅ 1/1 · 1.2s |"), "{md}");
+        assert!(md.contains("<details><summary>2 tasks</summary>") && md.contains("| `teambit.pkg/pkg:PackComponents` | ✅ 1/1 · 1.2s |"), "{md}");
         assert!(md.contains("| `acme.shop/cart` | `a1b2c3d` | ✅ built |") && md.contains("**Ripple CI** not waited for"), "{md}");
         assert_eq!(overall(&s, &b), BuildState::Success);
-        // a failed task: its log folded, the run failed
+        // a failed task: an excerpt folded, the run failed
         let report = BuildReport { failed: vec![(id.clone(), "tests".into())], tasks: vec![task("teambit.defender/tester", "JestTest", vec!["cart.spec.ts ✕ totals".into()])], ..Default::default() };
         s.local_build = Some(LocalBuild { report, loose: false, tests: true });
         let md = markdown(&s, &b, Some("The following errors were found while running the build pipeline"));
-        assert!(md.contains("| ❌ failed: JestTest |") && md.contains("<details><summary>❌ acme.shop/cart · teambit.defender/tester:JestTest - error log</summary>"), "{md}");
+        assert!(md.contains("The build in this job failed: its failed tasks are below."), "{md}");
+        assert!(md.contains("| ❌ failed: JestTest |") && md.contains("<details><summary>❌ `acme.shop/cart` · `teambit.defender/tester:JestTest`</summary>"), "{md}");
+    }
+
+    #[test]
+    fn setup_errors_are_one_sentence_and_secrets_never_show() {
+        let s = summary();
+        let b = Build { build: Job::none(BuildState::NoJob, "the run failed"), simulation: None, comment: None, check: None };
+        let md = markdown(&s, &b, Some("export failed: HTTP 401 Unauthorized\nresponse: {\"headers\": \"x-token: abc\"}"));
+        assert!(md.contains(&format!("### {PRODUCT} · ❌ `bitx ci run` failed")), "{md}");
+        assert!(md.contains("Bit couldn't authenticate with bit.cloud: check the `BIT_CONFIG_USER_TOKEN` secret. See the job log."), "{md}");
+        assert!(!md.contains("headers"), "the raw error stays in the job log: {md}");
+        assert_eq!(setup_error("getaddrinfo ENOTFOUND api.v2.bit.cloud"), Some("A network request failed: bit.cloud or a package registry couldn't be reached."));
+        assert_eq!(setup_error("component acme.shop/cart has issues: missing packages"), None);
+        // another error: its first line
+        let md = markdown(&s, &b, Some("acme.shop/cart: a <T> issue\nmore"));
+        assert!(md.contains("The run failed: acme.shop/cart: a &lt;T&gt; issue See the job log."), "{md}");
+        assert_eq!(redact("cloning https://x-access-token:s3cret@github.com/acme/drone"), "cloning https://***@github.com/acme/drone");
+    }
+
+    #[test]
+    fn a_long_report_is_cut_with_its_folds_closed() {
+        let body = format!("{MARKER}\n### x\n\n<details><summary>log</summary>\n\n```\n{}", "a line of the log\n\n".repeat(5000));
+        let cut = truncate(body, Some("https://github.com/acme/shop/actions/runs/1"));
+        assert!(cut.len() <= MAX_BODY, "{}", cut.len());
+        assert!(cut.ends_with("… cut short: the whole report is in [the job summary](https://github.com/acme/shop/actions/runs/1)\n"), "{}", &cut[cut.len() - 200..]);
+        assert_eq!(cut.matches("\n```").count() % 2, 0);
+        assert!(cut.contains("</details>"));
+    }
+
+    #[test]
+    fn times_are_utc() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(1_796_123_456), "2026-12-01 11:10 UTC");
     }
 
     #[test]
@@ -1022,6 +1431,49 @@ mod tests {
         assert_eq!(BuildState::Failed.conclusion(), Some("failure"));
         assert_eq!(BuildState::TimedOut.conclusion(), Some("timed_out"));
         assert_eq!(BuildState::NoJob.conclusion(), Some("neutral"));
+    }
+
+    /// Not a check: writes a pull request's report for a real checkout, to read what ships (`--ignored`). The
+    /// impact is measured as `ci run` measures it; only the build is made up (a Ripple CI job still running).
+    /// BITX_SAMPLE_WS: the workspace at the pull request's head; BITX_SAMPLE_BASE: its base branch;
+    /// BITX_SAMPLE_LANE: its lane; BITX_SAMPLE_REPOS: consumer repositories (comma separated); BITX_SAMPLE_PR: its
+    /// number; BITX_SAMPLE_OUT: the files' prefix (`-comment.md`, `-check-summary.md`, `-check-run.json`).
+    #[test]
+    #[ignore]
+    fn sample_report() {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let (Some(dir), Some(out)) = (var("BITX_SAMPLE_WS"), var("BITX_SAMPLE_OUT")) else { return };
+        std::env::set_current_dir(&dir).unwrap();
+        let w = ws().unwrap();
+        let sha = git(&["rev-parse", "HEAD"]).unwrap();
+        let number = var("BITX_SAMPLE_PR").and_then(|n| n.parse().ok());
+        let lane = var("BITX_SAMPLE_LANE").unwrap();
+        let mut s = Summary::new("run");
+        s.event = Some("pull_request.synchronize".into());
+        s.git = Some(bit_core::git_context::GitContext { provider: "github", host: None, repo: var("GITHUB_REPOSITORY").unwrap_or_default(), branch: git(&["branch", "--show-current"]).unwrap_or_default(), sha: sha.clone(), event: GitEvent::Pr, pr_number: number, base_branch: var("BITX_SAMPLE_BASE"), ci_run_url: None });
+        s.impact_repos = var("BITX_SAMPLE_REPOS").map(|r| r.split(',').map(String::from).collect()).unwrap_or_default();
+        s.record_api(&w, false);
+        let (scope, name) = lane.split_once('/').unwrap();
+        let (org, scope_name) = scope.split_once('.').unwrap_or((scope, scope));
+        s.lane_url = Some(format!("https://bit.cloud/{org}/{scope_name}/~lane/{name}"));
+        s.lane = Some(lane.clone());
+        s.pull = Some(PullTarget { number, head_sha: Some(sha.clone()) });
+        let seeds = s.impact.as_ref().map(|i| i.seeds.clone()).unwrap_or_default();
+        for id in &seeds {
+            let hash = bit_core::hash::sha1_hex(format!("{id}{sha}").as_bytes());
+            s.components.push(Released { id: id.clone(), version: hash[..7].to_string(), hash });
+        }
+        let nodes: Vec<Value> = seeds.iter().enumerate().map(|(i, id)| json!({ "id": format!("c{i}"), "attr": { "ids": [id], "status": { "name": format!("c{i}"), "phase": "RUNNING" } } })).collect();
+        let job = RippleJob { id: Some("j1".into()), slug: Some("sample-job".into()), lane_id: Some(lane), status: Some(ripple::JobStatus { phase: Some("RUNNING".into()), ..Default::default() }), ci_graph: Some(json!({ "nodes": nodes }).to_string()), ..Default::default() };
+        let b = with_job(job, None);
+        let links = RunLinks::from_env();
+        let body = truncate(markdown(&s, &b, None), links.job_log.as_deref());
+        let summary = body.replacen(MARKER, "", 1).trim_start().to_string();
+        let notes: Vec<Value> = annotations(&s, &b).iter().map(annotate::Site::to_json).collect();
+        let check = json!({ "name": CHECK_NAME, "head_sha": sha, "status": if conclusion(&s, &b, None).is_some() { "completed" } else { "in_progress" }, "conclusion": conclusion(&s, &b, None), "details_url": b.build.url, "output": { "title": check_title(&s, &b, None), "summary": format!("({} characters: {out}-check-summary.md)", summary.chars().count()), "annotations": notes } });
+        std::fs::write(format!("{out}-comment.md"), &body).unwrap();
+        std::fs::write(format!("{out}-check-summary.md"), &summary).unwrap();
+        std::fs::write(format!("{out}-check-run.json"), serde_json::to_string_pretty(&check).unwrap()).unwrap();
     }
 
     #[test]

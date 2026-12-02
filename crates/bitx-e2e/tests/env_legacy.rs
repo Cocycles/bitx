@@ -427,7 +427,6 @@ fn js_env_uses_empty_env_and_components_use_it() {
 
 /// … › should apply the env to the components in the workspace.
 #[test]
-#[ignore = "bitx missing: an env's package() packageJsonProps are not applied to the components' package.json"]
 fn js_env_applies_its_package_json_props() {
     let h = js_env_on_empty_env();
     let pj: Value = serde_json::from_str(&h.read(&format!("node_modules/@{R}/comp1/package.json"))).unwrap();

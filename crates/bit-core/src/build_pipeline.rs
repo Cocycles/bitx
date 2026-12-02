@@ -405,6 +405,8 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
     let mut file = std::fs::File::create(&path).ok();
     let mut ci = echo.then(crate::ci_format::format).flatten().map(|_| CiStream::default());
+    // whether a task of the running pipeline failed or threw: legacy's builder ends every pipeline with "Succeeded"
+    let mut pipeline_failed = false;
     for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
         activity.lock().unwrap().saw(&line);
         // Bit's status line (its loader's text): the live line only
@@ -418,10 +420,13 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
             continue;
         }
         // a line Bit's logger persisted (legacy's "✔ (3/11) [Tester: JestTest] Completed successfully in 7s")
-        let (line, persisted) = match line.strip_prefix("BITX_LOG ") {
+        let (mut line, persisted) = match line.strip_prefix("BITX_LOG ") {
             Some(l) => (l.to_string(), true),
             None => (line, false),
         };
+        if persisted {
+            line = pipeline_line(&line, &mut pipeline_failed);
+        }
         if let Some(f) = file.as_mut() {
             let _ = writeln!(f, "{line}");
         }
@@ -453,6 +458,26 @@ fn builder_line(line: &str) -> bool {
     let t = crate::ripple::strip_ansi(line);
     let t = t.trim_start_matches(['✔', '✖', '⚠', 'ℹ', ' ']);
     (t.starts_with("Running ") && t.contains(" pipeline using ")) || task_result(t)
+}
+
+/// A persisted line of the builder as bitx shows it: the end of a pipeline in which a task failed or threw (`✔ Running
+/// build pipeline using 2 environment(s), total 21 tasks. Succeeded in 3s` - legacy's builder says so whatever its
+/// tasks did) says it failed; `failed` follows the pipeline's tasks, from its title on.
+fn pipeline_line(line: &str, failed: &mut bool) -> String {
+    let t = crate::ripple::strip_ansi(line);
+    let t = t.trim_start_matches(['✔', '✖', '⚠', 'ℹ', ' ']);
+    if t.starts_with("Running ") && t.contains(" pipeline using ") {
+        if let Some((title, took)) = t.rsplit_once(". Succeeded in ") {
+            if std::mem::take(failed) {
+                return format!("✖ {title}. Failed in {took}");
+            }
+        } else {
+            *failed = false;
+        }
+    } else if t.contains("task \"") && (t.contains("has failed") || t.contains("threw an error")) {
+        *failed = true;
+    }
+    line.to_string()
 }
 
 /// Whether a persisted line ends the task: its result (`✔ (2/10) [Compiler: TSCompiler] Completed successfully in
@@ -891,7 +916,7 @@ fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
                 .into_iter()
                 .flatten()
                 // (as text: a tool's colors are for its terminal output; the stored report keeps them, as legacy's)
-                .filter_map(|c| Some((id_of(c["id"].as_str()?)?, c["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).map(crate::test_runner::strip_ansi).collect())))
+                .filter_map(|c| Some((id_of(c["id"].as_str()?)?, c["errors"].as_array().into_iter().flatten().map(error_text).collect())))
                 .collect();
             // a task the builder skipped records its components as pending
             let pending = t["components"].as_array().is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c["status"] == "pending"));
@@ -908,6 +933,21 @@ fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
             }
         })
         .collect()
+}
+
+/// A component's error from the host as text. One without any (a blank message, not text) still fails the component
+/// - the builder counted it - and says so, never an empty line under a failed task.
+fn error_text(e: &Value) -> String {
+    let text = match e {
+        Value::String(s) => crate::test_runner::strip_ansi(s),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    if text.trim().is_empty() {
+        "bitx: the task failed this component without an error message (the build's output log may say why)".to_string()
+    } else {
+        text
+    }
 }
 
 fn read_result(msg: &Value, capsules: &[Capsule]) -> PipelineRun {
@@ -1149,6 +1189,55 @@ console.log(JSON.stringify([again, found === {linked:?}, none === undefined, ...
         let Some(out) = out else { return };
         // moved to lib's row; and where lib has no row of its own, still kept (one error, never zero)
         assert_eq!(out, "[[0,1],[1]]");
+    }
+
+    /// A diagnostic in another env's component's capsule that the dependent's compile reported (a TypeScript compile
+    /// type-checking the dependency's source through its package) stays on the dependent: the dependency's env may
+    /// not check types at all. Left out only when the dependency's own compile reported the same diagnostic.
+    #[test]
+    fn another_envs_diagnostic_stays_on_the_dependent_unless_its_own_compile_reported_it() {
+        let body = r#"
+const cap = (id) => ({ path: `/caps/${id}`, component: comp(`s/${id}`) });
+const [lib, app] = [cap('lib'), cap('app')];
+const network = { graphCapsules: [lib, app], seedersCapsules: [app] };
+const error = "/caps/lib/index.ts(2,23): error TS5097: An import path can only end with a '.ts' extension.";
+const result = () => ({ componentsResults: [{ component: app.component, errors: [error] }] });
+const opts = { realpath: () => undefined };
+const kept = attributeDiagnostics(result(), network, opts);
+const reported = attributeDiagnostics(result(), network, { ...opts, reportedOn: new Map([['s/lib', new Set([error])]]) });
+const other = attributeDiagnostics(result(), network, { ...opts, reportedOn: new Map([['s/lib', new Set(['another'])]]) });
+console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResults.map((row) => row.errors.length))));
+"#;
+        let Some(out) = run_host_script("other-env", body) else { return };
+        assert_eq!(out, "[[1],[0],[1]]");
+    }
+
+    /// The end of a pipeline in which a task failed or threw says it failed (legacy's builder says "Succeeded"
+    /// whatever its tasks did); the next pipeline starts clean.
+    #[test]
+    fn a_pipeline_with_a_failed_task_ends_failed() {
+        let mut failed = false;
+        let lines = [
+            "Running build pipeline using 2 environment(s), total 3 tasks",
+            "✔ (1/3) [Aspect: CoreExporter] Completed successfully in 1ms",
+            "✖ env: x/react-env, task \"teambit.compilation/compiler:TypescriptCompile\" has failed",
+            "⚠ env: x/react-env, task \"teambit.defender/tester:VitestTest\" has skipped due to \"teambit.compilation/compiler:TypescriptCompile\" failure",
+            "✔ Running build pipeline using 2 environment(s), total 3 tasks. Succeeded in 3s",
+            "Running snap pipeline using 1 environment(s), total 1 tasks",
+            "✔ Running snap pipeline using 1 environment(s), total 1 tasks. Succeeded in 1s",
+        ];
+        let shown: Vec<String> = lines.iter().map(|l| pipeline_line(l, &mut failed)).collect();
+        assert_eq!(shown[4], "✖ Running build pipeline using 2 environment(s), total 3 tasks. Failed in 3s");
+        assert_eq!(shown[6], lines[6]);
+        assert_eq!(&shown[..4], &lines[..4]);
+    }
+
+    #[test]
+    fn a_blank_error_still_says_why() {
+        assert_eq!(error_text(&json!("\u{1b}[31mbad\u{1b}[0m")), "bad");
+        for blank in [json!(""), json!("  "), Value::Null] {
+            assert!(error_text(&blank).contains("without an error message"), "{blank}");
+        }
     }
 
     #[test]

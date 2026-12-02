@@ -299,8 +299,10 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
                 }
                 // the package name stands for the id; `bit.name` only when it can't (an ambiguous owner-less scope)
                 let pkg = crate::deps::detect::component_package_name(id);
-                let ws_default = ws.default_scope()?;
-                if crate::workspace::manifest::package_to_id(&pkg, ws_default.as_deref()) != Some((id.scope.clone(), id.name.clone())) {
+                // (discovery's view of the defaultScope: only one the user set)
+                let ws_config = ws.config()?;
+                let ws_default = crate::package_naming::explicit_default_scope(ws_config.as_ref());
+                if crate::workspace::manifest::package_to_id(&pkg, ws_default) != Some((id.scope.clone(), id.name.clone())) {
                     pj.insert("bit".into(), json!({ "name": id.name, "scope": id.scope }));
                 }
                 let deps: Map<String, Value> = tpl["dependencies"]

@@ -505,7 +505,7 @@ impl Client {
         self.graphql("Ripple CI", query, variables)
     }
 
-    /// Whether there's a token to send (`bitx login`, BIT_CONFIG_USER_TOKEN).
+    /// Whether there's a token to send (`bitx login`, BIT_CLOUD_TOKEN, BIT_CONFIG_USER_TOKEN).
     pub fn logged_in(&self) -> bool {
         self.token.is_some()
     }

@@ -176,3 +176,126 @@ fn cargo_crates_get_their_versions_and_the_requirements_on_them_follow() {
     assert!(y.contains("version = \"1.0.1\""), "{y}");
     assert_eq!(lock_version(&h, "crates/x"), "0.4.0");
 }
+
+/// `a` 2.3.1 tagged and exported to the remote `acme` from one clone; a second clone of the repo as it was before
+/// (its bit.lock doesn't track `a`, and no git tag marks the release: what a CI runner checks out when the version
+/// commit never landed) with `a`'s API changed to `api`. Returns the first clone (it owns the case's directory), the
+/// second, and the second's tag output.
+fn tag_after_a_release_elsewhere(api: &str) -> (Helper, Helper, String) {
+    let h = Helper::with_remote("acme");
+    h.remove(".bitmap");
+    let files = |w: &Helper, version: &str, src: &str| {
+        w.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+        w.write("packages/a/package.json", &pretty(&json!({ "name": "@acme/a", "version": version, "main": "index.ts" })));
+        w.write("packages/a/index.ts", src);
+    };
+    let v1 = "export function oven(t: number): number { return t; }\nexport const other = 1;\n";
+    files(&h, "2.3.1", v1);
+    git(&h, &["init", "-q"]);
+    let out = h.bit("tag -m first");
+    assert!(out.contains("2.3.1 → 2.3.2"), "{out}");
+    h.bit("export");
+    let ci = h.another_workspace("ci", "acme");
+    ci.remove(".bitmap");
+    files(&ci, "2.3.1", api);
+    git(&ci, &["init", "-q"]);
+    let out = ci.bit("tag -m change");
+    (h, ci, out)
+}
+
+#[test]
+fn without_a_git_tag_the_api_is_compared_with_the_version_released_to_the_scope() {
+    // a feature: an optional parameter added
+    let (_h, ci, out) = tag_after_a_release_elsewhere("export function oven(t: number, fan?: boolean): number { return fan ? t : t; }\nexport const other = 1;\n");
+    assert!(out.contains("2.3.2 → 2.4.0"), "{out}");
+    assert!(!out.contains("no release to compare"), "{out}");
+    assert_eq!(pj(&ci, "packages/a")["version"], "2.4.0");
+    assert_eq!(lock_version(&ci, "packages/a"), "2.4.0");
+    // the release's history continues: 2.4.0's parent is the scope's 2.3.2
+    let log = ci.bit("log acme/a");
+    assert!(log.contains("2.3.2") && log.contains("2.4.0"), "{log}");
+}
+
+#[test]
+fn without_a_git_tag_a_removed_export_since_the_scopes_release_is_a_major() {
+    let (_h, ci, out) = tag_after_a_release_elsewhere("export function oven(t: number): number { return t; }\n");
+    assert!(out.contains("2.3.2 → 3.0.0"), "{out}");
+    assert_eq!(pj(&ci, "packages/a")["version"], "3.0.0");
+}
+
+/// The dependency-resolver `packageName` the component's version `version` records in the scope.
+fn recorded_package_name(h: &Helper, id: &str, version: &str) -> String {
+    let hash = h.json(&format!("cat-component {id}"))["versions"][version].as_str().unwrap_or_else(|| panic!("no {id}@{version}")).to_string();
+    let v: Value = serde_json::from_str(&h.bit(&format!("cat-object {hash}"))).unwrap();
+    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").cloned().unwrap();
+    dr["data"]["packageName"].as_str().unwrap_or_default().to_string()
+}
+
+/// Default scope `acme.pizza`: `oven` named `@pizza/oven` (an owner-less package name, kept as the scope's
+/// component `acme.pizza/oven`) and `menu` depending on it by `workspace:^`; committed.
+fn pizza_workspace() -> Helper {
+    let h = Helper::new_with_scope("acme.pizza");
+    h.remove(".bitmap");
+    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+    h.write("packages/oven/package.json", &pretty(&json!({ "name": "@pizza/oven", "version": "1.0.0", "main": "index.ts" })));
+    h.write("packages/oven/index.ts", "export const bake = (s: string) => `baked ${s}`;\n");
+    h.write("packages/menu/package.json", &pretty(&json!({ "name": "@pizza/menu", "version": "1.0.0", "main": "index.ts", "dependencies": { "@pizza/oven": "workspace:^" } })));
+    h.write("packages/menu/index.ts", "import { bake } from '@pizza/oven';\nexport const menu = () => bake('margherita');\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    h
+}
+
+/// Renames the workspace's packages from `@pizza/<name>` to `@acme/pizza.<name>` (Bit Cloud's names for the same
+/// components), in the package.json files and the import.
+fn rename_to_owned_names(h: &Helper) {
+    for f in ["packages/oven/package.json", "packages/menu/package.json", "packages/menu/index.ts"] {
+        let renamed = h.read(f).replace("@pizza/", "@acme/pizza.");
+        h.write(f, &renamed);
+    }
+}
+
+#[test]
+fn a_renamed_package_records_its_new_name_and_installs_under_it() {
+    let h = pizza_workspace();
+    h.bit("tag -m first");
+    assert_eq!(recorded_package_name(&h, "acme.pizza/oven", "1.0.1"), "@pizza/oven");
+    // renamed and released again: the next version records the new name (legacy computes it on every snap), never
+    // the one before it
+    rename_to_owned_names(&h);
+    h.bit("tag -m renamed");
+    let oven = pj(&h, "packages/oven")["version"].as_str().unwrap().to_string();
+    assert_eq!(recorded_package_name(&h, "acme.pizza/oven", &oven), "@acme/pizza.oven");
+    // installed under it, and what depends on it finds it in the workspace (not in the registry)
+    h.bit("install");
+    assert!(h.path("node_modules/@acme/pizza.oven/index.ts").exists(), "not linked under its new name");
+    assert!(!h.path("node_modules/@pizza/oven").exists(), "still linked under its old name");
+}
+
+#[test]
+fn a_renamed_package_installs_under_its_new_name_before_it_is_tagged_again() {
+    let h = pizza_workspace();
+    h.bit("tag -m first");
+    rename_to_owned_names(&h);
+    h.bit("install");
+    assert!(h.path("node_modules/@acme/pizza.oven/index.ts").exists(), "not linked under its new name");
+    assert!(!h.path("node_modules/@pizza").exists(), "still linked under its old name");
+}
+
+#[test]
+fn an_unchanged_subpath_export_is_no_api_change_against_the_released_version() {
+    let h = npm_workspace(false);
+    h.write("packages/m/package.json", &pretty(&json!({ "name": "m", "version": "1.0.0", "main": "src/index.ts", "exports": { ".": "./src/index.ts", "./menu": "./src/menu.ts" } })));
+    h.write("packages/m/src/index.ts", "export const pizza = () => 'margherita';\n");
+    h.write("packages/m/src/menu.ts", "export function menu(): string[] { return ['margherita']; }\n");
+    h.bit("tag m -m first");
+    assert_eq!(pj(&h, "packages/m")["version"], "1.0.1");
+    // a body change only, twice: patches - the `./menu` entry point was there in the released version too
+    for (body, next) in [("'marinara'", "1.0.2"), ("'diavola'", "1.0.3")] {
+        h.write("packages/m/src/index.ts", &format!("export const pizza = () => {body};\n"));
+        let out = h.bit("tag m -m body");
+        assert!(!out.contains("entry point added"), "{out}");
+        assert_eq!(pj(&h, "packages/m")["version"], next, "{out}");
+    }
+}

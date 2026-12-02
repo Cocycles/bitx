@@ -13,19 +13,22 @@ bitx-store:
     files:
       - '{{workspace-prefix}}bit.lock'
   path: ~/.bitx/store
+# Bit's runtime (~1 GB, the envs' build tools' host): fetched once, not every pipeline
+bitx-runtime: ~/.bitx/runtime
 #@ step: an item of definitions.steps, the anchor each pipeline's `- step: *bitx-ci` uses
 # Bit CI, written by `bitx ci init --bitbucket`. `bitx ci run` reads the pipeline's variables and runs the matching
 # step:
 #   - a push to a branch, a pull request's pipeline: the branch's lane snapped and exported; for a pull request, its
-#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "Bit" comment and build
+#     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and build
 #     status)
 #   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci], the
 #     merged branch's lane archived
 # Bitbucket runs no pipeline for a pull request closed without merging or a deleted branch: archive such a lane with
 # `bitx lane remove --remote <lane>`.
 #
-# Repository variables (secured): BIT_CONFIG_USER_TOKEN (bit.cloud), BITX_BITBUCKET_TOKEN (a repository access token:
-# the "Bit" comment and build status).
+# Repository variables (secured): BIT_CLOUD_TOKEN (a bit.cloud access token with write access to the workspace's
+# scopes; an existing BIT_CONFIG_USER_TOKEN works too), BITX_BITBUCKET_TOKEN (a repository access token: the "bitx"
+# comment and build status).
 - step: &bitx-ci
     name: bitx ci run
     image: node:22
@@ -33,11 +36,12 @@ bitx-store:
       depth: full
     caches:
       - bitx-store
+      - bitx-runtime
     script:
       # a tag's pipeline (a pipeline's `default:` runs for tags too) has nothing for bitx to do
       - if [ -z "$BITBUCKET_BRANCH" ]; then echo "bitx ci run - not a branch or pull request pipeline"; exit 0; fi
       # get it.
       - npm i -g @cocycles/bitx
       - cd {{working-directory}}
-      # --wait: the "Bit" build status waits for the Ripple CI build and fails with it
+      # --wait: the "bitx" build status waits for the Ripple CI build and fails with it
       - bitx ci run --wait

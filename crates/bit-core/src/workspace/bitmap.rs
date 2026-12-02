@@ -55,8 +55,8 @@ impl BitMapEntry {
     }
     /// A package at the workspace root (manifest mode: a single-package repo's own package.json, `packageRoot` in
     /// bit.lock): a normal component that lives at ".", not the workspace-root component. Like the workspace-root it is
-    /// never compiled, linked, moved or deleted by bitx (every `rootDir != "."` exclusion still applies); unlike it, its
-    /// dependencies are parsed, it isn't `isRoot`, it doesn't snap along with members, and it never owns the
+    /// never compiled, moved or deleted by bitx (every `rootDir != "."` exclusion still applies, except install's: its
+    /// dependencies install and it's linked under its package name); unlike it, its dependencies are parsed, it isn't `isRoot`, it doesn't snap along with members, and it never owns the
     /// workspace's own files (workspace.jsonc, bit.lock, .bitmap, .mcp.json) or other components' directories.
     pub fn is_package_root(&self) -> bool {
         self.value["packageRoot"].as_bool().unwrap_or(false)

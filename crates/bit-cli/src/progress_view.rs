@@ -9,6 +9,18 @@ use std::time::{Duration, Instant};
 
 use bit_core::progress;
 
+/// a question is on the terminal: the live line stays away until it's answered
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Hold (true) or resume (false) the drawing, while the command asks the user something.
+pub fn pause(on: bool) {
+    PAUSED.store(on, Ordering::SeqCst);
+    // (one frame may be in flight: let it land before the question is drawn)
+    if on {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub struct Progress {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -46,6 +58,11 @@ impl Progress {
                 }
             };
             while !flag.load(Ordering::Relaxed) {
+                if PAUSED.load(Ordering::SeqCst) {
+                    drawn = false;
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
                 print_steps(&mut drawn);
                 let (phase, done, total, generation) = progress::snapshot();
                 // fast commands finish before anything is drawn

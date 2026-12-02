@@ -1,0 +1,55 @@
+# Bit CI, written by `bitx ci init`. `bitx ci run` reads the GitHub event and runs the matching step:
+#   - a push to a branch, a pull request opened / synchronized / reopened: the branch's lane snapped and exported;
+#     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
+#     (the "Bit" comment and check run)
+#   - a pull request's title or description edited: its change request updated
+#   - a push to main (a merge): the components tagged and exported, .bitmap committed back [skip ci]
+#   - a pull request closed without merging, a branch deleted: its lane archived
+name: Bit
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+    types: [opened, synchronize, reopened, closed, edited]
+  delete:
+
+permissions:
+  contents: write # the .bitmap commit `bitx ci merge` pushes to main
+  pull-requests: write # the "Bit" comment on the pull request
+  checks: write # the "Bit" check run
+
+concurrency:
+  # one run per branch at a time (a pull request's push and its pull_request event share it), never cancelled
+  # mid-export
+  group: bit-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  bit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Cache the bitx package store
+        uses: actions/cache@v4
+        with:
+          path: ~/.bitx/store
+          key: bitx-store-${{ runner.os }}-${{ hashFiles('bit.lock') }}
+          restore-keys: bitx-store-${{ runner.os }}-
+      - name: Install bitx
+        run: npm i -g @cocycles/bitx
+      - name: bitx ci run
+        # --wait: the pull request's "Bit" check waits for the Ripple CI build and fails with it
+        run: bitx ci run --wait
+        env:
+          BIT_CONFIG_USER_TOKEN: ${{ secrets.BIT_CONFIG_USER_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

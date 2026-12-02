@@ -89,9 +89,9 @@ pub fn build(
         }
         None => recompute_dev_patterns(parent, env_id.as_deref()),
     };
-    // a workspace env's env.jsonc patterns, as the env has them now: each name's aspect group (the env's own names
-    // keyed by the env)
-    if let (Some(env), Some(named)) = (env_bare.as_deref(), env_id.as_deref().and_then(|e| crate::fs_version::workspace_env_jsonc_named_patterns(ctx, e))) {
+    // the env's env.jsonc patterns (a workspace env's, or the installed env's at its version), as the env has them
+    // now: each name's aspect group (the env's own names keyed by the env)
+    if let (Some(env), Some(named)) = (env_bare.as_deref(), env_id.as_deref().and_then(|e| crate::fs_version::env_jsonc_named_patterns_of(ctx, e))) {
         // keyed by the env as it's loaded (dev-files: the env's id with its version - a workspace env at its .bitmap
         // version, before this run versions it)
         let keyed = match env_id.as_deref().filter(|e| e.contains('@')) {
@@ -205,12 +205,16 @@ pub fn build(
             }
             match name.as_str() {
                 DEP_RESOLVER_ASPECT => {
-                    // (an extension entry rebuilt from config - a merged `deps set` policy - has no data yet: the
-                    // component's default package name)
-                    let pkg_name = match &e["data"]["packageName"] {
-                        Value::Null => Value::from(crate::deps::detect::component_package_name(&entry.id())),
-                        p => p.clone(),
-                    };
+                    // computed on every snap from the component's current config, like legacy's workspace loader
+                    // (calcPackageName), never carried from the version before: a package renamed in its
+                    // package.json or pkg config records the new name, which install links and dependents use
+                    let id = entry.id();
+                    let pkg_cfg = issues.extensions.iter().find(|(k, _, _)| k == "teambit.pkg/pkg").map(|(_, c, _)| c);
+                    let pkg_name = Value::from(
+                        pkg_cfg
+                            .and_then(|c| crate::deps::detect::configured_package_name(&id, c))
+                            .unwrap_or_else(|| crate::deps::detect::component_package_name(&id)),
+                    );
                     // (a crate, a Python project, a Java module: its own package - the name users install it by, where
                     // its manifest says it's published - not an npm name derived from its id)
                     let dir = ctx.root.join(entry.root_dir());

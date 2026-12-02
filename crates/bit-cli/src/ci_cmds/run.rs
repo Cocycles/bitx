@@ -4,7 +4,10 @@
 //! Before its first status, the run installs the workspace's dependencies (`--skip-install` when the pipeline does).
 //!
 //! - a push to a branch, or a pull request opened / reopened / synchronized: `ci verify`, then the branch's lane
-//!   snapped and exported with `--keep-lane` semantics (one lane per branch, its history kept); for a pull request,
+//!   snapped and exported with `--keep-lane` semantics (one lane per branch, its history kept), mirroring the
+//!   branch: the commit each update mirrored is marked on the lane (bit_core::lane_mirror), so a force-push or a
+//!   rebase - or a base the branch merged after it released - resets the lane to the branch as it is, under the
+//!   same lane object (a reopened pull request's lane comes back as its change request's); for a pull request,
 //!   then its bit.cloud change request opened, or updated from the pull request's title and description, and the
 //!   Ripple CI build reported on the pull request (`report.rs`: running, or with `--wait` its result) - with
 //!   `--build`, the build this job ran before the export;
@@ -43,6 +46,10 @@ pub struct RunOptions {
     pub simulate: bool,
     /// the build pipeline in this job before the export (`--build`): the pull request's report is that build
     pub build: CiBuild,
+    /// `--fail-on`: the API change that fails the pull request's check run
+    pub fail_on: FailOn,
+    /// `--impact-repo`: repositories that use the workspace's packages, in the pull request's impact
+    pub impact_repos: Vec<String>,
 }
 
 /// The note that ends the change request of a merged pull request's lane (and marks it handled, for reruns).
@@ -56,6 +63,8 @@ pub fn run(opts: RunOptions) -> Result<()> {
     IMPORT_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
     INSTALL_FIRST.store(!opts.skip_install, std::sync::atomic::Ordering::Relaxed);
     let mut sum = Summary::new("run");
+    sum.fail_on = opts.fail_on;
+    sum.impact_repos = opts.impact_repos.clone();
     let mut guard = None;
     let env = |k: &str| std::env::var(k).ok();
     let r = match ci_event::detect(&env) {
@@ -100,9 +109,11 @@ fn event_default_branch(st: &Style, det: &Detected) -> String {
     default_branch(st)
 }
 
-fn action_name(a: &Action) -> &'static str {
+/// The action as the run's summary names it: a pull request's lane is "lane + change request" only when change
+/// requests are on (`--change-request`).
+fn action_name(a: &Action, change_requests: bool) -> &'static str {
     match a {
-        Action::UpdateLane { change_request: Some(_), .. } => "lane + change request",
+        Action::UpdateLane { change_request: Some(_), .. } if change_requests => "lane + change request",
         Action::UpdateLane { .. } => "lane",
         Action::EditChangeRequest { .. } => "change request",
         Action::Merge => "merge",
@@ -116,14 +127,29 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     let default = event_default_branch(st, det);
     let action = ci_event::plan(&det.event, &default);
     sum.event = Some(det.name.clone());
-    sum.action = Some(action_name(&action));
-    println!(" {} {}  {}", st.bold("bitx ci run"), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action))));
+    sum.action = Some(action_name(&action, opts.change_request));
+    println!(" {} {}  {}", st.bold("bitx ci run"), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action, opts.change_request))));
     let undelivered = ci_event::undelivered(det.provider);
     if !undelivered.is_empty() {
         note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
     }
+    // a pull request's run reports to it from here on, so a failure below (no token, a bad --lane) is on its
+    // comment and check run too
+    if let Action::UpdateLane { change_request: Some(p), .. } = &action {
+        sum.pull = Some(report::PullTarget { number: p.number, head_sha: p.head_sha.clone() });
+    }
+    // a step that exports to bit.cloud needs a token: none fails now, before the install, verify and snap
+    if !opts.dry_run {
+        match &action {
+            Action::UpdateLane { branch, .. } => super::token::require(&ws()?, &[&lane_of(opts, branch)?.scope])?,
+            Action::Merge => super::token::require(&ws()?, &[])?,
+            _ => {}
+        }
+    }
     match action {
-        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref().filter(|_| opts.change_request), sum, guard),
+        // the pull request gets its report whether or not change requests are on: every run of it updates the one
+        // comment and check run, a run with nothing new to export too
+        Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref(), &default, sum, guard),
         Action::EditChangeRequest { .. } if !opts.change_request => {
             sum.status = "no-action";
             sum.set_git(None);
@@ -158,12 +184,21 @@ fn lane_of(opts: &RunOptions, branch: &str) -> Result<LaneId> {
     LaneId::parse(&s).filter(|l| !l.scope.is_empty()).ok_or_else(|| anyhow!("\"{s}\" isn't a lane id (scope/name)"))
 }
 
-/// verify, then `ci pr --keep-lane` onto the branch's lane; a pull request's change request after it.
-fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull: Option<&PullRequest>, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
+/// verify, then `ci pr --keep-lane` onto the branch's lane, which mirrors the branch: created, snapped on top, or
+/// reset to the branch as it is (`pr_mirroring_lane`); a pull request's change request after it (with
+/// `--change-request`). A pull request's run reports to it either way.
+#[allow(clippy::too_many_arguments)]
+fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull: Option<&PullRequest>, default: &str, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
     if let Some(p) = pull {
         sum.pull = Some(report::PullTarget { number: p.number, head_sha: p.head_sha.clone() });
     }
     let lane = lane_of(opts, branch)?;
+    let pr_action = match &det.event {
+        ci_event::Event::PullRequest { action, .. } => action.as_str(),
+        _ => "push",
+    };
+    // before anything reads the checkout: a pull request's merge checkout is swapped for its head
+    let target = mirror_target(st, branch, pull, default);
     if opts.no_verify {
         note(st, "skipping ci verify (--no-verify)");
     } else {
@@ -172,17 +207,64 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     }
     // a pull request's checkout is GitHub's merge commit: the snap message is the branch head's commit, else the title
     let message = pull.and_then(|p| p.head_sha.as_deref().and_then(commit_message).or_else(|| Some(p.title.clone()).filter(|t| !t.is_empty())));
-    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, ..PrOptions::default() };
+    // (a pull request's run only: a push's run touches no change request, not even to read one)
+    let recreate_hash = if opts.change_request && !opts.dry_run && pull.is_some() && target.is_some() { archived_lane_hash(st, &lane, pr_action) } else { None };
+    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, mirror: target, recreate_hash, ..PrOptions::default() };
     run_pr(st, &pr_opts, sum, guard)?;
-    if let Some(p) = pull {
+    if let Some(p) = pull.filter(|_| opts.change_request) {
         sum.phase("change request");
-        let action = match &det.event {
-            ci_event::Event::PullRequest { action, .. } => action.as_str(),
-            _ => "opened",
-        };
+        let action = if pr_action == "push" { "opened" } else { pr_action };
         sync_change_request(st, sum, &lane, p, det, action, opts.dry_run)?;
     }
     Ok(())
+}
+
+/// The git state this run's lane mirrors: the branch's head commit, where it forks from its base branch (the pull
+/// request's base, else the default branch) and the branch. A pull request's CI checkout is often its merge with
+/// the base (GitHub's `refs/pull/N/merge`, GitLab's merged results, Azure's pull request builds): the pull
+/// request's head is checked out instead, so the lane mirrors the branch - what the pull request's diff shows,
+/// against where it forked - rather than the base's newer changes merged into it, and the push event's run and the
+/// pull request event's run of one push mirror the same commit. None outside a git checkout.
+fn mirror_target(st: &Style, branch: &str, pull: Option<&PullRequest>, default: &str) -> Option<bit_core::lane_mirror::Mirrored> {
+    let short = |c: &str| c[..7.min(c.len())].to_string();
+    let base_ref = pull.and_then(|p| p.base_ref.clone()).unwrap_or_else(|| default.to_string());
+    let mut commit = git(&["rev-parse", "HEAD"]).ok().filter(|c| !c.is_empty())?;
+    if let Some(head) = pull.and_then(|p| p.head_sha.clone()).filter(|h| *h != commit) {
+        let parents = git(&["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap_or_default();
+        let merge_of_head = parents.split_whitespace().skip(1).count() > 1 && parents.split_whitespace().skip(1).any(|p| p == head);
+        let clean = git(&["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|s| s.is_empty());
+        if merge_of_head && clean && git(&["checkout", "-q", "--detach", &head]).is_ok() {
+            note(st, &format!("checked out the pull request's head {} (the CI checkout is its merge with {base_ref}): the lane mirrors the branch", short(&head)));
+            commit = head;
+        } else {
+            note(st, &format!("the checkout ({}) isn't the pull request's head ({}): the lane mirrors the checkout", short(&commit), short(&head)));
+        }
+    }
+    let base = [format!("origin/{base_ref}"), base_ref.clone()].iter().find_map(|b| git(&["merge-base", &commit, b]).ok()).filter(|c| !c.is_empty());
+    Some(bit_core::lane_mirror::Mirrored { commit, base, branch: branch.to_string() })
+}
+
+/// With change requests on, a lane the remote doesn't have: the hash of the lane its change request is bound to
+/// (bit.cloud binds one to its lane's hash when it's created), when that change request is this branch's - open
+/// (its lane was archived under it, e.g. a reset whose export failed) or closed and the pull request just reopened,
+/// not one closed as merged (a merged branch's name used again). The lane is re-created under that hash: bit.cloud
+/// takes the same lane back (its index un-archives the lane of that hash) and the change request shows it again.
+fn archived_lane_hash(st: &Style, lane: &LaneId, pr_action: &str) -> Option<String> {
+    if remote_has_lane(lane).unwrap_or(true) {
+        return None;
+    }
+    let api = ChangeRequests::new().ok().filter(|a| a.logged_in())?;
+    let cr = match api.find_by_lane(&lane.to_string()) {
+        Ok(cr) => cr?,
+        Err(e) => {
+            note(st, &format!("couldn't look up the change request of {lane} ({}): the lane is created anew", super::short_reason(&format!("{e:#}"))));
+            return None;
+        }
+    };
+    let ours = cr.is_open() || (cr.status == "CLOSED" && pr_action == "reopened" && !cr.description.contains(MERGED_NOTE));
+    let hash = cr.lane_hash.clone().filter(|_| ours)?;
+    note(st, &format!("lane {lane} isn't on the remote: re-creating it as the lane change request #{} is on ({})", cr.number, &hash[..7]));
+    Some(hash)
 }
 
 /// `ci pr --change-request`: the pull request from the CI event when there is one, else the HEAD commit (subject as
@@ -237,7 +319,7 @@ fn git_source(pull: &PullRequest, det: &Detected) -> GitSource {
 fn api(st: &Style, sum: &mut Summary) -> Result<Option<ChangeRequests>> {
     let api = ChangeRequests::new()?;
     if !api.logged_in() {
-        println!(" {} not logged in to bit.cloud (bitx login, or BIT_CONFIG_USER_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
+        println!(" {} not logged in to bit.cloud (bitx login, or BIT_CLOUD_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
         sum.change_request = Some(CrOutcome { note: Some("not logged in".into()), ..CrOutcome::new("skipped") });
         return Ok(None);
     }

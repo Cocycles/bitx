@@ -118,6 +118,33 @@ pub fn fetch_pending_objects() {
     let _ = import_quiet(wanted);
 }
 
+/// Legacy's install imports first (its pre-install `importCurrentObjects`): a .bitmap workspace's exported versions
+/// the local scope lacks - a `git pull` of CI's .bitmap commit - fetched before `bitx install`, so the next status
+/// isn't a list of them. Best effort, like [`fetch_pending_objects`] (`BITX_BIT_CLOUD=off`: only the workspace's own
+/// remotes); a manifest-mode workspace's are bit.lock's ([`fetch_pending_objects`]).
+pub fn fetch_bitmap_objects() {
+    let Ok(cwd) = std::env::current_dir() else { return };
+    let Ok(ws) = Workspace::find(&cwd) else { return };
+    if ws.is_manifest_mode() {
+        return fetch_pending_objects();
+    }
+    let Ok(missing) = crate::ci_cmds::missing_bitmap_objects() else { return };
+    let wanted: Vec<String> = if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+        let remote = Remote::new();
+        missing.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
+    } else {
+        missing
+    };
+    if wanted.is_empty() {
+        return;
+    }
+    let st = Style::detect();
+    println!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} .bitmap names, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
+    if let Err(e) = import_quiet(wanted) {
+        println!(" {} {}", st.yellow("⚠"), st.dim(&format!("couldn't fetch them ({e:#}): bitx import gets them")));
+    }
+}
+
 pub fn import_with(ids: Vec<String>, path: Option<String>, objects: bool, include_deprecated: bool, owner: bool, skip_install: bool, override_local: bool) -> Result<()> {
     import_ext(ids, path, objects, include_deprecated, owner, skip_install, override_local, false, false, false, None)
 }
@@ -1070,7 +1097,11 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     } else if r.migrated_lock {
         lock.push("resolved again once to record npm aliases (locked versions kept where ranges allow)".into());
     }
-    if r.lock_written {
+    // (in CI the checkout is thrown away: the committed lockfile is what's out of date - `bitx ci merge` commits it)
+    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
+    if r.lock_written && ci {
+        lock.push("updated: the committed one doesn't match the workspace - run bitx install and commit it".into());
+    } else if r.lock_written {
         lock.push("updated: commit it so every machine and CI install these versions".into());
     }
     for (i, l) in lock.iter().enumerate() {
@@ -1082,7 +1113,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         println!("   {} took the versions edited in pnpm-lock.yaml", label("bit.lock"));
     }
     if r.pnpm_lock_written {
-        println!("   {} updated with bit.lock's versions: commit it with bit.lock", label("pnpm-lock"));
+        println!("   {} updated with bit.lock's versions{}", label("pnpm-lock"), if ci { "" } else { ": commit it with bit.lock" });
     }
     if verbose {
         let mut details: Vec<String> = vec![format!("plan {} · resolve {} · fetch {} · link {}", duration(r.plan_ms), duration(r.resolve_ms), duration(r.fetch_ms), duration(r.link_ms))];
@@ -1882,6 +1913,9 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     let st = Style::detect();
     let started = Instant::now();
     let prog = crate::progress_view::Progress::start("tag");
+    // manifest mode: packages released before (from CI, or another clone) that no git tag marks: their last released
+    // version, from their scope, is what the tag compares with and continues from
+    let released = if opts.persist { Vec::new() } else { bit_core::impact::import_untagged_releases(&ws, &Remote::new()) };
     // the API changes, read before the tag moves the components' versions (afterwards there's nothing to compare)
     // (with the workspace's TypeScript judging the type changes when it's installed: a tag decides a version)
     let (mut api, types) = match opts.persist {
@@ -1935,6 +1969,11 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         return Ok(());
     }
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    if !released.is_empty() {
+        let list: Vec<String> = released.iter().take(3).map(|i| i.to_string()).collect();
+        let more = if released.len() > 3 { format!(" +{} more", released.len() - 3) } else { String::new() };
+        println!("   {}", st.dim(&format!("{}{more}: compared with the last version released to the scope (no git tag marks it)", list.join(", "))));
+    }
     let mut under_bumped: Vec<String> = Vec::new();
     for s in &r.snapped {
         let version = s.tag.clone().unwrap_or_default();
@@ -1973,7 +2012,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         let list: Vec<String> = unjudged.iter().take(3).map(|(id, v)| format!("{id} ({v})")).collect();
         let more = if unjudged.len() > 3 { format!(" +{} more", unjudged.len() - 3) } else { String::new() };
         println!("   {} first tag, no release to compare the API with: {}{more} - bumped as a patch", st.yellow("⚠"), list.join(", "));
-        println!("     {}", st.dim("a git tag <package>@<version> or v<version> marks the release; or bitx reset, then bitx tag --minor / --major"));
+        println!("     {}", st.dim("a git tag <package>@<version> or v<version>, or the version in the package's scope, marks the release; or bitx reset, then bitx tag --minor / --major"));
     }
     if !under_bumped.is_empty() {
         let hint = if api_bump.release_given { "the release type asked for is less than a major" } else { "tagged as a patch by default" };

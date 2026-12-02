@@ -23,6 +23,7 @@ mod generator_cmds;
 mod system_cmds;
 mod update_view;
 mod link_view;
+mod link_as;
 mod stash_view;
 mod pkg_view;
 mod switch_view;
@@ -32,6 +33,7 @@ mod info_view;
 mod validate_view;
 mod graph_view;
 mod graph_render;
+mod impact_markdown;
 mod ide;
 mod doctor_view;
 mod script_view;
@@ -148,11 +150,17 @@ fn log_panics() {
 }
 
 /// In a CI that masks values on request (GitHub Actions, Azure Pipelines): the bit.cloud token bitx reads from its
-/// config or `BIT_CONFIG_USER_TOKEN`, masked before anything could echo it.
+/// config, `BIT_CLOUD_TOKEN` or `BIT_CONFIG_USER_TOKEN` (both, when both are set), masked before anything could echo it.
 fn mask_secrets() {
     if matches!(bit_core::ci_format::format(), Some(bit_core::ci_format::Format::GitHub | bit_core::ci_format::Format::Azure)) {
-        if let Some(token) = bit_core::remote::GlobalConfig::load().token() {
-            bit_core::ci_format::mask(&token);
+        let mut tokens: Vec<String> = bit_core::remote::GlobalConfig::load().token().into_iter().collect();
+        for k in [bit_core::remote::TOKEN_ENV, bit_core::remote::LEGACY_TOKEN_ENV] {
+            if let Some(t) = std::env::var(k).ok().filter(|t| !t.trim().is_empty() && !tokens.contains(t)) {
+                tokens.push(t);
+            }
+        }
+        for t in &tokens {
+            bit_core::ci_format::mask(t);
         }
     }
 }
@@ -161,7 +169,7 @@ fn run() -> Result<()> {
     // the top-level help is bitx's own (commands grouped by workflow, the workspace's mode); a command's is clap's
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(req) = help_view::request(args.get(1..).unwrap_or_default()) {
-        help_view::print(&req, &help_view::invoked_name(args.first()));
+        help_view::print(&req, help_view::NAME);
         return Ok(());
     }
     commands::Cli::parse_from(default_subcommands(args)).run()

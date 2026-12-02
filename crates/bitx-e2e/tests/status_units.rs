@@ -77,15 +77,15 @@ fn units_are_listed_with_their_kind_version_exports_and_dependents() {
     assert!(out.contains("bitx status"), "{out}");
     assert!(out.contains("⎇ main"), "{out}");
     assert!(out.contains("5 units"), "{out}");
-    let money: Vec<&str> = line(&out, "acme/money").split_whitespace().collect();
-    assert_eq!(money, ["acme/money", "library", "1.2.0", "2", "public", "APIs", "used", "by", "2"], "{out}");
-    let payments = line(&out, "acme/payments");
+    let money: Vec<&str> = line(&out, "acme.general/money").split_whitespace().collect();
+    assert_eq!(money, ["acme.general/money", "library", "1.2.0", "2", "public", "APIs", "used", "by", "2"], "{out}");
+    let payments = line(&out, "acme.general/payments");
     assert!(payments.contains("library") && payments.contains("2.0.1") && payments.contains("1 public API ") && payments.contains("used by 1"), "{out}");
-    let storefront = line(&out, "acme/storefront");
+    let storefront = line(&out, "acme.general/storefront");
     assert!(storefront.contains("app") && storefront.contains("0.1.0") && !storefront.contains("used by"), "{out}");
-    assert!(line(&out, "acme/billing").contains("service"), "{out}");
+    assert!(line(&out, "acme.general/billing").contains("service"), "{out}");
     // declared: wins over the apps/ folder
-    assert!(line(&out, "acme/admin").contains("service"), "{out}");
+    assert!(line(&out, "acme.general/admin").contains("service"), "{out}");
     // no Bit workflow in a manifest-mode workspace
     for bit_word in ["NEW", "bitx snap", "bitx tag", "bitx export", "next ›"] {
         assert!(!out.contains(bit_word), "{bit_word}: {out}");
@@ -107,15 +107,15 @@ fn a_changed_unit_is_marked_and_the_hint_is_impact() {
     let h = pnpm_workspace();
     h.write("packages/money/src/index.ts", "export interface Money { amount: number }\nexport function format(m: Money, sep = ' '): string { return `${m.amount}${sep}`; }\n");
     let out = strip_ansi(&h.bit("status"));
-    assert!(line(&out, "acme/money").contains("~ modified"), "{out}");
-    assert!(!line(&out, "acme/payments").contains("modified"), "{out}");
+    assert!(line(&out, "acme.general/money").contains("~ modified"), "{out}");
+    assert!(!line(&out, "acme.general/payments").contains("modified"), "{out}");
     assert!(out.contains("next › bitx impact"), "{out}");
     assert!(out.contains("1 unit changed"), "{out}");
     assert!(!out.contains("bitx tag") && !out.contains("bitx snap"), "{out}");
     // an untracked file counts too
     h.write("apps/admin/src/extra.ts", "export {};\n");
     let out = strip_ansi(&h.bit("status"));
-    assert!(line(&out, "acme/admin").contains("~ modified"), "{out}");
+    assert!(line(&out, "acme.general/admin").contains("~ modified"), "{out}");
     assert!(out.contains("2 units changed"), "{out}");
 }
 
@@ -128,7 +128,7 @@ fn json_has_the_units_next_to_the_status_fields() {
     assert!(v["newComponents"].is_array() && v["modifiedComponents"].is_array() && v["componentsWithIssues"].is_array(), "{v}");
     let units = &v["units"];
     assert_eq!(units.as_array().unwrap().len(), 5, "{v}");
-    let money = unit(units, "acme/money");
+    let money = unit(units, "acme.general/money");
     assert_eq!(money["path"], "packages/money");
     assert_eq!(money["kind"], "library");
     assert_eq!(money["kindReason"], "imported by 2 workspace units");
@@ -137,9 +137,9 @@ fn json_has_the_units_next_to_the_status_fields() {
     assert_eq!(money["exports"], 2);
     assert_eq!(money["dependents"], 2);
     assert_eq!(money["modified"], false);
-    assert_eq!(unit(units, "acme/storefront")["kindReason"], "in apps/");
-    assert_eq!(unit(units, "acme/admin")["kindReason"], "declared in package.json (bit.kind)");
-    assert_eq!(unit(units, "acme/billing")["modified"], true);
+    assert_eq!(unit(units, "acme.general/storefront")["kindReason"], "in apps/");
+    assert_eq!(unit(units, "acme.general/admin")["kindReason"], "declared in package.json (bit.kind)");
+    assert_eq!(unit(units, "acme.general/billing")["modified"], true);
 }
 
 #[test]

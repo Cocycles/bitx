@@ -170,12 +170,14 @@ fn exported_version_missing_locally() -> Helper {
     h
 }
 
-/// … › bit status › should throw an error suggesting to import the components (ComponentsPendingImport)
+/// … › bit status › suggests importing the components. Legacy 2.2.164 lists them as pending import with a warning
+/// and exits 0 (`--strict` / `--fail-on-error` decide the exit code), where older versions threw
+/// ComponentsPendingImport.
 #[test]
-fn exported_version_missing_locally_status_fails() {
+fn exported_version_missing_locally_status_suggests_import() {
     let h = exported_version_missing_locally();
-    let out = h.fails("status");
-    assert!(out.contains(&format!("{R}/bar/foo@2.0.0")), "{out}");
+    let out = h.bit("status");
+    assert!(out.contains("bar/foo") && out.contains("2.0.0") && out.contains("bitx import"), "{out}");
 }
 
 /// … › bit show › should throw an error suggesting to import the components

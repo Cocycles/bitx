@@ -27,6 +27,19 @@ npm i -g @cocycles/bitx
 bitx --version
 ```
 
+To type `bit` for bitx too (your scripts and habits say `bit`), link it next to npm's `bitx`:
+
+```sh
+bitx link --as bit          # creates bit in npm's global bin directory (a .cmd shim on Windows)
+bit --version               # bitx 0.1.0-alpha.x
+```
+
+If a `bit` is already there (the legacy CLI installed by npm), bitx leaves it alone and says so.
+`bitx link --as bit --force` moves it aside as `bit-legacy`. `bitx link --as bit --remove` removes bitx's `bit`
+and puts back what `--force` moved aside. A plain bitx binary gets `bit` in the directory of the `bitx` on your
+`PATH`; `--dir <dir>` puts it somewhere else. A legacy `bit` that comes earlier on `PATH` (bvm's, for example)
+still runs first, and bitx tells you when that's the case.
+
 The commands below are written `bitx`, as the CI files bitx generates use it. If you installed with bvm, type
 `bit` instead.
 
@@ -86,9 +99,11 @@ bitx ci init --dry-run     # shows the CI file it would write, or a diff against
 bitx ci init --migrate     # replaces bit-tasks workflows and `bit ci` steps with `bitx ci run`
 ```
 
-The pipeline needs `BIT_CONFIG_USER_TOKEN` as a secret, as before. If you edit your pipeline by hand instead, the
-minimal change is to install bitx, then replace `bit ci pr` / `bit ci merge` with `bitx ci pr` / `bitx ci merge`,
-and cache `~/.bitx/store` keyed on `bit.lock`. More options are in [CI](migration-reference.md#ci).
+The pipeline needs the bit.cloud token as a secret: `BIT_CLOUD_TOKEN` for a new setup; an existing
+`BIT_CONFIG_USER_TOKEN` secret keeps working, and `--migrate` keeps its name. If you edit your pipeline by hand
+instead, the minimal change is to install bitx, then replace `bit ci pr` / `bit ci merge` with `bitx ci pr` /
+`bitx ci merge`, and cache `~/.bitx/store` keyed on `bit.lock` (and `~/.bitx/runtime`, Bit's runtime, keyed on bitx's
+version). More options are in [CI](migration-reference.md#ci).
 
 
 ## What's different (top 5)
@@ -119,7 +134,8 @@ bvm remove --next <bitx version>      # optional (bvm list --next)
 <!-- TODO(maintainers): bvm defines delBitxLink but no command calls it. Until one does, `bvm use` and `bvm link`
 refuse the name "bit" while bitx holds it ("the link name "bit" is used by bitx"), hence the `config del`. -->
 
-**With npm:** `npm uninstall -g @cocycles/bitx`.
+**With npm:** `bitx link --as bit --remove` if you linked `bit` (it puts back a legacy `bit` it moved aside),
+then `npm uninstall -g @cocycles/bitx`.
 
 Then reinstall each workspace with the legacy CLI, and optionally delete bitx's store, runtime and caches:
 

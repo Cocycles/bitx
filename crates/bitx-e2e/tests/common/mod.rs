@@ -291,6 +291,10 @@ impl Helper {
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")
             .env_remove("BITX_DEBUG");
+        // the machine's own bit.cloud token and CI identity never reach a case (one that needs them passes them)
+        for k in ["BIT_CLOUD_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
+            c.env_remove(k);
+        }
         // the CI the suite itself runs in doesn't change bitx's output format (a case sets one with `run_with`)
         for k in ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITLAB_CI", "TF_BUILD", "TEAMCITY_VERSION", "BUILDKITE", "BITBUCKET_BUILD_NUMBER", "CIRCLECI", "JENKINS_URL", "BITX_CI_FORMAT", "FORCE_COLOR"] {
             c.env_remove(k);

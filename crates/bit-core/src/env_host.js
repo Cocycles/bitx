@@ -924,7 +924,41 @@ async function devPatterns(job) {
   else if (!job.coreReactDir) env = envWriters(job.envId, job.envMain).env;
   const component = { mainFile: { relative: job.mainFile }, id: { toString: () => job.envId } };
   const ask = (method) => (typeof env[method] === 'function' ? env[method](component) || [] : null);
-  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns') };
+  // an aspect-based env stands on Bit's core envs, whose package.json props aren't here: unknown (null)
+  const plugin = !(job.aspectEnvDir || job.coreReactDir);
+  const packageJson = plugin ? packageJsonProps(env, job.envId) : null;
+  // a *.bit-env's descriptor as legacy's EnvPlugin gives it (transformToLegacyEnv: `type` the env's type, else its name)
+  const descriptor = plugin ? JSON.parse(JSON.stringify({ type: env.type || env.name, name: env.name, icon: env.icon, description: env.description })) : null;
+  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson, descriptor, previewConfig: plugin ? previewConfig(env, job.envId) : null };
+}
+
+/** the env's preview config as legacy's preview aspect reads it (PreviewService.transform: `env.preview()(context)`'s
+ * getPreviewConfig()): `{}` for an env without a preview, null when it can't be read here */
+function previewConfig(env, envId) {
+  if (typeof env.preview !== 'function') return {};
+  try {
+    const noop = new Proxy(function () {}, { get: () => noop, apply: () => noop });
+    const context = new Proxy({ envId, createLogger: () => logger, getAspect: () => noop }, { get: (t, k) => (k in t ? t[k] : noop) });
+    let preview = env.preview();
+    if (typeof preview === 'function') preview = preview(context);
+    if (!preview || typeof preview.getPreviewConfig !== 'function') return null;
+    return JSON.parse(JSON.stringify(preview.getPreviewConfig() || {}));
+  } catch (e) {
+    return null;
+  }
+}
+
+/** the env's package.json props as legacy's pkg aspect reads them (PkgService.transform: `env.package()(context)`'s
+ * packageJsonProps, else an older env's own getPackageJsonProps; none: `{}`, what mergePackageJsonProps records) */
+function packageJsonProps(env, envId) {
+  if (typeof env.package === 'function') {
+    let generator = env.package();
+    if (typeof generator === 'function') generator = generator({ envId, createLogger: () => logger, getAspect: () => undefined });
+    const props = generator && generator.packageJsonProps;
+    return props && typeof props === 'object' ? JSON.parse(JSON.stringify(props)) : {};
+  }
+  if (typeof env.getPackageJsonProps === 'function') return JSON.parse(JSON.stringify(env.getPackageJsonProps() || {}));
+  return {};
 }
 
 // legacy's code docs (consumer-component: each non-test file through @teambit/semantics.doc-parser, react-docgen

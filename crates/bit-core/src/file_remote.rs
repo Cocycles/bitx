@@ -295,9 +295,12 @@ pub fn list_lanes(dir: &Path, ids: &[String]) -> Result<Vec<(crate::heads::LaneI
     Ok(out)
 }
 
-/// Drop a lane from a scope directory's index (legacy's remote lane removal, Lanes.removeLanes; the lane's objects
-/// stay, unreferenced). A lane the scope doesn't have is LaneNotFound; one not fully merged into main is refused
-/// unless `force`.
+/// Drop a lane from a scope directory's index and move its Lane object to the scope's trash (legacy's remote lane
+/// removal, Lanes.removeLanes → moveObjectsToTrash: `<scope>/trash/<xx>/<rest>`; its LaneHistory, Versions and files
+/// stay). With the Lane object gone, a later export of a lane under that hash starts the lane over - its heads
+/// aren't checked against the removed lane's, nor are the removed lane's components kept on it - as on legacy's
+/// scope, where that's how a lane re-created by `bit ci pr` (or restored on bit.cloud) comes back. A lane the scope
+/// doesn't have is LaneNotFound; one not fully merged into main is refused unless `force`.
 pub fn delete_lane(dir: &Path, lane: &crate::heads::LaneId, force: bool) -> Result<()> {
     let path = dir.join("index.json");
     let src = std::fs::read_to_string(&path).with_context(|| format!("{} has no index.json", dir.display()))?;
@@ -309,10 +312,23 @@ pub fn delete_lane(dir: &Path, lane: &crate::heads::LaneId, force: bool) -> Resu
     if !force && !is_fully_merged(&Repository::open(dir)?, lane)? {
         anyhow::bail!("unable to remove {} lane, it is not fully merged. to disregard this error, please use --force flag", lane.name);
     }
+    let hashes: Vec<String> = v["lanes"].as_array().into_iter().flatten().filter(|l| has(l)).filter_map(|l| l["hash"].as_str().map(String::from)).collect();
     if let Some(lanes) = v["lanes"].as_array_mut() {
         lanes.retain(|l| !has(l));
     }
     std::fs::write(&path, format!("{}\n", crate::json::stringify_indent(&v, 2)?))?;
+    let repo = Repository::open(dir)?;
+    for h in hashes.iter().filter(|h| crate::hash::is_hash(h)) {
+        let from = repo.object_path(h);
+        if !from.is_file() {
+            continue;
+        }
+        let to = dir.join("trash").join(&h[..2]).join(&h[2..]);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&from, &to).with_context(|| format!("moving lane {lane}'s object to {}", to.display()))?;
+    }
     Ok(())
 }
 

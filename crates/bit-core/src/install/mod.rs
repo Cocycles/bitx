@@ -112,6 +112,9 @@ pub struct InstallReport {
     /// a package with several versions wasn't in the store when this install was planned: whether it's an aspect (one
     /// copy per workspace) is known with the next planning, once it's fetched
     pub aspects_unplanned: bool,
+    /// planned and installed twice (an env or aspect arrived with the first pass, or a pnpm-lock.yaml was adopted):
+    /// `lock_written` and `pruned` are the net effect of both
+    pub two_passes: bool,
     /// aspect versions that went to the workspace's one copy (`name@version`)
     pub aspects_deduped: Vec<String>,
     /// `"lockfile": "pnpm"`: pnpm-lock.yaml was written (bit.lock's resolution, in pnpm's format)
@@ -237,6 +240,50 @@ pub fn install(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool,
 }
 
 fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
+    let before = Settled::capture(&ws.root);
+    let r = install_passes(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
+    Ok(before.net(&ws.root, r))
+}
+
+/// What an install with a second pass reports as changed: the net effect, not each pass's. A first install on a fresh
+/// checkout (a CI runner) plans once without the envs' peers - the envs aren't installed yet - and writes a bit.lock
+/// without them, then plans again with them and writes it back: the committed bit.lock, unchanged, isn't "updated";
+/// the `.pnpm` nodes only the first pass laid out aren't "removed".
+struct Settled {
+    locks: [Option<Vec<u8>>; 2],
+    nodes: HashSet<std::ffi::OsString>,
+}
+
+impl Settled {
+    fn locks(root: &Path) -> [Option<Vec<u8>>; 2] {
+        [fs::read(root.join(crate::workspace::manifest::LOCK)).ok(), fs::read(root.join(pnpm_lock::PNPM_LOCK)).ok()]
+    }
+
+    fn nodes(root: &Path) -> HashSet<std::ffi::OsString> {
+        let pnpm = root.join("node_modules").join(".pnpm");
+        fs::read_dir(pnpm).into_iter().flatten().flatten().map(|e| e.file_name()).filter(|n| n != "node_modules" && !n.to_string_lossy().starts_with('.')).collect()
+    }
+
+    fn capture(root: &Path) -> Self {
+        Self { locks: Self::locks(root), nodes: Self::nodes(root) }
+    }
+
+    fn net(self, root: &Path, mut r: InstallReport) -> InstallReport {
+        if !r.two_passes {
+            return r;
+        }
+        if r.lock_written && Self::locks(root) == self.locks {
+            r.lock_written = false;
+        }
+        if r.pruned > 0 {
+            let after = Self::nodes(root);
+            r.pruned = self.nodes.iter().filter(|n| !after.contains(*n)).count();
+        }
+        r
+    }
+}
+
+fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
     let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
@@ -248,6 +295,8 @@ fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: b
         second.bytes_downloaded += first.bytes_downloaded;
         second.resolved += first.resolved;
         second.lock_written |= first.lock_written;
+        second.pruned += first.pruned;
+        second.two_passes = true;
         second.up_to_date = false;
         // (the toolchains installed in the first pass; the second found them up to date)
         second.toolchains = first.toolchains;
@@ -280,6 +329,7 @@ fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: b
     second.resolve_ms += first.resolve_ms;
     second.pruned += first.pruned;
     second.prune_deferred += first.prune_deferred;
+    second.two_passes = true;
     second.plan_ms += first.plan_ms;
     second.fetch_ms += first.fetch_ms;
     second.link_ms += first.link_ms;
@@ -2807,16 +2857,18 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for dir in &root_dirs {
         remove_dangling_links(&ws.root.join(dir).join("node_modules"))?;
     }
-    // components not snapped yet: the env's package.json changes come from the env itself
+    // components not snapped yet, or snapped without their package.json changes recorded (an older bitx): the env's
+    // changes come from the env itself
     let env_pkg: HashMap<ComponentId, Value> = comps
         .iter()
-        .filter(|c| c.version.is_none())
+        .filter(|c| c.version.as_ref().is_none_or(|v| !crate::env_aspects::records_package_json(&v.value)))
         .filter_map(|c| {
             let env = status_report.components.iter().find(|st| st.id == c.id)?.issues.env.clone()?;
-            Some((c.id.clone(), crate::env_aspects::pkg_modification(&ws.root, &env, &c.main_file)?))
+            Some((c.id.clone(), env_package_json_for_link(ws, c, &env)?))
         })
         .collect();
     comps.par_iter().try_for_each(|c| -> Result<()> { link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id)) })?;
+    remove_renamed_component_dirs(&nm, &comps);
     // a component whose own graph wants another version than the root's gets it in its own node_modules
     // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement
     let graph_of: HashMap<&ComponentId, &Value> = graphs.iter().map(|(id, g)| (id, g)).collect();
@@ -3322,7 +3374,8 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
         inp.overrides = o.clone();
     }
     let mut env_order: Vec<(String, Option<String>)> = Vec::new();
-    for c in comps {
+    // (a package root's directory is the root project's: its packages are the root manifest's already)
+    for c in comps.iter().filter(|c| c.root_dir != ".") {
         let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
         // the component's env as configured now (its version from the stored one when the config names none)
         let stored = c.version.as_ref().and_then(env_with_version);
@@ -3572,6 +3625,12 @@ fn pnpm_importers(
     for c in comps {
         let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
         let mut seen: HashSet<String> = HashSet::new();
+        // a package root's directory is the root importer's: its dependencies join that importer's (pnpm has one per
+        // directory)
+        let at_root = c.root_dir == ".";
+        if at_root {
+            seen.extend(out[0].deps.iter().map(|d| d.name.clone()));
+        }
         let mut deps = Vec::new();
         for p in &st.issues.ordered.packages {
             let section = if p.optional == Some(true) {
@@ -3597,7 +3656,11 @@ fn pnpm_importers(
                 }
             }
         }
-        out.push(Importer { dir: c.root_dir.clone(), deps });
+        if at_root {
+            out[0].deps.extend(deps);
+        } else {
+            out.push(Importer { dir: c.root_dir.clone(), deps });
+        }
     }
     out
 }
@@ -4333,6 +4396,29 @@ fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str) ->
 }
 
 /// A `node_modules`' top-level entries (`name`, `@scope/name`) with their paths; hidden ones (`.pnpm`, `.bin`) left out.
+/// A linked component's package under a name it has no more (its package was renamed): the directory an earlier link
+/// wrote (`_bit_local`, the component's id) goes, as pnpm drops a workspace package's old link - left there, its old
+/// name still resolves to the component's files, and tools find the component twice.
+fn remove_renamed_component_dirs(nm: &Path, comps: &[WsComponent]) {
+    let current: HashMap<(&str, &str), &str> = comps.iter().map(|c| ((c.id.scope.as_str(), c.id.name.as_str()), c.package_name.as_str())).collect();
+    for (name, p) in top_level_entries(nm) {
+        if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Some(pj) = fs::read_to_string(p.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+        let (Some(scope), Some(cname)) = (pj["componentId"]["scope"].as_str(), pj["componentId"]["name"].as_str()) else { continue };
+        if pj["_bit_local"].as_bool() != Some(true) || current.get(&(scope, cname)).is_none_or(|now| *now == name) {
+            continue;
+        }
+        if fs::remove_dir_all(&p).is_ok() {
+            // (its `@scope` directory too, when it was the last package there)
+            if let Some(parent) = p.parent().filter(|d| d != &nm) {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
 fn top_level_entries(nm: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for e in fs::read_dir(nm).into_iter().flatten().flatten() {
@@ -4960,8 +5046,16 @@ fn wanted_packages(
     (out, missing, own_extras)
 }
 
-/// npm's `os` / `cpu` / `libc` fields against the current machine (`!x` excludes).
+/// npm's `os` / `cpu` / `libc` fields against the current machine (`!x` excludes). `BITX_PLATFORM=<os>-<cpu>[-<libc>]`
+/// (npm's names: `linux-x64-glibc`, `darwin-arm64`) installs as on that platform: a lockfile's stability across
+/// machines checked on one.
 fn platform_supported(p: &Value) -> bool {
+    if let Some(over) = std::env::var("BITX_PLATFORM").ok().filter(|v| !v.is_empty()) {
+        let mut parts = over.splitn(3, '-');
+        let (os, cpu) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let libc = parts.next().unwrap_or(if os == "linux" { "glibc" } else { "" });
+        return platform_matches(p, os, cpu, libc);
+    }
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -4978,6 +5072,10 @@ fn platform_supported(p: &Value) -> bool {
     } else {
         ""
     };
+    platform_matches(p, os, cpu, libc)
+}
+
+fn platform_matches(p: &Value, os: &str, cpu: &str, libc: &str) -> bool {
     let matches = |field: &str, current: &str| -> bool {
         let Some(list) = p[field].as_array() else { return true };
         let list: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
@@ -5477,7 +5575,10 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     fs::create_dir_all(&dir)?;
     // a package.json the component tracks (trackAllFiles) stays its source file: the package gets the generated one
     // (legacy), written as a real file - a link from an earlier install goes first, never written through
-    for f in files.iter().filter(|f| f.relative_path != "package.json") {
+    // a package root's link has the package's files, not the workspace's own beside them (bit.lock may not mark the
+    // root a package yet, before its first tag, and the file list then has them)
+    let at_root = c.root_dir == crate::workspace::files::WORKSPACE_ROOT_DIR;
+    for f in files.iter().filter(|f| f.relative_path != "package.json" && !(at_root && crate::workspace::files::WORKSPACE_OWN_FILES.contains(&f.relative_path.as_str()))) {
         symlink_absolute(&f.abs, &dir.join(&f.relative_path))?;
     }
     let pj_path = dir.join("package.json");
@@ -5560,21 +5661,23 @@ pub fn relink_installed_package(nm: &Path, name: &str) -> Result<Option<PathBuf>
     Ok(Some(target))
 }
 
-/// The workspace's npm components (not crates or Python projects: their toolchains install them) with their
-/// stored versions.
+/// The workspace's npm components (not crates, Python projects or Java modules: their toolchains install them) with
+/// their stored versions. A package root (a single-package repo's own package.json) is one of them: its dependencies
+/// and env install like any unit's, and it's linked under its package name. The workspace-root component isn't.
 /// (each component's stored Version read in parallel: a big workspace has hundreds)
 fn workspace_components(ws: &Workspace, repo: &Repository, bitmap: &crate::workspace::BitMap) -> Vec<WsComponent> {
     bitmap
         .entries
         .par_iter()
-        .filter(|e| e.root_dir() != "." && e.is_available_on_current_lane())
+        .filter(|e| (e.root_dir() != "." || e.is_package_root()) && e.is_available_on_current_lane())
         .filter(|e| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(e.root_dir())).is_none())
         // a component deleted locally (until it's snapped) isn't the workspace's: its package comes from its scope
         .filter(|e| !e.is_soft_removed())
         .map(|e| {
             let id = e.id();
             let version = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(repo, &h).ok().flatten());
-            let package_name = version.as_ref().and_then(recorded_package_name).unwrap_or_else(|| component_package_name(&id));
+            // (the workspace's current name first: the recorded one is the last snap's, before a rename)
+            let package_name = crate::deps::detect::workspace_package_name(&id).or_else(|| version.as_ref().and_then(recorded_package_name)).unwrap_or_else(|| component_package_name(&id));
             // (a component.json is the component's own config too, after .bitmap's)
             let config_file = crate::component_json::ComponentJson::load(&ws.root.join(e.root_dir())).ok().flatten();
             let from_file = |aspect: &str| config_file.as_ref().and_then(|c| c.get(aspect).cloned());
@@ -5629,15 +5732,16 @@ pub fn link(ws: &Workspace, patterns: &[String], target: Option<&Path>) -> Resul
     let nm = target.map(|t| t.join("node_modules")).unwrap_or_else(|| ws.root.join("node_modules"));
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
-    // an unsnapped component's package.json takes its env's changes (a snapped one's are recorded)
-    let env_pkg: HashMap<ComponentId, Value> = if comps.iter().any(|c| c.version.is_none()) {
+    // an unsnapped component's package.json takes its env's changes (a snapped one's are recorded, unless an older bitx
+    // snapped it without them)
+    let env_pkg: HashMap<ComponentId, Value> = if comps.iter().any(|c| c.version.as_ref().is_none_or(|v| !crate::env_aspects::records_package_json(&v.value))) {
         let status_report = crate::status::status(ws)?;
         comps
             .iter()
-            .filter(|c| c.version.is_none())
+            .filter(|c| c.version.as_ref().is_none_or(|v| !crate::env_aspects::records_package_json(&v.value)))
             .filter_map(|c| {
                 let env = status_report.components.iter().find(|st| st.id == c.id)?.issues.env.clone()?;
-                Some((c.id.clone(), crate::env_aspects::pkg_modification(&ws.root, &env, &c.main_file)?))
+                Some((c.id.clone(), env_package_json_for_link(ws, c, &env)?))
             })
             .collect()
     } else {
@@ -5646,6 +5750,7 @@ pub fn link(ws: &Workspace, patterns: &[String], target: Option<&Path>) -> Resul
     let mut report = LinkReport::default();
     // (each component's package in its own directory: linked in parallel)
     comps.par_iter().map(|c| link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id))).collect::<Result<Vec<()>>>()?;
+    remove_renamed_component_dirs(&nm, &comps);
     for c in &comps {
         let id = if c.bitmap_version.is_empty() { c.id.to_string() } else { format!("{}@{}", c.id, c.bitmap_version) };
         report.components.push((id, c.package_name.clone(), nm.join(&c.package_name)));
@@ -5704,6 +5809,16 @@ pub fn link_peers(ws: &Workspace, patterns: &[String], target: &Path) -> Result<
 /// A file link (symlink; on Windows symlink → hard link → copy).
 fn symlink_absolute(target: &Path, link: &Path) -> Result<()> {
     crate::platform::link_file(target, link)
+}
+
+/// The env's package.json changes for a component's link that has none recorded: an unsnapped component's from the
+/// env itself (asked through Bit's runtime when nothing else knows it), a snapped one's - an older bitx recorded none -
+/// from what's known without Bit's runtime (Bit's core envs, the env's cached answer, the env loaded natively).
+fn env_package_json_for_link(ws: &Workspace, c: &WsComponent, env: &str) -> Option<Value> {
+    match &c.version {
+        None => crate::env_aspects::pkg_modification(&ws.root, env, &c.main_file),
+        Some(_) => crate::env_aspects::env_package_json(&ws.root, env, false, &c.main_file),
+    }
 }
 
 /// The package.json legacy generates for a linked workspace component (pkg aspect): the base props, the
@@ -5777,7 +5892,9 @@ fn component_package_json(c: &WsComponent, env_pkg: Option<&Value>) -> Value {
 /// (base props, the env's changes, the component's `packageJson` config), without what only the link has
 /// (`pack::WORKSPACE_LINK_ONLY`).
 /// Dependencies are the caller's: a published package lists its component dependencies too.
-pub(crate) fn version_package_json(id: &ComponentId, name: &str, version: &str, v: &Version) -> Value {
+/// `ws_root`: the workspace whose env answers for a Version that recorded no package.json changes (an older bitx's):
+/// the env's props then, as legacy recomputes them when it loads the component.
+pub(crate) fn version_package_json(id: &ComponentId, name: &str, version: &str, v: &Version, ws_root: Option<&Path>) -> Value {
     let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(aspect)).map(|e| e["config"].clone()).unwrap_or(Value::Null);
     let c = WsComponent {
         id: id.clone(),
@@ -5789,7 +5906,8 @@ pub(crate) fn version_package_json(id: &ComponentId, name: &str, version: &str, 
         pkg_config: ext("teambit.pkg/pkg"),
         dep_resolver_config: ext("teambit.dependencies/dependency-resolver"),
     };
-    let mut pj = component_package_json(&c, None);
+    let env_pkg = ws_root.filter(|_| !crate::env_aspects::records_package_json(&v.value)).and_then(|root| crate::env_aspects::version_env_package_json(root, &v.value));
+    let mut pj = component_package_json(&c, env_pkg.as_ref());
     if let Some(o) = pj.as_object_mut() {
         for k in crate::pack::WORKSPACE_LINK_ONLY {
             o.shift_remove(k);
@@ -5812,6 +5930,19 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 
 #[cfg(test)]
 mod tests {
+    /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).
+    #[test]
+    fn a_package_matches_its_platforms_only() {
+        use serde_json::json;
+        let gnu = json!({ "os": ["linux"], "cpu": ["x64"], "libc": ["glibc"] });
+        assert!(super::platform_matches(&gnu, "linux", "x64", "glibc"));
+        assert!(!super::platform_matches(&gnu, "linux", "x64", "musl"));
+        assert!(!super::platform_matches(&gnu, "darwin", "arm64", ""));
+        assert!(super::platform_matches(&json!({ "os": ["!win32"] }), "darwin", "arm64", ""));
+        assert!(!super::platform_matches(&json!({ "os": ["!win32"] }), "win32", "x64", ""));
+        assert!(super::platform_matches(&json!({}), "win32", "x64", ""));
+    }
+
     /// A lock entry missing a registry dependency its manifest declares is found; one recording it (by name, through
     /// an alias, with a peer suffix) isn't, nor are optional, bundled and non-registry dependencies.
     #[test]
@@ -5829,6 +5960,25 @@ mod tests {
     }
 
     use super::*;
+
+    /// A Version with no pkg aspect data (an older bitx's) packs with its env's package.json props when a workspace can
+    /// answer for the env (here Bit's core aspect env, whose `exports` only the env adds), as legacy recomputes them
+    /// on load; one that recorded them keeps what it recorded.
+    #[test]
+    fn a_version_without_pkg_data_packs_with_its_envs_props() {
+        let id = ComponentId::new("acme.tools", "my-aspect");
+        let envs = json!({ "name": "teambit.envs/envs", "config": {}, "data": { "id": "teambit.harmony/aspect" } });
+        let v = Version { hash: "a".repeat(40), value: json!({ "mainFile": "index.ts", "extensions": [envs.clone()] }) };
+        let root = std::env::temp_dir();
+        let pj = version_package_json(&id, "@acme/tools.my-aspect", "1.0.0", &v, Some(&root));
+        assert_eq!(pj["exports"]["default"], "./dist/index.js", "{pj}");
+        assert!(version_package_json(&id, "@acme/tools.my-aspect", "1.0.0", &v, None).get("exports").is_none());
+        let recorded = json!({ "name": "teambit.pkg/pkg", "config": {}, "data": { "packageJsonModification": { "type": "module" } } });
+        let v = Version { hash: "a".repeat(40), value: json!({ "mainFile": "index.ts", "extensions": [envs, recorded] }) };
+        let pj = version_package_json(&id, "@acme/tools.my-aspect", "1.0.0", &v, Some(&root));
+        assert_eq!(pj["type"], "module", "{pj}");
+        assert!(pj.get("exports").is_none(), "{pj}");
+    }
 
     /// A version the registry doesn't have (a graph-pinned private package, 404) leaves the plan - its node, the edges
     /// to it and the root votes for it - the way a range the registry can't resolve never enters it; other failures

@@ -509,7 +509,7 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
     let mut report = BuildReport::default();
     let build_root = crate::build_pipeline::prepare_root(ws)?;
     let root = build_root.dir.clone();
-    let capsules = version_capsules(repo, versions, &root)?;
+    let capsules = version_capsules(ws, repo, versions, &root)?;
     crate::build_pipeline::link_root_node_modules(ws, &root, &capsules)?;
     crate::progress::phase(format!("running the build pipeline on {} component{}", capsules.len(), if capsules.len() == 1 { "" } else { "s" }), 0);
     let run = crate::build_pipeline::run(ws, &capsules, &root, opts)?;
@@ -551,7 +551,7 @@ fn full_pipeline(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, St
 
 /// The capsules of new versions: each version's files (from the scope, as legacy's isolator writes a component at
 /// a version) and the package.json it publishes.
-fn version_capsules(repo: &Repository, versions: &[(ComponentId, String)], root: &Path) -> Result<Vec<crate::build_pipeline::Capsule>> {
+fn version_capsules(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String)], root: &Path) -> Result<Vec<crate::build_pipeline::Capsule>> {
     let ids: Vec<ComponentId> = versions.iter().map(|(id, _)| id.clone()).collect();
     let names = crate::build_pipeline::capsule_dir_names(&ids);
     let mut capsules = Vec::new();
@@ -571,7 +571,7 @@ fn version_capsules(repo: &Repository, versions: &[(ComponentId, String)], root:
             std::fs::create_dir_all(p.parent().unwrap_or(&dir))?;
             std::fs::write(&p, obj.body)?;
         }
-        let pj = package_json(id, &name, &version, &v);
+        let pj = package_json(id, &name, &version, &v, &ws.root);
         std::fs::write(dir.join("package.json"), format!("{}\n", crate::json::stringify_indent(&pj, 2)?))?;
         capsules.push(crate::build_pipeline::Capsule { id: id.clone(), dir, package: name });
     }
@@ -993,7 +993,7 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .into_iter()
         .map(|f| Ok((f.strip_prefix(&dist_dir)?.to_string_lossy().replace('\\', "/"), std::fs::read(&f)?)))
         .collect::<Result<_>>()?;
-    let pj = package_json(id, &name, &version, &v);
+    let pj = package_json(id, &name, &version, &v, &ws.root);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
         if f.relative_path == "package.json" {
@@ -1182,8 +1182,8 @@ fn set_build_data(v: &mut Version, artifacts: Vec<Value>, pipeline: Vec<Value>, 
 /// The package.json a Version publishes: the workspace link's props, with the dependency-resolver's dependencies -
 /// packages, and component dependencies as their packages at their versions (a recorded range when there is one) -
 /// and peers as peers.
-pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Version) -> Value {
-    let mut pj = crate::install::version_package_json(id, name, version, v);
+pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Version, ws_root: &Path) -> Value {
+    let mut pj = crate::install::version_package_json(id, name, version, v, Some(ws_root));
     let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(DR)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
     let (deps, dev, peers) = dependency_maps(v, &dr);
     if let Some(o) = pj.as_object_mut() {

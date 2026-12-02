@@ -210,6 +210,38 @@ struct Context {
     guessed: bool,
     /// the workspace's directory from the repository root (None: the root)
     ws_dir: Option<String>,
+    /// the bit.cloud token's environment variable and the secret it comes from: BIT_CLOUD_TOKEN for a new setup;
+    /// the names an existing setup already uses (bitx's block, a migrated Bit CI), so its secret keeps working
+    token: TokenNames,
+    /// the GitHub repository (`owner/name`) of the origin remote, for `gh secret set -R`
+    github_repo: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TokenNames {
+    env: String,
+    secret: String,
+}
+
+impl Default for TokenNames {
+    fn default() -> Self {
+        Self { env: bit_core::remote::TOKEN_ENV.into(), secret: bit_core::remote::TOKEN_ENV.into() }
+    }
+}
+
+/// The token names a CI file already uses: the first `BIT_CLOUD_TOKEN:` / `BIT_CONFIG_USER_TOKEN:` env line naming a
+/// secret (`${{ secrets.X }}`, Azure's `$(X)`); None when no line does.
+fn token_names_in(text: &str) -> Option<TokenNames> {
+    text.lines().find_map(|l| {
+        let l = l.trim();
+        let (env, value) = [bit_core::remote::TOKEN_ENV, bit_core::remote::LEGACY_TOKEN_ENV].iter().find_map(|e| l.strip_prefix(&format!("{e}:")).map(|v| (*e, v.trim())))?;
+        let rest = match value.split_once("secrets.") {
+            Some((_, r)) => r,
+            None => value.strip_prefix("$(")?,
+        };
+        let secret: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        (!secret.is_empty()).then(|| TokenNames { env: env.into(), secret })
+    })
 }
 
 /// The provider of the file holding bitx's block, else of the one provider with Bit CI (legacy steps): that setup is
@@ -261,6 +293,9 @@ pub fn init(opts: InitOptions) -> Result<()> {
             _ => "main".into(),
         }),
         ws_dir: workspace_dir(&repo_root, &ws.root),
+        // an existing setup's names (this provider's file first, then any Bit CI --migrate replaces): its secret stays
+        token: std::fs::read_to_string(repo_root.join(provider.rel())).ok().and_then(|t| token_names_in(&t)).or_else(|| files.iter().filter(|f| f.provider == provider).find_map(|f| token_names_in(&f.text))).unwrap_or_default(),
+        github_repo: origin.as_deref().and_then(remote_host).filter(|(h, _)| h == "github.com" || h.split(['.', '-']).any(|l| l == "github")).map(|(_, r)| r).filter(|r| r.matches('/').count() == 1),
     };
     let rel = provider.rel();
     let path = repo_root.join(rel);
@@ -507,8 +542,10 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
             match blocks.iter().map(|b| b.version).min() {
                 None => problems.push(format!("missing: {rel} has no bitx ci block - run `bitx ci init`")),
                 Some(v) => {
+                    // an older template keeps working (its token secret, its steps): reported, not a failure - a CI
+                    // that runs --check doesn't fail for a bitx upgrade
                     if v < TEMPLATE_VERSION {
-                        problems.push(format!("outdated: {rel}'s block is template v{v}, bitx writes v{TEMPLATE_VERSION} - run `bitx ci init`"));
+                        println!(" {} outdated: {rel}'s block is template v{v}, bitx writes v{TEMPLATE_VERSION} - it keeps working; `bitx ci init` upgrades it", st.yellow("⚠"));
                     }
                     if blocks.iter().any(|b| b.edited) {
                         println!(" {} {rel}'s block was edited by hand since bitx wrote it: `bitx ci init` keeps it (--force replaces it)", st.cyan("ℹ"));
@@ -551,7 +588,13 @@ fn render(template: &str, ctx: &Context) -> String {
         None => (".".to_string(), String::new()),
     };
     // (LF whatever the checkout: a Windows clone's templates have CRLF, and the CI file bitx writes is the same everywhere)
-    template.replace("\r\n", "\n").replace("{{default-branch}}", &ctx.default_branch).replace("{{working-directory}}", &dir).replace("{{workspace-prefix}}", &prefix)
+    template
+        .replace("\r\n", "\n")
+        .replace("{{default-branch}}", &ctx.default_branch)
+        .replace("{{working-directory}}", &dir)
+        .replace("{{workspace-prefix}}", &prefix)
+        .replace("{{token-env}}", &ctx.token.env)
+        .replace("{{token-secret}}", &ctx.token.secret)
 }
 
 /// A YAML scalar: plain when it's a simple path, else single-quoted.
@@ -580,37 +623,45 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider) {
     let scope = ws.default_scope().ok().flatten().unwrap_or_else(|| "<your scope>".into());
     let db = &ctx.default_branch;
     let rel = provider.rel();
+    let secret = &ctx.token.secret;
+    let scopes = super::token::bit_cloud_scopes(ws, &[]);
+    let scopes = if scopes.is_empty() { vec![scope.clone()] } else { scopes };
+    // the token to create: what it needs, and where bit.cloud makes it
+    let token = format!("a bit.cloud access token with write access to {} (create it {})", scopes.join(", "), super::token::token_page(&scopes));
     section(st, "Next steps");
     let steps: Vec<String> = match provider {
         Provider::GitLab => vec![
-            "Add the CI/CD variable BIT_CONFIG_USER_TOKEN (masked) with a bit.cloud token: Settings → CI/CD → Variables.".into(),
-            "Add the CI/CD variable BITX_GITLAB_TOKEN (masked): a project access token (Settings → Access tokens) with the api scope and the Developer role, for the \"Bit\" comment and commit status (CI_JOB_TOKEN can't write them).".into(),
+            format!("Add the masked CI/CD variable {secret} (Settings → CI/CD → Variables) with {token}."),
+            format!("Add the CI/CD variable BITX_GITLAB_TOKEN (masked): a project access token (Settings → Access tokens) with the api scope and the Developer role, for the \"{p}\" comment and commit status (CI_JOB_TOKEN can't write them).", p = super::PRODUCT),
             format!("Add the CI/CD variable BIT_CI_PUSH_TOKEN (masked): a project access token with write_repository, for the .bitmap commit to {db} (Maintainer if {db} is protected)."),
-            "Make the \"Bit\" status count: Settings → Merge requests → \"Pipelines must succeed\".".into(),
+            format!("Make the \"{p}\" status count: Settings → Merge requests → \"Pipelines must succeed\".", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged merge requests."),
             format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
         ],
         Provider::Azure => vec![
             format!("Create the pipeline from {rel}: Pipelines → New pipeline → your repository → Existing Azure Pipelines YAML file."),
-            "Add the secret pipeline variable BIT_CONFIG_USER_TOKEN with a bit.cloud token: the pipeline → Edit → Variables (keep this value secret).".into(),
+            format!("Add the secret pipeline variable {secret} (the pipeline → Edit → Variables, keep this value secret) with {token}."),
             "Let the job's token post and push: Project settings → Repositories → your repository → Security → \"<project> Build Service (<organization>)\" → allow Contribute, Contribute to pull requests, and Bypass policies when pushing (the .bitmap commit).".into(),
             "The YAML maps System.AccessToken into the step (a classic pipeline: enable \"Allow scripts to access the OAuth token\" on the agent job).".into(),
-            format!("Run it for pull requests: Project settings → Repositories → Policies → branch {db} → Build validation → this pipeline; then Status checks → add \"bitx-ci/Bit\" as required (it shows up after the first pull request's run)."),
+            format!("Run it for pull requests: Project settings → Repositories → Policies → branch {db} → Build validation → this pipeline; then Status checks → add \"bitx-ci/{p}\" as required (it shows up after the first pull request's run).", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged pull requests."),
             format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
         ],
         Provider::Bitbucket => vec![
             "Enable Pipelines: Repository settings → Pipelines → Settings → Enable Pipelines.".into(),
-            "Add the secured repository variable BIT_CONFIG_USER_TOKEN with a bit.cloud token: Repository settings → Pipelines → Repository variables.".into(),
-            "Add the secured repository variable BITX_BITBUCKET_TOKEN: a repository access token (Repository settings → Security → Access tokens) with Pull requests: Write and Repositories: Read, for the \"Bit\" comment and build status.".into(),
+            format!("Add the secured repository variable {secret} (Repository settings → Pipelines → Repository variables) with {token}."),
+            format!("Add the secured repository variable BITX_BITBUCKET_TOKEN: a repository access token (Repository settings → Security → Access tokens) with Pull requests: Write and Repositories: Read, for the \"{p}\" comment and build status.", p = super::PRODUCT),
             format!("Pipelines push the .bitmap commit to {db} with the clone's own credentials: let them through any branch restriction on {db}."),
-            format!("Make the \"Bit\" build required: Repository settings → Branch restrictions → {db} → Merge checks → minimum successful builds."),
+            format!("Make the \"{p}\" build required: Repository settings → Branch restrictions → {db} → Merge checks → minimum successful builds.", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged pull requests."),
             format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
         ],
         Provider::GitHub => vec![
-            "Add the repository secret BIT_CONFIG_USER_TOKEN with a bit.cloud token: Settings → Secrets and variables → Actions (or `gh secret set BIT_CONFIG_USER_TOKEN`).".into(),
-            format!("Make the \"Bit\" check required: Settings → Branches → branch protection of {db} → Require status checks → \"Bit\" (it shows up after the first pull request's run)."),
+            match &ctx.github_repo {
+                Some(repo) => format!("gh secret set {secret} -R {repo}\n      its value: {token}\n      (or add the secret in Settings → Secrets and variables → Actions)"),
+                None => format!("Add the repository secret {secret} (Settings → Secrets and variables → Actions, or `gh secret set {secret}`) with {token}."),
+            },
+            format!("Make the \"{p}\" check required: Settings → Branches → branch protection of {db} → Require status checks → \"{p}\" (it shows up after the first pull request's run).", p = super::PRODUCT),
             format!("The token's bit.cloud user must be an owner or admin of {scope} to close change requests of merged and closed pull requests."),
             format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
         ],
@@ -627,18 +678,18 @@ mod tests {
     #[test]
     fn renders_lf_from_a_crlf_checkout() {
         let crlf = GITHUB_TEMPLATE.replace("\r\n", "\n").replace('\n', "\r\n");
-        let out = render(&crlf, &Context { default_branch: "main".into(), guessed: false, ws_dir: None });
+        let out = render(&crlf, &Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None });
         assert!(!out.contains('\r') && out.contains("working-directory: .\n"));
     }
 
     #[test]
     fn renders_the_branch_and_the_workspace_directory() {
-        let at_root = render(GITHUB_TEMPLATE, &Context { default_branch: "trunk".into(), guessed: false, ws_dir: None });
+        let at_root = render(GITHUB_TEMPLATE, &Context { default_branch: "trunk".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None });
         assert!(at_root.contains("working-directory: .\n") && at_root.contains("hashFiles('bit.lock')") && at_root.contains("pushes to trunk"), "{at_root}");
         assert!(!at_root.contains("{{d") && !at_root.contains("{{w"), "{at_root}");
-        let nested = render(GITHUB_TEMPLATE, &Context { default_branch: "main".into(), guessed: false, ws_dir: Some("packages/my ws".into()) });
+        let nested = render(GITHUB_TEMPLATE, &Context { default_branch: "main".into(), guessed: false, ws_dir: Some("packages/my ws".into()), token: TokenNames::default(), github_repo: None });
         assert!(nested.contains("working-directory: 'packages/my ws'\n") && nested.contains("hashFiles('packages/my ws/bit.lock')"), "{nested}");
-        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: Some("apps/web".into()) };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: Some("apps/web".into()), token: TokenNames::default(), github_repo: None };
         let gitlab = parts(Provider::GitLab, &ctx).main;
         assert!(gitlab.contains("    WORKSPACE_DIR: apps/web\n") && gitlab.contains("files: ['apps/web/bit.lock']") && !gitlab.contains("{{") && !gitlab.contains("#@"), "{gitlab}");
         for p in [Provider::Azure, Provider::Bitbucket] {
@@ -650,7 +701,7 @@ mod tests {
     /// Every provider's new file, and the file a rerun makes of it, is the same valid YAML.
     #[test]
     fn new_files_are_valid_yaml_and_stable() {
-        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None };
         for p in Provider::ALL {
             let first = compose(p, None, &ctx, false).unwrap();
             valid_yaml(p.rel(), &first.text).unwrap();
@@ -665,13 +716,13 @@ mod tests {
     /// an edit (the caller asks for --force).
     #[test]
     fn an_old_untouched_block_is_upgraded() {
-        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None };
         let old_job = "bit:\n  script: [bitx ci run]\n";
         let old = format!("test:\n  script: [make]\n{}", managed::render(old_job, 0, "\n").replace(&format!("template v{TEMPLATE_VERSION})"), "template v0)"));
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v1) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v2) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

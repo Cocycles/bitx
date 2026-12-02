@@ -80,7 +80,7 @@ pub struct ComponentFile {
 pub const WORKSPACE_ROOT_DIR: &str = ".";
 
 /// The workspace's own files at its root: never a package root's (they configure the workspace, not the package).
-const WORKSPACE_OWN_FILES: &[&str] = &["workspace.jsonc", "bit.lock", ".bitmap", ".mcp.json"];
+pub(crate) const WORKSPACE_OWN_FILES: &[&str] = &["workspace.jsonc", "bit.lock", ".bitmap", ".mcp.json"];
 
 /// When bit.lock tracks a package root at "." (manifest mode), the other components' directories - the ones it
 /// doesn't own: those bit.lock lists and those the manifests declare now (a package just added isn't in bit.lock

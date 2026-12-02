@@ -6,6 +6,95 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.11] - 2026-12-02
+
+### Added
+
+- `impact --markdown`: the report as GitHub-flavored Markdown, for a pull request comment or a job summary. A
+  verdict line (`✅ No public API changes`, `🟢 2 API changes · 2 features (minor)`, `⚠️ 2 API changes · 1 to
+  review`, `🔴 3 API changes · 1 breaking (major)`), a table of the API changes with each unit's suggested bump and
+  its Bit Cloud page, who's affected (each `--repo` use linked to its line at the commit that was read, Bit Cloud's
+  dependents by scope), and the changed signatures as diffs. Long lists fold away.
+- `ci run` and `ci pr --wait`: the pull request's comment and check run lead with the change's impact, rendered
+  like `impact --markdown`: its API changes compared with the pull request's base, and who they reach (Bit Cloud's
+  dependents when logged in, and the repositories named with the new `--impact-repo`). Then the build, a "Review on
+  Bit Cloud" line (the lane's API changes, visual compare and impact) when the lane is on Bit Cloud, and a footer
+  with the commit, the time and the job's log. When the impact can't be measured, the report says why instead.
+- `ci run` / `ci pr --fail-on breaking|review|never`: the API change that fails the pull request's check run. By
+  default a breaking change fails it, and a change TypeScript couldn't judge makes it neutral. The run itself
+  doesn't fail on an API change.
+- The check run annotates the lines a reviewer should look at: each breaking change (or one to review) at its
+  declaration in the head commit, or where the diff removed it, and the build's TypeScript, lint and test failures
+  when their file and line are known.
+- A pull request's run writes the same report to `$GITHUB_STEP_SUMMARY`, before the run's own summary table.
+- `ci run`: the branch's lane mirrors the branch through the pull request's life. Each update marks the git commit
+  it mirrored on the lane's history, so the next run, on a fresh runner, can tell a push on top from a rewrite. A
+  push snaps the new commit on top of the lane, and the same commit again snaps nothing. A force-push or rebase
+  resets the lane to the branch as it is now: the snaps start from main's versions and components the branch no
+  longer changes are dropped. When the branch merges or rebases onto main after main released new versions, the
+  lane is reset onto those versions. The lane keeps its name and lane object through a reset, so its change request
+  stays on it. A reopened pull request gets its lane back, re-created under the lane object its change request is
+  on. The run's summary, `--json` (`laneSync`) and the pull request's comment say what happened to the lane, such as
+  "reset to match the force-pushed branch".
+- `link --as bit`: creates a `bit` command that runs bitx, next to the `bitx` you ran (npm's global bin directory
+  for the npm package, a `.cmd` shim on Windows). An existing `bit` that isn't bitx's is left alone unless
+  `--force`, which moves it aside as `bit-legacy`; `--remove` undoes it and puts `bit-legacy` back. `bit` is the same
+  program: it behaves and prints exactly as `bitx`.
+- Custom package names: a component whose package name Bit Cloud's registry doesn't map back to its id (e.g.
+  `@slice/oven` in org `cocycles`) records its package name and target registry on its version (the pkg aspect's
+  data, `customPackage`: from `publishConfig.registry`, else the .npmrc registry for its npm scope, else npmjs), and
+  `bitx status` and `bitx export` say where it's published and why Bit Cloud doesn't serve it - information, never
+  an error.
+- `bitx export --create-scopes` (and `bitx ci pr|merge|run --create-scopes`, or `BITX_CREATE_SCOPES=1`): a bit.cloud
+  scope the export needs that doesn't exist is created when you're an admin of its owner. In a terminal an admin
+  is asked instead; anyone else gets a message naming who can create it (the owner's admins) and the alternatives
+  (`bit.scope` / `defaultScope`), before anything is sent.
+- `bitx scope create <owner>.<name>` (`--description`, `--public` / `--private`, `--json`): creates a bit.cloud scope
+  when you're an admin of its owner; one that exists already exits 0 ("already exists"), so CI can run it every
+  time. Anyone else gets a message naming who can create it. Bit has no such command (it creates bit.cloud scopes in
+  the web UI only).
+- Scopes bitx creates (`scope create`, `export --create-scopes` or its prompt) go through bit.cloud's scope
+  provisioning when the server has it: the packages going into the scope (name, description, keywords) let it
+  generate the scope's display name, description and icon; a given `--description` is kept. An older bit.cloud
+  gets the plain scope creation.
+
+### Changed
+
+- `ci run` on a pull request whose CI checkout is its merge with the base branch (GitHub's default, GitLab's merged
+  results, Azure's pull request builds) checks out the pull request's head first, so the lane, the build and the
+  impact are the branch's changes, measured from where it forked. The push event's run and the pull request event's
+  run of one push mirror the same commit, and the second one has nothing to snap.
+- A lane removed from a scope directory (`lane remove --remote`, `ci run` archiving a lane) moves its lane object to
+  the scope's `trash/` directory, as Bit's scope does. A lane exported later under the same name and hash starts
+  over instead of being merged into the removed one.
+- The pull request's comment, check run and GitLab, Azure DevOps and Bitbucket status are named `bitx` (they were
+  "Bit"). A branch protection rule or merge check that requires the "Bit" check needs the new name.
+- A failed build in the pull request's comment shows each failed unit and task with the first 10 lines of its
+  errors, folded, and a link to the whole log. An error of the CI setup (the token, permissions, the package
+  registry, the network) is one sentence pointing to the job log, and nothing posted carries the environment's
+  secrets.
+- Package → component ids follow Bit Cloud's registry: without a `defaultScope` set in workspace.jsonc,
+  `@owner/scope.a.b` becomes `owner.scope/a/b` and `@owner/name` becomes `owner.general/name` (the org's default
+  scope, as `npm publish` to Bit Cloud does), so `npm publish` and `bitx export` give a package the same id. With
+  a `defaultScope` set, every package goes to that scope, named by its package name without the npm scope
+  (`@slice/ui.button` → `<defaultScope>/ui/button`; a name in Bit's own form for that scope drops the scope part).
+  `bit.scope` / `bit.name` in a package.json still come first, and package names are kept as they are. This is a
+  behaviour change for workspaces without an explicit `defaultScope` (`bitx init`'s placeholder `my-scope` doesn't
+  count): `@acme/button` was `acme/button`. Components bit.lock already tracks keep their ids.
+- The bit.cloud token's environment variable is `BIT_CLOUD_TOKEN`; the legacy `BIT_CONFIG_USER_TOKEN` (Bit's
+  `user.token` config) still works everywhere. `BIT_CLOUD_TOKEN` wins when both are set, an empty one (a CI secret
+  that isn't set) counts as unset, and the processes bitx runs (Bit's runtime) get the token as
+  `BIT_CONFIG_USER_TOKEN` too. `bitx ci init` writes `BIT_CLOUD_TOKEN` for a new setup; an existing bitx block, and
+  a Bit CI `--migrate` replaces, keep the secret name they use.
+- `bitx ci init`'s templates are v2: they cache Bit's runtime (`~/.bitx/runtime`, ~1 GB) across runs - GitHub keyed
+  on bitx's version, GitLab, Azure and Bitbucket beside the package store - and name `BIT_CLOUD_TOKEN`. A v1 block is
+  reported by `--check` as outdated (it keeps working, and `--check` doesn't fail for it); `bitx ci init` upgrades it.
+- `bitx ci init`'s first next step on GitHub is the command to run, `gh secret set BIT_CLOUD_TOKEN -R <owner/repo>`,
+  with the token to create (write access to the workspace's scopes) and where bit.cloud makes it.
+- `bitx install` fetches the objects of the versions .bitmap names that the local scope lacks (a `git pull` of
+  `bitx ci merge`'s .bitmap commit), as Bit's install imports first; `--skip-import` skips it. `bitx status` lists such
+  components under "new versions to import" with `bitx import`, not as invalid.
+
 ### Fixed
 
 - `impact` on more real releases: a renamed type parameter (`T` → `TInstance`) or one given a default is compatible; a
@@ -22,8 +111,63 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact`: a required member added to an interface the package itself hands out (a method's result) is to review, not
   breaking, even when consumers pass it back.
 - `impact` doesn't suggest `bitx install` or TypeScript's `export *` wording for a crate's changes.
+- `bitx ci run` / `ci pr` / `ci merge` without a bit.cloud token (no BIT_CLOUD_TOKEN / BIT_CONFIG_USER_TOKEN, no
+  login) fail before any install or work, with the steps for the CI the job runs in: on GitHub the secret to add
+  (`gh secret set BIT_CLOUD_TOKEN -R <owner/repo>`, or the one the workflow passes), the scopes it needs write access
+  to, and where to create it. A dry run, and a workspace exporting only to its own remotes, need none. It ran the
+  install, Bit's runtime, the build and the tag first, then failed at the export.
+- An export bit.cloud refuses for the token ("please make sure that your logged in") says which token bitx sent
+  (`BIT_CLOUD_TOKEN`, `BIT_CONFIG_USER_TOKEN`, `--token` or the login - never the token) and the likely fix: missing,
+  invalid or expired, or without write access to the scope.
+- `bitx ci merge` on a direct push to the default branch: no "merged PR" (it says "merged PR #N" for a pull request's
+  merge), and no warning about the lane cleanup - there's no pull request lane to archive.
+
 - `status` / `snap`: a crate's JavaScript (a bundled tool's sources, a fixture) isn't read for npm imports: its
   dependencies are its Cargo.toml's. A crate carrying an npm project got that project's imports as missing packages.
+- `ci run`: every run of a pull request updates its comment and check run, without `--change-request` too. Since
+  change requests became opt-in, a run without them didn't report to the pull request at all, so the comment kept
+  an older run's outcome (such as a failure the next push had fixed). The run's summary says the action was "lane",
+  not "lane + change request", when change requests are off.
+- `build`, `ci verify` and `ci … --build` report a compile that fails on another env's component's source. A
+  TypeScript compile that type-checks a dependency's `.ts` source through its package (a dependency on an env whose
+  compiler checks nothing) put the dependency's diagnostics on the dependent; bitx dropped them, expecting the
+  dependency's own compile to report them. Bit's builder still failed the task and skipped what depends on it, but
+  no error was printed, the env summary showed the task as passed, the totals said `0 failed` and the build exited
+  0. Those diagnostics now fail the dependent's compile, printed under it; only a diagnostic the dependency's own
+  compile already reported is left out.
+- A task Bit's builder fails always counts as failed: when its results carry no error (or an empty one), each of
+  its components fails with a reason, so the env summary, the totals, the exit code and `ci` agree with the
+  builder's "has failed". The pipeline's closing line says `Failed` instead of Bit's `Succeeded` when a task
+  failed or threw.
+- `tag` and `ci merge` (manifest mode) bump a package by its API change when no git tag marks its last release. CI
+  never creates git tags, so a package that bit.lock didn't track yet but that was released to its scope (a fresh
+  repo of released packages, a version commit that never landed) was tagged as a first version, bumped as a patch
+  whatever its API change, on a history of its own. Its last released version now comes from the scope: the tag
+  compares the API with it and continues its history.
+- `install` in a single-package repo installs the root package's own dependencies (and its env) and links it under
+  its package name. It planned only the packages below the root, found none, and said "already up to date" while
+  `status` listed the dependencies as missing.
+
+- `snap` / `tag`: a renamed package records its new name. The package name a version records was carried from the
+  version before, so after a rename (package.json `name`, pkg config `packageJson.name`) install linked the
+  component under its old name, looked for the new one in the registry, and dependents kept the old name. `install`
+  also links a workspace component under its current name before it's snapped again.
+- `tag` / `api`: an unchanged `exports` subpath isn't an added entry point. A released version's package.json isn't
+  one of its files, so its subpaths were missed and every release of a package with one bumped minor.
+- `snap` / `tag` record the env's package.json props (the `teambit.pkg/pkg` aspect's `packageJsonModification`, such
+  as `"type": "module"` and `exports`) on every component, as Bit does, also when the env can't be asked through
+  Bit's runtime (a CI runner). Such versions had no pkg aspect, so a build from them (`ci pr --build` building an
+  auto-tagged dependent, Ripple, `sign`) wrote a capsule package.json without `"type": "module"`, and an ES module
+  component failed as CommonJS (`TS1470`). A version already exported without the props gets them on its next
+  snap, and builds and workspace links of it use the env's props meanwhile.
+- `snap` / `tag` without Bit's runtime (a CI runner) record the rest of what Bit records about a component's env,
+  too: the dev-file patterns from the env's env.jsonc `patterns` (its tests, compositions with `*.preview.*`, docs and
+  its own fixtures; an installed env's as well as a workspace env's), so a fixture's or a preview's packages are dev
+  dependencies; the schema aspect's data; the env's descriptor (type, name, icon) on a new component; and the preview
+  data (the env's preview config and what the env component supports). A version an older bitx made without them
+  gets them on its next snap. Bit's builder plan (`plannedTasks`) still needs Bit's runtime.
+- A new version's extension entries are written as Bit 2.2.164 writes them (`extensionId`, `config`, `data`,
+  `legacyId`, `name`), whatever order the parent version had them in.
 
 ## [0.1.0-alpha.10] - 2026-12-01
 
@@ -228,7 +372,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.10...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.11...HEAD
+[0.1.0-alpha.11]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.8...v0.1.0-alpha.9
 [0.1.0-alpha.8]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.7...v0.1.0-alpha.8

@@ -34,7 +34,7 @@ pub struct ChangeImpact {
 }
 
 /// bit.cloud's `LaneImpact`, plus what was asked and where the dependents came from.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Impact {
     /// the changed components the impact is computed for
     pub seeds: Vec<String>,
@@ -666,6 +666,47 @@ pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> BT
         }
     }
     out
+}
+
+/// Manifest mode: the new packages whose manifest version names a release no git tag marks, imported (objects only)
+/// from their scope when it has them. A CI run never creates git tags, and a repo whose bit.lock doesn't track a
+/// package that was released (a fresh repo of released packages, a bit.lock commit that never landed) has that
+/// release only as a Version in the scope: once imported, status puts the package at its last released version, so
+/// its tag compares the API with that version (what `impact` does against a base) and continues its history -
+/// instead of a first tag bumped as a patch, on a history of its own. A scope that doesn't have them, or can't be
+/// reached, leaves them as they were. Returns the ids imported.
+pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) -> Vec<ComponentId> {
+    if !ws.is_manifest_mode() {
+        return Vec::new();
+    }
+    let zero = crate::semver::Semver { major: 0, minor: 0, patch: 0, pre: vec![] };
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    if bitmap.lane_id().is_some() {
+        return Vec::new();
+    }
+    let Ok(repo) = crate::repo::Repository::open(&ws.scope_path) else { return Vec::new() };
+    let wanted: Vec<ComponentId> = bitmap
+        .entries
+        .iter()
+        .filter(|e| e.is_new() && !e.is_workspace_root())
+        .filter(|e| crate::workspace::manifest_version::read(&ws.root, e.root_dir()).and_then(|v| crate::semver::Semver::parse(&v)).is_some_and(|v| v != zero))
+        // a release a git tag marks is compared with that tag (first_tag_changes)
+        .filter(|e| crate::workspace::manifest_version::read(&ws.root, e.root_dir()).is_some_and(|v| release_tag(ws, e.root_dir(), &v).is_none()))
+        .map(|e| e.id())
+        .filter(|id| !id.scope.is_empty() && crate::models::ModelComponent::load(&repo, id).ok().flatten().is_none())
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let opts = crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
+    let ids: Vec<String> = wanted.iter().map(|i| i.to_string()).collect();
+    match crate::import::import(ws, remote, &ids, &opts) {
+        Ok(imported) => imported.into_iter().map(|i| i.id).collect(),
+        Err(e) => {
+            crate::progress::log(&format!("tag: looking up the released versions of {}: {e:#}", ids.join(", ")));
+            Vec::new()
+        }
+    }
 }
 
 /// `api` (the changed components' API changes, what a tag bumps by) with the first tags of a manifest-mode

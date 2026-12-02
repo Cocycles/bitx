@@ -477,7 +477,8 @@ fn make_targets(ws: &Workspace, repo: &Repository, entries: &[&crate::workspace:
         .map(|e| {
             let id = e.id();
             let version = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(repo, &h).ok().flatten());
-            let package_name = version.as_ref().and_then(crate::install::recorded_package_name).unwrap_or_else(|| component_package_name(&id));
+            // (the workspace's current name first, as install links it)
+            let package_name = crate::deps::detect::workspace_package_name(&id).or_else(|| version.as_ref().and_then(crate::install::recorded_package_name)).unwrap_or_else(|| component_package_name(&id));
             let env = match &version {
                 Some(v) => crate::install::env_with_version(v).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))),
                 // never snapped: the env the workspace configures for it (variants / component config), else legacy's default
