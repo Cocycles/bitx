@@ -22,6 +22,38 @@ version this file doesn't describe, and the section becomes the GitHub release's
   package.json props were lost: links and capsules had no `"type": "module"`, and an ES module build failed as
   CommonJS (`TS1470`). A build from a version without the env's props whose env can't be asked says so,
   once per env, and a snap says its new versions don't record them.
+### Fixed
+
+- `install` reads npm's configuration wherever npm and pnpm read it, so a workspace behind an Artifactory registry
+  installs from that registry. Before, bitx read only `~/.npmrc` and the workspace's `.npmrc`. A registry set
+  anywhere else was missed, and every download went to registry.npmjs.org, which such networks often block. The
+  sources, highest precedence first: `npm_config_*` / `NPM_CONFIG_*` (and `pnpm_config_*`) environment variables,
+  the workspace's `.npmrc`, pnpm's `auth.ini`, the user's config (`$NPM_CONFIG_USERCONFIG`, else `~/.npmrc`), the
+  global config (`$NPM_CONFIG_GLOBALCONFIG`, else `<prefix>/etc/npmrc` for the `node` on PATH: Homebrew, nvm,
+  `%APPDATA%\npm` on Windows), npm's builtin config, and pnpm's global `rc`.
+- `.npmrc` values are read as npm reads them: `${VAR}` and `${VAR?}` expand in keys and values, quotes and inline
+  comments are handled, and `~/` and relative paths resolve for file settings.
+- Registry credentials match npm's: `_authToken`, `_auth` (Basic) and `username` with `_password`, keyed by the
+  registry's URL prefix. A tarball the registry serves from elsewhere on its host gets them too. Unscoped
+  credentials, as older Artifactory setup instructions write them (`_auth=…` with `always-auth=true`), go to the
+  registry their file sets, else to the default one. A token whose variable isn't set is never sent as written.
+- Proxies: `https-proxy`, `proxy` (and pnpm's `http-proxy`) and `noproxy` from npm's config, `HTTPS_PROXY` /
+  `HTTP_PROXY` / `NO_PROXY` in any case, as npm reads them. Also honored, as in legacy Bit: workspace.jsonc's
+  dependency-resolver `proxy`, `httpsProxy` and `noProxy`, and Bit's global `proxy`, `https_proxy` and
+  `proxy.no_proxy`.
+- TLS: `strict-ssl=false`, and CA certificates from `cafile`, `ca`, `NODE_EXTRA_CA_CERTS`, workspace.jsonc's
+  `ca` / `cafile` and Bit's `network.ca` / `network.cafile` are added to the system's trust store.
+- `network-concurrency` (from npm's config, workspace.jsonc's `networkConcurrency` or Bit's `network.concurrency`)
+  limits concurrent registry requests. Without it, tarballs download 16 at a time, as pnpm does. It was 48.
+- A tarball whose integrity a scoped registry doesn't match is looked up on the configured default registry, no
+  longer on registry.npmjs.org directly.
+- When the downloads from one host fail with cut or refused connections, `install` tries them once more, a few at
+  a time. If they still fail, it prints one message instead of a line per package: the host, the package count, and
+  the registry and proxy bitx used, with where each was set. A host that never answered and cut a run of
+  connections isn't retried for every package, so such an install fails in seconds instead of minutes.
+- `doctor` has a "check npm registry config" diagnosis. It shows the registry, scoped registries, the kind of
+  credentials sent (never the credentials themselves), the proxy, TLS and concurrency settings, and where each was
+  set. It fails when a registry or credential setting names an unset `${VAR}`, or when a CA file can't be read.
 
 ## [0.1.0-alpha.11] - 2026-12-02
 

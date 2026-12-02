@@ -114,7 +114,7 @@ pub fn resolve(
     // (link name, the range resolved - an override's when one applies -, dependent, the range as declared)
     let mut queue: VecDeque<(String, String, Option<String>, String)> =
         wanted.iter().filter_map(|(n, r)| Some((n.clone(), overridden(overrides, None, n, r)?, None, r.clone()))).collect();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(32).build()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build()?;
     // child → the packages that depend on it (to find who provides a peer)
     let mut parents: HashMap<String, Vec<String>> = HashMap::new();
     // peers wait until dependencies are resolved, then come from the nearest ancestor that has them

@@ -4,6 +4,8 @@
 pub mod aspects;
 pub mod hoisted;
 pub mod legacy_manifests;
+pub mod network;
+pub mod npm_config;
 pub mod optional_peers;
 pub mod osv;
 pub mod overrides;
@@ -2469,7 +2471,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         crate::progress::phase("looking up package integrity", unknown.len());
     }
-    let meta_pool = rayon::ThreadPoolBuilder::new().num_threads(32).build()?;
+    let meta_pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build()?;
     let resolved: Vec<((String, String), Result<String>)> = meta_pool.install(|| {
         unknown
             .par_iter()
@@ -2560,9 +2562,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let bytes = AtomicUsize::new(0);
         let failures = std::sync::Mutex::new(Vec::new());
         let replaced = std::sync::Mutex::new(Vec::new());
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(48).build()?;
-        pool.install(|| {
-            to_fetch.par_iter().for_each(|(key, integ)| {
+        // (pnpm's network-concurrency: 16 unless configured)
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().tarball_concurrency()).build()?;
+        let download = |batch: &[&((String, String), String)], tick: bool| -> Vec<(String, String)> {
+            let failed = std::sync::Mutex::new(Vec::new());
+            batch.par_iter().for_each(|(key, integ)| {
                 let (name, ver) = key;
                 let accept = accept_registry_integrity || graph_only.contains(key);
                 match downloader.fetch_into_store(&regs, &store, name, ver, integ, accept) {
@@ -2572,11 +2576,30 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                             replaced.lock().unwrap().push(((name.clone(), ver.clone()), i));
                         }
                     }
-                    Err(e) => failures.lock().unwrap().push(format!("{name}@{ver}: {e:#}")),
+                    Err(e) => failed.lock().unwrap().push((format!("{name}@{ver}"), format!("{name}@{ver}: {e:#}"))),
                 }
-                crate::progress::tick();
+                if tick {
+                    crate::progress::tick();
+                }
             });
-        });
+            failed.into_inner().unwrap()
+        };
+        let all: Vec<&((String, String), String)> = to_fetch.iter().collect();
+        let mut failed = pool.install(|| download(&all, true));
+        // downloads that failed below HTTP (connections cut, refused, timed out): once more, a few at a time - a
+        // proxy or firewall that drops connections under load lets fewer through
+        let cut: HashSet<String> = failed.iter().filter(|(_, e)| registry::connection_level(e)).map(|(id, _)| id.clone()).collect();
+        if !cut.is_empty() {
+            regs.reset_cut_off_hosts();
+            let again: Vec<&((String, String), String)> = to_fetch.iter().filter(|((n, v), _)| cut.contains(&format!("{n}@{v}"))).collect();
+            let slow = rayon::ThreadPoolBuilder::new().num_threads(4.min(regs.network().tarball_concurrency())).build()?;
+            let still = slow.install(|| download(&again, false));
+            failed.retain(|(id, _)| !cut.contains(id));
+            failed.extend(still);
+        }
+        for (_, e) in failed {
+            failures.lock().unwrap().push(e);
+        }
         // (after the resolve's failures: a package the registry doesn't have must not read as installed)
         let download_failed = failures.into_inner().unwrap();
         let download_failures = download_failed.len();
@@ -5136,6 +5159,35 @@ fn link_files(src: &Path, out: &Path, top: bool) -> Result<()> {
     Ok(())
 }
 
+/// The proxies bitx resolved (npm's config, the environment, workspace.jsonc, Bit's config), for pnpm's engine;
+/// None leaves it its own.
+#[cfg(feature = "pnpm")]
+fn pnpm_proxy_config(n: &network::Network) -> Value {
+    if n.https_proxy.is_none() && n.http_proxy.is_none() {
+        return Value::Null;
+    }
+    json!({
+        "httpsProxy": n.https_proxy.as_ref().map(|(p, _)| p),
+        "httpProxy": n.http_proxy.as_ref().map(|(p, _)| p),
+        "noProxy": n.no_proxy.as_ref().map(|(l, _)| l.join(",")),
+    })
+}
+
+/// TLS and concurrency settings bitx resolved, for pnpm's engine (its TLS is replaced as a whole: all of them, or
+/// none to leave it its own).
+#[cfg(feature = "pnpm")]
+fn pnpm_network_config(n: &network::Network) -> Value {
+    if n.strict_ssl.is_none() && n.ca.is_empty() && n.concurrency.is_none() {
+        return Value::Null;
+    }
+    let ca: Vec<String> = n.ca.iter().map(|(pem, _)| String::from_utf8_lossy(pem).into_owned()).collect();
+    json!({
+        "strictSsl": n.strict_ssl.as_ref().map(|(b, _)| *b),
+        "ca": if ca.is_empty() { Value::Null } else { json!(ca) },
+        "networkConcurrency": n.concurrency.as_ref().map(|(c, _)| *c),
+    })
+}
+
 /// Without pnpm's engine (built without the `pnpm` feature): install stops before planning (above), so never reached.
 #[cfg(not(feature = "pnpm"))]
 fn pnpm_layout(_ws: &Workspace, _nm: &Path, _regs: &Registries, _plan: &pnpm_lock::Plan, _frozen: bool) -> Result<bool> {
@@ -5198,6 +5250,8 @@ fn pnpm_layout(ws: &Workspace, nm: &Path, regs: &Registries, plan: &pnpm_lock::P
         // like bitx's installer: no package scripts
         "ignoreScripts": true,
         "enableGlobalVirtualStore": gvs,
+        "proxyConfig": pnpm_proxy_config(regs.network()),
+        "networkConfig": pnpm_network_config(regs.network()),
     }))?;
     bit_pnpm::install_frozen(options).map_err(|e| anyhow::anyhow!("pnpm: {e}"))?;
     if gvs {

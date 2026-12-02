@@ -164,6 +164,14 @@ fn render(st: &Style, docs: &[Value], meta: &Value, saved: Option<&str>) -> Stri
         .map(|d| format!("{}\n  {}\n  {}\n  {}\n  {}\n", st.paint("4", &s(&d["diagnosisMetaData"]["name"])), st.paint("4", "symptoms"), s(&d["formattedSymptoms"]), st.paint("4", "cure"), s(&d["formattedManualTreat"])))
         .collect();
     let report = if failed.is_empty() { String::new() } else { format!("{}\n{}", st.paint("4", "Error report"), failed.join("\n")) };
+    // the npm registry settings installs use, with their sources (bitx's diagnosis)
+    let npm: Vec<String> = docs
+        .iter()
+        .filter(|d| d["diagnosisMetaData"]["name"] == bit_core::doctor::NPM_REGISTRY.name)
+        .flat_map(|d| d["bareResult"]["data"]["settings"].as_array().cloned().unwrap_or_default())
+        .filter_map(|l| l.as_str().map(|l| format!("  {l}")))
+        .collect();
+    let report = if npm.is_empty() { report } else { format!("{}\n{}\n\n{report}", st.paint("4", "npm registry config"), npm.join("\n")) };
     let written = saved.map(|p| format!("File written to {p}")).unwrap_or_default();
     format!("{meta_section}\n{summary}\n{report}\n{written}")
 }

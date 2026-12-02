@@ -977,11 +977,23 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.fetch_failed {
         let n = r.failures.len();
         println!(" {} {}", st.red("✖"), st.bold(&format!("install failed: {n} {} couldn't be fetched - node_modules and bit.lock are unchanged", plural(n, "package", "packages"))));
-        for f in r.failures.iter().take(10) {
-            println!("   {}", st.red(f));
-        }
-        if n > 10 {
-            println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+        // every download cut off at one host (a network that blocks it): one message, with the settings bitx used
+        let regs = bit_core::install::registry::Registries::load(&ws.root, None);
+        if let Some(lines) = bit_core::install::registry::unreachable_summary(&r.failures, &regs) {
+            let mut lines = lines.into_iter();
+            if let Some(head) = lines.next() {
+                println!("   {}", st.red(&head));
+            }
+            for l in lines {
+                println!("   {}", st.dim(&l));
+            }
+        } else {
+            for f in r.failures.iter().take(10) {
+                println!("   {}", st.red(f));
+            }
+            if n > 10 {
+                println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+            }
         }
         anyhow::bail!("install failed: {n} {} couldn't be fetched", plural(n, "package", "packages"));
     }

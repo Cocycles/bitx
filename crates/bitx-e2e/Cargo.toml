@@ -13,3 +13,5 @@ flate2.workspace = true
 yaml-rust2 = "0.13.0"
 # (the managed block's marker hash, to write a block as an older bitx ci init did)
 sha1_smol.workspace = true
+# (a loopback TLS registry with its own CA, for npm's cafile / strict-ssl settings)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

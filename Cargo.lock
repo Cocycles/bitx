@@ -439,6 +439,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rayon",
  "resvg",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1_smol",
@@ -457,6 +458,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "webpki-root-certs",
  "yaml-rust2",
 ]
 
@@ -527,6 +529,7 @@ name = "bitx-e2e"
 version = "0.1.0-alpha.12"
 dependencies = [
  "flate2",
+ "rustls",
  "serde_json",
  "sha1_smol",
  "yaml-rust2",

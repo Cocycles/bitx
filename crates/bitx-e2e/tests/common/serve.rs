@@ -39,6 +39,7 @@ pub fn start_scope_server(h: &Helper, dir: &Path, extra: &[&str]) -> ScopeServer
         .env("CI", "1")
         .env("BITX_BIT_CLOUD", "off")
         .env_remove("BITX_DEBUG")
+        .env("NPM_CONFIG_GLOBALCONFIG", h.root.join("home").join(".npm-globalconfig"))
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
