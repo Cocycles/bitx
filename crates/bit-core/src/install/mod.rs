@@ -4807,6 +4807,9 @@ fn link_runtime_core(nm: &Path, ws_packages: &HashMap<String, &WsComponent>, pla
         crate::platform::link_dir_absolute(&target, &at)?;
         linked += 1;
     }
+    if linked > 0 {
+        crate::env_aspects::core_aspects_linked();
+    }
     Ok((linked, false))
 }
 
@@ -4831,6 +4834,9 @@ pub(crate) fn link_missing_core_aspects(nm: &Path, rt: &Path) -> Result<usize> {
         }
         crate::platform::link_dir_absolute(&target, &at)?;
         linked += 1;
+    }
+    if linked > 0 {
+        crate::env_aspects::core_aspects_linked();
     }
     Ok(linked)
 }
@@ -5743,6 +5749,9 @@ pub fn link(ws: &Workspace, patterns: &[String], target: Option<&Path>) -> Resul
             let to = e.path().canonical().unwrap_or_else(|_| e.path());
             crate::platform::link_dir(&to, &at)?;
             report.core_aspects.push((name, to));
+        }
+        if !report.core_aspects.is_empty() {
+            crate::env_aspects::core_aspects_linked();
         }
     }
     Ok(report)

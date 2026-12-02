@@ -217,24 +217,42 @@ fn descriptor_of(d: &Map<String, Value>, env: &str) -> Value {
 /// The env host's answer for `env` for any main file already asked, else for `index.ts` (what doesn't depend on the
 /// main file: its package.json props, descriptor, preview config).
 fn env_host_answer_any(root: &Path, env: &str) -> Option<Value> {
-    let known = ENV_HOST_ASKED.lock().unwrap().as_ref().and_then(|a| a.iter().find(|((e, _), _)| e == env).map(|(_, v)| v.clone()));
+    let known = ENV_HOST_ASKED.lock().unwrap().as_ref().and_then(|a| a.iter().find(|((e, _), (_, v))| e == env && v.is_some()).map(|(_, (_, v))| v.clone()));
     match known {
         Some(a) => a,
         None => env_host_answer(root, env, "index.ts"),
     }
 }
 
-type EnvHostAnswers = std::collections::HashMap<(String, String), Option<Value>>;
+/// The env host's answers by (env, main file), each with the [`core_aspects_generation`] it was asked at: an answer
+/// is kept for the process, a failure only until Bit's core aspects are linked again (an env importing them - as
+/// bitdev's envs' testers import `@teambit/workspace` - fails to load before, and loads after).
+type EnvHostAnswers = std::collections::HashMap<(String, String), (u64, Option<Value>)>;
+
+static CORE_ASPECTS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bumped each time Bit's core aspects are linked into a workspace's node_modules (an install, `link`, Bit's runtime
+/// becoming ready): what failed to load before may load now.
+pub fn core_aspects_linked() {
+    CORE_ASPECTS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn core_aspects_generation() -> u64 {
+    CORE_ASPECTS_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
 static ENV_HOST_ASKED: std::sync::Mutex<Option<EnvHostAnswers>> = std::sync::Mutex::new(None);
 
 fn env_host_answer(root: &Path, env: &str, main_file: &str) -> Option<Value> {
     let key = (env.to_string(), main_file.to_string());
     let cached = ENV_HOST_ASKED.lock().unwrap().get_or_insert_with(Default::default).get(&key).cloned();
     match cached {
-        Some(a) => a,
-        None => {
+        Some((_, Some(a))) => Some(a),
+        // a failure, while nothing that could change it happened
+        Some((generation, None)) if generation == core_aspects_generation() => None,
+        _ => {
+            let generation = core_aspects_generation();
             let a = ask_env_host(root, env, main_file);
-            ENV_HOST_ASKED.lock().unwrap().get_or_insert_with(Default::default).insert(key, a.clone());
+            ENV_HOST_ASKED.lock().unwrap().get_or_insert_with(Default::default).insert(key, (generation, a.clone()));
             a
         }
     }
@@ -263,8 +281,44 @@ fn ask_env_host(root: &Path, env: &str, main_file: &str) -> Option<Value> {
     let mut job = crate::defender::env_job_base(&ws, &nm, &bitmap, bare, ver).ok()?;
     job["type"] = json!("dev-patterns");
     job["mainFile"] = json!(main_file);
-    let r = crate::env_host::EnvHost::new().call(job).map_err(|e| crate::progress::log(&format!("env data: {env}'s dev patterns: {e:#}"))).ok()?;
+    let ask = |job: Value| crate::env_host::EnvHost::new().call(job);
+    let r = match ask(job.clone()) {
+        Ok(r) => r,
+        // the env imports Bit's core aspects (bitdev's envs' testers import `@teambit/workspace`), which an install on a
+        // machine without Bit's runtime left unlinked: they're linked from Bit's runtime - installed for it, as for any
+        // command running Bit's code - and the env asked again, in a fresh host
+        Err(e) if missing_core_aspect(&format!("{e:#}")) && link_core_aspects_for(&nm, env) => ask(job).map_err(|e| crate::progress::log(&format!("env data: {env}'s dev patterns, with Bit's core aspects linked: {e:#}"))).ok()?,
+        Err(e) => {
+            crate::progress::log(&format!("env data: {env}'s dev patterns: {e:#}"));
+            return None;
+        }
+    };
     r.is_object().then_some(r)
+}
+
+/// Whether an env's load failed on a Bit core aspect package it imports that isn't there (`@teambit/workspace`).
+fn missing_core_aspect(error: &str) -> bool {
+    (error.contains("ERR_MODULE_NOT_FOUND") || error.contains("MODULE_NOT_FOUND") || error.contains("Cannot find module") || error.contains("Cannot find package"))
+        && ["Cannot find package '@teambit/", "Cannot find module '@teambit/"].iter().any(|m| error.contains(m))
+}
+
+/// Links Bit's core aspects into the workspace's node_modules `nm` from Bit's runtime (installed for it when it isn't on
+/// the machine), as the install does when the runtime is there. Whether any were linked or already in place.
+fn link_core_aspects_for(nm: &Path, env: &str) -> bool {
+    crate::progress::log(&format!("env data: {env} imports Bit's core aspects, which aren't linked: linking them from Bit's runtime"));
+    let Some(rt) = runtime_for_env_data(env) else { return false };
+    match crate::install::link_missing_core_aspects(nm, &rt) {
+        Ok(n) => {
+            let _ = std::fs::remove_file(nm.join(crate::ui::runtime::CORE_ASPECTS_PENDING));
+            crate::progress::log(&format!("env data: linked {n} of Bit's core aspects"));
+            core_aspects_linked();
+            true
+        }
+        Err(e) => {
+            crate::progress::log(&format!("env data: linking Bit's core aspects: {e:#}"));
+            false
+        }
+    }
 }
 
 /// What legacy records on every component whatever its env, for an env bitx can't ask (no Bit runtime to ask
