@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "bit-cli"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 dependencies = [
  "anyhow",
  "bit-core",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "bit-core"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "bit-pnpm"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 dependencies = [
  "dashmap 7.0.0-rc2",
  "indexmap",
@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "bitx-e2e"
-version = "0.1.0-alpha.13"
+version = "0.1.0-alpha.14"
 dependencies = [
  "flate2",
  "rustls",
