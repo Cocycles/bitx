@@ -437,9 +437,15 @@ mod tests {
         // main, bitx CI: a git branch and a pull request
         let main_ci = ws(None, false, Ci::Bitx);
         assert!(main_ci.contains("git checkout -b <branch>") && main_ci.contains("push and open a pull request") && main_ci.contains("CI snaps it to a lane; merging tags it") && !main_ci.contains("bit snap") && !main_ci.contains("bit tag"), "{main_ci}");
-        // manifest mode
+        // manifest mode: the root's own manifest named (a Cargo workspace's Cargo.toml; a root without one: package.json)
+        let cargo_root = std::env::temp_dir().join(format!("bitx-help-cargo-{}", std::process::id()));
+        std::fs::create_dir_all(&cargo_root).unwrap();
+        std::fs::write(cargo_root.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let cargo = render("bit", &Here::Workspace(bit_core::workspace::Peek { root: cargo_root.clone(), manifest_mode: true, lane: None }, Ci::None), &st);
+        std::fs::remove_dir_all(&cargo_root).ok();
+        assert!(cargo.contains("(versions written to your Cargo.toml)"), "{cargo}");
         let manifest = ws(None, true, Ci::None);
-        assert!(manifest.contains("app · manifest mode\nNew packages in the workspace are picked up automatically.") && manifest.contains("bit tag") && manifest.contains("(versions written to your Cargo.toml)") && !manifest.contains("bit snap"), "{manifest}");
+        assert!(manifest.contains("app · manifest mode\nNew packages in the workspace are picked up automatically.") && manifest.contains("bit tag") && manifest.contains("(versions written to your package.json)") && !manifest.contains("bit snap"), "{manifest}");
         assert!(ws(None, true, Ci::Bitx).contains("push and open a pull request"));
         assert!(manifest.contains("bit validate") && manifest.contains("bit lint · bit check-types · bit test · bit build"), "{manifest}");
     }
