@@ -131,6 +131,80 @@ fn an_env_s_own_whole_component_compiler_writes_the_dist() {
     assert_eq!(v, json!({ "id": "my-scope/comp1", "files": ["index.js", "util.js"], "env": "my-scope/bundle-env", "inWorkspace": true, "isApp": false }));
 }
 
+/// A compiler like the VS Code extension env's EsbuildCompiler: its dist dir is `out` (getDistDir), where
+/// transpileComponent bundles the component, and it copies the unsupported files there too.
+const OUT_DIR_ENV: &str = r#"const fs = require('fs');
+const path = require('path');
+class OutCompiler {
+  constructor() {
+    this.distDir = 'out';
+    this.shouldCopyNonSupportedFiles = true;
+  }
+  getDistDir() { return this.distDir; }
+  isFileSupported(filePath) { return filePath.endsWith('.js'); }
+  getDistPathBySrcPath(srcPath) { return path.join(this.distDir, 'extension.js'); }
+  async transpileComponent({ component, outputDir }) {
+    const out = path.join(outputDir, this.distDir);
+    fs.mkdirSync(out, { recursive: true });
+    const files = component.filesystem.byGlob(['*.js']).map((f) => f.relative).sort();
+    fs.writeFileSync(path.join(out, 'extension.js'), `module.exports = ${JSON.stringify(files)};\n`);
+  }
+}
+class OutEnv {
+  constructor() { this.name = 'out-env'; }
+  compiler() { return new OutCompiler(); }
+  getPackageJsonProps() { return { main: 'out/extension.js' }; }
+}
+module.exports.default = new OutEnv();
+"#;
+
+#[test]
+fn an_env_compiler_with_its_own_dist_dir_compiles_into_it() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let h = env_and_component("out-env", OUT_DIR_ENV, &[], &[("index.js", "module.exports = 1;\n"), ("readme.md", "# comp1\n")]);
+    h.bit("compile");
+    let pkg = h.path("node_modules/@my-scope/comp1");
+    let mut files: Vec<String> = std::fs::read_dir(pkg.join("out")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    files.sort();
+    // the bundle, and the unsupported file copied beside it (legacy's ComponentCompiler, into getDistDir())
+    assert_eq!(files, ["extension.js", "readme.md"]);
+    assert_eq!(std::fs::read_to_string(pkg.join("out/extension.js")).unwrap(), "module.exports = [\"index.js\"];\n");
+    assert!(!pkg.join("dist").exists(), "a dist the compiler never writes");
+    // up to date the second time, and a change compiles again into out
+    assert!(h.bit("compile").contains("up to date"));
+    h.write("comp1/util.js", "module.exports = 2;\n");
+    h.bit("compile");
+    assert_eq!(std::fs::read_to_string(pkg.join("out/extension.js")).unwrap(), "module.exports = [\"index.js\",\"util.js\"];\n");
+    // compiled: status has no MissingDists for a package whose output is `out` (its main, from the env's package.json
+    // props once linked with the env set), not `dist`
+    h.bit("link");
+    assert!(h.read("node_modules/@my-scope/comp1/package.json").contains("\"main\": \"out/extension.js\""));
+    let s = h.status();
+    assert!(!s.to_string().contains("MissingDists"), "{s}");
+    h.remove("node_modules/@my-scope/comp1/out");
+    let s = h.status();
+    assert!(s.to_string().contains("MissingDists"), "{s}");
+}
+
+/// An env compiler whose dist dir isn't a directory inside the package (`../out`), in an env bitx can't read (its
+/// compiler() inherited from a file of its own): the compile fails with why, the component isn't skipped as having no
+/// compiler.
+#[test]
+fn an_env_compiler_with_a_dist_dir_outside_the_package_is_an_error_not_a_skip() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let base = OUT_DIR_ENV.replace("this.distDir = 'out';", "this.distDir = '../out';").replace("class OutEnv {", "class BaseEnv {").replace("module.exports.default = new OutEnv();", "module.exports = { BaseEnv };");
+    let env = "const { BaseEnv } = require('./base-env');\nclass DerivedEnv extends BaseEnv {}\nmodule.exports.default = new DerivedEnv();\n";
+    let h = env_and_component("escape-env", env, &[("base-env.js", &base)], &[("index.js", "module.exports = 1;\n")]);
+    let r = h.run("compile");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("not a directory inside the component's package"), "{}", r.out);
+    assert!(!r.out.contains("comp1 ... not compiled"), "{}", r.out);
+}
+
 /// An env inheriting its compiler() from a base class in a file of its own (`require('./base-env')`), which reading the
 /// env file doesn't follow: the env is asked whether it has a compiler.
 #[test]

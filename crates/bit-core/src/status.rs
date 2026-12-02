@@ -919,7 +919,7 @@ fn component_status(
                 if !linked_by_package_manager {
                     st.warnings.push("MissingLinksFromNodeModulesToSrc");
                 }
-            } else if compiled_before && !pkg_dir.join("dist").exists() {
+            } else if compiled_before && !has_compiled_output(&pkg_dir, &files) {
                 st.warnings.push("MissingDists");
             }
         }
@@ -1021,7 +1021,7 @@ fn component_status(
         if !ws.is_manifest_mode() {
             st.warnings.push("MissingLinksFromNodeModulesToSrc");
         }
-    } else if !pkg_dir.join("dist").exists() && compiled_before(ws, &package_name_of(&version, &st.id)) {
+    } else if !has_compiled_output(&pkg_dir, &on_disk) && compiled_before(ws, &package_name_of(&version, &st.id)) {
         // (like a new component: a dist that went missing; never compiled - a clone or import -x - isn't an issue yet)
         st.warnings.push("MissingDists");
     }
@@ -1097,6 +1097,25 @@ fn component_status(
         }
     }
     Ok(st)
+}
+
+/// Whether a component's package has its compiled output: `dist`, or the directory of its package.json `main` when
+/// none of the component's own files are there - an env compiler with a dist dir of its own (a VS Code extension's
+/// esbuild compiler writes `out`, its `main` is `out/extension.js`).
+fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::files::ComponentFile]) -> bool {
+    if pkg_dir.join("dist").exists() {
+        return true;
+    }
+    let Some(main) = std::fs::read_to_string(pkg_dir.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["main"].as_str().map(|m| m.trim_start_matches("./").to_string()))
+    else {
+        return false;
+    };
+    let Some((dir, _)) = main.split_once('/') else { return false };
+    let is_source_dir = files.iter().any(|f| f.relative_path.split_once('/').is_some_and(|(top, _)| top == dir));
+    !is_source_dir && pkg_dir.join(&main).is_file()
 }
 
 /// Whether bitx's compile record has the package: compiled before, so a missing dist went missing.

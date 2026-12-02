@@ -197,14 +197,22 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let mut profiles = make_profiles(ws, &nm, &entries, &targets);
     // an env whose compiler() bitx found nowhere in its class chain (one it couldn't follow) is asked itself: a
     // component its env can compile is never skipped as having no compiler
+    // and the package directory an env's own compiler writes into (legacy's compiler.getDistDir(): a VS Code
+    // extension's esbuild compiler writes `out`), when it isn't `dist`
+    let mut dist_dirs: HashMap<(String, String), String> = HashMap::new();
     for ((env, version), p) in profiles.iter_mut() {
         // (and one whose compiler bitx can't read - a tsconfig it can't find: the env answers for itself)
         let unread = matches!(p.kind, CompilerKind::NoCompiler | CompilerKind::Unreadable(_));
-        let Some(main) = p.env_dir.as_deref().filter(|_| unread).and_then(env_main_file) else { continue };
+        let Some(main) = p.env_dir.as_deref().filter(|_| unread || p.kind == CompilerKind::Env).and_then(env_main_file) else { continue };
         if let Ok(r) = host.call(json!({ "type": "env-compiler-probe", "envId": env, "envVersion": version, "envMain": main, "rootDir": ws.root })) {
             if r["compiler"].as_bool() == Some(true) {
-                p.kind = CompilerKind::Env;
-                p.label = "the env's own compiler (env host)".into();
+                if unread {
+                    p.kind = CompilerKind::Env;
+                    p.label = "the env's own compiler (env host)".into();
+                }
+                if let Some(d) = r["distDir"].as_str().filter(|d| *d != "dist") {
+                    dist_dirs.insert((env.clone(), version.clone()), d.to_string());
+                }
             }
         }
     }
@@ -257,7 +265,8 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
                     t.id
                 ));
             }
-            let dist = pkg_dir.join("dist");
+            let dist_dir = t.env.as_ref().and_then(|k| dist_dirs.get(k)).map(String::as_str).unwrap_or("dist");
+            let dist = pkg_dir.join(dist_dir);
             // cache key: compiler profile + every file's path and content
             let mut h = format!("rev{COMPILER_REV}\n{:?}\n", profile.kind);
             if let CompilerKind::Babel { config } = &profile.kind {
@@ -302,7 +311,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
             still_linked()?;
             // the package's file links follow the component's files: a removed source file leaves no dangling link
             // (a dev server or tsc would trip over it), a new one is linked
-            prune_package_links(&pkg_dir, &src_root, &files);
+            prune_package_links(&pkg_dir, &src_root, &files, dist_dir);
             let tmp = pkg_dir.join(format!(".dist-{}", uuid::Uuid::new_v4().simple()));
             let swapped = (|| -> Result<(usize, usize)> {
                 let (n_files, n_copied) = if profile.kind == CompilerKind::Env {
@@ -1924,9 +1933,10 @@ fn sync_dir(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// The links in a component's package directory (`node_modules/<pkg>/<file>` → its source file) made to match its
-/// files: links to files the component no longer has are removed, new files are linked. dist, node_modules and
-/// package.json are the package's own and stay.
-fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspace::files::ComponentFile]) {
+/// files: links to files the component no longer has are removed, new files are linked. dist (and the env compiler's
+/// own dist dir, `dist_dir`), node_modules and package.json are the package's own and stay.
+fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspace::files::ComponentFile], dist_dir: &str) {
+    let dist_top = dist_dir.split('/').next().unwrap_or("dist");
     let wanted: std::collections::HashSet<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
     let mut stack = vec![pkg_dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1935,7 +1945,7 @@ fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspac
             let path = e.path();
             let Ok(rel) = path.strip_prefix(pkg_dir) else { continue };
             let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if d == pkg_dir && (rel_s == "dist" || rel_s == "node_modules" || rel_s == "package.json" || rel_s.starts_with(".dist-")) {
+            if d == pkg_dir && (rel_s == "dist" || rel_s == dist_top || rel_s == "node_modules" || rel_s == "package.json" || rel_s.starts_with(".dist-")) {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
