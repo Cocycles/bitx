@@ -1595,7 +1595,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 .collect();
             if !wanted.is_empty() {
                 crate::progress::phase("downloading packages", wanted.len());
-                let pool = rayon::ThreadPoolBuilder::new().num_threads(48).build()?;
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().tarball_concurrency()).build()?;
                 pool.install(|| {
                     wanted.par_iter().for_each(|(name, version, i)| {
                         let _ = detector_downloader.fetch_into_store(&regs, store, name, version, i, accept_registry_integrity);
