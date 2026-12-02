@@ -176,8 +176,8 @@ pub fn assigned_version_span(src: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// The version a dynamic source holds now: a file's, else the latest version tag of the repository (`v1.2.0`,
-/// `pkg-1.2.0` → `1.2.0`).
+/// The version a dynamic source holds now: a file's, else the newest version tag reachable from HEAD (`v1.2.0`,
+/// `pkg-1.2.0` → `1.2.0`; tags that aren't versions skipped).
 pub fn read_version_source(dir: &Path, source: &VersionSource) -> Option<String> {
     match source {
         VersionSource::File { path, assign: true } => {
@@ -186,10 +186,13 @@ pub fn read_version_source(dir: &Path, source: &VersionSource) -> Option<String>
         }
         VersionSource::File { path, assign: false } => std::fs::read_to_string(path).ok().map(|s| s.trim().trim_start_matches('v').to_string()).filter(|s| !s.is_empty()),
         VersionSource::Git(_) => {
-            let out = Command::new("git").args(["describe", "--tags", "--abbrev=0"]).current_dir(dir).output().ok().filter(|o| o.status.success())?;
-            let tag = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let at = tag.find(|c: char| c.is_ascii_digit())?;
-            Some(tag[at..].to_string())
+            // the newest tag reachable from HEAD that is a version (`clai2-bleeding` isn't one; `v2.75.0` is)
+            let out = Command::new("git").args(["tag", "--merged", "HEAD", "--sort=-v:refname"]).current_dir(dir).output().ok().filter(|o| o.status.success())?;
+            String::from_utf8_lossy(&out.stdout).lines().find_map(|tag| {
+                let at = tag.find(|c: char| c.is_ascii_digit())?;
+                let v = &tag[at..];
+                crate::semver::Semver::parse(v).is_some().then(|| v.to_string())
+            })
         }
     }
 }
@@ -577,13 +580,274 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
     Ok(Installed::Done)
 }
 
+/// A uv.lock git source (`https://github.com/o/r.git?rev=main#<commit>`, `?tag=v1`, `?branch=x`,
+/// `?subdirectory=pkg`) as pip's requirement URL: `git+https://github.com/o/r.git@<commit>#subdirectory=pkg` - the
+/// locked commit, never the moving ref.
+pub fn pip_git_url(url: &str) -> String {
+    let (rest, commit) = match url.split_once('#') {
+        Some((r, c)) => (r, Some(c)),
+        None => (url, None),
+    };
+    let (base, query) = match rest.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => (rest, ""),
+    };
+    let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}=")));
+    let reference = commit.or_else(|| param("rev")).or_else(|| param("tag")).or_else(|| param("branch"));
+    let base = base.strip_prefix("git+").unwrap_or(base);
+    let mut out = format!("git+{base}");
+    if let Some(r) = reference {
+        out.push('@');
+        out.push_str(r);
+    }
+    if let Some(sub) = param("subdirectory") {
+        out.push_str(&format!("#subdirectory={sub}"));
+    }
+    out
+}
+
+/// PEP 508 environment markers' values for an interpreter (`sys_platform`, `python_full_version`, …), read from it.
+pub fn marker_environment(python: &Path) -> Option<std::collections::HashMap<String, String>> {
+    let script = "import os,sys,platform,json\nv=sys.implementation.version\niv='{}.{}.{}'.format(v.major,v.minor,v.micro)\nprint(json.dumps({'os_name':os.name,'sys_platform':sys.platform,'platform_machine':platform.machine(),'platform_python_implementation':platform.python_implementation(),'platform_release':platform.release(),'platform_system':platform.system(),'platform_version':platform.version(),'python_version':'.'.join(platform.python_version_tuple()[:2]),'python_full_version':platform.python_version(),'implementation_name':sys.implementation.name,'implementation_version':iv}))";
+    let out = Command::new(python).args(["-c", script]).output().ok().filter(|o| o.status.success())?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Whether a PEP 508 marker (`python_full_version >= '3.12' and sys_platform == 'linux'`) holds in `env`, `extras`
+/// being the extras requested of the package whose dependency it guards (`extra == 'cli'`). A marker it can't read
+/// holds (installing too much beats leaving out a dependency).
+pub fn marker_holds(marker: &str, env: &std::collections::HashMap<String, String>, extras: &[String]) -> bool {
+    let tokens = marker_tokens(marker);
+    let mut at = 0;
+    match marker_or(&tokens, &mut at, env, extras) {
+        Some(v) if at == tokens.len() => v,
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum MarkerToken {
+    Word(String),
+    Str(String),
+    Op(String),
+    Open,
+    Close,
+}
+
+fn marker_tokens(s: &str) -> Vec<MarkerToken> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '(' {
+            out.push(MarkerToken::Open);
+            i += 1;
+        } else if c == ')' {
+            out.push(MarkerToken::Close);
+            i += 1;
+        } else if c == '\'' || c == '"' {
+            let end = chars[i + 1..].iter().position(|x| *x == c).map(|p| i + 1 + p).unwrap_or(chars.len());
+            out.push(MarkerToken::Str(chars[i + 1..end.min(chars.len())].iter().collect()));
+            i = end + 1;
+        } else if "<>=!~".contains(c) {
+            let mut op = String::new();
+            while i < chars.len() && "<>=!~".contains(chars[i]) {
+                op.push(chars[i]);
+                i += 1;
+            }
+            out.push(MarkerToken::Op(op));
+        } else {
+            let mut w = String::new();
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.') {
+                w.push(chars[i]);
+                i += 1;
+            }
+            if w.is_empty() {
+                i += 1;
+                continue;
+            }
+            out.push(MarkerToken::Word(w));
+        }
+    }
+    out
+}
+
+type MarkerEnv = std::collections::HashMap<String, String>;
+
+fn marker_or(t: &[MarkerToken], at: &mut usize, env: &MarkerEnv, extras: &[String]) -> Option<bool> {
+    let mut v = marker_and(t, at, env, extras)?;
+    while matches!(t.get(*at), Some(MarkerToken::Word(w)) if w == "or") {
+        *at += 1;
+        let r = marker_and(t, at, env, extras)?;
+        v = v || r;
+    }
+    Some(v)
+}
+
+fn marker_and(t: &[MarkerToken], at: &mut usize, env: &MarkerEnv, extras: &[String]) -> Option<bool> {
+    let mut v = marker_atom(t, at, env, extras)?;
+    while matches!(t.get(*at), Some(MarkerToken::Word(w)) if w == "and") {
+        *at += 1;
+        let r = marker_atom(t, at, env, extras)?;
+        v = v && r;
+    }
+    Some(v)
+}
+
+fn marker_atom(t: &[MarkerToken], at: &mut usize, env: &MarkerEnv, extras: &[String]) -> Option<bool> {
+    if t.get(*at) == Some(&MarkerToken::Open) {
+        *at += 1;
+        let v = marker_or(t, at, env, extras)?;
+        if t.get(*at) != Some(&MarkerToken::Close) {
+            return None;
+        }
+        *at += 1;
+        return Some(v);
+    }
+    // `lhs op rhs`: a variable or a string on either side; `in` / `not in` as words
+    let side = |tok: Option<&MarkerToken>| -> Option<(bool, String)> {
+        match tok? {
+            MarkerToken::Word(w) => Some((true, w.clone())),
+            MarkerToken::Str(s) => Some((false, s.clone())),
+            _ => None,
+        }
+    };
+    let (lvar, lhs) = side(t.get(*at))?;
+    *at += 1;
+    let op = match t.get(*at)? {
+        MarkerToken::Op(o) => o.clone(),
+        MarkerToken::Word(w) if w == "in" => "in".to_string(),
+        MarkerToken::Word(w) if w == "not" && matches!(t.get(*at + 1), Some(MarkerToken::Word(x)) if x == "in") => {
+            *at += 1;
+            "not in".to_string()
+        }
+        _ => return None,
+    };
+    *at += 1;
+    let (rvar, rhs) = side(t.get(*at))?;
+    *at += 1;
+    // `extra`: any requested extra satisfies it
+    let var_name = if lvar { Some(lhs.as_str()) } else if rvar { Some(rhs.as_str()) } else { None };
+    if var_name == Some("extra") {
+        let value = if lvar { &rhs } else { &lhs };
+        let has = extras.iter().any(|e| normalize_name(e) == normalize_name(value));
+        return Some(match op.as_str() {
+            "==" | "===" => has,
+            "!=" => !has,
+            _ => has,
+        });
+    }
+    let resolve = |is_var: bool, v: &str| -> Option<String> { if is_var { env.get(v).cloned() } else { Some(v.to_string()) } };
+    let (l, r) = (resolve(lvar, &lhs)?, resolve(rvar, &rhs)?);
+    let versioned = var_name.is_some_and(|n| matches!(n, "python_version" | "python_full_version" | "implementation_version" | "platform_release"));
+    let cmp = |a: &str, b: &str| -> std::cmp::Ordering {
+        if versioned {
+            let parse = |x: &str| -> Vec<u64> { x.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect() };
+            let (mut pa, mut pb) = (parse(a), parse(b));
+            let n = pa.len().max(pb.len());
+            pa.resize(n, 0);
+            pb.resize(n, 0);
+            pa.cmp(&pb)
+        } else {
+            a.cmp(b)
+        }
+    };
+    use std::cmp::Ordering::*;
+    Some(match op.as_str() {
+        "==" | "===" => {
+            if versioned && r.ends_with(".*") {
+                let prefix = r.trim_end_matches(".*");
+                l == prefix || l.starts_with(&format!("{prefix}."))
+            } else {
+                cmp(&l, &r) == Equal
+            }
+        }
+        "!=" => {
+            if versioned && r.ends_with(".*") {
+                let prefix = r.trim_end_matches(".*");
+                !(l == prefix || l.starts_with(&format!("{prefix}.")))
+            } else {
+                cmp(&l, &r) != Equal
+            }
+        }
+        "<" => cmp(&l, &r) == Less,
+        "<=" => cmp(&l, &r) != Greater,
+        ">" => cmp(&l, &r) == Greater,
+        ">=" => cmp(&l, &r) != Less,
+        "~=" => {
+            // compatible release: >= r and the same prefix minus its last part
+            let parts: Vec<&str> = r.split('.').collect();
+            let prefix = parts[..parts.len().saturating_sub(1)].join(".");
+            cmp(&l, &r) != Less && (prefix.is_empty() || l == prefix || l.starts_with(&format!("{prefix}.")))
+        }
+        "in" => r.contains(l.as_str()),
+        "not in" => !r.contains(l.as_str()),
+        _ => return None,
+    })
+}
+
+/// The packages of `graphs` an install for `env` needs, as uv installs from its lock: from each graph's root (the
+/// component - its dependencies, every optional one and every dependency group, for its build and tests), following
+/// only edges whose markers hold, a package's optional dependencies only for the extras asked of it.
+fn reachable_packages(graphs: &[serde_json::Value], env: &MarkerEnv) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut out: HashSet<String> = HashSet::new();
+    for g in graphs {
+        let Some(nodes) = g["packages"].as_object() else { continue };
+        let Some(root) = g["root"].as_str() else { continue };
+        // (package → the extras already walked for it)
+        let mut done: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut todo: Vec<(String, Vec<String>, bool)> = vec![(root.to_string(), Vec::new(), true)];
+        while let Some((id, extras, is_root)) = todo.pop() {
+            // (walked already with these extras: nothing new)
+            match done.get_mut(&id) {
+                Some(walked) if extras.iter().all(|e| walked.contains(e)) => continue,
+                Some(walked) => walked.extend(extras.iter().cloned()),
+                None => {
+                    done.insert(id.clone(), extras.iter().cloned().collect());
+                }
+            }
+            out.insert(id.clone());
+            let Some(node) = nodes.get(&id) else { continue };
+            for e in node["dependencies"].as_array().into_iter().flatten() {
+                let Some(dep) = e["id"].as_str() else { continue };
+                let optional = e["optional"].as_bool().unwrap_or(false);
+                let dev = e["kind"].as_str() == Some("dev");
+                if !is_root {
+                    if dev {
+                        continue;
+                    }
+                    if optional && !e["extra"].as_str().is_some_and(|x| extras.iter().any(|r| normalize_name(r) == x)) {
+                        continue;
+                    }
+                }
+                // (the root: all its extras asked, for markers naming them)
+                let asked: Vec<String> = if is_root { node["dependencies"].as_array().into_iter().flatten().filter_map(|d| d["extra"].as_str().map(String::from)).collect() } else { extras.clone() };
+                if let Some(m) = e["markers"].as_str() {
+                    if !marker_holds(m, env, &asked) {
+                        continue;
+                    }
+                }
+                let wanted: Vec<String> = e["extras"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
+                todo.push((dep.to_string(), wanted, false));
+            }
+        }
+    }
+    out
+}
+
 /// What a fresh `.venv` gets from recorded dependency graphs (a version's `dependenciesGraphRef`, bitx's schema):
-/// every third-party package they reach, pinned with all its hashes (pip's `--require-hashes`) and installed without
+/// every third-party package they reach on this interpreter (`reachable_packages`: markers evaluated along the way,
+/// as uv installs from its lock), pinned with all its hashes (pip's `--require-hashes`) and installed without
 /// resolving anything else (`--no-deps`), its markers kept (a package only some edges reach under a marker gets their
 /// markers, or-ed), indexes other than PyPI's added; packages from git, a path or a URL apart (no hashes for those);
 /// then `local` (the workspace projects of this build and those it depends on: folders, editable) and `wheels` (the
 /// wheels of workspace dependencies built before), none resolving. Exactly what the snaps recorded.
-pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[String], wheels: &[PathBuf]) -> Result<Installed> {
+/// `versions`: local projects' versions (dir → version), for those whose backend computes it from git.
+pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[String], wheels: &[PathBuf], versions: &std::collections::HashMap<String, String>) -> Result<Installed> {
     use std::collections::BTreeMap;
     // purl → (name, version, hashes, source); purl → the markers of the edges reaching it (None: one without)
     let mut packages: BTreeMap<String, (String, String, Vec<String>, serde_json::Value)> = BTreeMap::new();
@@ -618,33 +882,6 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
             }
         }
     }
-    let mut hashed = String::new();
-    let mut unhashed = String::new();
-    let mut indexes: Vec<String> = Vec::new();
-    for (id, (name, version, hashes, source)) in &packages {
-        let any_of = |list: &[String]| if list.len() == 1 { list[0].clone() } else { list.iter().map(|m| format!("({m})")).collect::<Vec<_>>().join(" or ") };
-        let edges = match markers.get(id) {
-            Some(Some(list)) if !list.is_empty() => Some(any_of(list)),
-            _ => None,
-        };
-        let fork = forks.get(id).map(|f| any_of(f));
-        let marker = match (edges, fork) {
-            (Some(e), Some(f)) => format!(" ; ({e}) and ({f})"),
-            (Some(m), None) | (None, Some(m)) => format!(" ; {m}"),
-            (None, None) => String::new(),
-        };
-        match source["type"].as_str() {
-            Some("git") => unhashed.push_str(&format!("{name} @ git+{}{marker}\n", source["url"].as_str().unwrap_or_default())),
-            Some("path") | Some("url") => unhashed.push_str(&format!("{name} @ {}{marker}\n", source["url"].as_str().unwrap_or_default())),
-            Some("registry") => {
-                if let Some(u) = source["url"].as_str().filter(|u| !indexes.iter().any(|x| x == u)) {
-                    indexes.push(u.to_string());
-                }
-                hashed.push_str(&requirement_line(name, version, hashes, &marker));
-            }
-            _ => hashed.push_str(&requirement_line(name, version, hashes, &marker)),
-        }
-    }
     // a fresh venv: nothing from an earlier install
     let venv = root.join(VENV);
     if venv.exists() {
@@ -659,7 +896,41 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
         return Ok(Installed::Failed);
     }
     let python = python(root)?;
-    let pip = |args: &[&str], extra: &[std::ffi::OsString]| -> Result<bool> {
+    // what this interpreter needs: the packages reached through edges whose markers hold here (uv's own walk of its
+    // lock); markers can't be read: every package, each with its edges' markers
+    let reached: Option<std::collections::HashSet<String>> = marker_environment(&python).map(|env| reachable_packages(graphs, &env));
+    let mut hashed = String::new();
+    let mut unhashed = String::new();
+    let mut indexes: Vec<String> = Vec::new();
+    for (id, (name, version, hashes, source)) in &packages {
+        if reached.as_ref().is_some_and(|r| !r.contains(id)) {
+            continue;
+        }
+        let any_of = |list: &[String]| if list.len() == 1 { list[0].clone() } else { list.iter().map(|m| format!("({m})")).collect::<Vec<_>>().join(" or ") };
+        let edges = match markers.get(id) {
+            Some(Some(list)) if !list.is_empty() => Some(any_of(list)),
+            _ => None,
+        };
+        let fork = forks.get(id).map(|f| any_of(f));
+        let (edges, fork) = if reached.is_some() { (None, None) } else { (edges, fork) };
+        let marker = match (edges, fork) {
+            (Some(e), Some(f)) => format!(" ; ({e}) and ({f})"),
+            (Some(m), None) | (None, Some(m)) => format!(" ; {m}"),
+            (None, None) => String::new(),
+        };
+        match source["type"].as_str() {
+            Some("git") => unhashed.push_str(&format!("{name} @ {}{marker}\n", pip_git_url(source["url"].as_str().unwrap_or_default()))),
+            Some("path") | Some("url") => unhashed.push_str(&format!("{name} @ {}{marker}\n", source["url"].as_str().unwrap_or_default())),
+            Some("registry") => {
+                if let Some(u) = source["url"].as_str().filter(|u| !indexes.iter().any(|x| x == u)) {
+                    indexes.push(u.to_string());
+                }
+                hashed.push_str(&requirement_line(name, version, hashes, &marker));
+            }
+            _ => hashed.push_str(&requirement_line(name, version, hashes, &marker)),
+        }
+    }
+    let pip_env = |args: &[&str], extra: &[std::ffi::OsString], env: &[(&'static str, String)]| -> Result<bool> {
         let mut cmd = match &uv {
             Some(uv) => {
                 let mut c = Command::new(uv);
@@ -672,9 +943,10 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
                 c
             }
         };
-        cmd.args(args).args(extra);
+        cmd.args(args).args(extra).envs(env.iter().map(|(k, v)| (*k, v.as_str())));
         run(&mut cmd, root, "pip install")
     };
+    let pip = |args: &[&str], extra: &[std::ffi::OsString]| pip_env(args, extra, &[]);
     let index_args: Vec<std::ffi::OsString> = indexes.iter().flat_map(|u| ["--extra-index-url".into(), u.into()]).collect();
     let tmp = root.join(".bitx-requirements");
     std::fs::create_dir_all(&tmp)?;
@@ -692,10 +964,25 @@ pub fn install_from_graphs(root: &Path, graphs: &[serde_json::Value], local: &[S
             return Ok(Installed::Failed);
         }
     }
+    // the local projects: those computing their version from git one by one, each given its own; the rest together
+    let git_versioned = |d: &str| {
+        let dir = root.join(d);
+        read_pyproject(&dir).and_then(|v| version_source(&dir, &v)).is_some_and(|s| matches!(s, VersionSource::Git(_)))
+    };
+    let arg = |d: &str| -> std::ffi::OsString { if d == "." { ".".into() } else { format!("./{d}").into() } };
     let mut locals: Vec<std::ffi::OsString> = Vec::new();
     for d in local {
-        locals.push("-e".into());
-        locals.push(if d == "." { ".".into() } else { format!("./{d}").into() });
+        match versions.get(d).filter(|_| git_versioned(d)) {
+            Some(v) => {
+                if !pip_env(&["--no-deps", "-e"], &[arg(d)], &git_version_overrides(v))? {
+                    return Ok(Installed::Failed);
+                }
+            }
+            None => {
+                locals.push("-e".into());
+                locals.push(arg(d));
+            }
+        }
     }
     locals.extend(wheels.iter().map(|w| w.clone().into_os_string()));
     if !locals.is_empty() && !pip(&["--no-deps"], &locals)? {
@@ -861,7 +1148,7 @@ wheels = [{ url = "https://files.pythonhosted.org/uvloop.whl", hash = "sha256:dd
             g["packages"]["pkg:pypi/billing@0.4.0"],
             serde_json::json!({ "workspace": true, "dependencies": [
                 { "id": "pkg:pypi/acme-money@1.2.0" },
-                { "extras": ["standard"], "id": "pkg:pypi/fastapi@0.115.6", "optional": true },
+                { "extra": "cli", "extras": ["standard"], "id": "pkg:pypi/fastapi@0.115.6", "optional": true },
                 { "id": "pkg:pypi/fastapi@0.115.6" },
                 { "id": "pkg:pypi/pytest@8.3.4", "kind": "dev" },
                 { "id": "pkg:pypi/uvloop@0.21.0", "markers": "sys_platform != 'win32'" },
@@ -939,6 +1226,55 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
     }
 
     #[test]
+    fn uv_git_sources_become_pip_urls_at_the_locked_commit() {
+        assert_eq!(pip_git_url("https://github.com/pydantic/strict-no-cover.git?rev=6c64#6c644106"), "git+https://github.com/pydantic/strict-no-cover.git@6c644106");
+        assert_eq!(pip_git_url("https://github.com/o/r?branch=main&subdirectory=pkg#abc"), "git+https://github.com/o/r@abc#subdirectory=pkg");
+        assert_eq!(pip_git_url("https://github.com/o/r?tag=v1"), "git+https://github.com/o/r@v1");
+    }
+
+    #[test]
+    fn markers_are_evaluated_like_pip() {
+        let env: std::collections::HashMap<String, String> = [("sys_platform", "darwin"), ("platform_machine", "arm64"), ("python_full_version", "3.13.7"), ("python_version", "3.13"), ("implementation_name", "cpython"), ("platform_system", "Darwin")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let holds = |m: &str| marker_holds(m, &env, &[]);
+        assert!(holds("python_full_version >= '3.12' and sys_platform == 'darwin'"));
+        assert!(!holds("sys_platform == 'linux'"));
+        assert!(!holds("platform_machine == 'x86_64' and sys_platform == 'linux'"));
+        assert!(holds("(python_full_version < '3.14' and platform_machine == 'arm64') or sys_platform == 'win32'"));
+        assert!(!holds("python_full_version >= '3.14'"));
+        assert!(holds("python_version == '3.13.*'") && holds("python_version != '3.12.*'"));
+        assert!(holds("'darwin' in sys_platform") && holds("python_version ~= '3.10'"));
+        assert!(!holds("extra == 'cli'"));
+        assert!(marker_holds("extra == 'cli' and sys_platform != 'win32'", &env, &["cli".into()]));
+        // one it can't read holds
+        assert!(holds("platform_tag ?? 'x'"));
+    }
+
+    /// uv's walk of its lock: a package reached only through an edge whose marker fails isn't installed, nor what it
+    /// requires (pydantic-ai on macOS: torch → nvidia-cublas only on Linux); optional dependencies only for extras asked
+    #[test]
+    fn an_install_takes_what_its_markers_reach() {
+        let env: std::collections::HashMap<String, String> = [("sys_platform", "darwin"), ("python_full_version", "3.13.7")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let g = serde_json::json!({ "root": "pkg:pypi/app", "packages": {
+            "pkg:pypi/app": { "dependencies": [
+                { "id": "pkg:pypi/torch@2.0", "markers": "sys_platform == 'linux'" },
+                { "id": "pkg:pypi/httpx@0.27", "extras": ["http2"] },
+                { "id": "pkg:pypi/pytest@8", "kind": "dev" },
+            ] },
+            "pkg:pypi/torch@2.0": { "dependencies": [{ "id": "pkg:pypi/nvidia-cublas@13" }] },
+            "pkg:pypi/nvidia-cublas@13": {},
+            "pkg:pypi/httpx@0.27": { "dependencies": [
+                { "id": "pkg:pypi/h2@4", "optional": true, "extra": "http2" },
+                { "id": "pkg:pypi/brotli@1", "optional": true, "extra": "brotli" },
+                { "id": "pkg:pypi/pytest-httpx@1", "kind": "dev" },
+            ] },
+            "pkg:pypi/h2@4": {}, "pkg:pypi/brotli@1": {}, "pkg:pypi/pytest@8": {}, "pkg:pypi/pytest-httpx@1": {},
+        } });
+        let mut got: Vec<String> = reachable_packages(&[g], &env).into_iter().collect();
+        got.sort();
+        assert_eq!(got, vec!["pkg:pypi/app", "pkg:pypi/h2@4", "pkg:pypi/httpx@0.27", "pkg:pypi/pytest@8"]);
+    }
+
+    #[test]
     fn imports_are_read_by_their_top_level_module() {
         let src = "import os, acme_money.fx as fx\nfrom billing.core import invoice  # comment\nfrom . import local\nfrom .sub import x\n    import json\nx = 'import nope'\n";
         assert_eq!(imported_modules(src), vec!["os", "acme_money", "billing", "json"]);
@@ -978,7 +1314,7 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
 /// name → its purl) and `packages` (purl → `hashes` (the sdist's and every wheel's), `source` (an index other than
 /// PyPI's, git, a path or URL), `workspace: true` for the workspace's own projects, `resolutionMarkers` (a package
 /// locked at several versions: the forks this one is for), `dependencies`: `{ id, markers?,
-/// extras?, optional?, kind? }` - optional dependencies' edges `optional`, dependency groups' `kind: "dev"` (with
+/// extras?, optional?, extra?, kind? }` - optional dependencies' edges `optional` (with the `extra` they belong to), dependency groups' `kind: "dev"` (with
 /// `group` when it isn't `dev`)). None without a uv.lock.
 pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
     use serde_json::json;
@@ -1056,8 +1392,8 @@ pub fn lock_graph(root: &Path) -> Option<serde_json::Value> {
             node.insert("resolutionMarkers".into(), json!(forks));
         }
         let mut deps: Vec<serde_json::Value> = p.get("dependencies").and_then(|d| d.as_array()).into_iter().flatten().filter_map(|d| edge(d, Default::default())).collect();
-        for (_, list) in p.get("optional-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
-            deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, [("optional".to_string(), json!(true))].into_iter().collect())));
+        for (extra, list) in p.get("optional-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
+            deps.extend(list.as_array().into_iter().flatten().filter_map(|d| edge(d, [("optional".to_string(), json!(true)), ("extra".to_string(), json!(normalize_name(extra)))].into_iter().collect())));
         }
         for (group, list) in p.get("dev-dependencies").and_then(|o| o.as_table()).into_iter().flatten() {
             let mut extra: serde_json::Map<String, serde_json::Value> = [("kind".to_string(), json!("dev"))].into_iter().collect();

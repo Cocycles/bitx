@@ -1381,7 +1381,7 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
             let laid = crate::cargo::lay_out_from_versions(&repo, &targets, &out_root.join("cargo-workspace"));
             let crate_of = |id: &ComponentId| laid.as_ref().ok().and_then(|l| l.targets.iter().find(|(c, _)| c == id).map(|(_, n)| n.clone()));
             // each task, crate by crate (a failure is its own crate's): cargo's output to the terminal
-            let mut run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
+            let run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
                 let start = now();
                 if !wants(name) {
                     report.tasks.push(task(name, start, &[], Some(not_asked.clone())));

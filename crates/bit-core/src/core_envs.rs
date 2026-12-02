@@ -337,7 +337,16 @@ impl CoreEnv for Python {
         crate::python::install(&ws.root, dirs, force)
     }
     fn install_from_graphs(&self, ws: &Workspace, graphs: &[serde_json::Value], local: &[String], wheels: &[std::path::PathBuf]) -> Option<Result<Installed>> {
-        Some(crate::python::install_from_graphs(&ws.root, graphs, local, wheels))
+        // (each local project's version: one computed from git is handed to its build backend)
+        let bitmap = ws.bitmap().ok();
+        let versions: std::collections::HashMap<String, String> = local
+            .iter()
+            .filter_map(|d| {
+                let v = bitmap.as_ref()?.entries.iter().find(|e| e.root_dir() == d.as_str())?.version().to_string();
+                crate::semver::Semver::parse(&v).map(|_| (d.clone(), v))
+            })
+            .collect();
+        Some(crate::python::install_from_graphs(&ws.root, graphs, local, wheels, &versions))
     }
     fn install_command(&self) -> &'static str {
         "pip install"
