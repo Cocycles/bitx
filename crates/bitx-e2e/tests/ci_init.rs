@@ -47,10 +47,10 @@ fn step<'a>(job: &'a Yaml, uses: &str) -> &'a Yaml {
 
 /// What the GitHub template renders to for a default branch and a workspace prefix (the expected block).
 fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
-    include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix)
+    include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN")
 }
 
-const START: &str = "# >>> bitx ci (managed, template v1) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v2) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -112,11 +112,11 @@ fn writes_the_github_workflow_for_ci_run() {
     assert!(steps.iter().any(|s| s["run"].as_str() == Some("npm i -g @cocycles/bitx")), "{text}");
     assert!(text.contains("npm i -g @cocycles/bitx") && !text.contains("isn't published"), "{text}");
     let run = steps.iter().find(|s| s["run"].as_str() == Some("bitx ci run --wait")).expect("the bitx ci run step");
-    assert_eq!(run["env"]["BIT_CONFIG_USER_TOKEN"].as_str(), Some("${{ secrets.BIT_CONFIG_USER_TOKEN }}"));
+    assert_eq!(run["env"]["BIT_CLOUD_TOKEN"].as_str(), Some("${{ secrets.BIT_CLOUD_TOKEN }}"));
     assert_eq!(run["env"]["GITHUB_TOKEN"].as_str(), Some("${{ secrets.GITHUB_TOKEN }}"));
     // the manual steps
     assert!(out.contains("default branch trunk"), "{out}");
-    assert!(out.contains("BIT_CONFIG_USER_TOKEN") && out.contains("\"bitx\"") && out.contains("owner or admin of my-scope"), "{out}");
+    assert!(out.contains("BIT_CLOUD_TOKEN") && out.contains("\"bitx\"") && out.contains("owner or admin of my-scope"), "{out}");
 }
 
 #[test]
@@ -164,14 +164,17 @@ fn gitlab_writes_a_pipeline_running_ci_run() {
     assert!(job["stage"].is_badvalue(), "no stages named: GitLab's default test stage: {text}");
     assert_eq!(blocks_in(&text), 1);
     assert_eq!(job["image"].as_str(), Some("node:22"));
-    assert_eq!(strs(&job["cache"]["key"]["files"]), ["bit.lock"]);
+    assert_eq!(strs(&job["cache"][0]["key"]["files"]), ["bit.lock"]);
+    // Bit's runtime cached too (linked from ~/.bitx/runtime)
+    assert_eq!(strs(&job["cache"][1]["paths"]), [".bitx-runtime/"]);
+    assert!(strs(&job["before_script"]).iter().any(|l| l.contains("ln -sfn \"$CI_PROJECT_DIR/.bitx-runtime\" ~/.bitx/runtime")), "{text}");
     assert!(strs(&job["before_script"]).iter().any(|l| l == "npm i -g @cocycles/bitx"), "{text}");
     assert!(text.contains("npm i -g @cocycles/bitx") && !text.contains("isn't published"), "{text}");
     let script = strs(&job["script"]);
     assert_eq!(script.last().map(String::as_str), Some("bitx ci run --wait"), "{text}");
     assert!(script.iter().any(|l| l.contains("BIT_CI_PUSH_TOKEN")), "{text}");
-    assert!(text.contains("BITX_GITLAB_TOKEN") && text.contains("BIT_CONFIG_USER_TOKEN"), "{text}");
-    assert!(out.contains("BIT_CI_PUSH_TOKEN") && out.contains("BIT_CONFIG_USER_TOKEN") && out.contains("BITX_GITLAB_TOKEN") && out.contains("Pipelines must succeed"), "{out}");
+    assert!(text.contains("BITX_GITLAB_TOKEN") && text.contains("BIT_CLOUD_TOKEN"), "{text}");
+    assert!(out.contains("BIT_CI_PUSH_TOKEN") && out.contains("BIT_CLOUD_TOKEN") && out.contains("BITX_GITLAB_TOKEN") && out.contains("Pipelines must succeed"), "{out}");
 }
 
 #[test]
@@ -193,10 +196,12 @@ fn azure_writes_a_pipeline_running_ci_run() {
     assert!(steps.iter().any(|s| s["task"].as_str() == Some("NodeTool@0")), "{text}");
     let cache = steps.iter().find(|s| s["task"].as_str() == Some("Cache@2")).expect("cache");
     assert!(cache["inputs"]["key"].as_str().unwrap().ends_with("| bit.lock"), "{text}");
-    assert!(steps.iter().any(|s| s["script"].as_str() == Some("npm i -g @cocycles/bitx")), "{text}");
+    assert!(steps.iter().any(|s| s["script"].as_str().is_some_and(|x| x.starts_with("npm i -g @cocycles/bitx\n"))), "{text}");
+    let runtime = steps.iter().filter(|s| s["task"].as_str() == Some("Cache@2")).nth(1).expect("the runtime's cache");
+    assert!(runtime["inputs"]["key"].as_str().unwrap().contains("$(BITX_VERSION)") && runtime["inputs"]["path"].as_str() == Some("$(Pipeline.Workspace)/.bitx-runtime"), "{text}");
     let run = steps.iter().find(|s| s["script"].as_str().is_some_and(|x| x.contains("bitx ci run --wait"))).expect("the bitx ci run step");
     assert_eq!(run["env"]["SYSTEM_ACCESSTOKEN"].as_str(), Some("$(System.AccessToken)"));
-    assert_eq!(run["env"]["BIT_CONFIG_USER_TOKEN"].as_str(), Some("$(BIT_CONFIG_USER_TOKEN)"));
+    assert_eq!(run["env"]["BIT_CLOUD_TOKEN"].as_str(), Some("$(BIT_CLOUD_TOKEN)"));
     assert_eq!(run["env"]["WORKSPACE_DIR"].as_str(), Some("."));
     assert!(out.contains("Contribute to pull requests") && out.contains("Allow scripts to access the OAuth token") && out.contains("Build validation") && out.contains("bitx-ci/bitx"), "{out}");
 }
@@ -211,10 +216,11 @@ fn bitbucket_writes_a_pipeline_running_ci_run() {
     let cache = &y["definitions"]["caches"]["bitx-store"];
     assert_eq!(strs(&cache["key"]["files"]), ["ws/bit.lock"]);
     assert_eq!(cache["path"].as_str(), Some("~/.bitx/store"));
+    assert_eq!(y["definitions"]["caches"]["bitx-runtime"].as_str(), Some("~/.bitx/runtime"));
     // the anchored step runs for every branch and every pull request
     for trigger in ["branches", "pull-requests"] {
         let step = &y["pipelines"][trigger]["**"][0]["step"];
-        assert_eq!(strs(&step["caches"]), ["bitx-store"], "{trigger}: {text}");
+        assert_eq!(strs(&step["caches"]), ["bitx-store", "bitx-runtime"], "{trigger}: {text}");
         assert_eq!(step["clone"]["depth"].as_str(), Some("full"));
         assert_eq!(step["image"].as_str(), Some("node:22"));
         let script = strs(&step["script"]);
@@ -281,7 +287,7 @@ fn a_nested_workspace_runs_in_its_directory() {
     h.bit("ci init --gitlab");
     let y = yaml(&fs::read_to_string(h.root.join(".gitlab-ci.yml")).unwrap());
     assert_eq!(y["bit"]["variables"]["WORKSPACE_DIR"].as_str(), Some("ws"));
-    assert_eq!(strs(&y["bit"]["cache"]["key"]["files"]), ["ws/bit.lock"]);
+    assert_eq!(strs(&y["bit"]["cache"][0]["key"]["files"]), ["ws/bit.lock"]);
     fs::remove_file(h.root.join(".gitlab-ci.yml")).unwrap();
     h.bit("ci init --azure");
     let y = yaml(&fs::read_to_string(h.root.join("azure-pipelines.yml")).unwrap());
@@ -486,12 +492,13 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     assert!(out.contains(".gitlab-ci.yml is up to date"), "{out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v1)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v2)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
-    let out = h.fails("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v1") && out.contains("1 problem"), "{out}");
+    // (reported, not a failure: an older block keeps working)
+    let out = h.bit("ci init --check");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v2") && out.contains("keeps working"), "{out}");
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v1)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v1)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v2)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v2)"), "{out}");
     let upgraded = h.read(".gitlab-ci.yml");
     assert_eq!(upgraded, current.clone() + "late:\n  script: [make late]\n", "upgraded where it is, the rest untouched");
     h.bit("ci init --check");

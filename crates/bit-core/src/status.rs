@@ -284,9 +284,10 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
             if model.resolve(e.version()).is_some() {
                 continue;
             }
-            // the remote has that version: the objects are outdated, not .bitmap (legacy ComponentsPendingImport)
-            if !e.scope().is_empty() {
-                ensure_not_pending_import(&e.id(), e.version())?;
+            // the remote has that version: the objects are outdated, not .bitmap - left as it is, and the component
+            // status says it's pending import (legacy ComponentsPendingImport: listed, not an error)
+            if !e.scope().is_empty() && remote_has_tag(&e.id(), e.version()) {
+                continue;
             }
             let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
             if let Some(o) = e.value.as_object_mut() {

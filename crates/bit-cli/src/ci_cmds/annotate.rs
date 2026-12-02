@@ -1,4 +1,4 @@
-//! The "Bit" check run's annotations: what a reviewer should look at, on its line in the pull request's diff.
+//! The "bitx" check run's annotations: what a reviewer should look at, on its line in the pull request's diff.
 //!
 //! - an API change that can break consumers (or needs a review): at its declaration in the head commit, else at
 //!   the diff hunk that removed it (a removed export has no line left in the head), else at the component's entry;

@@ -97,6 +97,9 @@ pub struct InstallReport {
     /// a package with several versions wasn't in the store when this install was planned: whether it's an aspect (one
     /// copy per workspace) is known with the next planning, once it's fetched
     pub aspects_unplanned: bool,
+    /// planned and installed twice (an env or aspect arrived with the first pass, or a pnpm-lock.yaml was adopted):
+    /// `lock_written` and `pruned` are the net effect of both
+    pub two_passes: bool,
     /// aspect versions that went to the workspace's one copy (`name@version`)
     pub aspects_deduped: Vec<String>,
     /// `"lockfile": "pnpm"`: pnpm-lock.yaml was written (bit.lock's resolution, in pnpm's format)
@@ -222,6 +225,50 @@ pub fn install(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool,
 }
 
 fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
+    let before = Settled::capture(&ws.root);
+    let r = install_passes(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
+    Ok(before.net(&ws.root, r))
+}
+
+/// What an install with a second pass reports as changed: the net effect, not each pass's. A first install on a fresh
+/// checkout (a CI runner) plans once without the envs' peers - the envs aren't installed yet - and writes a bit.lock
+/// without them, then plans again with them and writes it back: the committed bit.lock, unchanged, isn't "updated";
+/// the `.pnpm` nodes only the first pass laid out aren't "removed".
+struct Settled {
+    locks: [Option<Vec<u8>>; 2],
+    nodes: HashSet<std::ffi::OsString>,
+}
+
+impl Settled {
+    fn locks(root: &Path) -> [Option<Vec<u8>>; 2] {
+        [fs::read(root.join(crate::workspace::manifest::LOCK)).ok(), fs::read(root.join(pnpm_lock::PNPM_LOCK)).ok()]
+    }
+
+    fn nodes(root: &Path) -> HashSet<std::ffi::OsString> {
+        let pnpm = root.join("node_modules").join(".pnpm");
+        fs::read_dir(pnpm).into_iter().flatten().flatten().map(|e| e.file_name()).filter(|n| n != "node_modules" && !n.to_string_lossy().starts_with('.')).collect()
+    }
+
+    fn capture(root: &Path) -> Self {
+        Self { locks: Self::locks(root), nodes: Self::nodes(root) }
+    }
+
+    fn net(self, root: &Path, mut r: InstallReport) -> InstallReport {
+        if !r.two_passes {
+            return r;
+        }
+        if r.lock_written && Self::locks(root) == self.locks {
+            r.lock_written = false;
+        }
+        if r.pruned > 0 {
+            let after = Self::nodes(root);
+            r.pruned = self.nodes.iter().filter(|n| !after.contains(*n)).count();
+        }
+        r
+    }
+}
+
+fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
     let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
@@ -233,6 +280,8 @@ fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: b
         second.bytes_downloaded += first.bytes_downloaded;
         second.resolved += first.resolved;
         second.lock_written |= first.lock_written;
+        second.pruned += first.pruned;
+        second.two_passes = true;
         second.up_to_date = false;
         for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared)] {
             let later = std::mem::replace(all, mine);
@@ -262,6 +311,7 @@ fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: b
     second.resolve_ms += first.resolve_ms;
     second.pruned += first.pruned;
     second.prune_deferred += first.prune_deferred;
+    second.two_passes = true;
     second.plan_ms += first.plan_ms;
     second.fetch_ms += first.fetch_ms;
     second.link_ms += first.link_ms;
@@ -4965,8 +5015,16 @@ fn wanted_packages(
     (out, missing, own_extras)
 }
 
-/// npm's `os` / `cpu` / `libc` fields against the current machine (`!x` excludes).
+/// npm's `os` / `cpu` / `libc` fields against the current machine (`!x` excludes). `BITX_PLATFORM=<os>-<cpu>[-<libc>]`
+/// (npm's names: `linux-x64-glibc`, `darwin-arm64`) installs as on that platform: a lockfile's stability across
+/// machines checked on one.
 fn platform_supported(p: &Value) -> bool {
+    if let Some(over) = std::env::var("BITX_PLATFORM").ok().filter(|v| !v.is_empty()) {
+        let mut parts = over.splitn(3, '-');
+        let (os, cpu) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let libc = parts.next().unwrap_or(if os == "linux" { "glibc" } else { "" });
+        return platform_matches(p, os, cpu, libc);
+    }
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
@@ -4983,6 +5041,10 @@ fn platform_supported(p: &Value) -> bool {
     } else {
         ""
     };
+    platform_matches(p, os, cpu, libc)
+}
+
+fn platform_matches(p: &Value, os: &str, cpu: &str, libc: &str) -> bool {
     let matches = |field: &str, current: &str| -> bool {
         let Some(list) = p[field].as_array() else { return true };
         let list: Vec<&str> = list.iter().filter_map(|v| v.as_str()).collect();
@@ -5823,6 +5885,19 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 
 #[cfg(test)]
 mod tests {
+    /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).
+    #[test]
+    fn a_package_matches_its_platforms_only() {
+        use serde_json::json;
+        let gnu = json!({ "os": ["linux"], "cpu": ["x64"], "libc": ["glibc"] });
+        assert!(super::platform_matches(&gnu, "linux", "x64", "glibc"));
+        assert!(!super::platform_matches(&gnu, "linux", "x64", "musl"));
+        assert!(!super::platform_matches(&gnu, "darwin", "arm64", ""));
+        assert!(super::platform_matches(&json!({ "os": ["!win32"] }), "darwin", "arm64", ""));
+        assert!(!super::platform_matches(&json!({ "os": ["!win32"] }), "win32", "x64", ""));
+        assert!(super::platform_matches(&json!({}), "win32", "x64", ""));
+    }
+
     /// A lock entry missing a registry dependency its manifest declares is found; one recording it (by name, through
     /// an alias, with a peer suffix) isn't, nor are optional, bundled and non-registry dependencies.
     #[test]

@@ -111,17 +111,21 @@ bitx doesn't know fails. It never falls back to the legacy CLI.
 
 | Provider | Secrets |
 | --- | --- |
-| GitHub Actions | `BIT_CONFIG_USER_TOKEN` (`GITHUB_TOKEN` comes from the workflow) |
-| GitLab CI | `BIT_CONFIG_USER_TOKEN`, `BITX_GITLAB_TOKEN` (`api` scope), `BIT_CI_PUSH_TOKEN` |
-| Azure Pipelines | `BIT_CONFIG_USER_TOKEN`, `SYSTEM_ACCESSTOKEN` |
-| Bitbucket Pipelines | `BIT_CONFIG_USER_TOKEN`, `BITX_BITBUCKET_TOKEN` |
+| GitHub Actions | `BIT_CLOUD_TOKEN` (`GITHUB_TOKEN` comes from the workflow) |
+| GitLab CI | `BIT_CLOUD_TOKEN`, `BITX_GITLAB_TOKEN` (`api` scope), `BIT_CI_PUSH_TOKEN` |
+| Azure Pipelines | `BIT_CLOUD_TOKEN`, `SYSTEM_ACCESSTOKEN` |
+| Bitbucket Pipelines | `BIT_CLOUD_TOKEN`, `BITX_BITBUCKET_TOKEN` |
+
+`BIT_CLOUD_TOKEN` is a bit.cloud access token with write access to the workspace's scopes. An existing
+`BIT_CONFIG_USER_TOKEN` secret keeps working (bitx reads both; `BIT_CLOUD_TOKEN` wins, an empty one counts as unset).
+Without either, `bitx ci run` stops before any work with the steps to add it.
 
 **Output.** bitx detects GitHub Actions, GitLab, Azure Pipelines, TeamCity and Buildkite, and uses their groups,
 annotations and summaries. Other CIs get `==>` headers and `path:line:col: error CODE: message` lines.
 `BITX_CI_FORMAT` forces a format. JUnit: `bitx test --junit <file>`.
 
 **With `CI` set**, there's no live progress line, builds print every task's output, and the token comes from
-`BIT_CONFIG_USER_TOKEN`.
+`BIT_CLOUD_TOKEN` (or the legacy `BIT_CONFIG_USER_TOKEN`).
 
 **Git context.** `ci pr` and `ci merge` send the repository, branch, commit and pull request with the export.
 GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_GIT_CONTEXT_PROVIDERS=all`.
@@ -195,7 +199,8 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | `BITX_KEYCHAIN=1`, `BITX_NO_KEYCHAIN=1` | Use, or never use, the OS keychain |
 | `BITX_IMPORTER` | `1` fetches through bit.cloud's importer |
 | `BITX_BINARY` | The binary the npm launcher runs |
-| `BIT_CONFIG_USER_TOKEN` | The bit.cloud token (CI). Same as `--token`. |
+| `BIT_CLOUD_TOKEN` | The bit.cloud token (CI). Same as `--token`. |
+| `BIT_CONFIG_USER_TOKEN` | The bit.cloud token, legacy name (`BIT_CLOUD_TOKEN` wins when both are set) |
 | `BIT_CONFIG_<KEY>` | Overrides a global config key |
 | `BIT_GLOBALS_DIR` | One global directory for both CLIs |
 | `BIT_ALLOW_SCRIPTS` | A one-run `allowScripts` (JSON) |

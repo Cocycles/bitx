@@ -52,8 +52,14 @@ impl GlobalConfig {
         Self { values }
     }
 
-    /// `BIT_CONFIG_<KEY>` (dots → underscores, upper-cased) overrides the file, like the legacy CLI.
+    /// `BIT_CONFIG_<KEY>` (dots → underscores, upper-cased) overrides the file, like the legacy CLI. `user.token`
+    /// is the token from the environment first (`env_token`: BIT_CLOUD_TOKEN, then BIT_CONFIG_USER_TOKEN).
     pub fn get(&self, key: &str) -> Option<String> {
+        if key == TOKEN_KEY {
+            if let Some((t, _)) = env_token() {
+                return Some(t);
+            }
+        }
         let env_key = format!("BIT_CONFIG_{}", key.replace('.', "_").to_uppercase());
         if let Ok(v) = std::env::var(env_key) {
             return Some(v);
@@ -61,10 +67,25 @@ impl GlobalConfig {
         self.values[key].as_str().map(String::from)
     }
 
-    /// The bit.cloud token: `BIT_CONFIG_USER_TOKEN`, else the config file's `user.token` (set explicitly with
-    /// `bitx config set`, or where there's no OS credential store), else the store `bitx login` saves it in.
+    /// The bit.cloud token: the environment's (`env_token`: `--token`, BIT_CLOUD_TOKEN, BIT_CONFIG_USER_TOKEN), else
+    /// the config file's `user.token` (set explicitly with `bitx config set`, or where there's no OS credential
+    /// store), else the store `bitx login` saves it in.
     pub fn token(&self) -> Option<String> {
-        self.get("user.token").filter(|t| !t.is_empty()).or_else(crate::keychain::token).or_else(|| {
+        self.token_with_source().map(|(t, _)| t)
+    }
+
+    /// `token`, with where it came from (for messages: never the token itself).
+    pub fn token_with_source(&self) -> Option<(String, TokenSource)> {
+        if let Some(t) = env_token() {
+            return Some(t);
+        }
+        self.login_token().map(|t| (t, TokenSource::Login))
+    }
+
+    /// The token `bitx login` saved (the config file's `user.token`, the OS store, the legacy CLI's) - never the
+    /// environment's.
+    pub fn login_token(&self) -> Option<String> {
+        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from).or_else(crate::keychain::token).or_else(|| {
             // the store off (it's opt-in: see keychain.rs) after an import moved the token into it: the legacy CLI's
             // copy, which the import leaves - no store read, no keychain prompt
             if crate::keychain::enabled() {
@@ -110,6 +131,64 @@ impl GlobalConfig {
             None | Some("bit.cloud") => "https://api.v2.bit.cloud".into(),
             Some(d) => format!("https://api.{d}"),
         }
+    }
+}
+
+const TOKEN_KEY: &str = "user.token";
+/// The bit.cloud token's environment variable (CI secrets): wins over the legacy name.
+pub const TOKEN_ENV: &str = "BIT_CLOUD_TOKEN";
+/// Legacy Bit's `user.token` config as an environment variable: still read, after `TOKEN_ENV`.
+pub const LEGACY_TOKEN_ENV: &str = "BIT_CONFIG_USER_TOKEN";
+
+/// `--token` on the command line (it wins over the environment's).
+static TOKEN_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where the bit.cloud token came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenSource {
+    Flag,
+    BitCloudToken,
+    BitConfigUserToken,
+    /// `bitx login`'s saved token (the OS store, bitx's config, or the legacy CLI's)
+    Login,
+}
+
+impl TokenSource {
+    /// How a message names it.
+    pub fn describe(self) -> &'static str {
+        match self {
+            TokenSource::Flag => "the --token flag",
+            TokenSource::BitCloudToken => "the BIT_CLOUD_TOKEN environment variable",
+            TokenSource::BitConfigUserToken => "the BIT_CONFIG_USER_TOKEN environment variable",
+            TokenSource::Login => "this machine's login (bitx login)",
+        }
+    }
+}
+
+fn non_empty_env(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// The token the environment gives: `--token`, else BIT_CLOUD_TOKEN, else BIT_CONFIG_USER_TOKEN (an empty variable -
+/// a CI secret that isn't set - counts as unset).
+pub fn env_token() -> Option<(String, TokenSource)> {
+    if TOKEN_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(t) = non_empty_env(TOKEN_ENV) {
+            return Some((t, TokenSource::Flag));
+        }
+    }
+    non_empty_env(TOKEN_ENV).map(|t| (t, TokenSource::BitCloudToken)).or_else(|| non_empty_env(LEGACY_TOKEN_ENV).map(|t| (t, TokenSource::BitConfigUserToken)))
+}
+
+/// At the start of a command (before any thread): `--token`'s value as the process's token, and the environment's
+/// token under both names, so the processes bitx runs (Bit's runtime reads BIT_CONFIG_USER_TOKEN) get the same one.
+pub fn init_token_env(flag: Option<&str>) {
+    if let Some(t) = flag.filter(|t| !t.is_empty()) {
+        std::env::set_var(TOKEN_ENV, t);
+        TOKEN_FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(t) = non_empty_env(TOKEN_ENV) {
+        std::env::set_var(LEGACY_TOKEN_ENV, t);
     }
 }
 
@@ -851,7 +930,11 @@ impl Remote {
             if status == 408 {
                 bail!("bit.cloud timed out receiving the upload ({mb:.1} MB, {} tries): nothing was exported, run bitx export again (a slow connection to bit.cloud)", RETRIES + 1);
             }
-            bail!("{}", remote_error("bit.cloud", status, &text));
+            let err = remote_error("bit.cloud", status, &text);
+            if status == 401 || status == 403 || is_auth_refusal(&text) {
+                bail!("{}", export_auth_error(&err, &entry_scopes(entries)));
+            }
+            bail!("{err}");
         }
         // the exporter streams a line per step while it stores the objects (as legacy shows them)
         crate::progress::step(format!("uploaded {mb:.1} MB to bit.cloud"), Some(started.elapsed()));
@@ -893,6 +976,13 @@ impl Remote {
                      Don't export again (it would only join the queue). In a few minutes: on a lane, `bitx lane fetch` brings bit.cloud's state here\n  \
                      (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run bitx export again or contact support."
                 );
+            }
+            // refused for the token (bit.cloud's "please make sure that your logged in to bit.cloud"): which token
+            // was sent and what to do about it, bit.cloud's own words kept
+            if is_auth_refusal(&all_text) {
+                let said = errors.first().cloned().or_else(|| end["message"].as_str().or(data["message"].as_str()).map(String::from)).unwrap_or_default();
+                let scopes = if failed.is_empty() { entry_scopes(entries) } else { failed.clone() };
+                bail!("{}", export_auth_error(&format!("bit.cloud refused the export: \"{}\"", said.trim()), &scopes));
             }
             let mut msg = String::from("bit.cloud didn't complete the export");
             if !failed.is_empty() {
@@ -1171,6 +1261,36 @@ fn parse_object_tar(reader: impl Read, scope: &str, require_framing: bool) -> Re
         bail!("the response from {scope} isn't complete (no start/end markers)");
     }
     Ok(out)
+}
+
+/// bit.cloud's words for a request it refused for the token: none sent, or one it doesn't accept for the scope.
+fn is_auth_refusal(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["logged in", "not authenticated", "unauthenticated", "unauthorized", "invalid token", "token is invalid", "token has expired", "permission denied", "access denied"].iter().any(|m| t.contains(m))
+}
+
+/// The scopes of an export's `<scope>/<hash>` entries, sorted, each once.
+fn entry_scopes(entries: &[(String, Vec<u8>)]) -> Vec<String> {
+    let set: std::collections::BTreeSet<String> = entries.iter().filter_map(|(k, _)| k.split_once('/').map(|(s, _)| s.to_string())).collect();
+    set.into_iter().collect()
+}
+
+/// An export bit.cloud refused for the token: what bit.cloud said, which token bitx sent (where it came from - never
+/// the token), and the likely fix.
+pub fn export_auth_error(said: &str, scopes: &[String]) -> String {
+    let scopes = if scopes.is_empty() { "the scope".to_string() } else { scopes.join(", ") };
+    match GlobalConfig::load().token_with_source() {
+        Some((_, source)) => format!(
+            "{said}\n  token used: {}\n  likely fix: that token is invalid or expired, or it has no write access to {scopes}: create a bit.cloud access token with write access to {scopes} and set it as {}",
+            source.describe(),
+            match source {
+                TokenSource::Login => "your login (bitx login), or BIT_CLOUD_TOKEN in CI".to_string(),
+                TokenSource::BitConfigUserToken => format!("{LEGACY_TOKEN_ENV} (or {TOKEN_ENV})"),
+                _ => TOKEN_ENV.to_string(),
+            }
+        ),
+        None => format!("{said}\n  token used: none (no BIT_CLOUD_TOKEN, no BIT_CONFIG_USER_TOKEN, not logged in)\n  likely fix: the token is missing: set BIT_CLOUD_TOKEN to a bit.cloud access token with write access to {scopes} (in CI, a repository secret), or run bitx login"),
+    }
 }
 
 fn remote_error(scope: &str, status: u16, body: &str) -> String {
@@ -1487,6 +1607,24 @@ mod push_retry_tests {
         let remote = remote_at(format!("http://{addr}"));
         let data = remote.push_hub(&[("s/abc".into(), b"obj".to_vec())], None).unwrap();
         assert_eq!(data["successIds"][0], "s/a@1");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_export_refused_for_the_token_says_which_token_and_the_fix() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // bit.cloud's exporter refusing an upload without a (valid) token
+            let end = r#"{"end":true,"message":"please make sure that your logged in to bit.cloud","data":{"isError":true,"successIds":[],"failedScopes":["org.s"],"errors":[]}}"#;
+            let body = format!("{end}\n");
+            answer(&mut s, &format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()));
+        });
+        let remote = remote_at(format!("http://{addr}"));
+        let err = remote.push_hub(&[("org.s/abc".into(), b"obj".to_vec())], None).unwrap_err().to_string();
+        assert!(err.contains("bit.cloud refused the export: \"please make sure that your logged in to bit.cloud\""), "{err}");
+        assert!(err.contains("token used: ") && err.contains("write access to org.s"), "{err}");
         server.join().unwrap();
     }
 

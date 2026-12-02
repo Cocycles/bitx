@@ -1,0 +1,326 @@
+//! A CI's first run on a new repository: the bit.cloud token's names (BIT_CLOUD_TOKEN first, the legacy
+//! BIT_CONFIG_USER_TOKEN still read, an empty one unset), a run without any token failing before any work with the
+//! steps to add it, an export bit.cloud refuses for the token naming the token's source and the fix, `bitx ci init`'s
+//! first next step (the `gh secret set` command) and an older block keeping its secret's name.
+//!
+//! Nothing reaches bit.cloud: every run sets BITX_BIT_CLOUD=off and a private HOME; bit.cloud is a mock on 127.0.0.1
+//! (BIT_CONFIG_SYMPHONY_URL).
+
+mod common;
+
+use common::*;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+const SCOPE: &str = "acme.shop";
+const WORKFLOW: &str = ".github/workflows/bit.yml";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "dev").env("GIT_AUTHOR_EMAIL", "dev@example.com").env("GIT_COMMITTER_NAME", "dev").env("GIT_COMMITTER_EMAIL", "dev@example.com").output().unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A workspace on bit.cloud's scope acme.shop (no remote of its own: an export goes to bit.cloud), its two components
+/// new, committed in git with a bare origin, on the branch `feature/cart`.
+fn repo() -> Helper {
+    let h = Helper::new_with_scope(SCOPE);
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.js"), &format!("module.exports = () => '{c}';"));
+        h.bit(&format!("add {c}"));
+    }
+    h.write(".gitignore", ".bit/\nnode_modules/\n");
+    let origin = h.root.join("origin.git");
+    git(&h.root, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+    git(&h.ws, &["init", "-q", "-b", "main"]);
+    git(&h.ws, &["add", "-A"]);
+    git(&h.ws, &["commit", "-q", "-m", "initial"]);
+    git(&h.ws, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&h.ws, &["push", "-q", "-u", "origin", "main"]);
+    git(&h.ws, &["checkout", "-q", "-b", "feature/cart"]);
+    h
+}
+
+/// `bitx <args>` as a CI job: no token or CI identity of the machine's, `env` on top.
+fn ci(h: &Helper, args: &[&str], env: &[(&str, &str)]) -> Run {
+    let mut c = Command::new(bin());
+    c.current_dir(&h.ws).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env("BITX_BIT_CLOUD", "off").env("BITX_RUNTIME", "lazy");
+    for k in ["BIT_CLOUD_TOKEN", "BIT_CONFIG_USER_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "BIT_CONFIG_SYMPHONY_URL", "BIT_CONFIG_CLOUD_DOMAIN", "BITX_CI_AUTH_URL", "BITX_DEBUG", "GITLAB_CI", "TF_BUILD", "BITBUCKET_BUILD_NUMBER", "CIRCLE_BRANCH"] {
+        c.env_remove(k);
+    }
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("GITHUB_")) {
+        c.env_remove(k);
+    }
+    c.envs(env.iter().copied());
+    let out = c.output().unwrap();
+    Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))), ok: out.status.success() }
+}
+
+/// GitHub Actions' variables for a push to `branch` of acme/shop.
+fn github_push(h: &Helper, branch: &str) -> Vec<(String, String)> {
+    let file = h.root.join(format!("event-{}.json", branch.replace('/', "-")));
+    fs::write(&file, json!({ "ref": format!("refs/heads/{branch}"), "repository": { "default_branch": "main", "full_name": "acme/shop" } }).to_string()).unwrap();
+    vec![
+        ("GITHUB_ACTIONS".into(), "true".into()),
+        ("GITHUB_EVENT_NAME".into(), "push".into()),
+        ("GITHUB_EVENT_PATH".into(), file.to_string_lossy().to_string()),
+        ("GITHUB_REPOSITORY".into(), "acme/shop".into()),
+        ("GITHUB_REF".into(), format!("refs/heads/{branch}")),
+        ("GITHUB_REF_NAME".into(), branch.into()),
+    ]
+}
+
+fn refs(v: &[(String, String)]) -> Vec<(&str, &str)> {
+    v.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+/// One request the bit.cloud mock got.
+#[derive(Clone, Debug)]
+struct Req {
+    path: String,
+    auth: String,
+}
+
+/// bit.cloud on 127.0.0.1: the scope lookup, an empty scope, and the exporter answering `put` with `export_end` (its
+/// NDJSON final line).
+struct Cloud {
+    url: String,
+    reqs: Arc<Mutex<Vec<Req>>>,
+}
+
+impl Cloud {
+    fn start(export_end: Value) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let reqs = Arc::new(Mutex::new(Vec::new()));
+        let (rec, base) = (reqs.clone(), url.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let (mut len, mut auth) = (0usize, String::new());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = h[14..].trim().to_string();
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                rec.lock().unwrap().push(Req { path: path.clone(), auth });
+                let text = String::from_utf8_lossy(&body).to_string();
+                let resp = if path.starts_with("/exporter/api/put") {
+                    format!("{export_end}\n")
+                } else if path == "/graphql" && text.contains("getScope") {
+                    json!({ "data": { "getScope": { "isLegacy": false, "apis": { "url": base } } } }).to_string()
+                } else if path == "/graphql" {
+                    json!({ "data": null }).to_string()
+                } else {
+                    String::new()
+                };
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
+            }
+        });
+        Cloud { url, reqs }
+    }
+
+    fn reqs(&self) -> Vec<Req> {
+        self.reqs.lock().unwrap().clone()
+    }
+}
+
+/// bit.cloud's exporter refusing an upload without a token it accepts (its own words, typo and all).
+fn refused() -> Value {
+    json!({ "end": true, "message": "please make sure that your logged in to bit.cloud", "data": { "isError": true, "successIds": [], "failedScopes": [SCOPE], "errors": [] } })
+}
+
+// ---------------------------------------------------------------- the token's names
+
+#[test]
+fn bit_cloud_token_is_read_first_and_an_empty_variable_counts_as_unset() {
+    let h = Helper::new();
+    let get = |env: &[(&str, &str)]| ci(&h, &["config", "get", "user.token"], env).out.trim().to_string();
+    assert_eq!(get(&[("BIT_CLOUD_TOKEN", "new-name")]), "new-name");
+    assert_eq!(get(&[("BIT_CONFIG_USER_TOKEN", "legacy-name")]), "legacy-name");
+    assert_eq!(get(&[("BIT_CLOUD_TOKEN", "new-name"), ("BIT_CONFIG_USER_TOKEN", "legacy-name")]), "new-name");
+    // a secret that isn't set: the workflow passes an empty value
+    assert_eq!(get(&[("BIT_CLOUD_TOKEN", ""), ("BIT_CONFIG_USER_TOKEN", "legacy-name")]), "legacy-name");
+    assert_eq!(get(&[("BIT_CLOUD_TOKEN", "new-name"), ("BIT_CONFIG_USER_TOKEN", "")]), "new-name");
+}
+
+// ---------------------------------------------------------------- no token: fail fast
+
+#[test]
+fn a_ci_run_without_a_token_fails_before_any_work_with_the_steps_to_add_it() {
+    let h = repo();
+    let mut env = github_push(&h, "feature/cart");
+    // the workflow's secret isn't set: both names empty
+    env.push(("BIT_CLOUD_TOKEN".into(), String::new()));
+    env.push(("BIT_CONFIG_USER_TOKEN".into(), String::new()));
+    let r = ci(&h, &["ci", "run"], &refs(&env));
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("no bit.cloud token: add the repository secret BIT_CLOUD_TOKEN (a bit.cloud access token with write access to acme.shop)"), "{}", r.out);
+    assert!(r.out.contains("gh secret set BIT_CLOUD_TOKEN -R acme/shop") && r.out.contains("https://github.com/acme/shop/settings/secrets/actions"), "{}", r.out);
+    assert!(r.out.contains("Access tokens") && r.out.contains("/acme/~settings/access-tokens"), "{}", r.out);
+    // before the install, the status and the snap
+    assert!(!r.out.contains("Installing dependencies") && !r.out.contains("Workspace Status") && !r.out.contains("snapped 2 components"), "{}", r.out);
+    assert!(h.bitmap()["comp1"]["version"].as_str().unwrap_or_default().is_empty(), "{}", h.bitmap());
+    // a dry run exports nothing: no token needed
+    let r = ci(&h, &["ci", "run", "--dry-run", "--skip-install", "--no-verify"], &refs(&env));
+    assert!(!r.out.contains("no bit.cloud token"), "{}", r.out);
+}
+
+#[test]
+fn ci_merge_without_a_token_fails_before_tagging() {
+    let h = repo();
+    git(&h.ws, &["checkout", "-q", "main"]);
+    let r = ci(&h, &["ci", "merge"], &[]);
+    assert!(!r.ok && r.out.contains("no bit.cloud token: set BIT_CLOUD_TOKEN") && r.out.contains("bitx login"), "{}", r.out);
+    assert!(!r.out.contains("tagged 2"), "{}", r.out);
+    assert!(h.bitmap()["comp1"]["version"].as_str().unwrap_or_default().is_empty(), "{}", h.bitmap());
+}
+
+#[test]
+fn a_workflow_passing_another_secret_is_told_to_set_that_one() {
+    let h = repo();
+    // an older workflow: the legacy variable, from a secret of its own name
+    h.write(WORKFLOW, "jobs:\n  bit:\n    steps:\n      - run: bitx ci run\n        env:\n          BIT_CONFIG_USER_TOKEN: ${{ secrets.BIT_CONFIG_USER_TOKEN }}\n");
+    let mut env = github_push(&h, "feature/cart");
+    env.push(("BIT_CONFIG_USER_TOKEN".into(), String::new()));
+    let r = ci(&h, &["ci", "pr"], &refs(&env));
+    assert!(!r.ok && r.out.contains("gh secret set BIT_CONFIG_USER_TOKEN -R acme/shop"), "{}", r.out);
+}
+
+#[test]
+fn a_token_from_bit_cloud_token_gets_past_the_check() {
+    let h = repo();
+    let cloud = Cloud::start(refused());
+    let mut env = github_push(&h, "feature/cart");
+    env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
+    env.push(("BIT_CONFIG_SYMPHONY_URL".into(), cloud.url.clone()));
+    let r = ci(&h, &["ci", "run", "--skip-install", "--no-verify"], &refs(&env));
+    assert!(!r.out.contains("no bit.cloud token"), "{}", r.out);
+    // the export reached bit.cloud with that token, and bit.cloud's refusal says which token it was
+    let put = cloud.reqs().into_iter().find(|q| q.path.starts_with("/exporter/api/put")).unwrap_or_else(|| panic!("no export:\n{}", r.out));
+    assert_eq!(put.auth, "Bearer tok-secret-1234");
+    assert!(!r.ok && r.out.contains("token used: the BIT_CLOUD_TOKEN environment variable"), "{}", r.out);
+    // (only in GitHub's mask command, which hides it from the log)
+    assert!(!r.out.lines().filter(|l| !l.starts_with("::add-mask::")).any(|l| l.contains("tok-secret-1234")), "the token was printed:\n{}", r.out);
+}
+
+// ---------------------------------------------------------------- an export refused for the token
+
+#[test]
+fn an_export_refused_for_the_token_names_the_token_and_the_fix() {
+    let h = Helper::new_with_scope(SCOPE);
+    h.populate_in(SCOPE, 1);
+    h.bit("tag -m first");
+    let cloud = Cloud::start(refused());
+    let r = ci(&h, &["export"], &[("BIT_CONFIG_SYMPHONY_URL", &cloud.url), ("BIT_CONFIG_USER_TOKEN", "tok-legacy-5678")]);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("bit.cloud refused the export: \"please make sure that your logged in to bit.cloud\""), "{}", r.out);
+    assert!(r.out.contains("token used: the BIT_CONFIG_USER_TOKEN environment variable"), "{}", r.out);
+    assert!(r.out.contains("invalid or expired, or it has no write access to acme.shop"), "{}", r.out);
+    assert!(!r.out.contains("tok-legacy-5678"), "the token was printed:\n{}", r.out);
+    // no token at all: it's missing
+    let r = ci(&h, &["export"], &[("BIT_CONFIG_SYMPHONY_URL", &cloud.url)]);
+    assert!(!r.ok && r.out.contains("token used: none") && r.out.contains("the token is missing"), "{}", r.out);
+}
+
+// ---------------------------------------------------------------- ci init
+
+#[test]
+fn ci_init_next_steps_start_with_the_gh_secret_command() {
+    let h = Helper::new_with_scope(SCOPE);
+    git(&h.ws, &["init", "-q", "-b", "main"]);
+    git(&h.ws, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+    git(&h.ws, &["remote", "add", "origin", "https://github.com/acme/shop.git"]);
+    let out = h.bit("ci init --github");
+    assert!(out.contains("1. gh secret set BIT_CLOUD_TOKEN -R acme/shop"), "{out}");
+    assert!(out.contains("a bit.cloud access token with write access to acme.shop") && out.contains("/acme/~settings/access-tokens"), "{out}");
+    let text = h.read(WORKFLOW);
+    assert!(text.contains("BIT_CLOUD_TOKEN: ${{ secrets.BIT_CLOUD_TOKEN }}") && !text.contains("BIT_CONFIG_USER_TOKEN:"), "{text}");
+    // Bit's runtime cached, keyed on bitx's version
+    assert!(text.contains("path: ~/.bitx/runtime") && text.contains("key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}"), "{text}");
+}
+
+/// The block `bitx ci init` wrote before the bit.cloud token's new name (template v1), as it wrote it.
+fn v1_block() -> String {
+    let body = include_str!("fixtures/ci-init-v1-bit.yml").replace("\r\n", "\n");
+    let hash = sha1_smol::Sha1::from(body.as_bytes()).digest().to_string();
+    format!("# >>> bitx ci (managed, template v1) sha1:{}\n{body}# <<< bitx ci\n", &hash[..12])
+}
+
+#[test]
+fn an_older_block_is_outdated_not_hand_edited_and_keeps_its_secret_on_upgrade() {
+    let h = Helper::new_with_scope(SCOPE);
+    git(&h.ws, &["init", "-q", "-b", "main"]);
+    git(&h.ws, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+    git(&h.ws, &["remote", "add", "origin", "https://github.com/acme/shop.git"]);
+    h.write(WORKFLOW, &v1_block());
+    // reported, not a failure: the old block keeps working
+    let out = h.bit("ci init --check");
+    assert!(out.contains("outdated") && out.contains("template v1") && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
+    let out = h.bit("ci init");
+    assert!(out.contains("upgraded the bitx ci block") && out.contains("template v1 →"), "{out}");
+    let text = h.read(WORKFLOW);
+    // the existing secret keeps working: same variable, same secret
+    assert!(text.contains("BIT_CONFIG_USER_TOKEN: ${{ secrets.BIT_CONFIG_USER_TOKEN }}") && !text.contains("secrets.BIT_CLOUD_TOKEN"), "{text}");
+    assert!(text.contains("path: ~/.bitx/runtime"), "{text}");
+    assert!(out.contains("gh secret set BIT_CONFIG_USER_TOKEN -R acme/shop"), "{out}");
+    // and it's current now
+    let out = h.bit("ci init --check");
+    assert!(!out.contains("outdated"), "{out}");
+}
+
+// ---------------------------------------------------------------- the developer's pull of CI's versions
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+#[test]
+fn after_a_pull_of_ci_versions_status_lists_them_to_import_and_install_fetches_them() {
+    let h = Helper::with_remote("remote-scope");
+    h.populate_in("remote-scope", 2);
+    // the developer's local scope while the components were new; CI then tagged and exported them, and a git pull
+    // brought its .bitmap: versions this scope doesn't have
+    let before = h.root.join("scope-before");
+    copy_dir(&h.ws.join(".bit"), &before);
+    h.bit("tag -m ci");
+    h.bit("export");
+    fs::remove_dir_all(h.ws.join(".bit")).unwrap();
+    copy_dir(&before, &h.ws.join(".bit"));
+    let r = h.run("status");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("NEW VERSIONS TO IMPORT") && r.out.contains("bitx import") && r.out.contains("0.0.1 isn't in the local scope yet"), "{}", r.out);
+    assert!(!r.out.contains("invalid") && !r.out.contains("fix the issues above"), "{}", r.out);
+    // legacy's install imports first
+    let out = h.bit("install");
+    assert!(out.contains("fetching 2 component versions .bitmap names"), "{out}");
+    let out = h.bit("status");
+    assert!(!out.contains("TO IMPORT") && !out.contains("invalid"), "{out}");
+}

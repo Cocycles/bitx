@@ -164,7 +164,7 @@ impl ChangeRequests {
                     (Some(true), ..) => format!("bit.cloud says this user may create change requests on {scope}; the refusal came from another check"),
                     (_, Some(p), Some(r)) => format!("the {} org's change request permission is \"{p}\": {r}", scope.split('.').next().unwrap_or(scope)),
                     (_, Some(p), None) => format!("the org's change request permission is \"{p}\", and this user doesn't meet it"),
-                    _ => "bit.cloud didn't recognize the token as a user (check that BIT_CONFIG_USER_TOKEN is a bit.cloud user token)".to_string(),
+                    _ => "bit.cloud didn't recognize the token as a user (check that BIT_CLOUD_TOKEN - or the legacy BIT_CONFIG_USER_TOKEN - is a bit.cloud user token)".to_string(),
                 }
             }
             Err(_) => return e,

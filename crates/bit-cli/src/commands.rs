@@ -19,7 +19,7 @@ pub struct Cli {
     /// legacy's recovery switch: accepted (bitx doesn't load aspects to skip)
     #[arg(long, global = true, hide = true)]
     safe_mode: bool,
-    /// the bit.cloud token for this command, instead of the logged-in one (as BIT_CONFIG_USER_TOKEN)
+    /// the bit.cloud token for this command, instead of the logged-in one (as BIT_CLOUD_TOKEN)
     #[arg(long, global = true, hide = true)]
     token: Option<String>,
 }
@@ -453,6 +453,9 @@ enum Cmd {
         /// DEPRECATED in legacy (it's the default): accepted
         #[arg(long, hide = true)]
         update_existing: bool,
+        /// don't fetch the objects of the versions .bitmap names that the local scope lacks (after a `git pull`)
+        #[arg(long)]
+        skip_import: bool,
     },
     /// Remove packages from the workspace policy (workspace.jsonc), then install
     #[command(alias = "un")]
@@ -2395,9 +2398,7 @@ enum LaneCmd {
 
 impl Cli {
     pub fn run(self) -> Result<()> {
-        if let Some(t) = &self.token {
-            std::env::set_var("BIT_CONFIG_USER_TOKEN", t);
-        }
+        bit_core::remote::init_token_env(self.token.as_deref());
         // --log: the command's log lines on the console too, starting with legacy's first line
         if self.log.is_some() {
             bit_core::progress::log_to_console();
@@ -2920,7 +2921,11 @@ impl Cli {
             }
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
-            Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, .. } => {
+            Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, .. } => {
+                // legacy's install imports first: the versions a `git pull` brought into .bitmap (CI's merge commit)
+                if !skip_import {
+                    crate::remote_cmds::fetch_bitmap_objects();
+                }
                 if !allow_scripts.is_empty() || !disallow_scripts.is_empty() {
                     let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
                     bit_core::deps_cmd::set_allow_scripts(&ws, &allow_scripts, &disallow_scripts)?;
@@ -3683,7 +3688,7 @@ pub enum CiCmd {
         #[arg(long)]
         create_scopes: bool,
     },
-    /// Writes the CI file that runs `bitx ci run` (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps
+    /// Writes the CI file that runs `bitx ci run` (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps - the bit.cloud token is the BIT_CLOUD_TOKEN secret
     Init {
         /// a GitHub Actions workflow (.github/workflows/bit.yml)
         #[arg(long, group = "ci_provider")]
@@ -3703,7 +3708,8 @@ pub enum CiCmd {
         /// write nothing: show the file, or the diff against the existing one
         #[arg(short, long)]
         dry_run: bool,
-        /// write nothing; exit non-zero when the Bit CI is missing, outdated or duplicated by another Bit workflow
+        /// write nothing; exit non-zero when the Bit CI is missing, differs from what init writes, or is duplicated by
+        /// another Bit workflow (a block from an older template is reported: it keeps working)
         #[arg(long, conflicts_with_all = ["force", "dry_run", "migrate", "keep_existing"])]
         check: bool,
         /// replace existing Bit CI (bit-tasks workflows, `bit ci` steps) with bitx's block

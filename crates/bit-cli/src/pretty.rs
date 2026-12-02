@@ -88,7 +88,10 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
     let auto_tag: Vec<&ComponentStatus> = c.iter().filter(|s| s.auto_tag_pending).collect();
     let issues: Vec<&ComponentStatus> = c.iter().filter(|s| !s.issue_list().is_empty()).collect();
     let warned: Vec<&ComponentStatus> = c.iter().filter(|s| !s.warnings.is_empty()).collect();
-    let invalid: Vec<&ComponentStatus> = c.iter().filter(|s| s.is_invalid()).collect();
+    // .bitmap names versions the local scope doesn't have yet (a `git pull` of CI's .bitmap commit): not broken,
+    // only not fetched - shown apart, with `bitx import`
+    let to_import: Vec<&ComponentStatus> = c.iter().filter(|s| s.import_pending).collect();
+    let invalid: Vec<&ComponentStatus> = c.iter().filter(|s| s.is_invalid() && !s.import_pending).collect();
     let snapped: Vec<&ComponentStatus> = c.iter().filter(|s| s.snapped_head.is_some()).collect();
     let removed_remote: Vec<&ComponentStatus> = c.iter().filter(|s| s.remotely_removed).collect();
     let removed_local: Vec<&ComponentStatus> = c.iter().filter(|s| s.locally_removed && s.pending_delete).collect();
@@ -125,6 +128,7 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
     chips.extend(chip(new.len(), "+", "new", &|s| st.green(s)));
     chips.extend(chip(exportable.len(), "↑", "to export", &|s| st.cyan(s)));
     chips.extend(chip(behind.len(), "↓", "behind", &|s| st.magenta(s)));
+    chips.extend(chip(to_import.len(), "↓", "to import", &|s| st.cyan(s)));
     chips.extend(chip(diverged.len(), "⇅", if diverged.len() == 1 { "needs merge" } else { "need merge" }, &|s| st.red(s)));
     chips.extend(chip(from_main.len(), "⇣", "updates from main", &|s| st.magenta(s)));
     // invalid components (directory or main file gone, objects missing - bitx import): never "clean"
@@ -301,6 +305,13 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
     section(&mut out, "ISSUES", issue_rows.len(), "", issue_rows);
     section(
         &mut out,
+        "NEW VERSIONS TO IMPORT",
+        to_import.len(),
+        "bitx import",
+        to_import.iter().map(|s| row(st.cyan("↓"), &s.id, st.dim(&format!("{} isn't in the local scope yet", if s.version.is_empty() { "its version" } else { s.version.as_str() })))).collect(),
+    );
+    section(
+        &mut out,
         "INVALID",
         invalid.len(),
         "",
@@ -377,6 +388,8 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
     // next step
     let next = if !issues.is_empty() || !invalid.is_empty() {
         "fix the issues above"
+    } else if !to_import.is_empty() {
+        "bitx import"
     } else if !report.during_merge.is_empty() {
         "resolve any conflicts, then bitx snap"
     } else if !diverged.is_empty() {

@@ -17,9 +17,10 @@ workflow:
 # GitLab runs no pipeline for a merge request closed without merging or a deleted branch: archive such a lane with
 # `bitx lane remove --remote <lane>`.
 #
-# CI/CD variables (Settings → CI/CD → Variables, masked): BIT_CONFIG_USER_TOKEN (bit.cloud), BITX_GITLAB_TOKEN (a
-# project access token, api scope: the "bitx" comment and status), BIT_CI_PUSH_TOKEN (write_repository: the .bitmap
-# commit to {{default-branch}}).
+# CI/CD variables (Settings → CI/CD → Variables, masked): BIT_CLOUD_TOKEN (a bit.cloud access token with write access
+# to the workspace's scopes; an existing BIT_CONFIG_USER_TOKEN works too), BITX_GITLAB_TOKEN (a project access token,
+# api scope: the "bitx" comment and status), BIT_CI_PUSH_TOKEN (write_repository: the .bitmap commit to
+# {{default-branch}}).
 bit:
   image: node:22
   variables:
@@ -27,13 +28,16 @@ bit:
     WORKSPACE_DIR: {{working-directory}}
   # one run per branch at a time, never cancelled mid-export
   resource_group: bit-$CI_COMMIT_REF_SLUG
+  # GitLab caches paths inside the project only: ~/.bitx/store and ~/.bitx/runtime are linked to these directories
   cache:
-    key:
-      files: ['{{workspace-prefix}}bit.lock']
-    # GitLab caches paths inside the project only: ~/.bitx/store is linked to this directory
-    paths: [.bitx-store/]
+    - key:
+        files: ['{{workspace-prefix}}bit.lock']
+      paths: [.bitx-store/]
+    # Bit's runtime (~1 GB, the envs' build tools' host): fetched once, then updated in place by a newer bitx
+    - key: bitx-runtime
+      paths: [.bitx-runtime/]
   before_script:
-    - mkdir -p .bitx-store ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store
+    - mkdir -p .bitx-store .bitx-runtime ~/.bitx && ln -sfn "$CI_PROJECT_DIR/.bitx-store" ~/.bitx/store && ln -sfn "$CI_PROJECT_DIR/.bitx-runtime" ~/.bitx/runtime
     - npm i -g @cocycles/bitx
   script:
     # GitLab checks out a detached commit: the branch by name, for the lane and the merge's .bitmap commit

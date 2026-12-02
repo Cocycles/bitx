@@ -156,8 +156,10 @@ fn log_has_ci_commit(log: &str) -> bool {
     l.contains("skip ci") || l.contains("bit ci") || update_any_bitmap
 }
 
+/// legacy's "Merged PR" closing line: bitx's "merge completed" (it says "merged PR #N" only for a pull request's merge,
+/// and these merges have none)
 fn merged_pr(out: &str) -> bool {
-    out.to_lowercase().contains("merged pr")
+    out.contains("merge completed")
 }
 
 // ---------------------------------------------------------------- regression: workspace WITHOUT bitmapAutoSync flag

@@ -678,3 +678,26 @@ fn the_root_has_the_version_most_components_envs_give_them() {
     let version = |p: &str| std::fs::read_to_string(h.path(&format!("{p}/package.json"))).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()?["version"].as_str().map(String::from));
     assert_eq!(version("node_modules/toolish").as_deref(), Some("2.0.0"), "the version most components have");
 }
+
+/// A fresh checkout's first install (a CI runner: no node_modules) installs the components' env and only then reads
+/// the env's peers - a second planning. The committed bit.lock, which already records them, comes out as it was: not
+/// reported "updated" (in CI, a lockfile to commit), and none of the first pass's packages reported "removed".
+#[test]
+fn a_fresh_checkouts_first_install_leaves_the_committed_lock_alone() {
+    let h = Helper::new();
+    let env_jsonc = json!({ "policy": { "peers": [{ "name": "peerish", "version": "1.0.0", "supportedRange": "^1.0.0" }] } }).to_string();
+    registry(&h, &[pkg("peerish", "1.0.0", json!({})), pkg("peerish", "2.0.0", json!({})), Package::new("@myorg/envs.peer-env", "1.0.0").file("env.jsonc", &env_jsonc)]);
+    h.write("comp1/index.ts", "export const a = 1;\n");
+    h.bit("add comp1");
+    h.bit("envs set comp1 myorg.envs/peer-env@1.0.0");
+    h.bit("install");
+    let lock = h.read("bit.lock");
+    assert!(lock.contains("\"peerish\": \"peerish@1.0.0\""), "the env's peer at the root: {lock}");
+    // the checkout CI gets: the committed files, no node_modules
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    let out = h.bit("install");
+    assert_eq!(h.read("bit.lock"), lock, "{out}");
+    assert!(!out.contains("updated"), "bit.lock didn't change: {out}");
+    assert!(!out.contains("removed"), "a fresh install removes nothing: {out}");
+    assert!(h.path("node_modules/peerish/package.json").exists(), "{out}");
+}

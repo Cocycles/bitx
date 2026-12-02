@@ -33,6 +33,7 @@ mod hosts;
 mod init;
 mod report;
 mod run;
+mod token;
 pub use init::{init, InitOptions, Provider as CiProvider};
 pub use report::{parse_duration, parse_fail_on, FailOn, ReportOptions};
 pub use run::{run, RunOptions};
@@ -1035,7 +1036,7 @@ pub(crate) static IMPORT_FIRST: std::sync::atomic::AtomicBool = std::sync::atomi
 pub(crate) static INSTALL_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The exported components whose .bitmap version the local scope doesn't have, as `id@version`.
-fn missing_bitmap_objects() -> Result<Vec<String>> {
+pub(crate) fn missing_bitmap_objects() -> Result<Vec<String>> {
     let ws = ws()?;
     let repo = bit_core::repo::Repository::open(&ws.scope_path)?;
     let mut out = Vec::new();
@@ -1249,6 +1250,10 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
         None => lane_for_branch(&ws0, &branch_name()?)?,
     };
     let lane = LaneId::parse(&lane_str).filter(|l| !l.scope.is_empty()).ok_or_else(|| anyhow!("\"{lane_str}\" isn't a lane id (scope/name)"))?;
+    // an export to bit.cloud without a token fails now, before any install or work (a dry run exports nothing)
+    if !opts.dry_run {
+        token::require(&ws0, &[&lane.scope])?;
+    }
     let message = match &opts.message {
         Some(m) => m.clone(),
         None => commit_message("HEAD").ok_or_else(|| anyhow!("Failed to get commit message - pass one with --message"))?,
@@ -1891,6 +1896,8 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     }
     println!(" {}", st.bold("bitx ci merge"));
     sum.lane = Some("main".into());
+    // the merge exports to bit.cloud: without a token it fails now, before any work
+    token::require(&ws()?, &[])?;
     let initial_sha = git(&["rev-parse", "HEAD"])?;
     // read before the pull below moves HEAD: the merged commit's context
     let git_ctx = git_context(st, GitEvent::Merge, opts.verbose);
@@ -2082,7 +2089,10 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     } else {
         note(&st, "no components were tagged, skipping export and git operations");
     }
-    println!(" {} merged PR", st.green("✓"));
+    // "merged PR" only for a pull request's merge: a direct push to the default branch has none (its push said so)
+    if let Some(n) = git_ctx.as_ref().and_then(|g| g.pr_number) {
+        println!(" {} merged PR #{n}", st.green("✓"));
+    }
 
     sum.phase("lane cleanup");
     let lane = merged_lane(st, current_lane.as_ref(), opts.lane_name.as_deref(), &initial_sha);
@@ -2316,8 +2326,9 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
                 }
                 id
             }
+            // a direct push to the default branch (no pull request, no lane): nothing to clean up
             None => {
-                println!(" {} no current lane and unable to detect the source branch - skipping lane cleanup", st.yellow("⚠"));
+                note(st, "no pull request lane to archive");
                 None
             }
         }

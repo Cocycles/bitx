@@ -528,6 +528,7 @@ version = "0.1.0-alpha.10"
 dependencies = [
  "flate2",
  "serde_json",
+ "sha1_smol",
  "yaml-rust2",
 ]
 

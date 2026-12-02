@@ -571,7 +571,7 @@ fn print_build(st: &Style, b: &Build) {
 // ------------------------------------------------------------------------------------------------------------------
 // the policy
 
-/// `--fail-on`: the API change that fails the "Bit" check run. The run itself never fails on an API change - its
+/// `--fail-on`: the API change that fails the "bitx" check run. The run itself never fails on an API change - its
 /// lane is exported either way, and the check run is what branch protection reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FailOn {

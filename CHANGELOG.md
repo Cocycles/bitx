@@ -79,6 +79,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `bit.scope` / `bit.name` in a package.json still come first, and package names are kept as they are. This is a
   behaviour change for workspaces without an explicit `defaultScope` (`bitx init`'s placeholder `my-scope` doesn't
   count): `@acme/button` was `acme/button`. Components bit.lock already tracks keep their ids.
+- The bit.cloud token's environment variable is `BIT_CLOUD_TOKEN`; the legacy `BIT_CONFIG_USER_TOKEN` (Bit's
+  `user.token` config) still works everywhere. `BIT_CLOUD_TOKEN` wins when both are set, an empty one (a CI secret
+  that isn't set) counts as unset, and the processes bitx runs (Bit's runtime) get the token as
+  `BIT_CONFIG_USER_TOKEN` too. `bitx ci init` writes `BIT_CLOUD_TOKEN` for a new setup; an existing bitx block, and
+  a Bit CI `--migrate` replaces, keep the secret name they use.
+- `bitx ci init`'s templates are v2: they cache Bit's runtime (`~/.bitx/runtime`, ~1 GB) across runs - GitHub keyed
+  on bitx's version, GitLab, Azure and Bitbucket beside the package store - and name `BIT_CLOUD_TOKEN`. A v1 block is
+  reported by `--check` as outdated (it keeps working, and `--check` doesn't fail for it); `bitx ci init` upgrades it.
+- `bitx ci init`'s first next step on GitHub is the command to run, `gh secret set BIT_CLOUD_TOKEN -R <owner/repo>`,
+  with the token to create (write access to the workspace's scopes) and where bit.cloud makes it.
+- `bitx install` fetches the objects of the versions .bitmap names that the local scope lacks (a `git pull` of
+  `bitx ci merge`'s .bitmap commit), as Bit's install imports first; `--skip-import` skips it. `bitx status` lists such
+  components under "new versions to import" with `bitx import`, not as invalid.
 
 ### Fixed
 
@@ -96,6 +109,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact`: a required member added to an interface the package itself hands out (a method's result) is to review, not
   breaking, even when consumers pass it back.
 - `impact` doesn't suggest `bitx install` or TypeScript's `export *` wording for a crate's changes.
+- `bitx ci run` / `ci pr` / `ci merge` without a bit.cloud token (no BIT_CLOUD_TOKEN / BIT_CONFIG_USER_TOKEN, no
+  login) fail before any install or work, with the steps for the CI the job runs in: on GitHub the secret to add
+  (`gh secret set BIT_CLOUD_TOKEN -R <owner/repo>`, or the one the workflow passes), the scopes it needs write access
+  to, and where to create it. A dry run, and a workspace exporting only to its own remotes, need none. It ran the
+  install, Bit's runtime, the build and the tag first, then failed at the export.
+- An export bit.cloud refuses for the token ("please make sure that your logged in") says which token bitx sent
+  (`BIT_CLOUD_TOKEN`, `BIT_CONFIG_USER_TOKEN`, `--token` or the login - never the token) and the likely fix: missing,
+  invalid or expired, or without write access to the scope.
+- `bitx ci merge` on a direct push to the default branch: no "merged PR" (it says "merged PR #N" for a pull request's
+  merge), and no warning about the lane cleanup - there's no pull request lane to archive.
+
 - `status` / `snap`: a crate's JavaScript (a bundled tool's sources, a fixture) isn't read for npm imports: its
   dependencies are its Cargo.toml's. A crate carrying an npm project got that project's imports as missing packages.
 - `ci run`: every run of a pull request updates its comment and check run, without `--change-request` too. Since

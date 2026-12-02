@@ -133,6 +133,14 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     if !undelivered.is_empty() {
         note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
     }
+    // a step that exports to bit.cloud needs a token: none fails now, before the install, verify and snap
+    if !opts.dry_run {
+        match &action {
+            Action::UpdateLane { branch, .. } => super::token::require(&ws()?, &[&lane_of(opts, branch)?.scope])?,
+            Action::Merge => super::token::require(&ws()?, &[])?,
+            _ => {}
+        }
+    }
     match action {
         // the pull request gets its report whether or not change requests are on: every run of it updates the one
         // comment and check run, a run with nothing new to export too
@@ -306,7 +314,7 @@ fn git_source(pull: &PullRequest, det: &Detected) -> GitSource {
 fn api(st: &Style, sum: &mut Summary) -> Result<Option<ChangeRequests>> {
     let api = ChangeRequests::new()?;
     if !api.logged_in() {
-        println!(" {} not logged in to bit.cloud (bitx login, or BIT_CONFIG_USER_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
+        println!(" {} not logged in to bit.cloud (bitx login, or BIT_CLOUD_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
         sum.change_request = Some(CrOutcome { note: Some("not logged in".into()), ..CrOutcome::new("skipped") });
         return Ok(None);
     }

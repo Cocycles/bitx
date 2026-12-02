@@ -11,3 +11,5 @@ serde_json.workspace = true
 # (to write a scope object as an older bitx did)
 flate2.workspace = true
 yaml-rust2 = "0.13.0"
+# (the managed block's marker hash, to write a block as an older bitx ci init did)
+sha1_smol.workspace = true
