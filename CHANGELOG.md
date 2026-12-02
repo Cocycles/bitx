@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `ci run` / `ci pr`: the pull request's report says why it has no Ripple CI result. When bit.cloud refuses the
+  token's reads of Ripple CI (an access token, until bit.cloud accepts them there), it says "Ripple CI not checked"
+  with the reason and a link to the lane's builds on bit.cloud, instead of "Ripple CI unknown"; a run that exported
+  nothing new says "no new build: nothing new exported". The lane line reads "updated: mirrors `<commit>`".
 ### Fixed
 
 - `install`, `link`, `snap`, `ci verify` and `ci run` on a machine without Bit's runtime (a CI runner): an env whose

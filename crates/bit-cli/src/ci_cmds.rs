@@ -1567,7 +1567,7 @@ fn pr_mirroring_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
         }
         Decision::FastForward { unmarked } => {
             let text = match (unmarked, previous) {
-                (true, _) => format!("updated on top: the lane had no record of a mirrored commit (mirrors `{now}` now)"),
+                (true, _) => format!("updated: mirrors `{now}`"),
                 (false, Some(p)) => format!("updated: this commit's snaps on top (mirrors `{now}`, was `{}`)", short(p)),
                 (false, None) => format!("updated: this commit's snaps on top (mirrors `{now}`)"),
             };

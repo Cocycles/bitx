@@ -160,6 +160,10 @@ fn ripple_answer(ripple: &Mutex<Option<Ripple>>, op: &str, vars: &Value) -> Opti
     let mut guard = ripple.lock().unwrap();
     let r = guard.as_mut()?;
     let phase = |r: &Ripple, i: usize| r.phases[i.min(r.phases.len() - 1)];
+    // "DENIED": bit.cloud refuses the token's Ripple CI reads (an access token before bit.cloud accepts them there)
+    if r.phases.first() == Some(&"DENIED") && matches!(op, "listJobs" | "getJob") {
+        return Some(json!({ "errors": [{ "message": "access denied" }] }));
+    }
     Some(match op {
         "listJobs" => json!({ "data": { op: [ripple_job("job-1", phase(r, 0), false)] } }),
         "getJob" => {
@@ -1316,6 +1320,29 @@ fn ci_pr_wait_reports_on_the_events_pull_request() {
 
 /// Every run of a pull request updates its one comment and check run - one that fails, and one with nothing new to
 /// export after it - whether or not change requests are on: the comment never keeps an older run's outcome.
+/// bit.cloud refusing the token's Ripple CI reads: the report says the build wasn't checked and why, links the lane's
+/// builds on bit.cloud, and a rerun with nothing new exported says there's no new build.
+#[test]
+fn a_ripple_ci_status_bitx_cant_read_says_why_and_links_the_builds() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["DENIED"], vec![]);
+    let gh = GitHubApi::start();
+    let run = |action: &str| ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, action, false, "Cart fix"))), "--no-verify --plain --json", &[]);
+    let r = run("opened");
+    assert!(r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("➖ Ripple CI not checked") && !body.contains("unknown"), "{body}");
+    assert!(body.contains("[builds on bit.cloud](") && body.contains("/~lane/fix-cart/~ripple-ci)"), "{body}");
+    assert!(body.contains("didn't allow this token to read Ripple CI builds"), "{body}");
+    assert!(body.contains("**Lane** `ci-scope/fix-cart` created"), "{body}");
+    // nothing new to export: no new build is expected
+    let r = run("synchronize");
+    assert!(r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("➖ no new build: nothing new exported") && !body.contains("not checked"), "{body}");
+}
+
 #[test]
 fn every_run_of_a_pull_request_updates_its_report_without_change_requests() {
     let h = on_branch();
