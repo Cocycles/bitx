@@ -43,10 +43,16 @@ pub fn logs_to_console() -> bool {
 /// Append a line to `~/.bitx/logs/bitx.log` (milliseconds since the command started, then the line):
 /// what a slow command was doing, after the fact.
 pub fn log(line: &str) {
-    use std::io::Write;
     if LOG_TO_CONSOLE.load(Ordering::Relaxed) {
         eprintln!("{line}");
     }
+    log_file(line);
+}
+
+/// `log` without the console under `--log`: for a line the caller prints itself (the command's error, which `--log`
+/// would otherwise show twice).
+pub fn log_file(line: &str) {
+    use std::io::Write;
     // unit tests never write into the user's log
     if cfg!(test) {
         return;

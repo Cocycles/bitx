@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "bit-cli"
-version = "0.1.0-alpha.12"
+version = "0.1.0-alpha.13"
 dependencies = [
  "anyhow",
  "bit-core",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "bit-core"
-version = "0.1.0-alpha.12"
+version = "0.1.0-alpha.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -440,6 +440,7 @@ dependencies = [
  "rayon",
  "resvg",
  "roxmltree 0.21.2",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1_smol",
@@ -458,12 +459,13 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "webpki-root-certs",
  "yaml-rust2",
 ]
 
 [[package]]
 name = "bit-pnpm"
-version = "0.1.0-alpha.12"
+version = "0.1.0-alpha.13"
 dependencies = [
  "dashmap 7.0.0-rc2",
  "indexmap",
@@ -525,9 +527,10 @@ dependencies = [
 
 [[package]]
 name = "bitx-e2e"
-version = "0.1.0-alpha.12"
+version = "0.1.0-alpha.13"
 dependencies = [
  "flate2",
+ "rustls",
  "serde_json",
  "sha1_smol",
  "yaml-rust2",

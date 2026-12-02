@@ -181,38 +181,18 @@ pub fn target_registry(ws_root: &Path, unit_dir: &str, package: &str, publish_co
     if let Some(r) = pc["registry"].as_str().filter(|r| !r.trim().is_empty()) {
         return with_slash(r.trim());
     }
-    let home = crate::platform::home_dir();
-    // npm: the project's config wins over the user's, key by key
-    let files: Vec<String> = [ws_root.join(".npmrc"), home.join(".npmrc")].iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
-    npmrc_registry(&files.iter().map(String::as_str).collect::<Vec<_>>(), package).map(|r| with_slash(&r)).unwrap_or_else(|| NPMJS.to_string())
+    // npm's configuration, every source npm reads (the environment, the project's .npmrc, the user's, the global one)
+    registry_from(&crate::install::npm_config::NpmConfig::load(ws_root), package)
 }
 
-/// The registry .npmrc files (highest precedence first) give `package`: its scope's, else the default one.
-fn npmrc_registry(files: &[&str], package: &str) -> Option<String> {
-    let scope_key = package.strip_prefix('@').and_then(|p| p.split_once('/')).map(|(s, _)| format!("@{s}:registry"));
-    let lookup = |key: &str| {
-        files.iter().find_map(|src| {
-            src.lines().map(str::trim).filter(|l| !l.starts_with('#') && !l.starts_with(';')).find_map(|l| {
-                let (k, v) = l.split_once('=')?;
-                (k.trim() == key).then(|| expand_env(v.trim().trim_matches('"'))).filter(|v| !v.is_empty())
-            })
-        })
-    };
-    scope_key.and_then(|k| lookup(&k)).or_else(|| lookup("registry"))
-}
-
-/// npm expands `${VAR}` in .npmrc values
-fn expand_env(v: &str) -> String {
-    let mut out = String::new();
-    let mut rest = v;
-    while let Some(start) = rest.find("${") {
-        let Some(end) = rest[start..].find('}') else { break };
-        out.push_str(&rest[..start]);
-        out.push_str(&std::env::var(&rest[start + 2..start + end]).unwrap_or_default());
-        rest = &rest[start + end + 1..];
-    }
-    out.push_str(rest);
-    out
+/// The registry npm's configuration gives `package`: its scope's, else the default one, else npmjs.
+fn registry_from(cfg: &crate::install::npm_config::NpmConfig, package: &str) -> String {
+    let scope = package.strip_prefix('@').and_then(|p| p.split_once('/')).map(|(s, _)| format!("@{s}"));
+    scope
+        .and_then(|s| cfg.scoped_registries().remove(&s).map(|(r, _)| r))
+        .or_else(|| cfg.registry().map(|(r, _)| r))
+        .map(|r| with_slash(&r))
+        .unwrap_or_else(|| NPMJS.to_string())
 }
 
 fn with_slash(r: &str) -> String {
@@ -287,17 +267,22 @@ mod tests {
 
     #[test]
     fn registry_precedence() {
-        let ws = r#"
-# the team's registry
-@slice:registry=https://npm.slice.dev/
-registry=https://mirror.example.com
-"#;
-        let user = "@other:registry=https://other.example.com\nregistry=https://user-default.example.com\n";
-        assert_eq!(npmrc_registry(&[ws, user], "@slice/oven").as_deref(), Some("https://npm.slice.dev/"));
-        assert_eq!(npmrc_registry(&[ws, user], "@other/x").as_deref(), Some("https://other.example.com"));
-        assert_eq!(npmrc_registry(&[ws, user], "plain").as_deref(), Some("https://mirror.example.com"));
-        assert_eq!(npmrc_registry(&[user], "@slice/oven").as_deref(), Some("https://user-default.example.com"));
-        assert_eq!(npmrc_registry(&[], "@slice/oven"), None);
+        let dir = scratch();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(dir.path().join("home")).unwrap();
+        std::fs::write(ws.join(".npmrc"), "\n# the team's registry\n@slice:registry=https://npm.slice.dev/\nregistry=https://mirror.example.com\n").unwrap();
+        std::fs::write(dir.path().join("home/.npmrc"), "@other:registry=https://other.example.com\nregistry=https://user-default.example.com\n").unwrap();
+        let sys = crate::install::npm_config::Inputs { env: Vec::new(), home: dir.path().join("home"), cwd: ws.clone(), node: None, npm: None, windows: false, macos: false };
+        let cfg = crate::install::npm_config::NpmConfig::from_inputs(&ws, &sys);
+        assert_eq!(registry_from(&cfg, "@slice/oven"), "https://npm.slice.dev/");
+        assert_eq!(registry_from(&cfg, "@other/x"), "https://other.example.com/");
+        assert_eq!(registry_from(&cfg, "plain"), "https://mirror.example.com/");
+        std::fs::remove_file(ws.join(".npmrc")).unwrap();
+        let cfg = crate::install::npm_config::NpmConfig::from_inputs(&ws, &sys);
+        assert_eq!(registry_from(&cfg, "@slice/oven"), "https://user-default.example.com/");
+        let cfg = crate::install::npm_config::NpmConfig::from_inputs(&dir.path().join("none"), &crate::install::npm_config::Inputs { home: dir.path().join("nohome"), ..sys });
+        assert_eq!(registry_from(&cfg, "@slice/oven"), NPMJS);
         assert_eq!(registry_label(NPMJS), "npmjs.com");
         assert_eq!(registry_label("https://npm.pkg.github.com/acme/"), "npm.pkg.github.com/acme");
     }

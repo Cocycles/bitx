@@ -98,6 +98,15 @@ fn command(h: &Helper, program: &str, dir: &Path, extra: &[(&str, &str)]) -> Com
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
         c.env_remove(k);
     }
+    // (the suite's machine's npm config and proxies stay out: see common/mod.rs isolate_npm_config)
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().to_string();
+        let l = k.to_lowercase();
+        if l.starts_with("npm_config_") || l.starts_with("pnpm_config_") || ["https_proxy", "http_proxy", "proxy", "all_proxy", "no_proxy", "node_extra_ca_certs", "xdg_config_home", "prefix"].contains(&l.as_str()) {
+            c.env_remove(&k);
+        }
+    }
+    c.env("NPM_CONFIG_GLOBALCONFIG", home(h).join(".npm-globalconfig"));
     for (k, v) in extra {
         c.env(k, v);
     }

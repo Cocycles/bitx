@@ -432,3 +432,134 @@ fn an_imported_python_project_joins_the_importing_uv_workspace() {
     let root = b.read("pyproject.toml");
     assert!(root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")), "{root}");
 }
+
+/// my-env: an env component (`teambit.envs/env`) whose env.jsonc names a peer, `@ci/env-peer`, that the components on
+/// it don't depend on themselves.
+const MY_ENV: &str = "export class MyEnv {\n  name = 'my-env';\n}\n\nexport default new MyEnv();\n";
+
+/// One install, planned whole: comp1 (snapped without its build) depends on comp2 at its snap version and is on my-env,
+/// an env component that isn't installed anywhere yet - its env.jsonc peer and comp2's package are planned together
+/// (the env read from the package store before it's installed), not found by an install and installed by another.
+/// Every package is laid out with its dependencies (no "planned without" repair). Before: an install, a second one once
+/// the env was installed (its peers), and a third for the envs' peers sign adds, each laying out node_modules.
+#[test]
+fn sign_installs_once_with_the_envs_peers_and_the_components_dependencies() {
+    let h = Helper::with_remote(R);
+    let reg = h.npm_registry(&["@ci"]);
+    reg.publish(&h, &Package::new("@ci/env-peer", "1.0.0"));
+    reg.publish(&h, &Package::new("@ci/comp2-dep", "1.0.0"));
+    h.write("my-env/my-env.bit-env.ts", MY_ENV);
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
+    h.write("my-env/env.jsonc", &serde_json::to_string_pretty(&json!({ "policy": { "peers": [{ "name": "@ci/env-peer", "version": "1.0.0", "supportedRange": "^1.0.0" }] } })).unwrap());
+    h.bit("add my-env");
+    h.bit("env set my-env teambit.envs/env");
+    h.write("comp2/index.js", "module.exports = require('@ci/comp2-dep');\n");
+    h.write("comp1/index.js", &format!("module.exports = require('@{R}/comp2');\n"));
+    h.bit("add comp2");
+    h.bit("add comp1");
+    h.bit("install @ci/comp2-dep@1.0.0");
+    // the env and comp2 built (served by the remote as packages), then comp1 on both, snapped without its build
+    h.bit("snap my-env comp2 -m first");
+    h.bit(&format!("env set comp1 {R}/my-env"));
+    h.bit("install");
+    h.bit("snap comp1 --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    let scope = signer(&h, "signer");
+    let (_, out) = bitx(&h, &scope, &format!("sign {R}/comp1@{head} --partial --always-succeed --keep-workspace --log=info"));
+    let links: Vec<&str> = out.lines().filter(|l| l.starts_with("linking ")).collect();
+    assert_eq!(links.len(), 1, "one install lays out node_modules, once:\n{out}");
+    assert!(!out.contains("planned without"), "{out}");
+    // the build's workspace has the env's peer and comp1's component dependency, at its snap
+    let tmp = scope.join("tmp");
+    let ws = fs::read_dir(&tmp).unwrap().flatten().map(|e| e.path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("sign-") && !p.file_name().unwrap().to_string_lossy().starts_with("sign-trash-")).unwrap_or_else(|| panic!("no kept workspace:\n{out}"));
+    assert!(ws.join("node_modules/@ci/env-peer/package.json").exists(), "the env's peer isn't installed:\n{out}");
+    assert!(ws.join(format!("node_modules/@{R}/comp2/package.json")).exists(), "comp2 isn't installed:\n{out}");
+}
+
+/// An aspect-based env written against the getter env API, as an older Bit env is: its provider builds its env class
+/// on the React env (`new AspectEnv(aspect.aspectEnv, typescript, react.reactEnv)`), merged over the aspect env, and the
+/// class's getBuildPipe() calls the React env's (`this.react.getBuildPipe({ tsModifier })`). Published the way Bit
+/// publishes it (Babel's CommonJS in dist).
+const GETTER_ENV_CLASS: &str = r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.AspectEnv = void 0;
+const tsconfig = { compilerOptions: {} };
+class AspectEnv {
+  constructor(aspectEnv, typescript, react) {
+    this.aspectEnv = aspectEnv;
+    this.typescript = typescript;
+    this.react = react;
+  }
+  getCompiler() {
+    return this.react.getCompiler([(config) => config.mergeTsConfig(tsconfig)]);
+  }
+  getBuildPipe() {
+    return this.react.getBuildPipe({ tsModifier: { transformers: [(config) => config.mergeTsConfig(tsconfig)] } });
+  }
+}
+exports.AspectEnv = AspectEnv;
+"#;
+const GETTER_ENV_MAIN: &str = r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.AspectExtension = void 0;
+const { MainRuntime } = require("@teambit/cli");
+const { EnvsAspect } = require("@teambit/envs");
+const { AspectAspect } = require("@teambit/aspect");
+const { TypescriptAspect } = require("@teambit/typescript");
+const { ReactAspect } = require("@teambit/react");
+const { AspectEnv } = require("./aspect.env");
+class AspectExtension {
+  static async provider([aspect, envs, typescript, react]) {
+    const ownAspectEnv = new AspectEnv(aspect.aspectEnv, typescript, react.reactEnv);
+    const aspectEnv = envs.merge(ownAspectEnv, aspect.aspectEnv);
+    envs.registerEnv(aspectEnv);
+    return new AspectExtension();
+  }
+}
+exports.AspectExtension = AspectExtension;
+AspectExtension.runtime = MainRuntime;
+AspectExtension.dependencies = [AspectAspect, EnvsAspect, TypescriptAspect, ReactAspect];
+"#;
+
+/// comp1 on the getter-API aspect env (`ci.envs/aspect-env@0.0.1`, from the case's registry), snapped without its
+/// build and exported.
+fn on_getter_env() -> (Helper, String, NpmRegistry) {
+    let h = Helper::with_remote(R);
+    let reg = h.npm_registry(&["@ci"]);
+    let env = Package::new("@ci/envs.aspect-env", "0.0.1")
+        .manifest(json!({ "main": "dist/index.js", "componentId": { "scope": "ci.envs", "name": "aspect-env", "version": "0.0.1" } }))
+        .file("dist/index.js", "\"use strict\";\nmodule.exports = require('./aspect.main.runtime');\n")
+        .file("dist/aspect.aspect.js", "\"use strict\";\nexports.AspectAspect = { id: 'ci.envs/aspect-env' };\n")
+        .file("dist/aspect.env.js", GETTER_ENV_CLASS)
+        .file("dist/aspect.main.runtime.js", GETTER_ENV_MAIN);
+    reg.publish(&h, &env);
+    h.write("comp1/index.ts", "export const answer: number = 42;\n");
+    h.bit("add comp1");
+    h.bit("install @ci/envs.aspect-env@0.0.1");
+    h.bit("env set comp1 ci.envs/aspect-env@0.0.1");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = cat(&h, &h.ws, &format!("cat-component {R}/comp1"))["head"].as_str().unwrap().to_string();
+    (h, format!("{R}/comp1@{head}"), reg)
+}
+
+/// The getter-API env's pipeline is read (the React env's TypeScript compile and Jest, as Bit 2.2.164 builds it), not
+/// refused with "this.react.getBuildPipe is not a function"; what's left is the preview, which bitx doesn't build for
+/// an aspect-based env yet. The refusal is printed once, under `--log` too.
+#[test]
+fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
+    let (h, id, _reg) = on_getter_env();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --log=info"));
+    assert!(!ok, "{out}");
+    assert!(!out.contains("can't be read") && !out.contains("getBuildPipe"), "the env's pipeline isn't read:\n{out}");
+    assert!(out.contains("teambit.preview/preview:GeneratePreview"), "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("error: bitx sign can't build")).count(), 1, "the error is printed once:\n{out}");
+    // --partial runs the env's pipeline: its tester is the React env's Jest
+    let report = h.root.join("report.json");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --save-report-file {}", report.display()));
+    assert!(ok, "{out}");
+    let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    assert!(r["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "teambit.defender/tester:JestTest"), "{r}");
+}

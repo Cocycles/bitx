@@ -50,17 +50,28 @@ pub(crate) enum Kind {
     Unknown,
 }
 
+/// A package (`name`, `version`, `integrity`) fetched into the store: whether it's there now.
+pub(crate) type Fetch<'a> = Box<dyn Fn(&str, &str, &str) -> bool + Send + Sync + 'a>;
+
 /// Reads packages' kinds from the store, once per version.
-pub(crate) struct Detector {
+pub(crate) struct Detector<'a> {
     store: Option<Store>,
     kinds: Mutex<HashMap<String, Kind>>,
     /// application types the aspects read register (`*.app-type.js`: `name = 'bit-cloud'`)
     app_types: Mutex<BTreeSet<String>>,
+    /// a package not in the store yet is fetched into it (an install's planning: its kind decided now, not by
+    /// planning everything again once the install fetched it)
+    fetch: Option<Fetch<'a>>,
 }
 
-impl Detector {
+impl<'a> Detector<'a> {
     pub(crate) fn new() -> Self {
-        Detector { store: Store::open().ok(), kinds: Mutex::new(HashMap::new()), app_types: Mutex::new(BTreeSet::new()) }
+        Detector { store: Store::open().ok(), kinds: Mutex::new(HashMap::new()), app_types: Mutex::new(BTreeSet::new()), fetch: None }
+    }
+
+    /// A detector that fetches a package missing from the store to read its kind.
+    pub(crate) fn fetching(fetch: Fetch<'a>) -> Self {
+        Detector { fetch: Some(fetch), ..Self::new() }
     }
 
     /// `base` (`name@version`) with its integrity.
@@ -68,7 +79,10 @@ impl Detector {
         if let Some(k) = self.kinds.lock().unwrap().get(base) {
             return *k;
         }
-        let dir = self.store.as_ref().zip(integrity).filter(|(st, i)| st.has(i)).and_then(|(st, i)| st.path_for(i).ok());
+        let fetched = |st: &Store, i: &str| {
+            st.has(i) || self.fetch.as_ref().zip(parse_node_id(base)).is_some_and(|(f, (name, version))| f(&name, &version, i) && st.has(i))
+        };
+        let dir = self.store.as_ref().zip(integrity).filter(|(st, i)| fetched(st, i)).and_then(|(st, i)| st.path_for(i).ok());
         let (kind, types) = match dir {
             Some(d) => package_kind(&d),
             None => (Kind::Unknown, Vec::new()),

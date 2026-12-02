@@ -177,6 +177,22 @@ pub fn lazy_runtime_by_default() {
 }
 
 /// The bitx binary under test: `BITX_E2E_BIN`.
+/// The npm configuration and proxies of the machine running the suite never reach a case: no `npm_config_*` /
+/// `pnpm_config_*` or proxy variables (setup-node's `NPM_CONFIG_USERCONFIG`, a developer's `HTTPS_PROXY`), and npm's
+/// global config read from the case's home (a Homebrew or nvm one would route a case's installs elsewhere). A case
+/// that needs one passes it.
+pub fn isolate_npm_config(c: &mut Command, home: &Path) {
+    const KEYS: [&str; 8] = ["https_proxy", "http_proxy", "proxy", "all_proxy", "no_proxy", "node_extra_ca_certs", "xdg_config_home", "prefix"];
+    for (k, _) in std::env::vars_os() {
+        let k = k.to_string_lossy().to_string();
+        let l = k.to_lowercase();
+        if l.starts_with("npm_config_") || l.starts_with("pnpm_config_") || KEYS.contains(&l.as_str()) {
+            c.env_remove(&k);
+        }
+    }
+    c.env("NPM_CONFIG_GLOBALCONFIG", home.join(".npm-globalconfig"));
+}
+
 pub fn bin() -> PathBuf {
     PathBuf::from(std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"))
 }
@@ -299,6 +315,7 @@ impl Helper {
         for k in ["GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "GITLAB_CI", "TF_BUILD", "TEAMCITY_VERSION", "BUILDKITE", "BITBUCKET_BUILD_NUMBER", "CIRCLECI", "JENKINS_URL", "BITX_CI_FORMAT", "FORCE_COLOR"] {
             c.env_remove(k);
         }
+        isolate_npm_config(&mut c, &self.root.join("home"));
         c
     }
 

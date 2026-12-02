@@ -126,8 +126,9 @@ fn main() {
     // (a failure shows outside any collapsed CI group)
     bit_core::ci_format::end_group();
     if let Err(e) = r {
-        // the log keeps what failed, for `bitx doctor --archive` and bug reports
-        bit_core::progress::log(&format!("error: {e:#}"));
+        // the log keeps what failed, for `bitx doctor --archive` and bug reports (the file only: it's printed below,
+        // and `--log` would print it twice)
+        bit_core::progress::log_file(&format!("error: {e:#}"));
         // BITX_ERROR_TRACE=1 (with RUST_BACKTRACE=1): where the error came from, for bug reports
         if std::env::var_os("BITX_ERROR_TRACE").is_some() {
             eprintln!("{e:?}");

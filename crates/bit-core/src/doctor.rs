@@ -29,9 +29,11 @@ pub const GIT_EXEC: Diagnosis = Diagnosis { name: "validate git exec", descripti
 pub const ORPHAN_REFS: Diagnosis = Diagnosis { name: "check orphan refs", description: "checks for empty internal refs in local workspace", category: "internal store" };
 pub const ENV_SYMLINKS: Diagnosis = Diagnosis { name: "check environment symlinks", description: "validate generated symlinks for workspace environments", category: "local environments" };
 pub const SCOPE_OBJECTS: Diagnosis = Diagnosis { name: "validate scope objects", description: "check if all components have their head version objects", category: "scope integrity" };
+/// bitx's own: the npm registry, credentials and network settings installs use, and where each came from
+pub const NPM_REGISTRY: Diagnosis = Diagnosis { name: "check npm registry config", description: "show the npm registry and network settings installs use, and where each is set", category: "network" };
 
 /// Every diagnosis, in legacy's registration order.
-pub const DIAGNOSES: &[Diagnosis] = &[WORKSPACE_CONFIG, GIT_EXEC, ORPHAN_REFS, ENV_SYMLINKS, SCOPE_OBJECTS];
+pub const DIAGNOSES: &[Diagnosis] = &[WORKSPACE_CONFIG, GIT_EXEC, ORPHAN_REFS, ENV_SYMLINKS, SCOPE_OBJECTS, NPM_REGISTRY];
 
 pub struct ExamineResult {
     pub diagnosis: Diagnosis,
@@ -104,8 +106,45 @@ pub fn examine(d: Diagnosis, t: &Target) -> Result<ExamineResult> {
         n if n == GIT_EXEC.name => Ok(git_exec()),
         n if n == ORPHAN_REFS.name => orphan_refs(t),
         n if n == ENV_SYMLINKS.name => env_symlinks(t),
+        n if n == NPM_REGISTRY.name => Ok(npm_registry(t)),
         _ => scope_objects(t),
     }
+}
+
+/// The registry and network settings an install in the workspace (else the current directory) uses, each with its
+/// source; fails when a registry or credential setting names a `${VAR}` that isn't set, or a CA file can't be read.
+/// Credentials are never shown, only where they're set.
+fn npm_registry(t: &Target) -> ExamineResult {
+    let root = t.workspace.as_ref().map(|w| w.root.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let regs = crate::install::registry::Registries::load(&root, None);
+    let (default, source) = regs.default_registry();
+    let redact = crate::install::npm_config::redact;
+    let mut lines = vec![format!("registry {}/ (from {source})", redact(default))];
+    let auth_line = |url: &str, reg: &str| match regs.auth_header(&format!("{}/", url.trim_end_matches('/')), reg) {
+        Some(h) => format!("  sends {} credentials", h.split(' ').next().unwrap_or("")),
+        None => "  sends no credentials".to_string(),
+    };
+    lines.push(auth_line(default, default));
+    for scope in regs.scopes() {
+        if let Some((r, s)) = regs.scoped_registry(&scope) {
+            lines.push(format!("{scope}:registry {}/ (from {s})", redact(r)));
+            lines.push(auth_line(r, r));
+        }
+    }
+    lines.extend(regs.network().describe());
+    let read: Vec<String> = regs.npm_config().files.iter().filter(|(_, exists)| *exists).map(|(f, _)| f.clone()).collect();
+    let mut problems: Vec<String> = regs
+        .npm_config()
+        .unresolved_auth()
+        .into_iter()
+        .map(|(src, key, vars)| format!("{key} in {src} uses {}, which isn't set", vars.iter().map(|v| format!("${{{v}}}")).collect::<Vec<_>>().join(", ")))
+        .collect();
+    problems.extend(regs.network().warnings.iter().cloned());
+    let data = json!({ "registry": format!("{}/", redact(default)), "source": source, "settings": lines, "configFiles": read });
+    if problems.is_empty() {
+        return ExamineResult::passed(NPM_REGISTRY, Some(data));
+    }
+    ExamineResult::failed(NPM_REGISTRY, data, problems.join("\n"), "set the environment variables the npm config names (or fix the paths), as npm needs them too".into())
 }
 
 /// workspace.jsonc must parse.
