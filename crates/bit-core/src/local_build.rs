@@ -1463,7 +1463,8 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                         .iter()
                         .filter_map(|(id, _, d)| {
                             let krate = crate_of(id)?;
-                            let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+                            // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
+                            let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
                             (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
                         })
                         .collect(),

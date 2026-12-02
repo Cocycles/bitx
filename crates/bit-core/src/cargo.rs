@@ -412,6 +412,20 @@ fn relative_path(from: &Path, to: &Path) -> String {
 }
 
 /// Run `cargo <args>` in `root`, output to the terminal (stderr); `Ok(false)` when cargo failed.
+/// `cargo <args>` in a crate laid out on its own (an isolated build), in its own `target/`: a CARGO_TARGET_DIR the
+/// caller set (CI, a test harness) would send its build and package elsewhere.
+pub fn run_isolated(dir: &Path, args: &[String]) -> Result<bool> {
+    let status = Command::new("cargo")
+        .args(args)
+        .current_dir(dir)
+        .env("CARGO_TARGET_DIR", dir.join("target"))
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .context("running cargo (is the Rust toolchain installed?)")?;
+    Ok(status.success())
+}
+
 pub fn run(root: &Path, args: &[String]) -> Result<bool> {
     let status = Command::new("cargo")
         .args(args)

@@ -775,7 +775,7 @@ impl CoreEnv for Cargo {
         // each crate as a standalone package (workspace inheritance resolved), built on its own
         let only_dirs: Vec<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
         for c in crate::cargo::isolate(&ws.root, &only_dirs, out)? {
-            let (ok, secs) = timed(|| crate::cargo::run(&c.dir, &["build".to_string(), "--quiet".to_string()]))?;
+            let (ok, secs) = timed(|| crate::cargo::run_isolated(&c.dir, &["build".to_string(), "--quiet".to_string()]))?;
             done(Built { name: c.crate_name, ok, how: "cargo build", secs });
         }
         Ok(())
