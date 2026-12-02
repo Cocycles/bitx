@@ -1340,7 +1340,8 @@ mod tests {
 /// Version hash, its rootDir in the workspace)), by their env's own toolchain - compile, the tests of those that have
 /// test files, the isolated build - each Version recording its pipeline report and its artifact (a wheel, a jar) as
 /// the builder records them. Grouped by env: one compile and one test run per env.
-pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Result<BuildReport> {
+/// `only`: run just these tasks (sign's `--tasks`: `test`, `python:test`), the others recorded as skipped; empty: all.
+pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only: &[String]) -> Result<BuildReport> {
     let t0 = Instant::now();
     let mut report = BuildReport::default();
     let repo = Repository::open(&ws.scope_path)?;
@@ -1369,7 +1370,9 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
             native: true,
         };
         let out = out_root.join(lang);
-        let build_how: &str;
+        let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
+        let not_asked = "not among --tasks".to_string();
+        let mut build_how: &str = "build";
         if env.toolchain() == crate::toolchain::Toolchain::Cargo {
             // crates: laid out from their versions (their recorded Cargo.toml, the workspace crates their graphs
             // name, a Cargo.lock from the graphs) and built there with cargo - nothing of the repository needed
@@ -1380,6 +1383,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
             // each task, crate by crate (a failure is its own crate's): cargo's output to the terminal
             let mut run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
                 let start = now();
+                if !wants(name) {
+                    report.tasks.push(task(name, start, &[], Some(not_asked.clone())));
+                    return;
+                }
                 let failed: Vec<(String, String)> = match &laid {
                     Err(e) => list.iter().map(|(_, _, d)| (d.clone(), format!("{e:#}"))).collect(),
                     Ok(l) => list
@@ -1441,21 +1448,29 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
         } else {
             // install: exactly what each version's graph recorded, where the env can (else its regular install)
             let start = now();
-            let install_failed = install_core(ws, &repo, env, &list, &out_root);
-            report.tasks.push(task("install", start, &install_failed, None));
-            errors.insert("install", install_failed);
+            if wants("install") {
+                let install_failed = install_core(ws, &repo, env, &list, &out_root);
+                report.tasks.push(task("install", start, &install_failed, None));
+                errors.insert("install", install_failed);
+            } else {
+                report.tasks.push(task("install", start, &[], Some(not_asked.clone())));
+            }
             // compile
             let start = now();
-            let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
-            report.tasks.push(task("compile", start, &compile_failed, None));
-            errors.insert("compile", compile_failed);
+            if wants("compile") {
+                let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+                report.tasks.push(task("compile", start, &compile_failed, None));
+                errors.insert("compile", compile_failed);
+            } else {
+                report.tasks.push(task("compile", start, &[], Some(not_asked.clone())));
+            }
             // tests: the components with test files, in one run
             let start = now();
             let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
                 let specs = test_files(env, &ws.root.join(d));
                 (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
             }).collect();
-            let test_failed: Vec<(String, String)> = if with_tests.is_empty() {
+            let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
                 Vec::new()
             } else {
                 match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
@@ -1464,20 +1479,29 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)]) -> Re
                     Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
                 }
             };
-            report.tasks.push(task("test", start, &test_failed, with_tests.is_empty().then(|| "no test files".to_string())));
+            let skipped = if !wants("test") { Some(not_asked.clone()) } else { with_tests.is_empty().then(|| "no test files".to_string()) };
+            report.tasks.push(task("test", start, &test_failed, skipped));
             errors.insert("test", test_failed);
             // the isolated build: each component's artifact
             let start = now();
             let named: Vec<(String, String)> = list.iter().map(|(id, _, d)| (d.clone(), id.name.replace('/', "-"))).collect();
             let mut built: Vec<crate::core_envs::Built> = Vec::new();
-            let build_failed: Vec<(String, String)> = match env.build(ws, &named, &out, &mut |b| built.push(b)) {
+            // (the artifact step: `wheel`, `jar`, `build`)
+            let artifact_asked = ["build", "wheel", "jar"].iter().any(|n| wants(n));
+            if !artifact_asked {
+                report.tasks.push(task("build", start, &[], Some(not_asked.clone())));
+                errors.insert("build", Vec::new());
+            }
+            let build_failed: Vec<(String, String)> = if !artifact_asked { Vec::new() } else { match env.build(ws, &named, &out, &mut |b| built.push(b)) {
                 Ok(()) => named.iter().filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok)).map(|(d, _)| (d.clone(), "its build failed (see its output above)".to_string())).collect(),
                 Err(e) => named.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
-            };
-            let build_how_other: &str = built.first().map(|b| b.how).unwrap_or("build");
-            report.tasks.push(task(build_how_other, start, &build_failed, None));
-            errors.insert("build", build_failed);
-            build_how = build_how_other;
+            } };
+            if artifact_asked {
+                let build_how_other: &str = built.first().map(|b| b.how).unwrap_or("build");
+                report.tasks.push(task(build_how_other, start, &build_failed, None));
+                errors.insert("build", build_failed);
+                build_how = build_how_other;
+            }
         }
         // each Version: its pipeline report and artifact
         for (id, hash, dir) in &list {

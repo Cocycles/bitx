@@ -247,8 +247,10 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     // 4. the build, native: never Bit's runtime - each env's own compiler (its TypeScript and tsconfig) as a plain
     // process, then bitx's pack. A sign replaces the version's build data, as legacy's does.
-    if !opts.tasks.is_empty() {
-        bail!("bitx sign --tasks isn't supported yet");
+    // (`--tasks`: only those tasks, for components a core env builds - a crate, a Python project, a Java module;
+    // a JavaScript pipeline doesn't take it yet)
+    if !opts.tasks.is_empty() && !js_versions.is_empty() {
+        bail!("bitx sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
     }
     let originals: Vec<(String, Vec<u8>)> =
         versions.iter().map(|(_, _, h)| Ok((h.clone(), repo.read_compressed(h)?.ok_or_else(|| anyhow!("the Version {h} vanished"))?))).collect::<Result<_>>()?;
@@ -261,7 +263,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })? };
     if !core_versions.is_empty() {
         let items: Vec<(ComponentId, String, String)> = core_versions.iter().filter_map(|(id, _, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
-        let core = crate::local_build::build_core(&ws, &items)?;
+        let core = crate::local_build::build_core(&ws, &items, &opts.tasks)?;
         build.built.extend(core.built);
         build.failed.extend(core.failed);
         build.tasks.extend(core.tasks);
@@ -296,10 +298,11 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     report.build_status = status.to_string();
     // 6. --push: to the components' scopes (into this one with --original-scope: written above). A --partial build
     // (tasks skipped) never reaches bit.cloud: only a scope directory or a self-hosted scope server (tests)
-    if opts.push && opts.partial {
+    if opts.push && (opts.partial || !opts.tasks.is_empty()) {
+        let flag = if opts.partial { "--partial" } else { "--tasks" };
         for (id, _) in &report.objects {
             if matches!(crate::export::resolve_target_in(scope_dir, &id.scope)?, crate::export::Target::Hub) {
-                bail!("--partial skipped build tasks: its builds are never pushed to bit.cloud ({id})");
+                bail!("{flag} skipped build tasks: its builds are never pushed to bit.cloud ({id})");
             }
         }
     }
