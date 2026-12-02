@@ -1003,6 +1003,10 @@ pub(super) struct RunLinks {
 
 impl RunLinks {
     fn from_env() -> Self {
+        // the unit tests check the report's text, not the CI job they run in (GitHub Actions sets these variables)
+        if cfg!(test) {
+            return RunLinks::default();
+        }
         let v = |k: &str| std::env::var(k).ok().map(|x| x.trim().trim_end_matches('/').to_string()).filter(|x| !x.is_empty());
         if let Some(repo) = v("GITHUB_REPOSITORY") {
             let server = v("GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".into());
