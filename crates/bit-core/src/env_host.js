@@ -593,20 +593,28 @@ async function envCompiler(job) {
   envCompilers.set(key, compiler);
   return compiler;
 }
+/** the package directory the compiler writes into (legacy's compiler.getDistDir(): `out` for a VS Code extension's) */
+function compilerDistDir(compiler) {
+  const d = (typeof compiler.getDistDir === 'function' && compiler.getDistDir()) || compiler.distDir || 'dist';
+  const n = path.normalize(String(d)).replace(/[\\/]+$/, '');
+  if (!n || n === '.' || path.isAbsolute(n) || n.split(/[\\/]/).includes('..') || n.split(/[\\/]/)[0] === 'node_modules')
+    throw new Error(`the env's compiler writes into "${d}": not a directory inside the component's package`);
+  return n.replace(/\\/g, '/');
+}
 async function envCompilerProbe(job) {
-  return { compiler: !!(await envCompiler(job)) };
+  const compiler = await envCompiler(job);
+  return { compiler: !!compiler, distDir: compiler ? compilerDistDir(compiler) : undefined };
 }
 /**
  * one component through the env's own compiler, as legacy's ComponentCompiler does: each file the compiler supports
  * through transpileFile (outputs relative to its dist dir), the rest copied when it copies unsupported files, and
  * transpileComponent, which writes into the component's package itself - what it wrote is taken into the output
- * too. Everything lands in job.out, which bitx then makes the package's dist.
+ * too. Everything lands in job.out, which bitx then makes the package's dist dir (the compiler's getDistDir()).
  */
 async function envCompile(job) {
   const compiler = await envCompiler(job);
   if (!compiler) throw new Error(`the env ${job.envId} has no compiler()`);
-  const distDir = (typeof compiler.getDistDir === 'function' && compiler.getDistDir()) || compiler.distDir || 'dist';
-  if (distDir !== 'dist') throw new Error(`the env's compiler writes into "${distDir}": bitx compiles into dist only`);
+  const distDir = compilerDistDir(compiler);
   const compilers = Array.isArray(compiler.compilers) ? compiler.compilers : [compiler];
   const byFile = compilers.some((c) => c && typeof c.transpileFile === 'function');
   const byComponent = compilers.some((c) => c && typeof c.transpileComponent === 'function');
@@ -678,7 +686,7 @@ async function envCompile(job) {
     }
   }
   if (errors.length) throw new Error(`the env's compiler failed:\n${errors.join('\n')}`);
-  return { transpiled, copied };
+  return { transpiled, copied, distDir };
 }
 /** `scope/name@version` as a ComponentID: what a compiler reads of one */
 function componentIdOf(str) {
