@@ -1003,6 +1003,11 @@ pub(super) struct RunLinks {
 
 impl RunLinks {
     fn from_env() -> Self {
+        // (unit tests render reports the same in any CI: the CI running them sets GITHUB_REPOSITORY / GITHUB_RUN_ID)
+        #[cfg(test)]
+        if std::env::var_os("BITX_TEST_CI_LINKS").is_none() {
+            return RunLinks::default();
+        }
         let v = |k: &str| std::env::var(k).ok().map(|x| x.trim().trim_end_matches('/').to_string()).filter(|x| !x.is_empty());
         if let Some(repo) = v("GITHUB_REPOSITORY") {
             let server = v("GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".into());
