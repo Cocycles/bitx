@@ -196,6 +196,9 @@ pub fn build(
                     if in_bitmap || was_specific {
                         cfg["__specific"] = true.into();
                     }
+                    if name == "teambit.pkg/pkg" && !ctx.root.join(crate::workspace::BITMAP).exists() {
+                        drop_derived_package_name(&mut cfg, &entry.id());
+                    }
                     e["config"] = cfg;
                 }
             } else if e["config"].as_object().is_some_and(|c| !c.is_empty()) {
@@ -470,6 +473,18 @@ fn comp_dep_fields(id: &ComponentId, version: &str) -> (String, String, Value) {
         (id.to_string(), "latest".into(), json!({ "scope": id.scope, "name": id.name }))
     } else {
         (format!("{id}@{version}"), version.to_string(), json!({ "scope": id.scope, "name": id.name, "version": version }))
+    }
+}
+
+/// A manifest-mode pkg config's package name (the package.json `name`, which the workspace names the package by) left
+/// out of the snap when it's the name Bit derives from the id anyway: legacy's publisher sends a component whose
+/// recorded pkg config sets `packageJson.name` to an external registry (npm), so Ripple's build would fail publishing
+/// a package bit.cloud's registry already serves. A name of its own is kept, and published like legacy publishes it.
+fn drop_derived_package_name(cfg: &mut Value, id: &ComponentId) {
+    if cfg["packageJson"]["name"].as_str() == Some(crate::deps::detect::default_package_name(id).as_str()) {
+        if let Some(pj) = cfg["packageJson"].as_object_mut() {
+            pj.shift_remove("name");
+        }
     }
 }
 
@@ -775,6 +790,22 @@ fn frontmatter(src: &str) -> Vec<(String, Value)> {
         out.push((k.trim().to_string(), value));
     }
     out
+}
+
+#[cfg(test)]
+mod derived_package_name_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_name_bit_derives_is_left_out() {
+        let id = ComponentId::new("acme.shop", "ui/button");
+        let mut derived = json!({ "packageJson": { "name": "@acme/shop.ui.button", "type": "module" } });
+        drop_derived_package_name(&mut derived, &id);
+        assert_eq!(derived, json!({ "packageJson": { "type": "module" } }));
+        let mut own = json!({ "packageJson": { "name": "@acme/button" } });
+        drop_derived_package_name(&mut own, &id);
+        assert_eq!(own["packageJson"]["name"], "@acme/button");
+    }
 }
 
 #[cfg(test)]
