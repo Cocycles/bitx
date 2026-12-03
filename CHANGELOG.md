@@ -41,9 +41,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
-- `ci verify` compiles crates, Python projects and Java modules in the workspace, where their tests reuse the build,
-  and checks that each builds on its own without compiling it again (a crate's standalone copy resolved by cargo).
-  `bitx build` still builds each in isolation. On bitx's own repository: 7m20s to 2m40s.
+- `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
+  out from their versions) and build it once, with the repository's feature set and target directory: its compiled
+  dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
+  unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
+  bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
+- `test` and `ci verify` run the repository's own test command when its root manifest declares one
+  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml).
 
 ## [0.1.0-alpha.15] - 2026-12-03
 

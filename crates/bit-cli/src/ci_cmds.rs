@@ -1096,9 +1096,9 @@ pub fn verify() -> Result<()> {
     // legacy's build pipeline: each component built on its own, and its tests
     section(&st, "🔨 Build Process");
     // (its tests run in the next section, every component's)
-    // (crates, Python projects, Java modules: compiled in the workspace - the tests reuse it - and checked to build on
-    // their own; JS components in their capsules, as legacy's pipeline)
-    crate::remote_cmds::build_with(&[], None, true, None, None, true, false, true)?;
+    // (each component built on its own, as CI and Ripple build it: crates, Python projects and Java modules laid out
+    // together in one isolated workspace reusing what the repository compiled; JS components in their capsules)
+    crate::remote_cmds::build(&[], None, true, None, None, true, false)?;
     section(&st, "🧪 Tests");
     // every component's tests, like legacy's pipeline (not only the changed ones)
     crate::remote_cmds::test(&[], true, None)?;

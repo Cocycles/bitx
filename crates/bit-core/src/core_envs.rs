@@ -165,11 +165,7 @@ pub trait CoreEnv: Sync {
     fn tests_off(&self, _dir: &Path) -> bool {
         false
     }
-    /// A quick check that each component (dir, name) builds on its own, for `ci verify` (whose compile and tests run in
-    /// the workspace, reusing its build): by default its isolated build itself.
-    fn check_isolated(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
-        self.build(ws, dirs, out, done)
-    }
+
     /// How `bitx test` names its run (`pytest`, `mvn test`).
     fn test_label(&self, ws: &Workspace) -> String;
     /// Whether its tests can run, and why not.
@@ -408,6 +404,10 @@ impl CoreEnv for Python {
         crate::python::pytest(&ws.root).map(|_| ())
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+        // (the repository's own test command, when its root pyproject.toml declares one)
+        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python) {
+            return run_repo_command(&ws.root, &cmd);
+        }
         let python = crate::python::pytest(&ws.root)?;
         let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
         let status = crate::test_runner::exec(
@@ -783,6 +783,10 @@ impl CoreEnv for Cargo {
         crate::platform::which("cargo").map(|_| ()).ok_or_else(|| anyhow::anyhow!("cargo isn't installed (is the Rust toolchain installed?)"))
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+        // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
+        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo) {
+            return run_repo_command(&ws.root, &cmd);
+        }
         // one `cargo test` of the crates, in the Cargo workspace
         let mut cmd = std::process::Command::new("cargo");
         cmd.arg("test").current_dir(&ws.root);
@@ -791,26 +795,44 @@ impl CoreEnv for Cargo {
         }
         Ok(crate::test_runner::exec(&mut cmd)?.success())
     }
-    fn check_isolated(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
-        // each crate laid out on its own (its standalone Cargo.toml, the lock, the root's [patch]) and resolved by
-        // cargo there, without compiling: what an isolated build would fail on first - inheritance, patches, path
-        // dependencies, features - in seconds
-        let only_dirs: Vec<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
-        for c in crate::cargo::isolate(&ws.root, &only_dirs, out)? {
-            if !dirs.iter().any(|(d, _)| ws.root.join(d).file_name() == c.dir.file_name() || crate::cargo::crate_name(&ws.root.join(d)).as_deref() == Some(c.crate_name.as_str())) {
-                continue;
-            }
-            let (ok, secs) = timed(|| crate::cargo::run_isolated(&c.dir, &["metadata".to_string(), "--format-version".to_string(), "1".to_string(), "--quiet".to_string()]))?;
-            done(Built { name: c.crate_name, ok, how: "resolves on its own", secs });
-        }
-        Ok(())
-    }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
-        // each crate as a standalone package (workspace inheritance resolved), built on its own
+        // the crates laid out together in one isolated workspace (as sign lays them out from their versions), each
+        // compiled once, into the repository's own target directory (what's compiled there already is reused); then
+        // each packaged - its `.crate` in `out` - unless no registry would take it (a git dependency with no version)
         let only_dirs: Vec<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
-        for c in crate::cargo::isolate(&ws.root, &only_dirs, out)? {
-            let (ok, secs) = timed(|| crate::cargo::run_isolated(&c.dir, &["build".to_string(), "--quiet".to_string()]))?;
-            done(Built { name: c.crate_name, ok, how: "cargo build", secs });
+        let laid = crate::cargo::lay_out_from_tree(&ws.root, &only_dirs, &out.join(".cargo-workspace"))?;
+        let target = crate::cargo::target_dir(&ws.root);
+        let cargo = |args: &[&str]| -> Result<bool> {
+            let status = std::process::Command::new("cargo").args(args).current_dir(&laid.dir).env("CARGO_TARGET_DIR", &target).stdout(std::process::Stdio::inherit()).status()?;
+            Ok(status.success())
+        };
+        // one build of the whole laid-out workspace (the repository's feature set: its compiled dependencies reused);
+        // only when it fails, each crate on its own, to say which
+        let started = std::time::Instant::now();
+        let all_ok = cargo(&["build", "--quiet", "--workspace"])?;
+        let all_secs = started.elapsed().as_secs_f64();
+        for (_, krate) in &laid.targets {
+            let (ok, secs) = if all_ok { (true, all_secs) } else { timed(|| cargo(&["build", "--quiet", "-p", krate.as_str()]))? };
+            let mut how = "cargo build";
+            let mut ok = ok;
+            if ok && laid.unpackable(krate).is_none() {
+                let packaged = cargo(&["package", "--quiet", "--no-verify", "--allow-dirty", "--exclude-lockfile", "-p", krate.as_str()])?;
+                if packaged {
+                    let dest = out.join(krate);
+                    std::fs::create_dir_all(&dest)?;
+                    for e in std::fs::read_dir(target.join("package")).into_iter().flatten().flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
+                            std::fs::copy(e.path(), dest.join(&n))?;
+                        }
+                    }
+                    how = "cargo build + package";
+                } else {
+                    ok = false;
+                    how = "cargo package";
+                }
+            }
+            done(Built { name: krate.clone(), ok, how, secs });
         }
         Ok(())
     }
@@ -851,6 +873,38 @@ fn recorded_component_pins(ws: &Workspace, e: &crate::workspace::BitMapEntry) ->
         }
     }
     out
+}
+
+/// The command the repository runs its `t` tests with, when its root manifest says (`[workspace.metadata.bit]
+/// test = "..."` in Cargo.toml, `[tool.bit] test = "..."` in pyproject.toml): bitx runs that, as the repository's CI
+/// does, instead of its own run per component.
+pub fn repo_test_command(root: &Path, t: crate::toolchain::Toolchain) -> Option<String> {
+    let read = |file: &str, path: &[&str]| -> Option<String> {
+        let mut v: toml::Value = toml::from_str(&std::fs::read_to_string(root.join(file)).ok()?).ok()?;
+        for k in path {
+            v = v.get(*k)?.clone();
+        }
+        v.as_str().map(String::from).filter(|s| !s.trim().is_empty())
+    };
+    match t {
+        crate::toolchain::Toolchain::Cargo => read("Cargo.toml", &["workspace", "metadata", "bit", "test"]),
+        crate::toolchain::Toolchain::Python => read(crate::python::PYPROJECT, &["tool", "bit", "test"]),
+        crate::toolchain::Toolchain::Java => None,
+    }
+}
+
+/// `cmd` run by the platform's shell in `root`, its output to the terminal.
+fn run_repo_command(root: &Path, cmd: &str) -> Result<bool> {
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    Ok(crate::test_runner::exec(c.current_dir(root))?.success())
 }
 
 /// `a/./b/../c/` → `a/c` (`.` for the root)
