@@ -42,7 +42,9 @@ pub struct AgePolicy {
 
 impl AgePolicy {
     pub fn applies(&self, name: &str, regs: &Registries) -> bool {
-        if self.minutes == 0 || regs.registry_for(name) != super::registry::npm_registry() {
+        // (npm's packages - from npm, or through Bit's default registry, which proxies it; a Bit component's has no
+        // publish times there, so it isn't held back)
+        if self.minutes == 0 || !regs.from_npm(name) {
             return false;
         }
         if self.exempt_scopes.iter().any(|s| name.starts_with(s.as_str())) {
@@ -206,15 +208,6 @@ pub fn resolve(
                         meta_cache.lock().unwrap().insert(name.clone(), v);
                         partial.remove(&name);
                     }
-                }
-                // no version of it satisfies the range on npm: the versions bit.cloud's registry has too (legacy installs
-                // through bit.cloud's registry, which serves a package's versions npm lacks - one published to npm
-                // before, its later versions only to bit.cloud), once per package
-                let npm_lacks = meta_cache.lock().unwrap().get(&name).is_some_and(|m| pick(m, &range, None).is_none() && !m["_withBitVersions"].as_bool().unwrap_or(false));
-                if npm_lacks && regs.registry_for(&name) == super::registry::npm_registry() {
-                    let npm_meta = meta_cache.lock().unwrap().get(&name).cloned().unwrap_or(Value::Null);
-                    let merged = dl.with_bit_versions(regs, &name, npm_meta);
-                    meta_cache.lock().unwrap().insert(name.clone(), merged);
                 }
                 let cache = meta_cache.lock().unwrap();
                 // (its lookup failed: reported in `failed`)
@@ -540,43 +533,6 @@ fn integrity_of(entry: &Value) -> Option<String> {
 }
 
 impl Downloader {
-    /// `npm_meta` (npm's metadata of `name`) with the versions only bit.cloud's registry has added, each recorded as
-    /// served from there ([`Registries::serve_from_bit`]): npm's own versions and dist-tags stay as npm has them (the
-    /// same version can be a different tarball on each). Marked `_withBitVersions` (asked once), unchanged when the
-    /// fallback doesn't apply (an .npmrc routes the scope, `installFromBitDevRegistry: false`, bit.cloud off) or
-    /// bit.cloud's registry doesn't answer for it.
-    pub fn with_bit_versions(&self, regs: &Registries, name: &str, mut npm_meta: Value) -> Value {
-        if npm_meta.is_object() {
-            npm_meta["_withBitVersions"] = Value::Bool(true);
-        }
-        let Some(bit) = regs.bit_fallback_for(name) else { return npm_meta };
-        let url = format!("{bit}/{}", name.replacen('/', "%2F", 1));
-        let bit_meta = match self.get_json_within(regs, &bit, &url, super::registry::ABBREVIATED_METADATA, std::time::Duration::from_secs(15)) {
-            Ok(v) => prune_packument(v),
-            Err(e) => {
-                crate::progress::log(&format!("{name}: bit.cloud's registry: {e:#}"));
-                return npm_meta;
-            }
-        };
-        let mut added = Vec::new();
-        for (version, entry) in bit_meta["versions"].as_object().into_iter().flatten() {
-            if npm_meta["versions"][version.as_str()].is_null() && npm_meta["versions"].is_object() {
-                npm_meta["versions"][version.as_str()] = entry.clone();
-                if let Some(t) = bit_meta["time"][version.as_str()].as_str() {
-                    if npm_meta["time"].is_object() {
-                        npm_meta["time"][version.as_str()] = Value::String(t.to_string());
-                    }
-                }
-                regs.serve_from_bit(name, version);
-                added.push(version.clone());
-            }
-        }
-        if !added.is_empty() {
-            crate::progress::log(&format!("{name}: {} version(s) npm doesn't have, from {bit}: {}", added.len(), added.join(", ")));
-        }
-        npm_meta
-    }
-
     /// The registry's metadata (all versions) of a package: abbreviated, or `full` (with publish times).
     pub fn metadata(&self, regs: &Registries, name: &str, full: bool) -> Result<Value> {
         // a file remote's component: its scope answers, before any registry
@@ -593,30 +549,6 @@ impl Downloader {
             let r = self.get_packument_deadline(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA });
             match r {
                 Ok(v) => return Ok(v),
-                // not on npm: a scoped package may be bit.cloud's (legacy installs through its registry)
-                Err(e) if format!("{e:#}").contains("HTTP 404") => {
-                    // another package of the scope, looked up at the same time, found it on bit.cloud's registry
-                    // while this one was asking npm: the scope is routed there now (without this, the fallback - not
-                    // offered for a scope already routed - was skipped, and the package was reported as not found:
-                    // one of the core templates, a dependency of an env, missing from a cold first install)
-                    let now = regs.registry_for(name);
-                    if now != registry {
-                        let routed = format!("{now}/{}", name.replacen('/', "%2F", 1));
-                        return self.get_packument_deadline(regs, &now, &routed, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA });
-                    }
-                    if let Some(bit) = regs.bit_fallback_for(name) {
-                        let bit_url = format!("{bit}/{}", name.replacen('/', "%2F", 1));
-                        // a short limit: this is a guess, and a registry that stalls must not hold the install up
-                        match self.get_json_within(regs, &bit, &bit_url, super::registry::ABBREVIATED_METADATA, std::time::Duration::from_secs(15)) {
-                            Ok(v) => {
-                                regs.route_scope_to(name, &bit);
-                                return Ok(v);
-                            }
-                            Err(_) => regs.bit_missed(name),
-                        }
-                    }
-                    return Err(e);
-                }
                 // (an answer that stays the same - a refused token - isn't asked again)
                 Err(e) if !super::registry::transient(&format!("{e:#}")) => return Err(e),
                 // (a registry that took the request and never finished answering: once more, not for minutes on end)

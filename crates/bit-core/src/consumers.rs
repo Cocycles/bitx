@@ -373,7 +373,7 @@ pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerR
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (spec.to_string(), None),
     };
-    let regs = crate::install::registry::Registries::load(ws_root, None);
+    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
     let dl = crate::install::registry::Downloader::new();
     let registry = regs.registry_for(&name);
     let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));

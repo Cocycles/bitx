@@ -1012,7 +1012,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         let n = r.failures.len();
         println!(" {} {}", st.red("✖"), st.bold(&format!("install failed: {n} {} couldn't be fetched - node_modules and bit.lock are unchanged", plural(n, "package", "packages"))));
         // every download cut off at one host (a network that blocks it): one message, with the settings bitx used
-        let regs = bit_core::install::registry::Registries::load(&ws.root, None);
+        let regs = bit_core::install::registry::Registries::load(&ws.root, bit_core::remote::GlobalConfig::load().token());
         if let Some(lines) = bit_core::install::registry::unreachable_summary(&r.failures, &regs) {
             let mut lines = lines.into_iter();
             if let Some(head) = lines.next() {

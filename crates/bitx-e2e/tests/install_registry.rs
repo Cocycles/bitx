@@ -1,11 +1,13 @@
 //! Install against the registries: a package no registry has fails the install (it was once reported as installed:
-//! the download step overwrote the resolve's failures), and bitx's fallback to bit.cloud's registry (legacy installs
-//! through it by default, `installFromBitDevRegistry`; bitx asks npm first and falls back to bit.cloud's registry for
-//! a scoped package npm doesn't have).
+//! the download step overwrote the resolve's failures), and Bit's registry as the default (legacy's
+//! `installFromBitDevRegistry`, default true: an unset or npm default registry is replaced with bit.cloud's, which
+//! proxies npm), a custom default registry and an .npmrc's scope routes left as configured.
 //!
 //! Offline: npm and bit.cloud's registry are `bitx scope serve` npm registries on 127.0.0.1 (`BITX_NPM_REGISTRY_URL`,
 //! `BITX_BIT_REGISTRY_URL`), bit.cloud's requiring the user's token (`--require-token`) as it does for a private
-//! scope's packages. Each sits behind a `Front` that records the requests it gets, to assert who was asked what.
+//! scope's packages. Each sits behind a `Front` that records the requests it gets, to assert who was asked what;
+//! bit.cloud's front proxies npm for what its registry doesn't hold, as bit.cloud's does (marking what it forwards,
+//! without the token).
 
 mod common;
 
@@ -26,24 +28,114 @@ fn a_package_no_registry_has_fails_the_install() {
     assert!(!h.path("node_modules/@teambit/bitx-e2e-this-package-does-not-exist").exists());
 }
 
+/// The default case: Bit's registry is the default (legacy's `installFromBitDevRegistry`), serving a Bit component's
+/// package (its own) and an npm package (proxied from npm) alike. bitx never asks npm itself; the token goes to
+/// Bit's registry only (its proxying to npm sends none).
 #[test]
-fn a_bit_cloud_package_installs_without_an_npmrc() {
+fn the_default_installs_bit_and_npm_packages_through_bit_registry() {
     let h = Helper::new();
     let c = Cloud::new(&h);
-    let r = c.install(&h, "install @acme/design.button@1.0.0");
+    c.npm.publish(&h, &Package::new("plain-pkg", "1.0.0"));
+    let r = c.install(&h, "install @acme/design.button@1.0.0 plain-pkg@1.0.0");
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.0.0");
-    // npm was asked first (and 404d); the scope's other package came from bit.cloud's registry too, npm not asked
-    assert!(c.npm_front.asked("/@acme%2fdesign.button"), "{:?}", c.npm_front.heads());
-    assert!(c.bit_front.asked("/@acme%2fdesign.theme"), "{:?}", c.bit_front.heads());
-    assert!(!c.npm_front.asked("design.theme"), "{:?}", c.npm_front.heads());
+    assert_eq!(installed_version(&h, "plain-pkg"), "1.0.0");
+    for part in ["/@acme%2fdesign.button", "/@acme%2fdesign.theme", "/plain-pkg", "/plain-pkg/-/plain-pkg-1.0.0.tgz", "design.button-1.0.0.tgz"] {
+        assert!(c.bit_front.asked(part), "{part}: {:?}", c.bit_front.heads());
+    }
+    assert!(c.bit_front.heads().iter().all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))), "{:?}", c.bit_front.heads());
+    let npm = c.npm_front.heads();
+    assert!(!npm.is_empty() && npm.iter().all(|r| r.contains(PROXIED) && !r.contains(TOKEN)), "bitx asked npm itself: {npm:?}");
 }
 
+/// Without a bit.cloud login, Bit's registry is still the default and serves npm's packages anonymously: no
+/// credentials sent.
 #[test]
-fn the_bit_token_goes_to_bit_clouds_registry_only() {
+fn the_default_works_anonymously() {
+    let h = Helper::new();
+    let c = Cloud::anonymous(&h);
+    c.npm.publish(&h, &Package::new("plain-pkg", "1.0.0"));
+    let r = c.install(&h, "install plain-pkg@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(installed_version(&h, "plain-pkg"), "1.0.0");
+    assert!(c.bit_front.asked("/plain-pkg/-/plain-pkg-1.0.0.tgz"), "{:?}", c.bit_front.heads());
+    assert!(c.bit_front.heads().iter().all(|r| !r.contains("authorization:")), "{:?}", c.bit_front.heads());
+}
+
+/// npm's registry set explicitly (`registry=https://registry.npmjs.org/` in an .npmrc) is replaced too, as legacy does.
+#[test]
+fn npms_registry_set_in_an_npmrc_is_replaced_too() {
     let h = Helper::new();
     let c = Cloud::new(&h);
-    // npm's package, and a scope an .npmrc routes to a registry of its own
+    c.npm.publish(&h, &Package::new("plain-pkg", "1.0.0"));
+    h.write(".npmrc", "registry=https://registry.npmjs.org/\n");
+    let r = c.install(&h, "install plain-pkg@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert!(c.bit_front.asked("/plain-pkg"), "{:?}", c.bit_front.heads());
+}
+
+/// A custom default registry (an Artifactory) is never replaced: every package from it, Bit's registry and npm not
+/// asked, and no bit.cloud token sent to it.
+#[test]
+fn a_custom_default_registry_is_left_alone() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    let art = h.extra_npm_registry("artifactory", &[]);
+    art.publish(&h, &Package::new("plain-pkg", "2.0.0"));
+    art.publish(&h, &Package::new("@acme/design.button", "3.0.0"));
+    let art_front = Front::start(Some(&art.url));
+    h.write(".npmrc", &format!("registry={}/\n", art_front.url));
+    let r = c.install(&h, "install plain-pkg @acme/design.button");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(installed_version(&h, "plain-pkg"), "2.0.0");
+    assert_eq!(installed_version(&h, "@acme/design.button"), "3.0.0");
+    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
+    assert!(c.npm_front.heads().is_empty(), "{:?}", c.npm_front.heads());
+    assert!(art_front.heads().iter().all(|r| !r.contains(TOKEN)), "{:?}", art_front.heads());
+}
+
+/// `installFromBitDevRegistry: false`: npm's registry directly - npm's package from it, a package only Bit's
+/// registry has not found; Bit's registry never asked.
+#[test]
+fn install_from_bit_dev_registry_false_installs_from_npm() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    c.npm.publish(&h, &Package::new("plain-pkg", "1.0.0"));
+    let dr = "\"teambit.dependencies/dependency-resolver\": {";
+    let jsonc = h.read("workspace.jsonc");
+    assert!(jsonc.contains(dr), "{jsonc}");
+    h.write("workspace.jsonc", &jsonc.replacen(dr, &format!("{dr}\n    \"installFromBitDevRegistry\": false,"), 1));
+    let r = c.install(&h, "install @acme/design.button@1.0.0");
+    assert!(!r.ok && r.out.contains("404"), "{}", r.out);
+    let r = c.install(&h, "install plain-pkg@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert!(c.npm_front.asked("/plain-pkg/-/plain-pkg-1.0.0.tgz"), "{:?}", c.npm_front.heads());
+    assert!(c.npm_front.heads().iter().all(|r| !r.contains(PROXIED) && !r.contains(TOKEN)), "{:?}", c.npm_front.heads());
+    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
+}
+
+/// A scope an .npmrc routes to a registry of its own wins over Bit's default registry.
+#[test]
+fn an_npmrc_routed_scope_wins_over_bit_registry() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    let acme = h.extra_npm_registry("acme-registry", &[]);
+    acme.publish(&h, &Package::new("@acme/design.button", "2.0.0"));
+    let acme_front = Front::start(Some(&acme.url));
+    h.write(".npmrc", &format!("@acme:registry={}/\n", acme_front.url));
+    let r = c.install(&h, "install @acme/design.button");
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(installed_version(&h, "@acme/design.button"), "2.0.0");
+    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
+    assert!(c.npm_front.heads().is_empty(), "{:?}", c.npm_front.heads());
+    assert!(acme_front.heads().iter().all(|r| !r.contains(TOKEN)), "the bit.cloud token went to the scope's registry: {:?}", acme_front.heads());
+}
+
+/// The token goes to Bit's registry only: not to npm, nor to a scope's own registry.
+#[test]
+fn the_bit_token_goes_to_bit_registry_only() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
     c.npm.publish(&h, &Package::new("plain-pkg", "1.0.0"));
     let other = h.extra_npm_registry("other-registry", &[]);
     other.publish(&h, &Package::new("@other/util", "1.0.0"));
@@ -61,97 +153,92 @@ fn the_bit_token_goes_to_bit_clouds_registry_only() {
     }
 }
 
-#[test]
-fn an_unreachable_bit_registry_is_asked_once_per_install() {
-    let h = Helper::new();
-    let mut c = Cloud::new(&h);
-    // bit.cloud's registry takes the connection and never answers
-    c.bit_front = Front::start(None);
-    // npm's package depending on another package of the same scope, asked one level later
-    c.npm.publish(&h, &Package::new("@other/root", "1.0.0").manifest(json!({ "dependencies": { "@acme/design.theme": "1.0.0" } })));
-    let started = std::time::Instant::now();
-    let r = c.install(&h, "install @acme/design.button@1.0.0 @other/root@1.0.0");
-    assert!(!r.ok && r.out.contains("@acme/design.button") && r.out.contains("@acme/design.theme"), "{}", r.out);
-    // the first lookup gave up (bounded); the second wasn't sent
-    assert_eq!(c.bit_front.heads().len(), 1, "{:?}", c.bit_front.heads());
-    assert!(started.elapsed() < std::time::Duration::from_secs(29), "{:?}", started.elapsed());
-}
-
-#[test]
-fn a_scope_directory_remote_skips_the_fallback() {
-    let h = Helper::new();
-    let c = Cloud::new(&h);
-    h.remote("acme");
-    let r = c.install(&h, "install @acme/design.button@1.0.0");
-    assert!(!r.ok && r.out.contains("404"), "{}", r.out);
-    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
-}
-
-#[test]
-fn a_scope_server_remote_skips_the_fallback() {
-    let h = Helper::new();
-    let c = Cloud::new(&h);
-    let server = h.serve_remote("acme");
-    h.keep(server);
-    let r = c.install(&h, "install @acme/design.button@1.0.0");
-    assert!(!r.ok && r.out.contains("404"), "{}", r.out);
-    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
-}
-
-#[test]
-fn install_from_bit_dev_registry_false_turns_the_fallback_off() {
-    let h = Helper::new();
-    let c = Cloud::new(&h);
-    let dr = "\"teambit.dependencies/dependency-resolver\": {";
-    let jsonc = h.read("workspace.jsonc");
-    assert!(jsonc.contains(dr), "{jsonc}");
-    h.write("workspace.jsonc", &jsonc.replacen(dr, &format!("{dr}\n    \"installFromBitDevRegistry\": false,"), 1));
-    let r = c.install(&h, "install @acme/design.button@1.0.0");
-    assert!(!r.ok && r.out.contains("404"), "{}", r.out);
-    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
-}
-
-#[test]
-fn an_npmrc_routed_scope_wins_over_the_fallback() {
-    let h = Helper::new();
-    let c = Cloud::new(&h);
-    let acme = h.extra_npm_registry("acme-registry", &[]);
-    acme.publish(&h, &Package::new("@acme/design.button", "2.0.0"));
-    h.write(".npmrc", &format!("@acme:registry={}/\n", acme.url));
-    let r = c.install(&h, "install @acme/design.button");
-    assert!(r.ok, "{}", r.out);
-    assert_eq!(installed_version(&h, "@acme/design.button"), "2.0.0");
-    assert!(c.bit_front.heads().is_empty(), "{:?}", c.bit_front.heads());
-    assert!(c.npm_front.heads().is_empty(), "{:?}", c.npm_front.heads());
-}
-
-/// A package published to npm and to bit.cloud, whose newer version is only on bit.cloud's registry (npm's latest is
-/// older): legacy, installing through bit.cloud's registry, gets it; so does bitx, without an .npmrc - its tarball
-/// from bit.cloud's registry with the user's token, the package's npm versions still from npm. A later install from
-/// bit.lock on a machine without it in the store (it records the version, not the registry) finds it the same way.
+/// A version only Bit's registry has (npm's latest is older): it installs without an .npmrc, its tarball from Bit's
+/// registry with the user's token; a later install from bit.lock on a fresh machine (bit.lock records the version,
+/// not the registry) gets it the same way.
 #[test]
 fn a_version_only_bit_cloud_has_installs_without_an_npmrc() {
     let h = Helper::new();
     let c = Cloud::new(&h);
     c.npm.publish(&h, &Package::new("@acme/design.gap-tokens", "1.0.0"));
-    c.npm.publish(&h, &Package::new("@acme/design.button", "1.0.7"));
     c.bit.publish(&h, &Package::new("@acme/design.button", "1.1.1").manifest(json!({ "dependencies": { "@acme/design.gap-tokens": "^1.0.0" } })));
     let r = c.install(&h, "install @acme/design.button@1.1.1");
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.1.1");
-    assert!(c.npm_front.asked("/@acme%2fdesign.button"), "{:?}", c.npm_front.heads());
     assert!(c.bit_front.asked("/@acme/design.button/-/design.button-1.1.1.tgz"), "{:?}", c.bit_front.heads());
-    // (the dependency npm has comes from npm)
-    assert!(c.npm_front.asked("design.gap-tokens-1.0.0.tgz"), "{:?}", c.npm_front.heads());
-    assert!(c.bit_front.heads().iter().all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))), "{:?}", c.bit_front.heads());
-    assert!(c.npm_front.heads().iter().all(|r| !r.contains(TOKEN)));
+    // (the dependency npm has, through Bit's registry)
+    assert!(c.bit_front.asked("design.gap-tokens-1.0.0.tgz"), "{:?}", c.bit_front.heads());
 
-    // a fresh machine: an empty store, no node_modules - the version from bit.lock, its tarball from bit.cloud's
     std::fs::remove_dir_all(h.path("node_modules")).unwrap();
     let store = h.root.join("fresh-store");
     let r = c.install_with(&h, "install", &[("BITX_STORE", &store.display().to_string())]);
     assert!(r.ok, "{}", r.out);
     assert_eq!(installed_version(&h, "@acme/design.button"), "1.1.1");
+}
+
+/// A bit.lock whose integrity is npm's tarball where Bit's registry serves its own repack of the same version (a
+/// package published to both; bit.lock written by an install from npm directly): the tarball comes from npm, whose
+/// integrity bit.lock records, and the install succeeds without `--accept-registry-integrity`.
+#[test]
+fn npms_tarball_recorded_in_bit_lock_comes_from_npm() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    c.npm.publish(&h, &Package::new("@acme/repacked", "1.0.0").file("index.js", "module.exports = 'npm';\n"));
+    c.bit.publish(&h, &Package::new("@acme/repacked", "1.0.0").file("index.js", "module.exports = 'bit';\n"));
+    let dr = "\"teambit.dependencies/dependency-resolver\": {";
+    let jsonc = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &jsonc.replacen(dr, &format!("{dr}\n    \"installFromBitDevRegistry\": false,"), 1));
+    let r = c.install(&h, "install @acme/repacked@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    // the default again, on a fresh machine
+    let off = "\n    \"installFromBitDevRegistry\": false,";
+    h.write("workspace.jsonc", &h.read("workspace.jsonc").replacen(off, "", 1));
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    let store = h.root.join("fresh-store");
+    let r = c.install_with(&h, "install", &[("BITX_STORE", &store.display().to_string())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(h.read("node_modules/@acme/repacked/index.js").contains("'npm'"));
+    assert!(c.bit_front.asked("repacked-1.0.0.tgz"), "{:?}", c.bit_front.heads());
+}
+
+/// Bit's default registry unreachable (a network that blocks it): one message naming it as Bit's default, proxying
+/// npm, and how to install from npm directly.
+#[test]
+fn an_unreachable_bit_registry_is_reported_as_the_default() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    c.npm.publish(&h, &Package::new("plain-pkg", "1.0.0"));
+    let r = c.install(&h, "install @acme/design.button@1.0.0 plain-pkg@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    // bit.lock's packages, on a fresh machine whose network cuts connections to Bit's registry
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_url = format!("http://{}", dead.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for client in dead.incoming().flatten() {
+            let _ = client.shutdown(std::net::Shutdown::Both);
+        }
+    });
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    let store = h.root.join("fresh-store").display().to_string();
+    let r = c.install_with(&h, "install", &[("BITX_STORE", &store), ("BITX_BIT_REGISTRY_URL", &dead_url)]);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains(&format!("bitx uses: registry {dead_url}/ (from bit.cloud's registry: Bit's default, proxying npm)")), "{}", r.out);
+    assert!(r.out.contains("\"installFromBitDevRegistry\": false"), "{}", r.out);
+}
+
+/// `bitx doctor` names Bit's registry as the default and that it gets the bit.cloud token (never the token itself).
+#[test]
+fn doctor_names_bit_registry_as_the_default() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    let r = c.install(&h, "doctor \"check npm registry config\" --json");
+    assert!(r.ok, "{}", r.out);
+    let v: Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
+    let data = &v["examineResult"]["bareResult"]["data"];
+    assert_eq!(data["source"], "bit.cloud's registry: Bit's default, proxying npm", "{data}");
+    assert_eq!(data["registry"].as_str().unwrap(), format!("{}/", c.bit_front.url), "{data}");
+    assert_eq!(data["bitDefault"], true, "{data}");
+    assert!(data.to_string().contains("sends Bearer credentials") && !r.out.contains(TOKEN), "{data}");
 }
 
 /// A registry that fails the first requests it gets (a 503 from an overloaded proxy, as a cold machine's first
@@ -170,30 +257,6 @@ fn a_registry_that_fails_at_first_is_retried() {
     let pkg = std::fs::canonicalize(h.path("node_modules/flaky-pkg")).unwrap();
     assert!(pkg.parent().unwrap().join("flaky-dep/package.json").exists(), "{}", pkg.display());
     assert!(front.heads().len() > 3, "{:?}", front.heads());
-}
-
-/// Several packages of one scope only bit.cloud's registry has, asked for at once (an env's dependencies, the core
-/// templates): every one of them installs. The first to come back from bit.cloud's registry routes the scope there;
-/// the others, already asking npm, used to get npm's 404 with the fallback no longer offered for a routed scope -
-/// one of them reported missing, or (a dependency's) left out of a cold first install without a word.
-#[test]
-fn a_scope_found_on_bit_cloud_mid_install_serves_all_its_packages() {
-    let h = Helper::new();
-    let mut c = Cloud::new(&h);
-    let names: Vec<String> = (0..10).map(|i| format!("@acme/part-{i}")).collect();
-    for n in &names {
-        c.bit.publish(&h, &Package::new(n, "1.0.0"));
-    }
-    let deps: serde_json::Map<String, Value> = names.iter().map(|n| (n.clone(), json!("^1.0.0"))).collect();
-    c.npm.publish(&h, &Package::new("@other/env-like", "1.0.0").manifest(json!({ "dependencies": deps })));
-    // npm's 404 for one of them comes late: the others have routed the scope to bit.cloud's registry by then
-    c.npm_front = Front::slow_for(&c.npm.url, "part-7", std::time::Duration::from_millis(1500));
-    let r = c.install(&h, "install @other/env-like@1.0.0");
-    assert!(r.ok && !r.out.contains("couldn't resolve"), "{}", r.out);
-    let lock = h.read("bit.lock");
-    for n in &names {
-        assert!(lock.contains(&format!("\"{n}@1.0.0\"")), "{n} missing from bit.lock:\n{}", r.out);
-    }
 }
 
 /// A dependency that didn't resolve is reported, and its dependent isn't recorded in bit.lock as complete: once the
@@ -242,8 +305,8 @@ fn install_force_heals_a_lock_entry_missing_a_dependency() {
 // ---------------------------------------------------------------- npm and bit.cloud's registry, local
 
 /// npm (an empty registry: it 404s every `@acme` package) and bit.cloud's registry (requiring `TOKEN`, holding
-/// `@acme/design.button@1.0.0`, which depends on `@acme/design.theme`), each behind a recording `Front`, and the
-/// case's Bit global config with the user's token.
+/// `@acme/design.button@1.0.0`, which depends on `@acme/design.theme`, and proxying npm for the rest), each behind a
+/// recording `Front`, and the case's Bit global config with the user's token.
 struct Cloud {
     npm: NpmRegistry,
     npm_front: Front,
@@ -255,14 +318,31 @@ struct Cloud {
 
 impl Cloud {
     fn new(h: &Helper) -> Self {
+        Self::with_token(h, Some(TOKEN))
+    }
+
+    /// No bit.cloud login: Bit's registry serves anonymously.
+    fn anonymous(h: &Helper) -> Self {
+        Self::with_token(h, None)
+    }
+
+    fn with_token(h: &Helper, token: Option<&str>) -> Self {
         let npm = h.extra_npm_registry("npm", &[]);
-        let bit = h.extra_npm_registry("bit-registry", &["--require-token", TOKEN]);
+        let bit = match token {
+            Some(t) => h.extra_npm_registry("bit-registry", &["--require-token", t]),
+            None => h.extra_npm_registry("bit-registry", &[]),
+        };
         bit.publish(h, &Package::new("@acme/design.theme", "1.0.0"));
         bit.publish(h, &Package::new("@acme/design.button", "1.0.0").manifest(json!({ "dependencies": { "@acme/design.theme": "^1.0.0" } })));
         let globals = h.root.join("home/bit-globals");
         std::fs::create_dir_all(globals.join("config")).unwrap();
-        std::fs::write(globals.join("config/config.json"), json!({ "user.token": TOKEN }).to_string()).unwrap();
-        let (npm_front, bit_front) = (Front::start(Some(&npm.url)), Front::start(Some(&bit.url)));
+        let config = match token {
+            Some(t) => json!({ "user.token": t }),
+            None => json!({}),
+        };
+        std::fs::write(globals.join("config/config.json"), config.to_string()).unwrap();
+        let npm_front = Front::start(Some(&npm.url));
+        let bit_front = Front::proxy(&bit.url, &npm_front.url);
         Cloud { npm, npm_front, bit, bit_front, globals: globals.display().to_string() }
     }
 
@@ -271,7 +351,7 @@ impl Cloud {
         self.install_with(h, line, &[])
     }
 
-    /// [`Cloud::install`] with more environment variables
+    /// [`Cloud::install`] with more environment variables (a later one wins)
     fn install_with(&self, h: &Helper, line: &str, extra: &[(&str, &str)]) -> Run {
         let mut env: Vec<(&str, &str)> = vec![
             ("BITX_NPM_REGISTRY_URL", &self.npm_front.url),
@@ -290,53 +370,57 @@ fn installed_version(h: &Helper, name: &str) -> String {
     p["version"].as_str().unwrap_or_default().to_string()
 }
 
+/// The header bit.cloud's stand-in adds to what it forwards to npm (and npm's front records): a request npm's front
+/// gets without it came from bitx itself.
+const PROXIED: &str = "x-proxied-by: bit-registry";
+
 /// A server on a free 127.0.0.1 port in front of a registry: it records each request's head (request line and
-/// headers, lowercased) and forwards the request there, relaying the answer - or, without one, takes the connection
-/// and never answers (a registry that stalls).
+/// headers, lowercased) and forwards the request there, relaying the answer - or, as bit.cloud's registry does,
+/// forwards what the registry 404s to npm (`proxy`) - or, without an upstream, takes the connection and never answers.
 struct Front {
     /// the registry's URL through the front (the same path as the registry's)
     url: String,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
+/// Where a front sends requests: its registry, and for what that 404s, the registry it proxies (same path)
+#[derive(Clone)]
+struct Upstreams {
+    first: Option<String>,
+    on_404: Option<String>,
+}
+
 impl Front {
     fn start(upstream: Option<&str>) -> Self {
-        Self::start_failing(upstream, 0)
+        Self::start_with(upstream, None, 0)
+    }
+
+    /// bit.cloud's registry: `registry`'s packages, the rest from `npm` (forwarded without the user's token).
+    fn proxy(registry: &str, npm: &str) -> Self {
+        Self::start_with(Some(registry), Some(npm), 0)
     }
 
     /// A front that answers its first `n` requests with HTTP 503 itself, then forwards like any other.
     fn flaky(upstream: &str, n: usize) -> Self {
-        Self::start_failing(Some(upstream), n)
+        Self::start_with(Some(upstream), None, n)
     }
 
-    /// A front that holds its answer to requests whose line has `part` for `delay` (a slow registry response).
-    fn slow_for(upstream: &str, part: &str, delay: std::time::Duration) -> Self {
-        Self::start_with(Some(upstream), 0, Some((part.to_lowercase(), delay)))
-    }
-
-    fn start_failing(upstream: Option<&str>, fail_first: usize) -> Self {
-        Self::start_with(upstream, fail_first, None)
-    }
-
-    fn start_with(upstream: Option<&str>, fail_first: usize, slow: Option<(String, std::time::Duration)>) -> Self {
+    fn start_with(upstream: Option<&str>, on_404: Option<&str>, fail_first: usize) -> Self {
         let failures_left = Arc::new(std::sync::atomic::AtomicUsize::new(fail_first));
-        let slow = Arc::new(slow);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (upstream_host, path) = match upstream {
-            Some(u) => {
-                let rest = u.strip_prefix("http://").unwrap();
-                let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
-                (Some(host), path)
-            }
-            None => (None, String::new()),
+        let split = |u: &str| {
+            let rest = u.strip_prefix("http://").unwrap();
+            rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()))
         };
+        let path = upstream.map(|u| split(u).1).unwrap_or_default();
+        let ups = Upstreams { first: upstream.map(|u| split(u).0), on_404: on_404.map(|u| split(u).0) };
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let recorded = seen.clone();
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let (seen, upstream, failures_left, slow) = (recorded.clone(), upstream_host.clone(), failures_left.clone(), slow.clone());
-                std::thread::spawn(move || serve_client(client, upstream.as_deref(), &seen, &failures_left, slow.as_ref().as_ref()));
+                let (seen, ups, failures_left) = (recorded.clone(), ups.clone(), failures_left.clone());
+                std::thread::spawn(move || serve_client(client, &ups, &seen, &failures_left));
             }
         });
         Front { url: format!("http://127.0.0.1:{port}{path}"), seen }
@@ -353,17 +437,24 @@ impl Front {
     }
 }
 
+/// One request sent to `upstream` (`host:port`) on a connection of its own, its whole answer.
+fn forward(upstream: &str, lines: &[&str], body: &[u8]) -> Option<Vec<u8>> {
+    let mut up = TcpStream::connect(upstream).ok()?;
+    let mut lines: Vec<&str> = lines.iter().copied().filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+    lines.push("Connection: close");
+    up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).ok()?;
+    up.write_all(body).ok()?;
+    let mut answer = Vec::new();
+    let _ = up.read_to_end(&mut answer);
+    Some(answer)
+}
+
 /// One client connection: its requests, one after another, each forwarded on a connection of its own.
-fn serve_client(mut client: TcpStream, upstream: Option<&str>, seen: &Mutex<Vec<String>>, failures_left: &std::sync::atomic::AtomicUsize, slow: Option<&(String, std::time::Duration)>) {
+fn serve_client(mut client: TcpStream, ups: &Upstreams, seen: &Mutex<Vec<String>>, failures_left: &std::sync::atomic::AtomicUsize) {
     use std::sync::atomic::Ordering;
     loop {
         let Some((head, body)) = read_request(&mut client) else { return };
         seen.lock().unwrap().push(head.to_lowercase());
-        if let Some((part, delay)) = slow {
-            if head.lines().next().is_some_and(|l| l.to_lowercase().contains(part.as_str())) {
-                std::thread::sleep(*delay);
-            }
-        }
         let mut left = failures_left.load(Ordering::SeqCst);
         let fail = loop {
             if left == 0 {
@@ -378,19 +469,27 @@ fn serve_client(mut client: TcpStream, upstream: Option<&str>, seen: &Mutex<Vec<
             let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
             return;
         }
-        let Some(upstream) = upstream else {
+        let Some(upstream) = ups.first.as_deref() else {
             // never answered (the client gives up)
             std::thread::sleep(std::time::Duration::from_secs(60));
             return;
         };
-        let Ok(mut up) = TcpStream::connect(upstream) else { return };
-        let mut lines: Vec<&str> = head.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
-        lines.push("Connection: close");
-        let _ = up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes());
-        let _ = up.write_all(&body);
-        let mut answer = Vec::new();
-        let _ = up.read_to_end(&mut answer);
+        let lines: Vec<&str> = head.split("\r\n").collect();
+        let Some(mut answer) = forward(upstream, &lines, &body) else { return };
+        // (not the registry's: npm's, as bit.cloud's registry proxies it - without the user's token)
+        if let Some(npm) = ups.on_404.as_deref().filter(|_| answer.starts_with(b"HTTP/1.1 404")) {
+            let mut proxied: Vec<&str> = lines.iter().copied().filter(|l| !l.to_lowercase().starts_with("authorization:")).collect();
+            proxied.push(PROXIED);
+            match forward(npm, &proxied, &body) {
+                Some(a) => answer = a,
+                None => return,
+            }
+        }
         if client.write_all(&answer).is_err() {
+            return;
+        }
+        // (a client that asked for it - the stand-in for bit.cloud's, proxying - gets the connection closed)
+        if head.to_lowercase().contains("\r\nconnection: close") {
             return;
         }
     }

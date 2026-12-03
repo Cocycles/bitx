@@ -113,8 +113,8 @@ pub fn populate_compiled(h: &Helper, scope: &str, n: usize) {
     h.bit("compile");
 }
 
-/// `installFromBitDevRegistry: false`: installs never fall back to bit.cloud's registry for a scoped package npm
-/// doesn't have (the e2e cases must not contact bit.cloud).
+/// `installFromBitDevRegistry: false`: installs go to npm's registry directly, never through bit.cloud's (the e2e cases
+/// must not contact bit.cloud).
 pub fn no_bit_cloud(h: &Helper) {
     set_dependency_resolver(h, "installFromBitDevRegistry", json!(false));
 }

@@ -204,7 +204,7 @@ The same command prepares a machine that will lose network access later.
 | Area | What changed |
 | --- | --- |
 | Aspects | One version per aspect per workspace: a workspace aspect is linked from the workspace, others get the policy's range, else their highest version. Off: `"aspectsAsPeers": false`. |
-| Install | Repeat installs are no-ops. Transient registry errors are retried. Versions only on bit.cloud resolve without an `.npmrc`. |
+| Install | Repeat installs are no-ops. Transient registry errors are retried. Installs go through bit.cloud's registry by default, as in legacy, so packages and versions only on bit.cloud resolve without an `.npmrc`. |
 | New versions | Versions published in the last 24 hours aren't picked unless `minimumReleaseAge` is set. Your own scopes are exempt. |
 | API verdicts | `status`, `api --diff`, `tag` and `ci merge` share them: breaking, feature, compatible, review. `@internal` exports are ignored, and `@beta` breaks are reviews. |
 | Lanes | `status` suggests snap and lists the dependents that will be auto-snapped. `lane import` and `switch` finish fetching in the background. |
@@ -225,7 +225,7 @@ The same command prepares a machine that will lose network access later.
 | `lockfile` | `"pnpm"` keeps `pnpm-lock.yaml` in sync with `bit.lock`, in the legacy install's form (with `rootComponents`): a legacy `bit install` keeps it as is, and bitx keeps a legacy-written one. |
 | `legacyRoots` | Also write `.bit_roots` |
 | `minimumReleaseAge`, `minimumReleaseAgeExclude` | Release-age policy, in minutes (default 1440) |
-| `installFromBitDevRegistry` | `false` stops looking up packages on bit.cloud |
+| `installFromBitDevRegistry` | Default `true`: as in legacy, bit.cloud's registry replaces an unset or npm default registry and serves npm's packages too. `false` installs from npm directly. A custom default registry is never replaced. |
 | `allowScripts` | Install-script policy, as in legacy |
 
 `teambit.git/ci` keys: `useExplicitBumpKeywords`, `useConventionalCommitsForVersionBump`.
@@ -247,7 +247,7 @@ The same command prepares a machine that will lose network access later.
 | `BITX_STATUS_LIVE` | `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
 | `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
-| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs) |
+| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |
 | `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |
 | `BITX_CODEQUALITY_REPORT` | GitLab Code Quality report path |
 | `BITX_GIT_CONTEXT_PROVIDERS` | Send the git context from non-GitHub CIs |

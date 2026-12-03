@@ -168,6 +168,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   preload (a network guard, an env scrub) runs in `run`'s apps, dev servers, build tasks and tests; `BITX_COMMAND` names
   the running command. `NODE_OPTIONS` itself always reaches them unchanged.
 
+### Changed
+
+- `install` goes through bit.cloud's registry by default, as legacy Bit does (`installFromBitDevRegistry`, default
+  `true`): when the default registry is unset or npm's, bit.cloud's registry (or the `registry` in Bit's config)
+  takes its place and serves npm's packages too, with your bit.cloud token sent to it when you're logged in, and
+  anonymous access otherwise. A custom default registry (an Artifactory) and an `.npmrc`'s scope routes are never
+  replaced; `installFromBitDevRegistry: false` installs from npm directly. This replaces asking npm first and falling
+  back to bit.cloud. A `bit.lock` that records npm's tarball of a package bit.cloud repacks still installs: that
+  tarball comes from npm. `bitx doctor` and the "couldn't reach" message name bit.cloud's registry as Bit's default.
+
 ## [0.1.0-alpha.15] - 2026-12-03
 
 ### Added
