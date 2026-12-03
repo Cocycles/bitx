@@ -123,9 +123,9 @@ while read -r h f; do
 done <"$T/rel-1.0.0/SHA256SUMS"
 cmp -s "$T/rel-1.0.0/SHA256SUMS" "$(obj download/v1.0.0/SHA256SUMS)" || fail "SHA256SUMS published as is"
 sums_at=$(log_line download/v1.0.0/SHA256SUMS)
-for f in $(awk '{print $2}' "$T/rel-1.0.0/SHA256SUMS"); do
+while read -r _ f; do
   [ "$(log_line "download/v1.0.0/$f")" -lt "$sums_at" ] || fail "$f uploaded after SHA256SUMS"
-done
+done <"$T/rel-1.0.0/SHA256SUMS"
 [ "$(log_line install.sh)" -gt "$sums_at" ] && [ "$(log_line install.ps1)" -gt "$sums_at" ] || fail "pointers before the version was complete"
 [ "$(log_line latest)" -gt "$(log_line install.sh)" ] && [ "$(log_line latest)" -gt "$(log_line install.ps1)" ] || fail "latest not last"
 [ "$(cat "$(obj latest)")" = 1.0.0 ] || fail "latest holds 1.0.0"
@@ -136,7 +136,7 @@ ok "first publish: all files match, SHA256SUMS after the archives, pointers afte
 grep -q "^download/v1.0.0/bitx-1.0.0-x86_64-unknown-linux-musl.tar.gz|application/gzip|attachment; filename=\"bitx-1.0.0-x86_64-unknown-linux-musl.tar.gz\"|public, max-age=31536000, immutable|0$" "$FAKE_GCS_LOG" || fail "tar.gz metadata"
 grep -q "^download/v1.0.0/bitx-1.0.0-x86_64-pc-windows-msvc.zip|application/zip|attachment; " "$FAKE_GCS_LOG" || fail "zip metadata"
 grep -q "^download/v1.0.0/SHA256SUMS|text/plain; charset=utf-8|inline; filename=\"SHA256SUMS\"|public, max-age=31536000, immutable|0$" "$FAKE_GCS_LOG" || fail "SHA256SUMS metadata"
-[ -z "$(grep '^download/' "$FAKE_GCS_LOG" | grep -v '|0$')" ] || fail "a versioned upload without --if-generation-match=0"
+if grep '^download/' "$FAKE_GCS_LOG" | grep -qv '|0$'; then fail "a versioned upload without --if-generation-match=0"; fi
 grep -q "^latest|text/plain; charset=utf-8|inline; filename=\"latest\"|public, no-cache, max-age=0|$" "$FAKE_GCS_LOG" || fail "latest metadata"
 ok "metadata: types, dispositions, immutable versions with a generation precondition, pointers not cached"
 
