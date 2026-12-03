@@ -82,8 +82,6 @@ pub struct CompileReport {
     pub host_files: usize,
     /// env → (profile label, components)
     pub envs: BTreeMap<String, (String, usize)>,
-    /// Cargo crates built with `cargo build` (names, whether it succeeded)
-    pub cargo: Option<(Vec<String>, bool)>,
     pub ms: u128,
 }
 
@@ -108,7 +106,8 @@ pub fn compile(ws: &Workspace, only: &[String], force: bool) -> Result<CompileRe
 pub fn warm_host(ws: &Workspace, host: &crate::env_host::EnvHost) {
     let (Ok(repo), Ok(bitmap)) = (Repository::open(&ws.scope_path), ws.bitmap()) else { return };
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, &[]);
     // (one job per compiler: envs of different versions often share one package)
     let mut sent = std::collections::HashSet::new();
@@ -149,35 +148,24 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let all_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     report.components = targets.len();
-    // Cargo crates: built by cargo, once, not by the JS pipeline
-    let (crates, targets): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| ws.root.join(&t.root_dir).join("Cargo.toml").is_file());
-    if !crates.is_empty() {
-        let names: Vec<String> = crates.iter().filter_map(|t| crate::cargo::crate_name(&ws.root.join(&t.root_dir))).collect();
-        let mut args = vec!["build".to_string()];
-        for n in &names {
-            args.push("-p".into());
-            args.push(n.clone());
+    // crates, Python projects, Java modules: built by their core env's toolchain, once per env, not by the JS
+    // pipeline (a missing toolchain fails its components, not the rest of the workspace)
+    let mut targets = targets;
+    for env in crate::core_envs::all() {
+        let (mine, rest): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| crate::core_envs::for_dir(&ws.root, &ws.root.join(&t.root_dir)).is_some_and(|e| e.toolchain() == env.toolchain()));
+        targets = rest;
+        if mine.is_empty() {
+            continue;
         }
-        // a missing toolchain fails the crates, not the rest of the workspace
-        let ok = match crate::cargo::run(&ws.root, &args) {
-            Ok(ok) => {
-                if !ok {
-                    for t in &crates {
-                        report.errors.push((t.id.clone(), "cargo build failed (see its output above)".into()));
-                    }
-                }
-                ok
+        let dirs: Vec<String> = mine.iter().map(|t| t.root_dir.clone()).collect();
+        let failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+        for t in &mine {
+            if let Some((_, why)) = failed.iter().find(|(d, _)| *d == t.root_dir) {
+                report.errors.push((t.id.clone(), why.clone()));
             }
-            Err(e) => {
-                for t in &crates {
-                    report.errors.push((t.id.clone(), format!("{e:#}")));
-                }
-                false
-            }
-        };
-        report.compiled += if ok { crates.len() } else { 0 };
-        report.envs.insert("cargo".into(), ("cargo build".into(), crates.len()));
-        report.cargo = Some((names, ok));
+        }
+        report.compiled += mine.len() - failed.len();
+        report.envs.insert(env.toolchain().name().into(), (env.compile_label(ws).into(), mine.len()));
     }
 
     // workspace envs first: their components' compiler setup is read from the envs' compiled dist. And what the envs
@@ -482,7 +470,8 @@ fn select(ws: &Workspace, e: &crate::workspace::BitMapEntry, only: &[String]) ->
 pub(crate) fn component_envs(ws: &Workspace) -> Result<Vec<(ComponentId, String, Option<(String, String)>)>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     Ok(make_targets(ws, &repo, &entries, &[]).into_iter().map(|t| (t.id, t.root_dir, t.env)).collect())
 }
 
@@ -989,7 +978,8 @@ pub(crate) fn typescript_targets(ws: &Workspace, only: &[String]) -> Result<Vec<
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets
@@ -1010,7 +1000,8 @@ pub(crate) fn env_compilers(ws: &Workspace, only: &[String]) -> Result<Vec<EnvCo
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets

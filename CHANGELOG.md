@@ -6,6 +6,33 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- **Python, Rust and Java/Kotlin components**, next to JavaScript ones, in manifest mode. A component is a package
+  folder: a `pyproject.toml` project (a uv workspace's members, a repository of independent projects, or the root's
+  own), a crate (a Cargo workspace's members and the crates its `[patch]` points at), a Maven module or a Gradle
+  project. Names come from package names (crate, PyPI project, Maven artifactId, Gradle project); `bitx init` takes
+  the default scope from the git remote. Python and Java are on where `workspace.jsonc` lists them in `languages`.
+- `status`, `impact` and the dependency graph read each language's manifests: the workspace components a project
+  depends on, imports of another component its manifest doesn't declare (only module-level Python imports; what only
+  tests import becomes a dev dependency), and API changes (Python, Rust, Java and Kotlin public APIs). A cycle of
+  Python projects (Python's packaging allows it) is shown, not an issue.
+- `tag` writes each component's new version where its build reads it: `[project] version`, a dynamic version's file
+  (hatch, pdm, setuptools, flit), `Cargo.toml`, a pom or a Gradle build, and the pins other components have on it. A
+  version computed from git tags (hatch-vcs, setuptools-scm, uv-dynamic-versioning) is recorded and handed to the
+  build; one that isn't semver (a release script's placeholder) isn't rewritten.
+- Each version records its dependency graph (`dependenciesGraphRef`, schema `bitx/1`, packages by purl with their
+  hashes), its package name and the registries its manifest publishes to - for a crate, also the `Cargo.toml` it
+  builds with outside the repository.
+- `sign` builds Python projects and crates from their versions alone, as Ripple runs it: exactly the packages the
+  graph recorded (markers evaluated for the build's interpreter, git dependencies at their locked commit), projects
+  resolved by different locks in separate environments, and a wheel or `.crate` artifact. `--tasks` runs only the
+  tasks named (not for JavaScript pipelines yet).
+- `import` of a crate or a Python project into another workspace: the workspace components it needs come along as
+  source, and it joins that workspace's Cargo or uv members.
+- Core envs `cocycles.envs/python`, `cocycles.envs/java` and `cocycles.envs/rust`; `export` refuses components on
+  them until the `cocycles` scopes exist on bit.cloud (crates keep their current env for now, and export as before).
+
 ## [0.1.0-alpha.15] - 2026-12-03
 
 ### Added

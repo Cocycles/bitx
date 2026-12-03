@@ -49,7 +49,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
         out.push_str(&format!("   {}\n", st.yellow(&format!("API not checked: {}", crate::pretty::one_line_reason(e)))));
     }
     if units.is_empty() {
-        out.push_str(&format!("   {}\n", st.dim("no units: none of the workspace's manifests declares a package (package.json workspaces, pnpm-workspace.yaml, Cargo.toml members)")));
+        out.push_str(&format!("   {}\n", st.dim("no units: none of the workspace's manifests declares a package (package.json workspaces, pnpm-workspace.yaml, Cargo.toml members, a uv workspace's members)")));
         return out;
     }
 
@@ -130,6 +130,13 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
         for r in &problem_rows {
             out.push_str(r);
             out.push('\n');
+        }
+    }
+    // cycles Python allows: information, not issues
+    if !report.allowed_cycles.is_empty() {
+        out.push_str(&format!("\n {} {}\n", st.bold("CYCLES"), st.dim(&format!("{} · Python allows them; their units are tagged together", report.allowed_cycles.len()))));
+        for cy in &report.allowed_cycles {
+            out.push_str(&format!("   {} {}\n", st.dim("↻"), st.dim(&cy.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(" → "))));
         }
     }
     let warned: Vec<&ComponentStatus> = c.iter().filter(|s| !s.warnings.is_empty()).collect();

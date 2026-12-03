@@ -782,6 +782,97 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
         crate::progress::log(&format!("snap: {n} dependencies graphs in {:?}", t.elapsed()));
     }
+    // crates, Python projects: each version's dependency graph, read from its language's own lock (uv.lock,
+    // Cargo.lock - the tool's source of truth) - in bitx's own schema, which legacy Bit skips
+    {
+        let version_of: HashMap<ComponentId, String> = preps.iter().map(|p| (p.s.id.clone(), p.name.clone())).collect();
+        // rootDir → the version it has after this snap (a path dependency's requirement, in a crate's recorded manifest)
+        // (a vendored crate's: upstream's, from its Cargo.toml - its Bit version isn't its Cargo version)
+        let vendored = crate::cargo::vendored_dirs(&ws.root);
+        let dir_versions: HashMap<String, String> = bitmap
+            .entries
+            .iter()
+            .map(|e| {
+                let dir = crate::core_envs::normalize(e.root_dir());
+                let v = if vendored.contains(&dir) {
+                    crate::workspace::manifest_version::cargo_read(&ws.root, &ws.root.join(e.root_dir())).unwrap_or_default()
+                } else {
+                    version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string())
+                };
+                (dir, v)
+            })
+            .collect();
+        // per lock (its env, the directory it's in: a uv workspace's one, or an independent project's own)
+        type LockKey = (crate::toolchain::Toolchain, std::path::PathBuf);
+        let mut locks: HashMap<LockKey, Option<Value>> = HashMap::new();
+        // per lock: a workspace package's lock purl → (`id@version`, its purl at that version)
+        let mut components: HashMap<LockKey, HashMap<String, (String, String)>> = HashMap::new();
+        // every lock the components are resolved by
+        let entries: Vec<&crate::workspace::bitmap::BitMapEntry> = bitmap.entries.iter().filter(|e| e.is_available_on_current_lane()).collect();
+        for e in &entries {
+            let dir = ws.root.join(e.root_dir());
+            let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
+            let t = (env.toolchain(), env.lock_root(&ws.root, &dir));
+            locks.entry(t.clone()).or_insert_with(|| env.lock_graph(&t.1).map(|(_, g)| g));
+        }
+        // each lock's workspace packages that are workspace components - also one another lock resolves (an independent
+        // project's path dependency on a sibling: langchain-openai's lock has langchain-core from ../core)
+        for (key, lock) in &locks {
+            let Some(lock) = lock else { continue };
+            for e in &entries {
+                let dir = ws.root.join(e.root_dir());
+                let Some(env) = crate::core_envs::for_dir(&ws.root, &dir).filter(|env| env.toolchain() == key.0) else { continue };
+                let Some(name) = env.lock_name(&dir) else { continue };
+                let Some(old) = lock["roots"][name.as_str()].as_str() else { continue };
+                let version = version_of.get(&e.id()).cloned().unwrap_or_else(|| e.version().to_string());
+                if version.is_empty() {
+                    continue;
+                }
+                // (a vendored crate's package stays at upstream's version: only its component is at the snap's)
+                let renamed = if vendored.contains(&crate::core_envs::normalize(e.root_dir())) { old.to_string() } else { format!("{}@{version}", old.rsplit_once('@').map(|(p, _)| p).unwrap_or(old)) };
+                components.entry(key.clone()).or_default().insert(old.to_string(), (format!("{}@{version}", e.id()), renamed));
+            }
+        }
+        for (b, p) in built.iter_mut().zip(preps.iter()) {
+            if p.s.pending_delete {
+                continue;
+            }
+            let dir = ws.root.join(p.entry.root_dir());
+            let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
+            let key = (env.toolchain(), env.lock_root(&ws.root, &dir));
+            let t = env.toolchain();
+            let (Some(Some(lock)), Some(name)) = (locks.get(&key), env.lock_name(&dir)) else { continue };
+            let Some(root) = lock["roots"][name.as_str()].as_str() else { continue };
+            // (the toolchain's version, asked once per workspace; the requirement, the component's own)
+            let tools = env.toolchains(&ws.root, &dir);
+            // (a crate's Cargo.toml with its workspace inheritance resolved: what sign builds it with)
+            let mut manifests = serde_json::Map::new();
+            if t == crate::toolchain::Toolchain::Cargo {
+                if let Some(m) = crate::cargo::resolved_manifest(&ws.root, &dir) {
+                    let is_vendored = vendored.contains(&crate::core_envs::normalize(p.entry.root_dir()));
+                    manifests.insert("Cargo.toml".into(), Value::String(crate::cargo::at_versions(&m, p.entry.root_dir(), &dir_versions, is_vendored)));
+                }
+            }
+            // (a Python project's build backend honours the repository's .gitignore files above it - dagster
+            // force-includes a `tags/` package its root ignores: the rules that apply anywhere below, for sign)
+            if t == crate::toolchain::Toolchain::Python {
+                if let Some(rules) = crate::python::inherited_ignores(&ws.root, &dir) {
+                    manifests.insert(".gitignore".into(), Value::String(rules));
+                }
+            }
+            let mut workspace = serde_json::Map::new();
+            if t == crate::toolchain::Toolchain::Cargo {
+                if let Some(cfg) = crate::cargo::workspace_config(&ws.root) {
+                    workspace.insert("Cargo.toml".into(), Value::String(cfg));
+                }
+            }
+            if let Some(bytes) = crate::toolchain::version_graph(lock, root, components.get(&key).unwrap_or(&HashMap::new()), &tools, &manifests, &workspace) {
+                let src = RawObject::source(bytes);
+                b.v["dependenciesGraphRef"] = src.hash.clone().into();
+                b.sources.push(src);
+            }
+        }
+    }
     {
         let bit_dir = ws.root.join("node_modules").join(crate::install::BIT_RUNTIME);
         // (each component's file contents read in parallel)

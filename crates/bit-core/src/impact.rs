@@ -421,15 +421,16 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let tree = if prefix.is_empty() { commit.clone() } else { format!("{commit}:{prefix}") };
     // only what reading the changed components' APIs needs, not the whole repository (thousands of files a large repo
     // pays seconds to minutes for): nothing when no component changed; the changed components' folders when they're
-    // crates (their APIs are read from their own sources); every component's folder and the root's own files when a
+    // crates, Python projects or Java modules (their APIs are read from their own sources); every component's folder and the root's own files when a
     // JavaScript package changed (TypeScript follows imports across packages); the whole tree for a package root
     if seed_ids.is_empty() {
         let _ = std::fs::remove_dir_all(&tmp);
         return Ok(BaseApiChanges { seeds: seed_ids, api_changes: BTreeMap::new(), types: Default::default() });
     }
     let entry_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id);
-    let is_crate = |dir: &str| ws.root.join(dir).join("Cargo.toml").is_file() && !ws.root.join(dir).join("package.json").is_file();
-    let js_seed = seed_ids.iter().filter_map(|id| entry_of(id)).any(|e| !is_crate(e.root_dir()));
+    // (a crate's, a Python project's, a Java module's API is read from its own sources)
+    let own_toolchain = |dir: &str| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(dir)).is_some();
+    let js_seed = seed_ids.iter().filter_map(|id| entry_of(id)).any(|e| !own_toolchain(e.root_dir()));
     let whole = bitmap.entries.iter().any(|e| e.is_package_root() || e.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && js_seed);
     let mut pathspecs: Vec<String> = Vec::new();
     if !whole {
@@ -502,8 +503,7 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
             let mut changes = crate::api::package_diff(&before, &now);
             // the exports left to inference: TypeScript compares what syntax can't see (a JS/TS package's only: a
             // crate's, a Python project's or a Java module's types are read from their own sources)
-            let js_package = now_dir.join("package.json").is_file() || !now_dir.join("Cargo.toml").is_file();
-            if js_package {
+            if crate::toolchain::Toolchain::of(&ws.root, &now_dir).is_none() {
                 let probes = crate::api::typescript_probes(&before, &now, &changes, true);
                 changes.extend(probes);
                 typescript_items.extend(crate::api::typescript_items(&ws.root, &tmp, &id.to_string(), &before, &before_dir, &now, &now_dir, &changes));
@@ -633,11 +633,8 @@ pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
         .and_then(|pj| pj["name"].as_str().map(String::from))
-        .or_else(|| {
-            let src = std::fs::read_to_string(d.join("Cargo.toml")).ok()?;
-            let v: toml::Value = toml::from_str(&src).ok()?;
-            v.get("package")?.get("name")?.as_str().map(String::from)
-        });
+        // a crate's, a Python project's, a Java module's published name
+        .or_else(|| crate::toolchain::Toolchain::of_dir(&d).and_then(|t| crate::core_envs::of(t).package_name(&d)));
     let leaf = std::path::Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).filter(|l| l != ".");
     let mut candidates: Vec<String> = Vec::new();
     if let Some(n) = &name {

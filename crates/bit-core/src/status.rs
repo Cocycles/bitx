@@ -75,6 +75,12 @@ pub struct ComponentStatus {
     pub duplicate_package: Option<String>,
     /// non-blocking issues
     pub warnings: Vec<&'static str>,
+    /// imports of other workspace components its manifest doesn't declare (crates, Python projects, Java modules):
+    /// `file -> imported name (component)`
+    pub undeclared_imports: Vec<String>,
+    /// the workspace components its manifest depends on (crates, Python projects, Java modules), and whether only
+    /// optionally (dev, test, an extra)
+    pub manifest_deps: Vec<(ComponentId, bool)>,
     /// when the workspace version was created (epoch ms) and by whom
     pub version_date: Option<i64>,
     pub version_author: Option<String>,
@@ -168,6 +174,9 @@ impl ComponentStatus {
         if !self.removed_deps.is_empty() {
             out.push(("RemovedDependencies", self.removed_deps.clone()));
         }
+        if !self.undeclared_imports.is_empty() {
+            out.push(("UndeclaredDependencies", self.undeclared_imports.clone()));
+        }
         if let Some(env) = &self.removed_env {
             out.push(("RemovedEnv", vec![env.clone()]));
         }
@@ -193,6 +202,9 @@ pub struct StatusReport {
     pub lane_merge: bool,
     /// dependency cycles among workspace components
     pub circular: Vec<Vec<ComponentId>>,
+    /// dependency cycles Python allows (every member a Python project: pip and uv install them), shown, not blocking;
+    /// their members are tagged together
+    pub allowed_cycles: Vec<Vec<ComponentId>>,
     /// local versions not exported yet (workspace-tracked or on the lane)
     pub staged: Vec<Staged>,
     /// hidden lane updateDependents pending export
@@ -401,6 +413,25 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
         .collect::<Result<_>>()?;
     components.sort_by(|a, b| a.id.cmp(&b.id));
     lap(&format!("{} components", components.len()));
+    // crates, Python projects and Java modules: the workspace components their manifests depend on (npm packages'
+    // come from their imports, above)
+    let dirs: Vec<(ComponentId, String)> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
+    // (and what they import of each other without declaring it)
+    let crate::toolchain::ManifestGraph { deps: manifest_deps, dev_only, mut undeclared, .. } = crate::toolchain::manifest_graph(&ws.root, &dirs);
+    for c in components.iter_mut() {
+        for d in manifest_deps.get(&c.id).into_iter().flatten() {
+            if !c.fs_component_deps.contains(d) {
+                c.fs_component_deps.push(d.clone());
+            }
+            c.manifest_deps.push((d.clone(), dev_only.contains(&(c.id.clone(), d.clone()))));
+        }
+        if let Some(u) = undeclared.remove(&c.id) {
+            c.undeclared_imports = u;
+        }
+    }
+    if !manifest_deps.is_empty() {
+        lap("manifest dependencies");
+    }
     // a tracked component whose package the workspace policy also lists (install.main.runtime's
     // addDuplicateComponentAndPackageIssue); removed components and the workspace root don't count
     let policy: std::collections::BTreeSet<String> = {
@@ -450,7 +481,15 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             }
         }
     }
-    let circular = find_cycles(&graph);
+    // (a cycle through a dev-only edge - a test depending on its dependent, Cargo's dev-dependencies, Gradle's
+    // testImplementation - is one the build tools allow)
+    let circular = if dev_only.is_empty() {
+        find_cycles(&graph)
+    } else {
+        let runtime: HashMap<ComponentId, Vec<ComponentId>> =
+            graph.iter().map(|(c, ds)| (c.clone(), ds.iter().filter(|d| !dev_only.contains(&(c.clone(), (*d).clone()))).cloned().collect())).collect();
+        find_cycles(&runtime)
+    };
     // a dependency deleted in this workspace (bitx delete): its dependents have the RemovedDependencies issue
     let deleted: HashSet<ComponentId> = components.iter().filter(|c| c.locally_removed).map(|c| c.id.clone()).collect();
     if !deleted.is_empty() {
@@ -510,6 +549,11 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             c.removed_deps.extend(removed);
         }
     }
+    // (a cycle of Python projects: Python's packaging allows it - airflow's apache-airflow, core and providers -
+    // shown, not an issue)
+    let dir_of: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
+    let python = |id: &ComponentId| dir_of.get(id).is_some_and(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)) == Some(crate::toolchain::Toolchain::Python));
+    let (allowed_cycles, circular): (Vec<Vec<ComponentId>>, Vec<Vec<ComponentId>>) = circular.into_iter().partition(|cy| cy.iter().all(python));
     // a component in a cycle has the CircularDependencies issue (legacy: a tag blocker, --ignore-issues lifts it)
     for cycle in &circular {
         for c in components.iter_mut().filter(|c| cycle.contains(&c.id)) {
@@ -588,7 +632,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let mut during_merge: Vec<ComponentId> = unmerged.into_iter().collect();
     during_merge.sort();
     let lane_merge = ws.scope_path.join("last-merged").is_dir();
-    Ok(StatusReport { components, during_merge, lane_merge, circular, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None, api_error: None })
+    Ok(StatusReport { components, during_merge, lane_merge, circular, allowed_cycles, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None, api_error: None })
 }
 
 /// Whether `version` of a component is soft-removed in its scope, as legacy's ModelComponent.isRemoved decides it:
@@ -883,7 +927,7 @@ fn component_status(
         }
         // the same link/dist warnings as a snapped component (legacy reports them for new ones too); never for
         // the workspace root, it isn't linked or compiled
-        if !dir.join("Cargo.toml").is_file() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
+        if crate::toolchain::Toolchain::of(&ws.root, &dir).is_none() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
             // manifest mode: the repo's package manager links the workspace packages, and not into the root
             // node_modules - pnpm links each one only into the node_modules of the packages depending on it (an
             // app nothing depends on is linked nowhere, nor needs to be). A dependent that can't resolve one has
@@ -959,10 +1003,10 @@ fn component_status(
         st.env_not_loaded = st.issues.env.clone().and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
-    // a Cargo crate is never linked into node_modules)
+    // a crate or a Python project is never linked into node_modules)
     let pkg_dir = ws.root.join("node_modules").join(package_name_of(&version, &st.id));
-    let is_crate = dir.join("Cargo.toml").is_file();
-    if is_crate || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+    let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
+    if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
     } else if !pkg_dir.exists() {
         // (manifest mode: see the new component's case)
         if !ws.is_manifest_mode() {

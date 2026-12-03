@@ -175,7 +175,9 @@ fn a_cargo_workspace_lists_its_crates() {
     let v = h.status();
     let core = unit(&v["units"], "my-scope/core");
     assert_eq!(core["manifestType"], "crate");
-    assert_eq!(core["kindReason"], "a library crate (lib.rs)");
+    // server's path dependency on it: a library others in the workspace use
+    assert_eq!(core["kindReason"], "imported by 1 workspace unit");
+    assert_eq!(core["dependents"], 1);
 }
 
 #[test]
