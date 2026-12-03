@@ -126,5 +126,6 @@ fn bitx_test_scripts_get_the_preload() {
     assert!(r.out.contains("money tests ran"), "{}", r.out);
     let recs = records(&log);
     assert!(!recs.is_empty(), "{}", r.out);
-    assert!(recs.iter().all(|r| r["command"] == "test" && r["nodeOptions"] == prefix), "{recs:?}");
+    // first in NODE_OPTIONS; the caller's own (a CI runner's --max-old-space-size) follow it
+    assert!(recs.iter().all(|r| r["command"] == "test" && r["nodeOptions"].as_str().is_some_and(|o| o == prefix || o.starts_with(&format!("{prefix} ")))), "{recs:?}");
 }
