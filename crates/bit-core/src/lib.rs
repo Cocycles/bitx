@@ -48,6 +48,7 @@ pub mod move_component;
 pub mod ui;
 pub mod children;
 pub mod impact;
+pub mod search;
 pub mod consumers;
 pub mod apps;
 pub mod compile;

@@ -49,6 +49,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `sign`, `update-dependencies` and `_tag` build, `package-manager.cache` is the package store (`BITX_STORE` wins);
   the aspect-capsule keys (`use_dated_capsules`, `capsules_scopes_aspects_base_dir`) are ignored, bitx doesn't load
   aspects into capsules.
+- `search` asks bit.cloud as well as the workspace, as legacy's search does: bit.cloud's results are filtered by the
+  owner of the workspace's default scope (`--owners` names others, `--skip-auto-owner` none), a failed query is listed
+  while the others answer, and `BITX_BIT_CLOUD=off` searches the workspace only.
 
 ### Changed
 
