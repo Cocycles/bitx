@@ -180,8 +180,10 @@ fn is_leftover(name: &str) -> bool {
     name.contains(".tmp") || name.contains(".trash-") || name.contains(".old-")
 }
 
-/// The integrities (as store paths: `<algo>/<xx>/<rest>`) of the packages the current runtime projects installed:
-/// every integrity their bit.lock records.
+/// The integrities (as store paths: `<algo>/<xx>/<rest>`) of the packages the current runtime uses: every integrity
+/// its projects' bit.lock records, and the packages this bitx pins in the store itself
+/// ([`crate::ui::runtime::STORE_PINS`]: the prebuilt UI and preview runtime, the schema extractor's TypeScript - by
+/// their recorded integrity, so `bitx store install-runtime`'s are kept however long nothing used them).
 fn runtime_packages(runtime: &Path, current: &[String]) -> HashSet<PathBuf> {
     fn collect(v: &serde_json::Value, out: &mut HashSet<PathBuf>) {
         match v {
@@ -201,6 +203,11 @@ fn runtime_packages(runtime: &Path, current: &[String]) -> HashSet<PathBuf> {
     for name in current {
         if let Ok(v) = crate::workspace::manifest::read_lock_value(&runtime.join(name)) {
             collect(&v, &mut out);
+        }
+    }
+    for (_, (name, version)) in crate::ui::runtime::STORE_PINS {
+        if let Some(i) = super::registry::cached_integrity(name, version) {
+            collect(&serde_json::Value::String(i), &mut out);
         }
     }
     out

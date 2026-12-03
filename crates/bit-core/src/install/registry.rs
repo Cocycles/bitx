@@ -352,6 +352,17 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
     Some(lines)
 }
 
+/// Where [`Downloader::dist_integrity`] records `name@version`'s integrity once it looked it up
+fn integrity_cache_file(name: &str, version: &str) -> PathBuf {
+    crate::platform::bitx_dir().join("cache").join("integrity").join(crate::hash::sha1_hex(format!("{name}@{version}").as_bytes()))
+}
+
+/// `name@version`'s integrity as [`Downloader::dist_integrity`] recorded it (a published version's never changes), without
+/// the registry: None when it was never looked up on this machine
+pub fn cached_integrity(name: &str, version: &str) -> Option<String> {
+    std::fs::read_to_string(integrity_cache_file(name, version)).ok().map(|s| s.trim().to_string()).filter(|i| !i.is_empty())
+}
+
 /// `~/.bitx/store/v1/<sha512-hex>/` holds an extracted package (the tarball's `package/` contents).
 pub struct Store {
     pub root: PathBuf,
@@ -616,8 +627,8 @@ impl Downloader {
         }
         // a published version's integrity never changes: one looked up before, whose tarball the store holds, is
         // known without the registry (an install from dependency graphs - bitx sign - works offline on a warm store)
-        let cache = crate::platform::bitx_dir().join("cache").join("integrity").join(crate::hash::sha1_hex(format!("{name}@{version}").as_bytes()));
-        if let Some(i) = std::fs::read_to_string(&cache).ok().map(|s| s.trim().to_string()).filter(|i| Store::open().is_ok_and(|st| st.has(i))) {
+        let cache = integrity_cache_file(name, version);
+        if let Some(i) = cached_integrity(name, version).filter(|i| Store::open().is_ok_and(|st| st.has(i))) {
             return Ok(i);
         }
         let i = self.dist_integrity_uncached(regs, name, version)?;

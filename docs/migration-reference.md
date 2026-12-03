@@ -163,6 +163,34 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 `bitx install --frozen` fails instead of changing `bit.lock`. Jobs that only snap and export can set
 `BITX_RUNTIME=lazy`.
 
+**Bit's runtime ahead of time.** Bit's runtime (~1 GB in `~/.bitx/runtime`) otherwise downloads on first use: during
+`bitx install` when the workspace's envs need it, else on the first command that runs Bit's code. `bitx store
+install-runtime` downloads it now, outside any workspace, with the default preview and the core templates. It reads
+the same npm configuration as an install (`.npmrc`, `npm_config_*`, proxies), does nothing when the runtime is
+current, and updates an outdated one in place. `--json` reports what it installed. Pruning never removes what it
+installed: it all counts as in use by the current runtime.
+
+In a Docker image (an import capsule, a CI image):
+
+```dockerfile
+RUN npm i -g @cocycles/bitx && bitx store install-runtime
+```
+
+To warm a CI cache in a setup step, key it on the bitx version: the runtime only changes with it. (`bitx start`'s
+prebuilt UI goes to `~/.bitx/store`, which the store cache above holds.)
+
+```yaml
+- id: bitx
+  run: echo "version=$(bitx --version)" >> "$GITHUB_OUTPUT"
+- uses: actions/cache@v4
+  with:
+    path: ~/.bitx/runtime
+    key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
+- run: bitx store install-runtime
+```
+
+The same command prepares a machine that will lose network access later.
+
 <!-- TODO(maintainers): recommend whether to cache ~/.bitx/runtime in CI (the generated files don't). -->
 
 ## Behaviour differences
@@ -175,7 +203,7 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | API verdicts | `status`, `api --diff`, `tag` and `ci merge` share them: breaking, feature, compatible, review. `@internal` exports are ignored, and `@beta` breaks are reviews. |
 | Lanes | `status` suggests snap and lists the dependents that will be auto-snapped. `lane import` and `switch` finish fetching in the background. |
 | Build caches | Preview and lint results are reused per component (`~/.bitx/cache/tasks`). `clear-cache` clears them, and `BITX_TASK_CACHE=0` turns them off. |
-| Store | Pruned daily at the end of an install: packages unused for 30 days and runtimes unused for 7. `bitx store prune [--dry-run] [--max-age-days N]`. |
+| Store | Pruned daily at the end of an install: packages unused for 30 days and runtimes unused for 7. `bitx store prune [--dry-run] [--max-age-days N]`. `bitx store install-runtime` downloads Bit's runtime ahead of time. |
 | Export | Runs no lint or type checks. |
 | Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
 | Keychain | Opt-in (`BITX_KEYCHAIN=1`) |

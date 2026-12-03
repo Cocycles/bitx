@@ -20,6 +20,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` (from this release's tag on).
 - A post-release workflow (`install-smoke`) installs each published release with install.sh (sh, dash), install.ps1,
   npm and Homebrew on Linux, macOS and Windows, and checks the version, the detected install method and `--help`.
+- `store install-runtime`: downloads Bit's runtime ahead of time, with the default preview, the core templates and the
+  prebuilt UI, outside any workspace, for Docker images, CI cache warm-up and machines that go offline. It uses the
+  install's npm configuration, does nothing when the runtime is current and updates an outdated one in place.
+  `--json` reports what it installed. `--version` accepts only the Bit version bitx runs on. Store pruning keeps the
+  prebuilt UI, the preview runtime and the schema extractor's TypeScript as packages the runtime uses, however long
+  they go unused.
 
 ### Changed
 

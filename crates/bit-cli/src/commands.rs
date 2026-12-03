@@ -1828,6 +1828,17 @@ enum StoreCmd {
         #[arg(long, hide = true)]
         auto: bool,
     },
+    /// download Bit's runtime ahead of time, outside any workspace (Docker images, CI cache warm-up, machines going
+    /// offline): Bit's runtime, the default preview, the core templates and the prebuilt UI - what commands otherwise
+    /// install on first use. Nothing to do when it's current; an outdated one is updated in place
+    #[command(name = "install-runtime")]
+    InstallRuntime {
+        /// the Bit version to install the runtime of: only the one this bitx runs on is accepted
+        #[arg(long, value_name = "BIT_VERSION")]
+        version: Option<String>,
+        #[arg(short, long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3158,6 +3169,7 @@ impl Cli {
                 Ok(())
             }
             Cmd::Store(StoreCmd::Prune { max_age_days, dry_run, json, .. }) => crate::system_cmds::store_prune(max_age_days, dry_run, json),
+            Cmd::Store(StoreCmd::InstallRuntime { version, json }) => crate::system_cmds::store_install_runtime(version.as_deref(), json),
             Cmd::Test { args, unmodified, all, junit } => warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::test(&args, unmodified || all, junit.as_deref())),
             Cmd::Ide { endpoint, body } => crate::ide::run(&endpoint, body),
             Cmd::External(args) => passthrough(args),

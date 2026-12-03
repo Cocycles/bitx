@@ -61,16 +61,23 @@ pub fn package_files(root: &Path, (name, version): (&str, &str)) -> Result<PathB
     if let Some(d) = installed(root, name, version) {
         return Ok(d);
     }
+    store_package(root, (name, version)).map(|(dir, _)| dir)
+}
+
+/// A package's files in the package store, downloaded when the store doesn't have them (true: downloaded now), from
+/// the registries configured for `root` (its .npmrc, the user's, npm_config_*: as an install there)
+fn store_package(root: &Path, (name, version): (&str, &str)) -> Result<(PathBuf, bool)> {
     let token = crate::remote::GlobalConfig::load().token();
     let regs = Registries::load(root, token);
     let store = Store::open()?;
     let dl = Downloader::new();
     let integrity = dl.dist_integrity(&regs, name, version)?;
-    if !store.has_and_mark(&integrity) {
+    let fetched = !store.has_and_mark(&integrity);
+    if fetched {
         super::console::get().line(&format!(" {} {name}@{version} (once, into ~/.bitx)", super::console::get().dim("fetching")));
         dl.fetch_into_store(&regs, &store, name, version, &integrity, true).with_context(|| format!("fetching {name}@{version}"))?;
     }
-    store.path_for(&integrity)
+    Ok((store.path_for(&integrity)?, fetched))
 }
 
 /// The prebuilt workspace UI (workspace.html, static/…)
@@ -90,32 +97,164 @@ pub fn default_preview(root: &Path) -> Option<PathBuf> {
     if let Some(d) = installed(root, DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1) {
         return Some(d);
     }
+    let project = own_default_preview().map_err(|e| super::console::get().detail(&format!("{e:#}"))).ok()?;
+    Some(project.join("node_modules").join(DEFAULT_PREVIEW.0))
+}
+
+/// The default preview's package in its project (what makes the project complete)
+fn default_preview_ready(project: &Path) -> bool {
+    project.join("node_modules").join(DEFAULT_PREVIEW.0).join("package.json").exists()
+}
+
+/// bitx's own install of the default preview (its project in ~/.bitx/runtime), installed when it isn't there
+fn own_default_preview() -> Result<PathBuf> {
     let project = runtime_dir().join(DEFAULT_PREVIEW_PROJECT);
-    let ready = |project: &Path| project.join("node_modules").join(DEFAULT_PREVIEW.0).join("package.json").exists();
     let console = super::console::get();
     let mut pkgs = vec![format!("{}@{}", DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1)];
     pkgs.extend(DEFAULT_PREVIEW_HOST.iter().map(|s| s.to_string()));
     let announce = || console.line(&format!(" {} the default preview (once, into ~/.bitx)", console.dim("installing")));
-    let project = ensure_project(&project, "the default preview", &ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
-        .map_err(|e| console.detail(&format!("{e:#}")))
-        .ok()?;
-    Some(project.join("node_modules").join(DEFAULT_PREVIEW.0))
+    ensure_project(&project, "the default preview", &default_preview_ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
 }
 
 /// The project with the core templates and starters (`bitx templates`, `create`, `new`), installed once
 /// into ~/.bitx: the directory their packages resolve from
 pub fn generators() -> Result<PathBuf> {
     let project = runtime_dir().join(generators_project());
-    // every package it installs (one missing - an interrupted install - would fail every template listing)
-    let ready = |project: &Path| {
-        GENERATORS.iter().all(|spec| {
-            let name = spec.rsplit_once('@').map(|(n, _)| n).filter(|n| !n.is_empty()).unwrap_or(spec);
-            project.join("node_modules").join(name).join("package.json").exists()
-        })
-    };
     let pkgs: Vec<String> = GENERATORS.iter().map(|s| s.to_string()).collect();
     let announce = || crate::progress::phase("installing the core templates (once, into ~/.bitx)", 0);
-    ensure_project(&project, "the core templates", &ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
+    ensure_project(&project, "the core templates", &generators_ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
+}
+
+/// Every package the core templates' project installs (one missing - an interrupted install - would fail every
+/// template listing)
+fn generators_ready(project: &Path) -> bool {
+    GENERATORS.iter().all(|spec| {
+        let name = spec.rsplit_once('@').map(|(n, _)| n).filter(|n| !n.is_empty()).unwrap_or(spec);
+        project.join("node_modules").join(name).join("package.json").exists()
+    })
+}
+
+/// The packages this bitx uses from the package store itself, not through a runtime project (what each is, and
+/// the package): the prebuilt UI and preview runtime, and the schema extractor's TypeScript. In use by the current
+/// runtime for pruning, as its projects' packages are.
+pub const STORE_PINS: [(&str, (&str, &str)); 3] = [("the prebuilt workspace UI", UI), ("the prebuilt preview runtime", PREVIEW), ("TypeScript for API schemas", TYPESCRIPT)];
+
+/// One part of what [`install_ahead`] puts on the machine
+#[derive(Debug, serde::Serialize)]
+pub struct RuntimePart {
+    /// what it is, in words ("Bit's runtime", "the default preview"…)
+    pub what: String,
+    /// its package, `name@version`
+    pub package: String,
+    pub path: PathBuf,
+    /// installed (or fetched) now: it wasn't on the machine
+    pub installed: bool,
+}
+
+/// What [`install_ahead`] did
+#[derive(Debug, serde::Serialize)]
+pub struct RuntimeInstall {
+    /// the Bit version of the runtime
+    pub version: String,
+    /// where the runtime projects are (~/.bitx/runtime)
+    pub path: PathBuf,
+    /// anything was installed now
+    pub installed: bool,
+    /// Bit's runtime was updated in place to the release's tree
+    pub updated: bool,
+    /// Bit's runtime is outdated and wasn't updated now: what uses it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<String>,
+    pub components: Vec<RuntimePart>,
+    /// the bytes of its files (each file once)
+    pub bytes: u64,
+}
+
+/// `bitx store install-runtime`: everything this bitx would otherwise install into ~/.bitx on first use, installed
+/// now - Bit's runtime (an outdated one updated in place to the release's tree: [`update_in_place`]), the default
+/// preview, the core templates, and the prebuilt UI and preview bundles and the schema extractor's TypeScript in the
+/// package store - each with the same install, locks and registries as on demand. Needs no workspace. What's there
+/// and current is left as it is.
+pub fn install_ahead() -> Result<RuntimeInstall> {
+    let ver = crate::install::bit_runtime_version();
+    let rt = runtime_dir();
+    std::fs::create_dir_all(&rt).with_context(|| format!("creating {}", rt.display()))?;
+    let mut parts = Vec::new();
+
+    let had = own_bit_core().is_some();
+    let (mut updated, mut deferred) = (false, None);
+    if had && outdated() {
+        match update_in_place()? {
+            RuntimeStep::Updated => updated = true,
+            RuntimeStep::Deferred(why) => deferred = Some(why),
+            _ => {}
+        }
+    }
+    let nm = bit_core()?;
+    parts.push(RuntimePart { what: "Bit's runtime".into(), package: format!("{}@{ver}", crate::install::BIT_RUNTIME), path: nm.parent().map(Path::to_path_buf).unwrap_or(nm), installed: !had });
+
+    let preview = rt.join(DEFAULT_PREVIEW_PROJECT);
+    let had = project_complete(&preview, &default_preview_ready);
+    let preview = own_default_preview()?;
+    parts.push(RuntimePart { what: "the default preview".into(), package: format!("{}@{}", DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1), path: preview, installed: !had });
+
+    let templates = rt.join(generators_project());
+    let had = project_complete(&templates, &generators_ready);
+    let templates = generators()?;
+    parts.push(RuntimePart { what: "the core templates".into(), package: format!("generators@{GENERATORS_VERSION}"), path: templates, installed: !had });
+
+    for (what, pkg) in STORE_PINS {
+        let (path, fetched) = store_package(&rt, pkg)?;
+        parts.push(RuntimePart { what: what.into(), package: format!("{}@{}", pkg.0, pkg.1), path, installed: fetched });
+    }
+    let bytes = parts.iter().map(|p| part_size(&p.path, p.installed || updated)).sum();
+    Ok(RuntimeInstall { version: ver, path: rt, installed: parts.iter().any(|p| p.installed), updated, deferred, components: parts, bytes })
+}
+
+/// Written in a runtime project by `bitx store install-runtime`: the bytes of its files, so a run with nothing to
+/// install doesn't walk ~1 GB of files again to report its size
+const SIZE_MARKER: &str = ".bitx-size";
+
+/// The bytes of the files under `path`: a runtime project's recorded ones ([`SIZE_MARKER`]) unless it changed now
+/// (`changed`) or has none, else counted (and recorded)
+fn part_size(path: &Path, changed: bool) -> u64 {
+    let marker = path.join(SIZE_MARKER);
+    let in_runtime = path.starts_with(runtime_dir());
+    if in_runtime && !changed {
+        if let Some(n) = std::fs::read_to_string(&marker).ok().and_then(|s| s.trim().parse().ok()) {
+            return n;
+        }
+    }
+    let n = disk_size(std::iter::once(path));
+    if in_runtime {
+        let _ = std::fs::write(&marker, n.to_string());
+    }
+    n
+}
+
+/// The bytes of the files under `roots`, each file once (a hard link counted at its first path); links not followed
+fn disk_size<'a>(roots: impl Iterator<Item = &'a Path>) -> u64 {
+    fn walk(p: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+        let Ok(meta) = std::fs::symlink_metadata(p) else { return 0 };
+        if meta.file_type().is_symlink() {
+            return 0;
+        }
+        if meta.is_dir() {
+            return std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| walk(&e.path(), seen)).sum();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 && !seen.insert((meta.dev(), meta.ino())) {
+                return 0;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = &seen;
+        meta.len()
+    }
+    let mut seen = std::collections::HashSet::new();
+    roots.map(|r| walk(r, &mut seen)).sum()
 }
 
 /// Bit's runtime's node_modules (bitx's own install, in ~/.bitx/runtime) when it's there already - never installing
