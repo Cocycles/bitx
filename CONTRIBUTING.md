@@ -15,11 +15,11 @@ real workspaces and for the e2e suite (envs run their own compilers, testers and
 cargo build --release -p bit-cli
 ```
 
-The binary is `target/release/bit` (`bit.exe` on Windows). Its CLI name is `bitx`: the npm package installs it as
-`bitx`, and bvm can install it as `bit`. You can link or copy it under either name:
+The binary is `target/release/bitx` (`bitx.exe` on Windows), the name the npm package, Homebrew, the installers and
+cargo install it under; bvm can install it as `bit`. You can link or copy it under either name:
 
 ```sh
-ln -s "$PWD/target/release/bit" ~/.local/bin/bitx
+ln -s "$PWD/target/release/bitx" ~/.local/bin/bitx
 bitx --version
 ```
 

@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(d("/opt/tools/bitx", Some(m), &[]), Method::Installer { dir: p("/opt/tools"), source: Some("https://mirror.example/bitx/releases".into()) });
         assert_eq!(d("/home/u/.bvm/versions/0.1.0/bitx", None, &[]), Method::Bvm);
         assert_eq!(d("/home/u/.cargo/bin/bitx", None, &[]), Method::Cargo);
-        assert_eq!(d("/home/u/src/bitx/target/release/bit", None, &[]), Method::Unknown);
+        assert_eq!(d("/home/u/src/bitx/target/release/bitx", None, &[]), Method::Unknown);
     }
 
     #[test]

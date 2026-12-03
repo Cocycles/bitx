@@ -398,12 +398,12 @@ mod tests {
         );
         // cargo: the release's tag, into the same root
         assert_eq!(
-            line("/home/u/.cargo/bin/bit", &Method::Cargo, None, Some("0.1.0")),
+            line("/home/u/.cargo/bin/bitx", &Method::Cargo, None, Some("0.1.0")),
             format!("cargo install --locked --git {REPO} --tag v0.1.0 --root /home/u/.cargo bit-cli")
         );
-        assert!(line("/home/u/.cargo/bin/bit", &Method::Cargo, None, None).starts_with("manual: "));
+        assert!(line("/home/u/.cargo/bin/bitx", &Method::Cargo, None, None).starts_with("manual: "));
         assert!(line("/home/u/.bvm/versions/1/bit", &Method::Bvm, None, None).contains("bvm upgrade --next"));
-        assert!(line("/src/bitx/target/release/bit", &Method::Unknown, None, None).contains("build from source"));
+        assert!(line("/src/bitx/target/release/bitx", &Method::Unknown, None, None).contains("build from source"));
     }
 
     #[test]

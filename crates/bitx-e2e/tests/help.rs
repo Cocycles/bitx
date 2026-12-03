@@ -60,7 +60,6 @@ fn in_a_bitmap_workspace_the_workspace_flow() {
     assert!(out.contains("ws · lane my-scope/dev\n") && out.contains("bitx snap") && !out.contains("bitx tag") && out.contains("bitx lane merge main"), "{out}");
     // `bit help` is the same page; a command's help is still clap's
     assert_eq!(bit_in(&h, &h.ws, &["help"]), out);
-    // (`bit.exe` on Windows)
     assert!(usage(&bit_in(&h, &h.ws, &["help", "status"]), "status"));
     assert!(usage(&bit_in(&h, &h.ws, &["status", "--help"]), "status"));
 }

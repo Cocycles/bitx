@@ -57,8 +57,8 @@ jobs:
         run: |
           set -euo pipefail
           if command -v shellcheck >/dev/null; then shellcheck scripts/install.sh scripts/test-install.sh scripts/homebrew-formula.sh scripts/release-archives.sh; fi
-          scripts/test-install.sh target/release/bit
-          if [ "$RUNNER_OS" = Linux ]; then INSTALL_SH_SHELL=dash scripts/test-install.sh target/release/bit; fi
+          scripts/test-install.sh target/release/bitx
+          if [ "$RUNNER_OS" = Linux ]; then INSTALL_SH_SHELL=dash scripts/test-install.sh target/release/bitx; fi
           if command -v pwsh >/dev/null; then
             pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e); if ($e) { $e; exit 1 }'
           fi
@@ -75,7 +75,7 @@ jobs:
           set -euxo pipefail
           # (Linux's 8 GB runners: Node capped at 1.5 GB a process - the runtime's builds ask for 8 GB)
           if [ "$RUNNER_OS" = Linux ]; then export NODE_OPTIONS=--max-old-space-size=1536; fi
-          BITX="$GITHUB_WORKSPACE/target/release/bit"
+          BITX="$GITHUB_WORKSPACE/target/release/bitx"
           WS="$RUNNER_TEMP/ws"
           mkdir -p "$WS/crates/core/src" "$WS/packages/hello"
           cd "$WS"
@@ -124,7 +124,7 @@ jobs:
         run: |
           cargo build --release -p bit-cli
           BITX_E2E_BIN=unused E2E_PACK=dist/e2e ./scripts/e2e.sh
-          cp "target/release/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )" dist/e2e/
+          cp "target/release/bitx$( [ "$RUNNER_OS" = Windows ] && echo .exe )" dist/e2e/
           # (a tar keeps the executables' modes: an artifact's zip doesn't)
           tar -cf e2e.tar -C dist e2e
       - uses: actions/upload-artifact@v4
@@ -177,7 +177,7 @@ jobs:
         run: |
           set -euxo pipefail
           EXE=""; if [ "$RUNNER_OS" = Windows ]; then EXE=.exe; fi
-          BITX="$GITHUB_WORKSPACE/dist/e2e/bit$EXE"
+          BITX="$GITHUB_WORKSPACE/dist/e2e/bitx$EXE"
           W="$RUNNER_TEMP/warm"
           # a fresh workspace each try: a registry that didn't answer once (one shard of six) isn't the suite's failure
           warm() {
@@ -197,7 +197,7 @@ jobs:
       - name: end-to-end suite (shard ${{ matrix.shard }}/${{ matrix.of }})
         shell: bash
         run: |
-          export BITX_E2E_BIN="$GITHUB_WORKSPACE/dist/e2e/bit$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
+          export BITX_E2E_BIN="$GITHUB_WORKSPACE/dist/e2e/bitx$( [ "$RUNNER_OS" = Windows ] && echo .exe )"
           export E2E_BINS="$GITHUB_WORKSPACE/dist/e2e/bins.txt"
           # one test file at a time, `threads` tests at once; Node capped a process (Bit's runtime builds ask for
           # 8 GB): 1.5 GB on Linux's 8 GB runners - 4 tests' Node processes at 3 GB each ran one out of memory and

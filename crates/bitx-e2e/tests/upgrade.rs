@@ -179,7 +179,7 @@ fn the_installer_reruns_into_the_same_directory() {
 #[test]
 fn cargo_installs_the_latest_release_tag_into_the_same_root() {
     let root = case_dir();
-    let exe = place(&root, &format!(".cargo/bin/{}", if cfg!(windows) { "bit.exe" } else { "bit" }));
+    let exe = place(&root, &format!(".cargo/bin/{}", if cfg!(windows) { "bitx.exe" } else { "bitx" }));
     assert_eq!(installed_by(&root, &exe), "cargo");
     let cargo_root = root.join(".cargo").display().to_string();
     let latest = serve_json(r#"{"tag_name":"v0.1.0-alpha.99"}"#.into());

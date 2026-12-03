@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- The binary is built as `bitx` (`target/release/bitx`), the name every install already uses. `cargo install` and
+  `cargo binstall` of `bit-cli` now install the command `bitx` instead of `bit`; delete an old `~/.cargo/bin/bit`
+  after upgrading. bvm's `bit` and `bitx link-as bit` are unchanged.
+
 ## [0.1.0-alpha.16] - 2026-12-03
 
 ### Added

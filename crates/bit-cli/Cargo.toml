@@ -3,11 +3,11 @@ name = "bit-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "bitx, the native Bit CLI (installed as bitx by npm, Homebrew, the installers and cargo-binstall)"
+description = "bitx, the native Bit CLI"
 repository = "https://github.com/Cocycles/bitx"
 
 [[bin]]
-name = "bit"
+name = "bitx"
 path = "src/main.rs"
 
 # debug commands for developers working on bitx (debug-rebuild, importer-check): not in published builds
