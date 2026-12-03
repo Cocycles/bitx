@@ -92,6 +92,25 @@ pub struct InitOptions {
     pub no_package_json: bool,
 }
 
+/// The scope for a repo whose packages are all unscoped (a single app: `taxonomy`) when none is given: Bit Cloud's
+/// default publish scope of the owner in its git remote (`github.com/shadcn-ui/taxonomy` → `shadcn-ui.general`), not
+/// bitx's placeholder. None when any package has an npm scope - those are named by Bit Cloud's registry mapping
+/// (`@slice/oven` → `slice.general/oven`), which an explicit defaultScope would override - and for a repo with no
+/// remote.
+fn inferred_scope(dir: &Path) -> Option<String> {
+    let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c));
+    let found = crate::workspace::manifest::discover(dir, None).unwrap_or_default();
+    if found.is_empty() || found.iter().any(|d| d.package.as_deref().is_some_and(|p| p.starts_with('@'))) {
+        return None;
+    }
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["remote", "get-url", "origin"]).stderr(std::process::Stdio::null()).output().ok()?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // https://host/owner/repo(.git), git@host:owner/repo(.git)
+    let path = url.rsplit_once(':').filter(|_| !url.contains("://")).map(|(_, p)| p.to_string()).unwrap_or_else(|| url.split("://").nth(1).and_then(|r| r.split_once('/')).map(|(_, p)| p.to_string()).unwrap_or_default());
+    let owner = path.split('/').next()?.to_ascii_lowercase();
+    valid(&owner).then(|| format!("{owner}.{}", crate::package_naming::DEFAULT_PUBLISH_SCOPE))
+}
+
 /// The test external package managers run after installing (legacy's postinstall).
 pub const EXTERNAL_PM_POSTINSTALL: &str = "bit link && bit compile && bit ws-config write";
 
@@ -189,7 +208,7 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
         .name
         .clone()
         .unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into()));
-    let default_scope = opts.default_scope.clone().unwrap_or_else(|| "my-scope".into());
+    let default_scope = opts.default_scope.clone().or_else(|| inferred_scope(dir)).unwrap_or_else(|| "my-scope".into());
 
     if opts.manifest && opts.bitmap {
         anyhow::bail!("--manifest and --bitmap ask for opposite modes: pick one");
@@ -206,6 +225,11 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
         // the languages beyond npm packages and crates this workspace takes components in (an existing workspace,
         // without the setting, takes none of them: see toolchain::languages)
         ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace", "languages"], &json!(crate::toolchain::INIT_LANGUAGES))?;
+    }
+    // an existing repo (its manifests already declare packages): its own lint, format and TypeScript config stay its
+    // own - install writes none of an env's (bitx ws-config write does, when asked)
+    if manifest_mode && !super::manifest::discover(dir, None)?.is_empty() {
+        ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace-config-files", "enableWorkspaceConfigWrite"], &json!(false))?;
     }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
     if !manifest_mode {

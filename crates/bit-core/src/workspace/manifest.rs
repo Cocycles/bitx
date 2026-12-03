@@ -191,7 +191,11 @@ fn component_name(n: &str) -> String {
 /// The entry of the package at the root (its package.json's, read from source), whatever else the root declares.
 fn root_package_main(root: &Path) -> Option<String> {
     let pj: Value = serde_json::from_str(&fs::read_to_string(root.join("package.json")).ok()?).ok()?;
-    npm_main_file(root, &pj, pj["name"].as_str())
+    npm_main_file(root, &pj, pj["name"].as_str()).or_else(|| {
+        // an app declaring no entry (a Next.js app that became a monorepo's root): its framework's, as when discovered
+        let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
+        fallback_entry(root, &|rel| ignore.as_ref().is_some_and(|ig| ig.is_ignored(rel)))
+    })
 }
 
 /// Whether a package.json's package gets published: not `private`, or private only so that nobody runs `npm publish`
@@ -215,7 +219,8 @@ pub fn publishes(pj: &Value) -> bool {
     })
 }
 
-/// The repo's own package: a root package.json with a name, published (`publishes`), whose entry exists. A root that also
+/// The repo's own package: a root package.json with a name, published (`publishes`) - or any when the repo declares no
+/// workspace (a single app: private, its entry its framework's when it declares none) - whose entry exists. A root that also
 /// declares a workspace (npm/yarn `workspaces`, pnpm-workspace.yaml - often only pnpm settings, or a demo/examples
 /// list - a Cargo workspace) counts only when its package.json declares an entry of its own (`exports`, `main`,
 /// `module`, `types`, `source`): a monorepo's root without one is just the workspace. Its path is "." - the one
@@ -224,14 +229,26 @@ fn root_package(root: &Path, default_scope: Option<&str>) -> Result<Option<Disco
     let Ok(src) = fs::read_to_string(root.join("package.json")) else { return Ok(None) };
     let Ok(pj) = serde_json::from_str::<Value>(&src) else { return Ok(None) };
     let Some(package) = pj["name"].as_str().filter(|n| !n.is_empty()).map(String::from) else { return Ok(None) };
-    if !publishes(&pj) {
+    let workspace = declares_workspace(root);
+    // a root that isn't published is a monorepo's workspace - unless the repo declares no workspace: then it's the one
+    // package, an app most often (a Next.js app is private, with no entry of its own)
+    if !publishes(&pj) && workspace {
         return Ok(None);
     }
     let declares_entry = ["exports", "main", "module", "types", "typings", "source"].iter().any(|k| !pj[*k].is_null());
-    if declares_workspace(root) && !declares_entry {
+    if workspace && !declares_entry {
         return Ok(None);
     }
-    let Some(main_file) = npm_main_file(root, &pj, Some(&package)) else { return Ok(None) };
+    let main_file = match npm_main_file(root, &pj, Some(&package)) {
+        Some(m) => m,
+        // no entry declared (an app): its framework's or a conventional one, never inside a git-ignored folder
+        None if !workspace => {
+            let ignore = crate::workspace::files::WorkspaceIgnore::new(root, false).ok();
+            let Some(m) = fallback_entry(root, &|rel| ignore.as_ref().is_some_and(|ig| ig.is_ignored(rel))) else { return Ok(None) };
+            m
+        }
+        None => return Ok(None),
+    };
     let (scope, name) = match pj["bit"]["name"].as_str() {
         Some(n) => split_bit_name(n),
         None => match package_to_id(&package, default_scope) {
@@ -478,7 +495,14 @@ fn npm_component(root: &Path, dir: &str, default_scope: Option<&str>) -> Result<
         found => found,
     }
     .or_else(|| ordered.iter().find(|m| exists(m)).cloned())
-    .or_else(|| fallback_entry(&root.join(dir)))
+    .or_else(|| {
+        let ignore = std::cell::OnceCell::new();
+        let ignored = |rel: &str| {
+            let ws_rel = if dir == "." || dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") };
+            ignore.get_or_init(|| crate::workspace::files::WorkspaceIgnore::new(root, false).ok()).as_ref().is_some_and(|ig| ig.is_ignored(&ws_rel))
+        };
+        fallback_entry(&root.join(dir), &ignored)
+    })
     .unwrap_or_else(|| "index.ts".into());
     Ok(Some(Discovered { path: dir.to_string(), name, main_file, source: "npm", package, scope, declared: !pj["bit"]["name"].is_null() }))
 }
@@ -498,7 +522,7 @@ const BUILD_SUBDIRS: &[&str] = &["esm", "cjs", "es", "mjs", "module", "types", "
 /// `src/lit-html.ts`, `index.d.ts` → `index.js`); else the conventional `src/index.*` / `index.*`. None when nothing
 /// exists - never a made-up path, so a missing entry is reported rather than read as an empty API.
 pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Option<String> {
-    let exists = |rel: &str| dir.join(rel).is_file();
+    let exists = |rel: &str| file_exists_exact(dir, rel);
     let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
     let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
     let in_build = |p: &str| p.split('/').next().is_some_and(|first| BUILD_DIRS.contains(&first));
@@ -566,6 +590,28 @@ pub(crate) fn npm_main_file(dir: &Path, pj: &Value, package: Option<&str>) -> Op
     from_exports.into_iter().chain(fields).chain(env_specific).find(|s| is_decl(s) && exists(s))
 }
 
+/// `rel` is a file under `dir` with exactly that name's case - a case-insensitive disk (macOS, Windows) also opens
+/// `src/formik.tsx` for `src/Formik.tsx`, a name the component's file list doesn't have
+fn file_exists_exact(dir: &Path, rel: &str) -> bool {
+    let p = dir.join(rel);
+    if !p.is_file() {
+        return false;
+    }
+    let mut at = dir.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if seg == ".." {
+            at.push(seg);
+            continue;
+        }
+        let found = std::fs::read_dir(&at).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_str() == Some(seg)));
+        if !found {
+            return false;
+        }
+        at.push(seg);
+    }
+    true
+}
+
 /// A package's other public entry points: each `exports` subpath but `.` (`./v4`, `./addDays`, `./locale/en-US`)
 /// with the source file it stands for, resolved like the main entry (what a default consumer gets first, runtime
 /// builds last, build output mapped back to source) - no conventional fallback: a subpath whose source can't be found
@@ -575,7 +621,7 @@ pub(crate) fn npm_subpath_entries(dir: &Path, pj: &Value) -> Vec<(String, String
     if !map.keys().any(|k| k.starts_with('.')) {
         return Vec::new();
     }
-    let exists = |rel: &str| dir.join(rel).is_file();
+    let exists = |rel: &str| file_exists_exact(dir, rel);
     let is_decl = |p: &str| p.ends_with(".d.ts") || p.ends_with(".d.mts") || p.ends_with(".d.cts");
     let ext_of = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
     let in_build = |p: &str| p.split('/').next().is_some_and(|first| BUILD_DIRS.contains(&first));
@@ -766,7 +812,8 @@ fn built_to_source(path: &str) -> Vec<String> {
 /// framework's naming (`App.tsx`, `src/pages/index.tsx`, `app/page.tsx`, `src/routes/+page.svelte`, `app.vue`), a
 /// server's or a client's, else any code file - the shallowest first, never in tests, fixtures or build output.
 /// Config files only when there's nothing else, and a package with no code at all is its most index-like file.
-fn fallback_entry(dir: &Path) -> Option<String> {
+/// `ignored`: a path (relative to `dir`) .gitignore excludes - build output (storybook-static/, .next/) is never an entry
+fn fallback_entry(dir: &Path, ignored: &dyn Fn(&str) -> bool) -> Option<String> {
     const CODE: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro"];
     const STEMS: &[&str] = &["index", "main", "app", "server", "entry", "entry-client", "page", "+page", "layout", "+layout", "client", "cli", "mod"];
     const SKIP: &[&str] = &["node_modules", "dist", "build", "out", "coverage", "__tests__", "__mocks__", "__fixtures__", "test", "tests", "fixtures", "public", "static", "assets"];
@@ -797,6 +844,9 @@ fn fallback_entry(dir: &Path) -> Option<String> {
                 }
                 let path = e.path();
                 let rel = path.strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+                if path.is_dir() && ignored(&rel) {
+                    continue;
+                }
                 if path.is_dir() {
                     // a directory with its own manifest is another package, its files not this one's
                     let nested = crate::toolchain::has_manifest(&path);
@@ -1430,13 +1480,17 @@ mod tests {
         assert_eq!(found(&dotted)[0].1, "lodash-merge");
         let named = repo(json!({ "name": "@acme/billing.utils", "main": "dist/index.js" }), &["src/index.ts"]);
         assert_eq!(found(&named)[0].1, "utils");
-        // private, a monorepo root, no entry, no name: not a component
-        assert!(found(&repo(json!({ "name": "app", "private": true, "main": "index.js" }), &["index.js"])).is_empty());
+        // a private package that's the repo's only one (no workspace declared): the repo's app - a component
+        assert_eq!(found(&repo(json!({ "name": "app", "private": true, "main": "index.js" }), &["index.js"])).len(), 1);
+        // a private monorepo root (a workspace declared, not published): just the workspace
+        assert!(found(&repo(json!({ "name": "mono-root", "private": true, "main": "index.js", "workspaces": ["packages/*"] }), &["index.js"])).is_empty());
         // private only against publishing the source folder: published by a script or with a publishConfig (typeorm,
         // @apollo/client); an app's deploy script doesn't count
         assert_eq!(found(&repo(json!({ "name": "typeorm", "private": true, "main": "./index.js", "scripts": { "package": "gulp package" } }), &["index.js"])).len(), 1);
         assert_eq!(found(&repo(json!({ "name": "@apollo/client", "private": true, "main": "./index.js", "publishConfig": { "access": "public" } }), &["index.js"])).len(), 1);
-        assert!(found(&repo(json!({ "name": "site", "private": true, "main": "index.js", "scripts": { "deploy": "vercel --prod" } }), &["index.js"])).is_empty());
+        // an app deployed to Vercel isn't published - but as the repo's only package it's still its component
+        assert_eq!(found(&repo(json!({ "name": "site", "private": true, "main": "index.js", "scripts": { "deploy": "vercel --prod" } }), &["index.js"])).len(), 1);
+        assert!(!publishes(&json!({ "name": "site", "private": true, "scripts": { "deploy": "vercel --prod" } })));
         // a monorepo root (workspaces) is just the workspace unless its package.json declares an entry of its own
         assert!(found(&repo(json!({ "name": "mono", "workspaces": ["packages/*"] }), &["index.js"])).is_empty());
         assert_eq!(found(&repo(json!({ "name": "both", "workspaces": ["demo"], "exports": { ".": { "default": "./dist/both.mjs" } } }), &["src/index.ts"]))[0].0, ".");

@@ -67,6 +67,11 @@ impl WorkspaceIgnore {
     fn ignored(&self, ws_rel: &str) -> bool {
         self.matcher.matched_path_or_any_parents(ws_rel, false).is_ignore()
     }
+
+    /// `ws_rel` (a path relative to the workspace root, `/` separated) is ignored: by .gitignore, .bitignore …
+    pub fn is_ignored(&self, ws_rel: &str) -> bool {
+        self.ignored(ws_rel)
+    }
 }
 
 #[derive(Debug, Clone)]

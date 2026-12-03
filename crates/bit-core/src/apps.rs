@@ -145,7 +145,13 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
     let mut types = types;
     if ws.is_manifest_mode() {
         let with_file: BTreeSet<ComponentId> = apps.iter().map(|a| a.id.clone()).collect();
-        let scripted: Vec<App> = entries.iter().filter(|e| !with_file.contains(&e.id())).filter_map(|e| package_script_app(&ws.root, e.root_dir(), e.id(), e.version())).collect();
+        // (the repo's own package too: a single app lives at the root - a monorepo's plain root isn't a component)
+        let scripted: Vec<App> = bitmap
+            .entries
+            .iter()
+            .filter(|e| e.is_available_on_current_lane() && !e.is_workspace_root() && !with_file.contains(&e.id()))
+            .filter_map(|e| package_script_app(&ws.root, e.root_dir(), e.id(), e.version()))
+            .collect();
         if !scripted.is_empty() {
             types.push(PACKAGE_SCRIPT_APP.to_string());
         }
@@ -160,7 +166,9 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
 fn package_script_app(root: &Path, root_dir: &str, id: ComponentId, version: &str) -> Option<App> {
     let src = fs::read_to_string(root.join(root_dir).join("package.json")).ok()?;
     let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
-    let kind = crate::units::npm_kind(&pj, root_dir, 0).kind;
+    // (detect_kind reads the folder too: vite and the index.html it serves make an app)
+    let _ = &pj;
+    let kind = crate::units::detect_kind(&root.join(root_dir), root_dir, 0).kind;
     if !matches!(kind, Some(crate::units::APP) | Some(crate::units::SERVICE)) {
         return None;
     }
