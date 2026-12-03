@@ -9,12 +9,18 @@ This is the reference for the [migration guide](migration-guide.md).
 | bvm | `bit` (replaces the legacy CLI) | `bvm install --next`, `bvm upgrade --next`, `bvm list --next`, `bvm use --next <version>` |
 | bvm, side by side | `bitx` | `bvm config set BITX_LINK bitx` before `bvm install --next` |
 | npm | `bitx` | `npm i -g @cocycles/bitx` |
+| installer (macOS, Linux) | `bitx` | `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh \| sh` (`--version`, `--dir`, `--modify-path`, `--quiet`) |
+| installer (Windows) | `bitx` | `irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 \| iex` (`-Version`, `-Dir`, `-ModifyPath`, `-Quiet`) |
+| Homebrew | `bitx` | `brew install cocycles/tap/bitx`, `brew upgrade bitx` |
 
 This page writes commands as `bitx`, as the generated CI files do. With bvm's default, type `bit`.
 With bvm, `bvm link bit-legacy <legacy version>` keeps the legacy CLI available as `bit-legacy`.
 
-Binaries are published for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64). The npm package has no install
-scripts.
+Binaries are published for macOS (arm64, x64), Linux (x64, arm64; static, so musl distributions work too) and
+Windows (x64). The npm package has no install scripts. Each GitHub release has the archives
+(`bitx-<version>-<target>.tar.gz`, `.zip` for Windows), `SHA256SUMS`, build provenance attestations
+(`gh attestation verify <archive> -R Cocycles/bitx`), and the installers. `bitx version --verbose` shows how the
+running copy was installed and how to upgrade it.
 
 | What | Needs |
 | --- | --- |
@@ -64,7 +70,7 @@ The legacy aliases work: `s`, `a`, `e`, `t`, `at`, `d`, `E`, `U`, `i`, `c`. Ever
 
 | Legacy | bitx | Difference |
 | --- | --- | --- |
-| `bit status` | `bitx status` | New layout (`--classic` gives legacy's), API verdicts, `--strict` and `--fail-on-error` for CI, `--updates` |
+| `bit status` | `bitx status` | New layout (`--classic` gives legacy's), API verdicts, `--strict` and `--fail-on-error` for CI, `--updates`, `--quick` |
 | `bit install` | `bitx install` | Writes `bit.lock`, and repeat installs are no-ops. Adds `--frozen`, `--lockfile-only`, `--add-missing-deps`, `--accept-registry-integrity`. |
 | `bit outdated` | `bitx update` | Choose packages interactively, or `--yes` for all |
 | `bit tag` | `bitx tag` | The default bump comes from the API (`--from-api`). Builds locally only for `file://` scopes, or with `--build`. |
@@ -189,6 +195,8 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | `BITX_TASK_CACHE=0` | Turns off the build and lint cache |
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |
+| `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
+| `BITX_STATUS_LIVE` | `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
 | `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
 | `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs) |

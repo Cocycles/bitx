@@ -66,7 +66,9 @@ function options(ts, project) {
   let opts = { strict: true };
   if (project) {
     const read = ts.readConfigFile(project, ts.sys.readFile);
-    if (!read.error) opts = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(project)).options;
+    // (its options only: the files it would include aren't listed - on a large workspace, walking every directory
+    // took longer than the judgement)
+    if (!read.error) opts = ts.parseJsonConfigFileContent(read.config, { ...ts.sys, readDirectory: () => [] }, path.dirname(project)).options;
   }
   // what the judgement needs, whatever the project says: function types compared strictly (a parameter's type
   // is contravariant), null and undefined as types, and no emit

@@ -65,6 +65,13 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 }
 
 pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, opts: &Options, st: &Style) -> String {
+    render_live(report, workspace_name, elapsed, opts, st, &std::collections::BTreeSet::new())
+}
+
+/// `render`, with the components the workspace's TypeScript is still judging (`judging`) shown as such - "checking
+/// API…" where their verdict will be, unless syntax already found them breaking (TypeScript only settles what syntax
+/// left to review: a breaking change stays one).
+pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duration, opts: &Options, st: &Style, judging: &std::collections::BTreeSet<ComponentId>) -> String {
     let c = &report.components;
     // show the scope once when every component shares it
     let scopes: std::collections::BTreeSet<&str> = c.iter().map(|s| s.id.scope.as_str()).collect();
@@ -178,7 +185,7 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
         &mut out,
         "CHANGED",
         changed.len(),
-        match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review")), on_lane) {
+        match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review") || judging.contains(&s.id)), on_lane) {
             (true, false) => "bitx api --diff · bitx diff · bitx tag",
             (true, true) => "bitx api --diff · bitx diff · bitx snap",
             (false, false) => "bitx diff · bitx tag",
@@ -190,12 +197,13 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
                 // the API verdict first: what the change means for consumers, then what changed
                 let verdict = match api_of(s) {
                     Some("major") => format!("{} ", st.red("⚠ breaking ·")),
+                    _ if judging.contains(&s.id) => format!("{} ", st.dim("checking API… ·")),
                     Some("review") => format!("{} ", st.yellow("? api review ·")),
                     Some("minor") => format!("{} ", st.green("+ api feature ·")),
                     _ => String::new(),
                 };
                 // an API change that's safe for consumers: still a change to its API, so it's shown (after what changed)
-                let compatible = api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
+                let compatible = !judging.contains(&s.id) && api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
                 let compatible = if compatible { format!(" {}", st.dim("· api compatible")) } else { String::new() };
                 row(st.yellow("●"), &s.id, format!("{verdict}{}{compatible}", st.dim(&modified_summary(s, opts.verbose))))
             })
@@ -605,4 +613,26 @@ pub(crate) fn invalid_reason(s: &ComponentStatus) -> &'static str {
 /// An error's text on one line (its causes joined), for a status line.
 pub fn one_line_reason(e: &str) -> String {
     e.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The verdicts of the components TypeScript judged after the status was shown (`render_live`'s `judging`), as rows
+/// under it - for a terminal the status no longer fits in, where it can't be redrawn in place.
+pub fn judged_rows(report: &StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &Style) -> String {
+    let scopes: std::collections::BTreeSet<&str> = report.components.iter().map(|s| s.id.scope.as_str()).collect();
+    let common = (scopes.len() == 1).then(|| scopes.iter().next().map(|s| s.to_string())).flatten();
+    let name = |id: &ComponentId| if common.as_deref() == Some(id.scope.as_str()) { id.name.clone() } else { id.to_string() };
+    let mut out = format!("\n {}\n", st.bold("API"));
+    for id in judging {
+        let changes = report.api.as_ref().and_then(|a| a.get(id));
+        let verdict = match changes.map(|c| bit_core::api::bump(c)) {
+            Some("major") => st.red("⚠ breaking"),
+            Some("review") => st.yellow("? api review"),
+            Some("minor") => st.green("+ api feature"),
+            Some(_) if changes.is_some_and(|c| !c.is_empty()) => st.dim("api compatible"),
+            Some(_) => st.dim("no api change"),
+            None => st.yellow("API not checked"),
+        };
+        out.push_str(&format!("   {} {}  {verdict}\n", st.yellow("●"), name(id)));
+    }
+    out
 }

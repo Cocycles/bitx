@@ -296,7 +296,8 @@ impl Helper {
         fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
     }
 
-    fn command(&self, line: &str) -> Command {
+    /// The `Command` that runs `bit <line>` in the case's workspace and environment: stdout and stderr apart.
+    pub fn command(&self, line: &str) -> Command {
         let mut c = Command::new(bin());
         c.current_dir(&self.ws)
             .args(split(line).into_iter().flat_map(|a| self.glob(a)))

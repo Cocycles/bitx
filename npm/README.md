@@ -53,3 +53,11 @@ anything else to `latest`.
 From CI: run the `release-npm` workflow by hand with `publish: true` and `version: <version>`. The publish
 job runs in the `npm-publish` environment, which should require a reviewer's approval and hold the
 `NPM_TOKEN` secret. Pushing a `v*` tag builds and packs without publishing.
+
+After npm, the workflow's `github-release` job creates the GitHub release from the same binaries
+(`scripts/release-archives.sh`): `bitx-<version>-<target>.tar.gz` (`.zip` for Windows) with LICENSE, NOTICE and
+README.md, `install.sh`, `install.ps1` and `SHA256SUMS`, with a build provenance attestation per archive. A release on
+the `latest` dist-tag is GitHub's latest release, so `releases/latest/download/install.sh` serves it. The
+`homebrew-tap` job then renders `Formula/bitx.rb` (`scripts/homebrew-formula.sh`) and pushes it to
+`Cocycles/homebrew-tap`; it needs the `HOMEBREW_TAP_TOKEN` secret (contents: write on that repository) and is
+skipped without it.

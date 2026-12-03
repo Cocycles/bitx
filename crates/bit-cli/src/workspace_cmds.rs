@@ -21,7 +21,22 @@ fn exit_for_issues(fail: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classic: bool, updates: bool, strict: bool, fail_on_error: bool) -> Result<()> {
+/// Whether `bitx status` shows itself at once and the API verdicts the workspace's TypeScript gives once they're ready
+/// (a terminal), or everything together (redirected, `--json`). `BITX_STATUS_LIVE=1`/`0` forces it on or off.
+fn live_status() -> bool {
+    use std::io::IsTerminal;
+    match std::env::var("BITX_STATUS_LIVE").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => std::io::stdout().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classic: bool, updates: bool, strict: bool, fail_on_error: bool, quick: bool) -> Result<()> {
+    if quick {
+        return quick_status(as_json, classic);
+    }
     let ws = workspace()?;
     let started = std::time::Instant::now();
     let mut report = compute_status(&ws)?;
@@ -36,17 +51,32 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
         report.updates_from_main = Some(r?);
         forked_updates = Some(forked?);
     }
-    // what each changed component's API change means for its consumers (the classic legacy text has no room for it)
-    if !classic {
-        report = report.with_judged_api(&ws);
-    }
-    let elapsed = started.elapsed();
     // legacy sorts ids (with version) by localeCompare
     report.components.sort_by(|a, b| {
         let key = |s: &ComponentStatus| if s.version.is_empty() { s.id.to_string() } else { format!("{}@{}", s.id, s.version) };
         bit_core::collate::locale_compare(&key(a), &key(b))
     });
     report.staged.sort_by(|a, b| bit_core::collate::locale_compare(&a.id.to_string(), &b.id.to_string()));
+    let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let opts = crate::pretty::Options { verbose, all: expand, warnings };
+    // (a manifest-mode workspace shows its units instead, below)
+    let live = !as_json && !classic && !ws.is_manifest_mode() && live_status();
+    // what a terminal was shown before TypeScript judged the rest, and which components it was judging
+    let mut shown: Option<(String, std::collections::BTreeSet<ComponentId>)> = None;
+    // what each changed component's API change means for its consumers (the classic legacy text has no room for it)
+    if !classic && live {
+        let st = crate::pretty::Style::detect();
+        report = report.with_judged_api_live(&ws, &mut |standing, judging| {
+            use std::io::Write;
+            let text = crate::pretty::render_live(standing, &name, started.elapsed(), &opts, &st, judging);
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+            shown = Some((text, judging.clone()));
+        });
+    } else if !classic {
+        report = report.with_judged_api(&ws);
+    }
+    let elapsed = started.elapsed();
     // --strict: any component with issues or warnings fails; --fail-on-error: only snap/tag blockers (legacy)
     let fail = (strict && report.components.iter().any(|s| !s.issue_list().is_empty() || !s.warnings.is_empty()))
         || (fail_on_error && report.components.iter().any(|s| !s.issue_list().is_empty()));
@@ -54,13 +84,16 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     let units = if ws.is_manifest_mode() && !classic { Some(bit_core::units::units(&ws, &report)?) } else { None };
     let elapsed = if units.is_some() { started.elapsed() } else { elapsed };
     if !as_json && !classic {
-        let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let opts = crate::pretty::Options { verbose, all: expand, warnings };
+        let st = crate::pretty::Style::detect();
         if let Some(view) = &units {
-            print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &crate::pretty::Style::detect()));
+            print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
             return exit_for_issues(fail);
         }
-        print!("{}", crate::pretty::render(&report, &name, elapsed, &opts, &crate::pretty::Style::detect()));
+        let text = crate::pretty::render(&report, &name, elapsed, &opts, &st);
+        match shown {
+            None => print!("{text}"),
+            Some((before, judging)) => print!("{}", redraw(&before, &text, &report, &judging, &st)),
+        }
         return exit_for_issues(fail);
     }
     let c = &report.components;
@@ -882,4 +915,70 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool)
 /// The exported lane the workspace is on, if any.
 fn lane_id_of(bitmap: &bit_core::workspace::BitMap) -> Option<bit_core::heads::LaneId> {
     bitmap.lane.as_ref().filter(|l| l["exported"] != false).and_then(|_| bitmap.lane_id()).and_then(|l| bit_core::heads::LaneId::parse(&l))
+}
+
+/// What replaces the status a terminal was shown before TypeScript judged `judging` (`before`) with the complete one
+/// (`after`): redrawn in place when all of it is still on screen - moved up over it and cleared - else the verdicts
+/// as rows below it. Nothing when they didn't change it.
+fn redraw(before: &str, after: &str, report: &bit_core::status::StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &crate::pretty::Style) -> String {
+    if before == after {
+        return String::new();
+    }
+    let lines = before.matches('\n').count();
+    // (every line within the terminal's width - none wrapped - and all of them below its top)
+    let fits = terminal_size::terminal_size().is_some_and(|(w, h)| w.0 as usize >= st.width && lines < h.0 as usize);
+    if fits && lines > 0 {
+        return format!("\x1b[{lines}A\x1b[J{after}");
+    }
+    crate::pretty::judged_rows(report, judging, st)
+}
+
+/// `status --quick` (legacy's): the new components and those whose files changed, from their files alone - no
+/// dependency, config or API check. `--json` is legacy's `{ modified, newComponents }`.
+fn quick_status(as_json: bool, classic: bool) -> Result<()> {
+    let ws = workspace()?;
+    let started = std::time::Instant::now();
+    let (modified, new) = bit_core::status::quick_status(&ws)?;
+    if as_json {
+        let ids = |l: &[ComponentId]| l.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        println!("{}", serde_json::to_string_pretty(&json!({ "modified": ids(&modified), "newComponents": ids(&new) }))?);
+        return Ok(());
+    }
+    let st = crate::pretty::Style::detect();
+    if classic {
+        // legacy's reportQuick
+        let section = |title: &str, ids: &[ComponentId]| -> Option<String> {
+            (!ids.is_empty()).then(|| {
+                let mut out = st.bold(&format!("{title} ({})", ids.len()));
+                for i in ids {
+                    out.push_str(&format!("\n   {} {}", st.dim("›"), st.cyan(&i.to_string())));
+                }
+                out
+            })
+        };
+        let sections: Vec<String> = [section("modified components (files only)", &modified), section("new components", &new)].into_iter().flatten().collect();
+        if sections.is_empty() {
+            println!("{} {}", st.green("✔"), st.green("no new or modified components (based on file changes only, use \"bit status\" for full check)"));
+        } else {
+            println!("{}", sections.join("\n\n"));
+        }
+        return Ok(());
+    }
+    let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut out = format!(" {} {} {}  {}\n", st.bold("bitx status --quick"), st.dim("·"), st.cyan(&name), st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    if modified.is_empty() && new.is_empty() {
+        out.push_str(&format!("\n {} {}\n", st.green("✓"), st.bold("no new or modified components")));
+    }
+    for (title, sym, ids) in [("MODIFIED", st.yellow("●"), &modified), ("NEW", st.green("+"), &new)] {
+        if ids.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n {} {}\n", st.bold(title), st.dim(&ids.len().to_string())));
+        for i in ids {
+            out.push_str(&format!("   {sym} {i}\n"));
+        }
+    }
+    out.push_str(&format!("\n {}\n", st.dim("files only: dependency, config and API changes aren't checked · bitx status checks everything")));
+    print!("{out}");
+    Ok(())
 }

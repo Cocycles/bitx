@@ -1,6 +1,6 @@
-//! A stat cache like git's index: remember (mtime, size, inode) → Bit file hash, so unchanged files
-//! are never read again. Entries whose mtime is not safely older than the cache write time are
-//! re-hashed ("racy git" rule).
+//! A stat cache like git's index: remember (mtime, ctime, size, inode) → Bit file hash, so unchanged files
+//! are never read again - any of them different, and the file is hashed. Entries whose mtime is not safely older
+//! than the cache write time are re-hashed ("racy git" rule).
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,11 +13,13 @@ use anyhow::Result;
 
 use super::files::file_hash;
 
-const HEADER: &str = "nbit-stat-cache v1";
+const HEADER: &str = "nbit-stat-cache v2";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Entry {
     mtime_ns: i128,
+    /// the inode's change time (a rename, a chmod, a write that kept the mtime); 0 where there's none (Windows)
+    ctime_ns: i128,
     size: u64,
     ino: u64,
     hash: String,
@@ -37,6 +39,9 @@ impl StatCache {
     }
 
     pub fn load(path: PathBuf) -> Self {
+        if no_cache() {
+            return Self::disabled();
+        }
         let mut entries = HashMap::new();
         let mut written_ns = 0;
         if let Ok(s) = fs::read_to_string(&path) {
@@ -44,13 +49,13 @@ impl StatCache {
             if lines.next() == Some(HEADER) {
                 written_ns = lines.next().and_then(|l| l.parse().ok()).unwrap_or(0);
                 for line in lines {
-                    let mut p = line.splitn(5, '\t');
-                    let (Some(m), Some(sz), Some(ino), Some(h), Some(key)) = (p.next(), p.next(), p.next(), p.next(), p.next())
+                    let mut p = line.splitn(6, '\t');
+                    let (Some(m), Some(c), Some(sz), Some(ino), Some(h), Some(key)) = (p.next(), p.next(), p.next(), p.next(), p.next(), p.next())
                     else {
                         continue;
                     };
-                    if let (Ok(mtime_ns), Ok(size), Ok(ino)) = (m.parse(), sz.parse(), ino.parse()) {
-                        entries.insert(key.to_string(), Entry { mtime_ns, size, ino, hash: h.to_string() });
+                    if let (Ok(mtime_ns), Ok(ctime_ns), Ok(size), Ok(ino)) = (m.parse(), c.parse(), sz.parse(), ino.parse()) {
+                        entries.insert(key.to_string(), Entry { mtime_ns, ctime_ns, size, ino, hash: h.to_string() });
                     }
                 }
             }
@@ -67,14 +72,14 @@ impl StatCache {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos() as i128)
             .unwrap_or(0);
-        let (size, ino) = (meta.len(), file_id(&meta));
+        let (size, ino, ctime_ns) = (meta.len(), file_id(&meta), ctime_ns(&meta));
         if let Some(e) = self.entries.lock().unwrap().get(key) {
-            if e.mtime_ns == mtime_ns && e.size == size && e.ino == ino && mtime_ns < self.written_ns {
+            if e.mtime_ns == mtime_ns && e.ctime_ns == ctime_ns && e.size == size && e.ino == ino && mtime_ns < self.written_ns && ctime_ns < self.written_ns {
                 return Ok(e.hash.clone());
             }
         }
         let hash = file_hash(abs)?;
-        let entry = Entry { mtime_ns, size, ino, hash: hash.clone() };
+        let entry = Entry { mtime_ns, ctime_ns, size, ino, hash: hash.clone() };
         let mut entries = self.entries.lock().unwrap();
         if entries.get(key) != Some(&entry) {
             entries.insert(key.to_string(), entry);
@@ -99,7 +104,7 @@ impl StatCache {
         out.push_str(&now.to_string());
         out.push('\n');
         for (k, e) in entries.iter() {
-            out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", e.mtime_ns, e.size, e.ino, e.hash, k));
+            out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.mtime_ns, e.ctime_ns, e.size, e.ino, e.hash, k));
         }
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -109,6 +114,37 @@ impl StatCache {
         fs::rename(tmp, path)?;
         Ok(())
     }
+}
+
+/// The inode's change time on Unix, in nanoseconds; 0 elsewhere.
+#[cfg(unix)]
+fn ctime_ns(meta: &std::fs::Metadata) -> i128 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128
+}
+
+#[cfg(not(unix))]
+fn ctime_ns(_meta: &std::fs::Metadata) -> i128 {
+    0
+}
+
+/// `BITX_NO_CACHE=1`: what `status` and the API checks would read from their caches (file hashes, detected imports,
+/// extracted APIs, TypeScript's verdicts) is worked out again, and the caches are neither read nor written - to rule
+/// a cache out.
+pub fn no_cache() -> bool {
+    std::env::var_os("BITX_NO_CACHE").is_some_and(|v| v == "1")
+}
+
+/// What a cache entry derived by this bitx is valid for: its version and its executable (size and modification time
+/// - another build of the same version is another stamp), so an upgrade or a rebuild never reads what the previous one
+/// derived.
+pub fn build_stamp() -> &'static str {
+    static STAMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STAMP.get_or_init(|| {
+        let exe = std::env::current_exe().ok().and_then(|p| fs::metadata(p).ok());
+        let mtime = exe.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{}-{mtime}", env!("CARGO_PKG_VERSION"), exe.map(|m| m.len()).unwrap_or(0))
+    })
 }
 
 /// The inode on Unix; on Windows mtime + size identify a change (like git's index there).

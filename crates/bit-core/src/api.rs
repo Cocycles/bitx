@@ -4888,14 +4888,25 @@ fn tsconfig_above(root: &Path, dir: &Path) -> Option<PathBuf> {
 /// exports left to inference compared through the types TypeScript infers for them. Needs node and the workspace
 /// installed; without them the syntax verdicts stand, and the pass says why. What `bitx api --diff` runs.
 pub fn refine_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    refine(ws, changes, true)
+    refine(ws, changes, true, &mut |_, _| {})
 }
 
 /// `refine_with_typescript` for `bitx status`: the same verdicts for the changes syntax left to review, but only for
 /// the components that have one (no inferred exports probed: a component whose syntax verdict is settled costs
 /// nothing), and from the cache when nothing that decides them changed since the last run.
 pub fn refine_reviews_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    refine(ws, changes, false)
+    refine(ws, changes, false, &mut |_, _| {})
+}
+
+/// The verdicts as they stand before TypeScript runs, and the components it's about to judge (`refine_reviews_live`).
+pub type BeforeJudging<'a> = dyn FnMut(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &std::collections::BTreeSet<crate::models::ComponentId>) + 'a;
+
+/// `refine_reviews_with_typescript`, telling `before_judging` - once the cached verdicts are in and before TypeScript
+/// starts on the rest - each component's changes as they stand (cached verdicts, else syntax's) and which components
+/// TypeScript is about to judge: what a terminal shows while it runs. Not called when there's nothing to judge. The
+/// verdicts it ends with are `refine_reviews_with_typescript`'s.
+pub fn refine_reviews_live(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], before_judging: &mut BeforeJudging) -> TypesPass {
+    refine(ws, changes, false, before_judging)
 }
 
 /// What a component's TypeScript verdicts were, cached under `<scope>/cache/api-types/`.
@@ -4907,53 +4918,88 @@ struct JudgedEntry {
     uncompared: Vec<String>,
 }
 
-/// Everything in the workspace a TypeScript verdict can depend on, fingerprinted: the components' files (size and
-/// modification time - an edit anywhere, a dependency's included, is a new fingerprint), `.bitmap` (the versions
-/// compared against), the lockfiles and configs that decide what's installed, and the TypeScript it runs.
+/// Everything in the workspace a TypeScript verdict can depend on, fingerprinted: the components' files TypeScript
+/// can read (code, declarations and JSON - not their styles, docs or linter configs), by content - an edit anywhere,
+/// a dependency's included, is a new fingerprint, a rewrite to the same content isn't (an install rewriting the
+/// components' generated configs) - `.bitmap` (the versions compared against), the lockfiles and configs that decide
+/// what's installed, and the TypeScript it runs. Contents come through the workspace's stat cache: a file whose stat
+/// didn't change isn't read again.
 fn types_fingerprint(ws: &crate::workspace::Workspace, bitmap: &crate::workspace::BitMap, probes: bool) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(TYPES_SCRIPT.as_bytes());
-    h.update(format!("{API_CACHE_VERSION}\0{probes}\0").as_bytes());
+    h.update(format!("{API_CACHE_VERSION}\0{}\0{probes}\0", crate::workspace::stat_cache::build_stamp()).as_bytes());
     for f in [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "package.json", "tsconfig.json", "workspace.jsonc", "node_modules/typescript/package.json"] {
         h.update(f.as_bytes());
         h.update(std::fs::read(ws.root.join(f)).unwrap_or_default());
     }
-    fn walk(dir: &Path, h: &mut Sha256) {
+    let cache = if ws.scope_path.is_dir() {
+        crate::workspace::stat_cache::StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache"))
+    } else {
+        crate::workspace::stat_cache::StatCache::disabled()
+    };
+    // what TypeScript reads: code and declarations, and JSON (package.json, tsconfig.json, an imported .json) - a
+    // dotfile (.eslintrc.json, .prettierrc.json) isn't imported
+    let read_by_typescript = |p: &Path| is_code(p) || (p.extension().is_some_and(|e| e == "json") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, wanted: &(dyn Fn(&Path) -> bool + Sync)) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
+        for e in rd.flatten() {
             let name = e.file_name();
             if matches!(name.to_str(), Some("node_modules" | "dist" | ".git")) {
                 continue;
             }
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.is_dir() {
-                walk(&e.path(), h);
-            } else {
-                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-                h.update(format!("{}\0{}\0{mtime}\0", e.path().display(), meta.len()).as_bytes());
+            let path = e.path();
+            // (a link followed, as reading its metadata does)
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
+            if is_dir {
+                walk(&path, out, wanted);
+            } else if wanted(&path) {
+                out.push(path);
             }
         }
     }
     let mut dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     dirs.sort();
     dirs.dedup();
-    for d in dirs {
-        walk(&ws.root.join(d), &mut h);
+    // (the components walked in parallel: on a large workspace, listing their directories is most of the time)
+    use rayon::prelude::*;
+    let mut files: Vec<PathBuf> = dirs
+        .par_iter()
+        .flat_map_iter(|d| {
+            let mut out = Vec::new();
+            walk(&ws.root.join(d), &mut out, &read_by_typescript);
+            out
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    // each file's content hash, the unchanged ones from the stat cache (in parallel: a stat each)
+    let hashed: Vec<(String, String)> = files
+        .par_iter()
+        .map(|path| {
+            let rel = path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            let content = cache.hash(&rel, path).unwrap_or_default();
+            (rel, content)
+        })
+        .collect();
+    for (rel, content) in hashed {
+        h.update(format!("{rel}\0{content}\0").as_bytes());
     }
+    let _ = cache.save();
     format!("{:x}", h.finalize())
 }
 
-/// The cached verdicts in `dir`, by key
+/// The cached verdicts in `dir`, by key (none under `BITX_NO_CACHE=1`)
 fn read_judged(dir: &Path, key: &str) -> Option<JudgedEntry> {
+    if crate::workspace::stat_cache::no_cache() {
+        return None;
+    }
     serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()
 }
 
 /// Caches `entry` under `key` in `dir`, dropping entries not used for a week (every edit makes new keys)
 fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
-    if std::fs::create_dir_all(dir).is_err() {
+    if crate::workspace::stat_cache::no_cache() || std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let file = dir.join(format!("{key}.json"));
@@ -4969,7 +5015,7 @@ fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
     }
 }
 
-fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool) -> TypesPass {
+fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, before_judging: &mut BeforeJudging) -> TypesPass {
     if changes.iter().all(|(_, c)| c.is_none()) {
         return TypesPass::default();
     }
@@ -4996,6 +5042,18 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     // the workspace's component packages, and which of them differ from their versions (each checked once)
     let packages = workspace_packages_at(&ws.root, &bitmap.entries);
     let mut modified_memo: HashMap<String, Option<crate::models::Version>> = HashMap::new();
+    // first what decides each component's verdicts, and whether an earlier run judged them already (cheap); then, for
+    // the rest, their old versions written and read, and TypeScript run over them (what takes the time)
+    struct Todo<'a> {
+        id: &'a crate::models::ComponentId,
+        e: &'a crate::workspace::BitMapEntry,
+        list: &'a Vec<ApiChange>,
+        new_dir: PathBuf,
+        now: Option<PackageApi>,
+        deps: Option<Vec<(String, crate::models::Version)>>,
+        v: crate::models::Version,
+    }
+    let mut todo: Vec<Todo> = Vec::new();
     for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
         let has_review = list.iter().any(|x| x.verdict == REVIEW);
         if !probes && !has_review {
@@ -5006,9 +5064,10 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         let now = if probes { Some(package_api(&id.to_string(), &new_dir, e.main_file())) } else { None };
         let has_inferred = now.as_ref().is_some_and(|now| !inferred_names(now).is_empty());
         // the workspace components it imports that changed since their versions: its own types may have changed
-        // through theirs, its text the same (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed)
-        let deps = modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo);
-        if !has_review && !has_inferred && deps.is_empty() {
+        // through theirs, its text the same (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed) - here
+        // only when they're all there is to compare, else once it's judged (a cached verdict doesn't need them)
+        let deps = (!has_review && !has_inferred).then(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
+        if deps.as_ref().is_some_and(|d| d.is_empty()) {
             continue;
         }
         let Some(v) = crate::models::ModelComponent::load(&repo, id)
@@ -5035,7 +5094,22 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
             continue;
         }
         keys.push((id.to_string(), key, list.clone()));
+        todo.push(Todo { id, e, list, new_dir, now, deps, v });
+    }
+    if !todo.is_empty() {
+        let standing: std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>> = changes
+            .iter()
+            .filter_map(|(id, c)| {
+                let c = c.as_ref()?;
+                Some((id.clone(), hits.get(&id.to_string()).map(|h| h.changes.clone()).unwrap_or_else(|| c.iter().filter(|x| !x.probe).cloned().collect())))
+            })
+            .collect();
+        let judging: std::collections::BTreeSet<crate::models::ComponentId> = todo.iter().map(|t| t.id.clone()).collect();
+        before_judging(&standing, &judging);
+    }
+    for Todo { id, e, list, new_dir, now, deps, v } in todo {
         let now = now.unwrap_or_else(|| package_api(&id.to_string(), &new_dir, e.main_file()));
+        let deps = deps.unwrap_or_else(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
         let old_dir = cache.join(&v.hash[..v.hash.len().min(16)]).join(e.root_dir());
         let t = std::time::Instant::now();
         let Some(old_main) = write_version(&repo, &v, &old_dir) else { continue };
@@ -5304,24 +5378,34 @@ fn apply_typescript_verdict(c: &mut ApiChange, verdict: &str, reason: Option<&st
 }
 
 /// A version's API, from the scope's cache when it's been extracted before: a version never changes, so its API
-/// is extracted once (`<scope>/cache/api/<hash>.json`, keyed by the extractor's own version too).
+/// is extracted once (`<scope>/cache/api/<hash>.json`, keyed by the extractor's own version too, and stamped with the
+/// bitx that extracted it - another build extracts it again). Not under `BITX_NO_CACHE=1`.
 fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v: &crate::models::Version) -> Option<PackageApi> {
+    #[derive(Serialize, Deserialize)]
+    struct Stamped {
+        stamp: String,
+        api: PackageApi,
+    }
+    let no_cache = crate::workspace::stat_cache::no_cache();
+    let stamp = crate::workspace::stat_cache::build_stamp();
     let file = scope.join("cache").join("api").join(format!("{}-{}.json", API_CACHE_VERSION, v.hash));
-    if let Some(api) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<PackageApi>(&b).ok()) {
-        return Some(api);
+    if let Some(cached) = std::fs::read(&file).ok().filter(|_| !no_cache).and_then(|b| serde_json::from_slice::<Stamped>(&b).ok()).filter(|c| c.stamp == stamp) {
+        return Some(cached.api);
     }
     let api = version_api(repo, id, v)?;
     // a version whose files couldn't all be read isn't cached: the next run tries again
-    if api.problems.is_empty() {
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
-            if std::fs::write(&tmp, serde_json::to_vec(&api).unwrap_or_default()).is_ok() {
-                let _ = std::fs::rename(&tmp, &file);
-            }
+    if !api.problems.is_empty() || no_cache {
+        return Some(api);
+    }
+    let stamped = Stamped { stamp: stamp.to_string(), api };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, serde_json::to_vec(&stamped).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, &file);
         }
     }
-    Some(api)
+    Some(stamped.api)
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.

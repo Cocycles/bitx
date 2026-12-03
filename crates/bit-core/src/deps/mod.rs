@@ -4,6 +4,66 @@ pub mod core_aspects;
 pub mod detect;
 pub mod scan_js;
 
+/// The imports `scan_file` found in each file, kept between runs (`<scope>/cache/nbit/scan-cache.json`) by what
+/// decides them: the file's content (its hash and size) and its extension - so an unchanged file isn't read or parsed
+/// again. Stamped with the bitx that scanned them (`build_stamp`): another build scans afresh. Off under
+/// `BITX_NO_CACHE=1`.
+pub struct ScanCache {
+    path: std::path::PathBuf,
+    entries: std::collections::HashMap<String, Option<Vec<String>>>,
+    /// what this run read or scanned: what's saved (an entry no file has any more goes)
+    used: std::sync::Mutex<std::collections::HashMap<String, Option<Vec<String>>>>,
+}
+
+impl ScanCache {
+    pub fn load(path: std::path::PathBuf) -> Option<Self> {
+        if crate::workspace::stat_cache::no_cache() {
+            return None;
+        }
+        let v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let entries = if v["stamp"].as_str() == Some(crate::workspace::stat_cache::build_stamp()) {
+            serde_json::from_value(v["entries"].clone()).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        Some(Self { path, entries, used: Default::default() })
+    }
+
+    /// `scan_file` of the file at `abs` (`path` relative to its component), whose content hash is `hash`: from the
+    /// cache when a file with that content and extension was scanned before. None: not read (unreadable as text, or
+    /// no scanner for its kind).
+    pub fn scan(&self, path: &str, abs: &std::path::Path, hash: &str) -> Option<Vec<String>> {
+        let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+        let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(u64::MAX);
+        let key = format!("{hash}:{size}:{ext}");
+        if let Some(hit) = self.entries.get(&key) {
+            self.used.lock().unwrap().insert(key, hit.clone());
+            return hit.clone();
+        }
+        let found = std::fs::read_to_string(abs).ok().and_then(|src| scan_file(path, &src));
+        self.used.lock().unwrap().insert(key, found.clone());
+        found
+    }
+
+    pub fn save(&self) {
+        if crate::read_only::on() {
+            return;
+        }
+        let used = self.used.lock().unwrap();
+        if used.len() == self.entries.len() && used.keys().all(|k| self.entries.contains_key(k)) {
+            return;
+        }
+        let out = serde_json::json!({ "stamp": crate::workspace::stat_cache::build_stamp(), "entries": &*used });
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, out.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
 /// Which scanner handles a file, by extension.
 pub fn scan_file(path: &str, src: &str) -> Option<Vec<String>> {
     // a file opting out of dependency detection (legacy precinct: the content starts with the comment)
