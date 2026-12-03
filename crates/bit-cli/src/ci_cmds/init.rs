@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn renders_the_branch_and_the_workspace_directory() {
         let at_root = render(GITHUB_TEMPLATE, &Context { default_branch: "trunk".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None });
-        assert!(at_root.contains("working-directory: .\n") && at_root.contains("hashFiles('bit.lock')") && at_root.contains("pushes to trunk"), "{at_root}");
+        assert!(at_root.contains("working-directory: .\n") && at_root.contains("hashFiles('bit.lock')") && at_root.contains("pushed to trunk"), "{at_root}");
         assert!(!at_root.contains("{{d") && !at_root.contains("{{w"), "{at_root}");
         let nested = render(GITHUB_TEMPLATE, &Context { default_branch: "main".into(), guessed: false, ws_dir: Some("packages/my ws".into()), token: TokenNames::default(), github_repo: None });
         assert!(nested.contains("working-directory: 'packages/my ws'\n") && nested.contains("hashFiles('packages/my ws/bit.lock')"), "{nested}");

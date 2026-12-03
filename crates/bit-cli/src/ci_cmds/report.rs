@@ -46,6 +46,8 @@ pub struct ReportOptions {
     pub interval: Duration,
     pub simulate: bool,
     pub dry_run: bool,
+    /// `ci run --no-export`: posted, though nothing was exported (no Ripple CI build to look for)
+    pub no_export: bool,
 }
 
 /// The pull request the report goes to: its number (the comment) and head commit (the check run).
@@ -364,6 +366,16 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
             post(st, gh.as_ref(), sum, &target, &mut b, &mut Posted::default(), Some(&format!("{e:#}")));
         }
         return r;
+    }
+    if opts.no_export {
+        let what = if sum.local_build.is_some() { "this job's build" } else { "nothing was exported (--no-export)" };
+        let mut b = Build { build: Job::none(BuildState::NoJob, what), simulation: None, comment: None, check: None };
+        match &gh {
+            Ok(gh) => post(st, gh.as_ref(), sum, &target, &mut b, &mut Posted::default(), None),
+            Err(why) => note(st, &format!("the pull request's comment and check aren't posted: {why}")),
+        }
+        sum.build = Some(b);
+        return Ok(());
     }
     if !opts.wait && gh.is_err() {
         if let Err(why) = &gh {
@@ -1044,7 +1056,7 @@ struct Posted {
 
 /// The pull request host of this CI job (GitHub's, else GitLab's, Azure DevOps' or Bitbucket's); Err: why nothing
 /// can be posted.
-fn pr_host() -> std::result::Result<Box<dyn PrHost>, String> {
+pub(super) fn pr_host() -> std::result::Result<Box<dyn PrHost>, String> {
     let host: Box<dyn PrHost> = match super::hosts::from_env() {
         Some(h) => h?,
         None => Box::new(GitHub::from_env()?),
@@ -1254,6 +1266,27 @@ impl PrHost for GitHub {
     fn upsert_status(&self, s: &StatusPost, known: Option<&str>) -> Result<(String, &'static str, String)> {
         let (id, verb) = self.upsert_check(s.sha, known.and_then(|k| k.parse().ok()), s.conclusion, s.title, s.summary, s.url, s.annotations)?;
         Ok((id.to_string(), verb, s.conclusion.unwrap_or("in progress").to_string()))
+    }
+
+    fn find_pull(&self, head: &str, base: &str) -> Result<Option<u64>> {
+        let owner = self.repo.split('/').next().unwrap_or_default();
+        let v = self.send("GET", &format!("/pulls?state=open&head={owner}:{head}&base={base}"), None)?;
+        Ok(v.as_array().and_then(|l| l.first()).and_then(|p| p["number"].as_u64()))
+    }
+
+    fn create_pull(&self, head: &str, base: &str, title: &str, body: &str) -> Result<(u64, Option<String>)> {
+        let v = self.send("POST", "/pulls", Some(&json!({ "head": head, "base": base, "title": title, "body": body })))?;
+        Ok((v["number"].as_u64().ok_or_else(|| anyhow!("GitHub created a pull request without a number"))?, v["html_url"].as_str().map(String::from)))
+    }
+
+    fn edit_pull(&self, number: u64, title: &str, body: &str) -> Result<Option<String>> {
+        let v = self.send("PATCH", &format!("/pulls/{number}"), Some(&json!({ "title": title, "body": body })))?;
+        Ok(v["html_url"].as_str().map(String::from))
+    }
+
+    fn close_pull(&self, number: u64) -> Result<()> {
+        self.send("PATCH", &format!("/pulls/{number}"), Some(&json!({ "state": "closed" })))?;
+        Ok(())
     }
 }
 

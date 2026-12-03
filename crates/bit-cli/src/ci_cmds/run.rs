@@ -32,6 +32,8 @@ use super::*;
 pub struct RunOptions {
     pub lane: Option<String>,
     pub dry_run: bool,
+    /// `--no-export`: a dry run (dry_run is set too) whose pull request still gets its comment and check
+    pub no_export: bool,
     pub json: bool,
     pub no_verify: bool,
     /// the workspace's dependencies aren't installed first (`--skip-install`: the pipeline installs them)
@@ -50,6 +52,8 @@ pub struct RunOptions {
     pub fail_on: FailOn,
     /// `--impact-repo`: repositories that use the workspace's packages, in the pull request's impact
     pub impact_repos: Vec<String>,
+    /// `--release-mode`: how a merge to the default branch releases (None: the workspace's setting, else its mode's)
+    pub release_mode: Option<super::ReleaseMode>,
 }
 
 /// The note that ends the change request of a merged pull request's lane (and marks it handled, for reruns).
@@ -76,7 +80,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
             "bitx ci run found no CI event: it reads GitHub Actions' GITHUB_EVENT_NAME and GITHUB_EVENT_PATH, GitLab CI's CI_PIPELINE_SOURCE, Azure Pipelines' BUILD_REASON or Bitbucket Pipelines' BITBUCKET_* variables (other CI providers aren't supported yet).\nrun the step itself instead: bitx ci verify (every commit), bitx ci pr (a pull request's lane), bitx ci merge (after merging to the default branch)"
         )),
     };
-    let report_opts = ReportOptions { wait: opts.wait, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: opts.simulate, dry_run: opts.dry_run };
+    let report_opts = ReportOptions { wait: opts.wait, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: opts.simulate, dry_run: opts.dry_run && !opts.no_export, no_export: opts.no_export };
     // a failed Ripple CI build fails the run after the export: nothing to roll back
     let ran = r.is_ok();
     let r = report::report(&st, r, &mut sum, &report_opts);
@@ -147,6 +151,17 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
         }
     }
     match action {
+        // the release pull request's own branch: verified, no lane (its merge releases)
+        Action::UpdateLane { branch, .. } if branch == super::release::branch(&ws()?) && super::release::mode(&ws()?, opts.release_mode) == super::ReleaseMode::Pr => {
+            sum.status = "no-action";
+            sum.set_git(None);
+            if !opts.no_verify {
+                sum.phase("verify");
+                verify()?;
+            }
+            println!(" {} {branch} is the release pull request's branch: verified, no lane (merging it tags and exports)", st.dim("·"));
+            Ok(())
+        }
         // the pull request gets its report whether or not change requests are on: every run of it updates the one
         // comment and check run, a run with nothing new to export too
         Action::UpdateLane { branch, change_request } => update_lane(st, opts, det, &branch, change_request.as_ref(), &default, sum, guard),
@@ -162,7 +177,10 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
             sum.set_git(None);
             sync_change_request(st, sum, &lane, &pull, det, "edited", opts.dry_run)
         }
-        Action::Merge => merge_default_branch(st, opts, sum, guard),
+        Action::Merge => match super::release::mode(&ws()?, opts.release_mode) {
+            super::ReleaseMode::Pr => super::release::merged(st, opts, sum, guard, &default),
+            super::ReleaseMode::OnMerge => merge_default_branch(st, opts, sum, guard),
+        },
         Action::CloseLane { branch, .. } => close_lane(st, opts, &branch, sum),
         Action::DeleteLane { branch } => delete_lane(st, opts, &branch, sum),
         Action::Nothing { reason } => {
@@ -201,6 +219,12 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     let target = mirror_target(st, branch, pull, default);
     if opts.no_verify {
         note(st, "skipping ci verify (--no-verify)");
+    } else if opts.build.resolve(&[]).build {
+        // --build: the build pipeline builds and tests what the lane gets before its export - verify's own build
+        // would be the same work twice
+        sum.phase("verify");
+        verify_status(st, false)?;
+        note(st, "--build: the build pipeline runs on the lane's versions before the export (verify checks the status only)");
     } else {
         sum.phase("verify");
         verify()?;
