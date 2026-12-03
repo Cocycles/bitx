@@ -544,12 +544,21 @@ impl CoreEnv for Java {
         // module's in a split package) isn't pinned on one that happens to share the package
         import.strip_prefix(provided).and_then(|rest| rest.strip_prefix('.')).is_some_and(|rest| rest == "*" || (!rest.contains('.') && !class(rest)))
     }
-    fn installs(&self, ws: &Workspace, _dir: &str) -> bool {
-        // (a module needs the build at the root: one nested in another workspace's isn't installed here)
-        crate::java::root_tool(&ws.root).is_some()
+    fn installs(&self, ws: &Workspace, dir: &str) -> bool {
+        // (a module builds through its build: the root's, or the one above it in a folder)
+        crate::java::build_root(&ws.root, &ws.root.join(dir)).is_some()
     }
     fn install(&self, ws: &Workspace, dirs: &[String], force: bool) -> Result<Installed> {
-        crate::java::install(&ws.root, dirs, &ws.scope_path.join("tmp").join("java-install"), force)
+        let mut result = Installed::UpToDate;
+        for (i, (root, rels, _)) in crate::java::by_build_root(&ws.root, dirs).into_iter().enumerate() {
+            let stamp = ws.scope_path.join("tmp").join(if i == 0 { "java-install".to_string() } else { format!("java-install-{i}") });
+            match crate::java::install(&root, &rels, &stamp, force)? {
+                Installed::Failed => result = Installed::Failed,
+                Installed::Done if !matches!(result, Installed::Failed) => result = Installed::Done,
+                _ => {}
+            }
+        }
+        Ok(result)
     }
     fn install_command(&self) -> &'static str {
         "the build tool"
@@ -558,8 +567,14 @@ impl CoreEnv for Java {
         format!("dependencies of {} (Java) {}", plural(n, "module"), if up_to_date { "up to date" } else { "fetched" })
     }
     fn compile(&self, ws: &Workspace, dirs: &[String]) -> Result<Vec<Failure>> {
-        let failed = crate::java::compile(&ws.root, dirs)?;
-        Ok(failed.into_iter().map(|d| (d, "doesn't compile (the build tool's output above)".to_string())).collect())
+        let mut failed = Vec::new();
+        for (root, rels, origs) in crate::java::by_build_root(&ws.root, dirs) {
+            for f in crate::java::compile(&root, &rels)? {
+                let orig = rels.iter().position(|r| *r == f).map(|i| origs[i].clone()).unwrap_or(f);
+                failed.push((orig, "doesn't compile (the build tool's output above)".to_string()));
+            }
+        }
+        Ok(failed)
     }
     fn compile_label(&self, ws: &Workspace) -> &'static str {
         if gradle(ws) { "gradle classes" } else { "mvn compile" }
@@ -575,11 +590,19 @@ impl CoreEnv for Java {
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
         let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
-        crate::java::test(&ws.root, &dirs)
+        let mut ok = true;
+        for (root, rels, _) in crate::java::by_build_root(&ws.root, &dirs) {
+            ok &= crate::java::test(&root, &rels)?;
+        }
+        Ok(ok)
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         for (dir, name) in dirs {
-            let (ok, secs) = timed(|| crate::java::jar(&ws.root, dir, &out.join(name)))?;
+            let abs = ws.root.join(dir);
+            let root = crate::java::build_root(&ws.root, &abs).unwrap_or_else(|| ws.root.clone());
+            let rel = abs.strip_prefix(&root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| dir.clone());
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            let (ok, secs) = timed(|| crate::java::jar(&root, &rel, &out.join(name)))?;
             done(Built { name: name.clone(), ok, how: "jar", secs });
         }
         Ok(())

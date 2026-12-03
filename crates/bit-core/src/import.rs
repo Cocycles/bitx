@@ -55,6 +55,9 @@ pub struct ImportOptions {
     /// collects the ids (asked without a version) the remote doesn't have (legacy missingIds: listed, not an
     /// error); None: such an id fails the import
     pub missing: Option<std::cell::RefCell<Vec<String>>>,
+    /// the components are laid out as they are in their repository, under the root build their graphs recorded (a
+    /// sign): their builds aren't joined to this workspace's
+    pub as_in_repository: bool,
 }
 
 /// Patterns → the matching ids from each scope's component list (legacy's getRemoteCompIdsByWildcards, where `*`
