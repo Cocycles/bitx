@@ -15,6 +15,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx scope update <owner>.<name>` (`--display-name`, `--description`, `--visibility public|private`, `--json`):
   changes a bit.cloud scope's settings through the mutation its settings page uses, for scope admins; a non-admin is
   told who can. Settings the scope already has send nothing (exit 0).
+- `init` takes the rest of legacy's flags: `-n/--name` (the workspace's name in workspace.jsonc), `--generator`
+  (comma-separated env ids, written to `teambit.generator/generator` `envs` as legacy writes them),
+  `-d/--default-directory`, `--reset-scope` and `--reset-lane-new`. `--name` or `--generator` make a `.bitmap`
+  workspace, as legacy's, also in a directory whose package.json declares packages: Bit Cloud's workspace creation
+  runs `bit init --default-scope=… --name=… --generator=…`.
+- `test --json` prints legacy's results: per env `{ data: { components: [{ componentId, results: { testFiles, success,
+  start, … }, errors }], errors } }`, the testers' output silenced, `[]` with nothing to test, exit code 1 when a test
+  fails; `--summary` (with `--json`, legacy's totals object), `-e/--env` and `--scope` too. `--watch`, `--debug`,
+  `--coverage` and `--update-snapshot` are accepted (the tests run once, as usual).
+- `install` installs the envs workspace.jsonc lists for the generator (`teambit.generator/generator` `envs`), as
+  legacy adds them to the root policy; `templates` and `create` install a missing one first.
 
 ### Fixed
 
@@ -22,6 +33,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `xdg-open`): the failed open was an unhandled error event. The app keeps running, as with legacy.
 - `start --use-source`, `--use-root-modules` and `--show-internal-urls`, and `run --skip-watch`: legacy's flags are
   accepted (Bit Cloud's workspaces run `bit start -p 3000 --use-source`); bitx's UI needs none of them.
+- `templates` and `create` no longer fail when a generator env can't load: legacy's warning, and the other envs'
+  templates (else the core ones) are listed.
+- `new --agent` takes no value, as legacy's (AGENTS.md).
 - `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
   unknown argument.
 - Ripple CI builds of manifest-mode workspaces no longer fail publishing to npm. A version recorded its package.json

@@ -68,7 +68,13 @@ pub fn scope_of_remote_url(url: &str) -> Option<String> {
 #[derive(Default)]
 pub struct InitOptions {
     pub default_scope: Option<String>,
+    /// the workspace's name (legacy --name; default: the directory's). Given: a .bitmap workspace, as legacy's
     pub name: Option<String>,
+    /// the generator's envs, written to `teambit.generator/generator.envs` (legacy --generator, comma-separated).
+    /// Given: a .bitmap workspace, as legacy's
+    pub generator: Option<Vec<String>>,
+    /// workspace.jsonc's defaultDirectory (legacy --default-directory)
+    pub default_directory: Option<String>,
     /// write a legacy `.bitmap` (for teams mixing `bit` and `bitx`) instead of manifest mode
     pub bitmap: bool,
     /// manifest mode even when the directory has no packages yet: components are whatever its manifests declare,
@@ -83,6 +89,10 @@ pub struct InitOptions {
     pub reset_hard: bool,
     /// .bitmap entries reset as if the components were newly added, the local scope's objects removed
     pub reset_new: bool,
+    /// as `reset_new`, only for the components on lanes only (legacy --reset-lane-new)
+    pub reset_lane_new: bool,
+    /// the local scope removed and written anew, the workspace kept (legacy --reset-scope)
+    pub reset_scope: bool,
     /// another package manager installs: Bit links and compiles after it (legacy --external-package-manager)
     pub external_package_manager: bool,
     /// a bitmap workspace whose .bitmap is gone while its local scope has objects: initialized anyway, with an empty
@@ -156,6 +166,13 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
             if opts.reset_new {
                 reset_new(dir, &scope_path)?;
             }
+            if opts.reset_lane_new {
+                reset_lane_new(dir, &scope_path)?;
+            }
+            // (legacy Scope.reset: the scope emptied - written anew below - and no out-of-sync check after it)
+            if opts.reset_scope && scope_path.is_dir() {
+                fs::remove_dir_all(&scope_path)?;
+            }
             // re-initialized (legacy): a missing local scope is created again, an invalid .bitmap with --reset
             // written anew; the rest is kept
             // .bitmap deleted from a bitmap workspace (no bit.lock either: not manifest mode) whose scope has objects
@@ -194,9 +211,23 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     if opts.manifest && opts.bitmap {
         anyhow::bail!("--manifest and --bitmap ask for opposite modes: pick one");
     }
-    // manifest mode when the directory's manifests already declare packages, or when asked for (and no .bitmap is)
-    let manifest_mode = !opts.bitmap && !dir.join(BITMAP).exists() && (opts.manifest || super::manifest::declares_workspace(dir) || !super::manifest::discover(dir, None)?.is_empty());
-    let mut ws_jsonc = WORKSPACE_TEMPLATE.replace("{{NAME}}", &name).replace("{{DEFAULT_SCOPE}}", &default_scope);
+    // manifest mode when the directory's manifests already declare packages, or when asked for (and no .bitmap is).
+    // Legacy's workspace-creation flags (--name, --generator: what Bit Cloud's workspace creation runs) make a
+    // .bitmap workspace, as legacy does, unless --manifest asks otherwise
+    let legacy_creation = opts.name.is_some() || opts.generator.as_ref().is_some_and(|g| !g.is_empty());
+    let manifest_mode = !opts.bitmap
+        && !dir.join(BITMAP).exists()
+        && (opts.manifest || (!legacy_creation && (super::manifest::declares_workspace(dir) || !super::manifest::discover(dir, None)?.is_empty())));
+    let json_str = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""));
+    let mut ws_jsonc = WORKSPACE_TEMPLATE.replace("\"{{NAME}}\"", &json_str(&name)).replace("\"{{DEFAULT_SCOPE}}\"", &json_str(&default_scope));
+    if let Some(d) = opts.default_directory.as_deref().filter(|d| !d.is_empty()) {
+        ws_jsonc = ws_jsonc.replacen("\"defaultDirectory\": \"{scope}/{name}\"", &format!("\"defaultDirectory\": {}", json_str(d)), 1);
+    }
+    // --generator: the envs in place of the template's commented-out ones (legacy WorkspaceConfig.create:
+    // `{ envs: [...] }`, comment-json's 2-space layout)
+    if let Some(envs) = opts.generator.as_ref().filter(|g| !g.is_empty()) {
+        ws_jsonc = with_generator_envs(&ws_jsonc, envs);
+    }
     if manifest_mode {
         // packages that don't set an env get one by their source, pinned here
         let end = ws_jsonc.rfind('}').unwrap_or(ws_jsonc.len());
@@ -247,6 +278,37 @@ fn reset_new(dir: &Path, scope_path: &Path) -> Result<()> {
         fs::remove_dir_all(scope_path)?;
     }
     Ok(())
+}
+
+/// `init --reset-lane-new` (legacy Consumer.resetLaneNew): the .bitmap entries not available on the current lane as
+/// newly added components (main's kept), the lane left, and the local scope emptied (written anew by init, like Scope.reset).
+fn reset_lane_new(dir: &Path, scope_path: &Path) -> Result<()> {
+    let path = dir.join(BITMAP);
+    let mut bitmap = BitMap::load(&path)?;
+    // (legacy's isAvailableOnCurrentLane: on main, a component that exists on lanes only isn't)
+    let on_main = bitmap.lane.is_none();
+    for e in bitmap.entries.iter_mut().filter(|e| !e.is_available_on_current_lane() || (on_main && e.value["onLanesOnly"] == true)) {
+        let default_scope = if e.scope().is_empty() { e.default_scope().to_string() } else { e.scope().to_string() };
+        e.value = json!({ "name": e.name(), "scope": "", "version": "", "defaultScope": default_scope, "mainFile": e.main_file(), "rootDir": e.root_dir() });
+    }
+    bitmap.lane = None;
+    fs::write(&path, bitmap.to_string()?)?;
+    if scope_path.is_dir() {
+        fs::remove_dir_all(scope_path)?;
+    }
+    Ok(())
+}
+
+/// workspace.jsonc's `teambit.generator/generator.envs` as `envs` (the template's commented-out examples replaced).
+fn with_generator_envs(ws_jsonc: &str, envs: &[String]) -> String {
+    let items: Vec<String> = envs.iter().map(|e| format!("      {}", serde_json::to_string(e).unwrap_or_default())).collect();
+    let block = format!("\"envs\": [\n{}\n    ]", items.join(",\n"));
+    if let Some(start) = ws_jsonc.find("\"teambit.generator/generator\"").and_then(|g| ws_jsonc[g..].find("\"envs\": [").map(|e| g + e)) {
+        if let Some(end) = ws_jsonc[start..].find("\n    ]").map(|e| start + e + "\n    ]".len()) {
+            return format!("{}{block}{}", &ws_jsonc[..start], &ws_jsonc[end..]);
+        }
+    }
+    super::jsonc::set_value(ws_jsonc, &["teambit.generator/generator", "envs"], &json!(envs)).unwrap_or_else(|_| ws_jsonc.to_string())
 }
 
 /// External package manager mode (legacy): dependency-resolver's `externalPackageManager` (and no root component),

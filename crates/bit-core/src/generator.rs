@@ -59,22 +59,58 @@ pub struct CreateReport {
     pub dependencies: Vec<String>,
 }
 
-/// where the templates come from: the envs configured for the generator, else the core aspects'
-fn sources(ws: &Workspace) -> Result<Vec<Value>> {
-    let cfg = ws.config()?.unwrap_or(Value::Null);
-    let envs: Vec<String> = cfg["teambit.generator/generator"]["envs"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
+/// The envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`), as written.
+pub fn configured_envs(config: Option<&Value>) -> Vec<String> {
+    config
+        .map(|c| c["teambit.generator/generator"]["envs"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(|s| s.trim().to_string())).filter(|e| !e.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// `id@version` → (id, version); no version: "".
+fn split_env(env: &str) -> (String, String) {
+    match env.rsplit_once('@').filter(|(i, _)| !i.is_empty()) {
+        Some((i, v)) => (i.to_string(), v.to_string()),
+        None => (env.to_string(), String::new()),
+    }
+}
+
+/// A generator env's main file in node_modules: its version, else another installed one (templates only).
+fn generator_env_main(ws: &Workspace, env: &str) -> std::result::Result<PathBuf, String> {
     let nm = ws.root.join("node_modules");
+    let (id, ver) = split_env(env);
+    crate::defender::env_main(&nm, &id, &ver).or_else(|why| crate::defender::env_main(&nm, &id, "").map_err(|_| why))
+}
+
+/// The configured generator envs that aren't in node_modules yet (not core envs, nor the workspace's own
+/// components): what `bitx install` installs, as legacy's addConfiguredGeneratorEnvsToWorkspacePolicy does.
+pub fn missing_envs(ws: &Workspace) -> Vec<String> {
+    let config = ws.config().ok().flatten();
+    let own: Vec<ComponentId> = ws.bitmap().map(|b| b.entries.iter().map(|e| e.id()).collect()).unwrap_or_default();
+    configured_envs(config.as_ref())
+        .into_iter()
+        .filter(|env| {
+            let (id, _) = split_env(env);
+            !crate::env_policy::is_core_env(&id) && !own.iter().any(|o| o.to_string() == id || format!("{}/{}", o.scope, o.name) == id) && !ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&id).0)).exists()
+        })
+        .collect()
+}
+
+/// where the templates come from: the envs configured for the generator, else the core aspects'. An env that can't be
+/// loaded is left out with legacy's warning (its aspect loader's best effort: the other envs' templates, else the
+/// core ones, are listed), never the whole command failing.
+fn sources(ws: &Workspace) -> Result<Vec<Value>> {
+    let cfg = ws.config()?;
     let mut out = Vec::new();
-    for env in envs {
-        let (id, ver) = match env.split_once('@') {
-            Some((i, v)) => (i.to_string(), v.to_string()),
-            None => (env.clone(), String::new()),
-        };
-        // templates only: another installed version of the env serves when this one isn't installed
-        let main = crate::defender::env_main(&nm, &id, &ver)
-            .or_else(|_| crate::defender::env_main(&nm, &id, ""))
-            .map_err(|why| anyhow!("the generator env {env}: {why}"))?;
-        out.push(json!({ "kind": "env", "envId": env, "envMain": main }));
+    for env in configured_envs(cfg.as_ref()) {
+        // (a core env's templates are the core aspects' own, below)
+        if crate::env_policy::is_core_env(&split_env(&env).0) {
+            continue;
+        }
+        match generator_env_main(ws, &env) {
+            Ok(main) => out.push(json!({ "kind": "env", "envId": env, "envMain": main })),
+            // (legacy UNABLE_TO_LOAD_EXTENSION, printed once)
+            Err(why) => eprintln!("error: Bit received an error loading \"{env}\", due to the error \"{why}\", please use the '--log=error' flag for the full error."),
+        }
     }
     Ok(out)
 }
@@ -180,6 +216,11 @@ fn env_for_config(ws: &Workspace, env: &str, remote: &crate::remote::Remote) -> 
         }
     }
     let (id, _) = ComponentId::parse(&bare);
+    // the version installed at the root (a generator env `bitx install` installed: the latest when it ran)
+    let pkg = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&bare).0)).join("package.json");
+    if let Some(v) = std::fs::read(&pkg).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|pj| pj["componentId"]["version"].as_str().or(pj["version"].as_str()).map(String::from)) {
+        return Ok(format!("{bare}@{v}"));
+    }
     let repo = crate::repo::Repository::open(&ws.scope_path)?;
     let opts = json!({ "type": "component", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false, "includeVersionHistory": false, "ignoreMissingHead": true });
     let fetched = remote.fetch(&id.scope, &[id.to_string()], opts).with_context(|| format!("getting the env {bare}"))?;

@@ -1419,11 +1419,150 @@ pub fn lane_create(name: &str, scope: Option<&str>, alias: Option<&str>) -> Resu
     Ok(())
 }
 
-pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) -> Result<()> {
+/// `bitx test`'s legacy flags beyond the patterns.
+#[derive(Default)]
+pub struct TestOptions {
+    pub json: bool,
+    /// only the final headline (with --json: the summary object)
+    pub summary: bool,
+    /// only the components on this env (legacy --env)
+    pub env: Option<String>,
+}
+
+/// The test groups the --env flag keeps: an env group whose env is the given id (with or without its version).
+fn env_filter(groups: Vec<bit_core::test_runner::Group>, env: Option<&str>) -> Vec<bit_core::test_runner::Group> {
+    let Some(env) = env else { return groups };
+    let bare = |s: &str| s.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i.to_string()).unwrap_or_else(|| s.to_string());
+    groups.into_iter().filter(|g| g.label == env || bare(&g.label) == bare(env)).collect()
+}
+
+/// `bitx test --json` (legacy TestCmd.json): the testers' output silenced, and per env run legacy's
+/// `{ data: { components: [{ componentId, results, errors }], errors } }` (`[]` with nothing to test); with --summary
+/// the aggregated totals instead. Exit code 1 when a test failed, as legacy's.
+pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
+    use serde_json::{json, Value};
+    let ws = Workspace::find(&std::env::current_dir()?)?;
+    let (groups, selected) = bit_core::test_runner::plan_selected(&ws, args, unmodified)?;
+    let groups = env_filter(groups, opts.env.as_deref());
+    if groups.is_empty() && (selected.is_empty() || !opts.summary) {
+        println!("[]");
+        return Ok(());
+    }
+    if groups.iter().any(|g| matches!(g.runner, bit_core::test_runner::Runner::Jest { .. })) {
+        // (compile errors are the run's: legacy's json shows only the results)
+        let _ = bit_core::compile::compile(&ws, &[], false);
+    }
+    let mut failed = false;
+    let mut out: Vec<Value> = Vec::new();
+    // (summary: per env, its components and the error that kept it from running)
+    let mut env_errors: Vec<Value> = Vec::new();
+    let mut affected: Vec<String> = Vec::new();
+    let mut file_results: Vec<bit_core::test_runner::FileResult> = Vec::new();
+    let results_file = std::env::temp_dir().join(format!("bitx-test-results-{}.json", std::process::id()));
+    for g in &groups {
+        let ids: Vec<String> = g.components.iter().map(|c| c.id.to_string()).collect();
+        if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
+            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": why } }));
+            env_errors.push(json!({ "envId": g.label, "message": why }));
+            affected.extend(ids);
+            continue;
+        }
+        let _ = std::fs::remove_file(&results_file);
+        let ran = bit_core::test_runner::run_legacy_json(&ws, g, junit.is_some().then_some(results_file.as_path()));
+        if junit.is_some() {
+            file_results.extend(std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default());
+            let _ = std::fs::remove_file(&results_file);
+        }
+        match ran {
+            Ok((ok, tests, output)) => {
+                failed |= !ok;
+                let components: Vec<Value> = match tests {
+                    Some(t) => t["components"].as_array().cloned().unwrap_or_default(),
+                    // a runner without per-test results (a package's test script, a core env's): each component with
+                    // its pass/fail as one result
+                    None => g
+                        .components
+                        .iter()
+                        .map(|c| {
+                            let errors = if ok { json!([]) } else { json!([{ "message": output.trim() }]) };
+                            json!({ "componentId": c.id.to_string(), "results": { "testFiles": [], "success": ok }, "errors": errors })
+                        })
+                        .collect(),
+                };
+                let errors: Vec<Value> = components.iter().flat_map(|c| c["errors"].as_array().cloned().unwrap_or_default()).collect();
+                out.push(json!({ "data": { "components": components, "errors": errors } }));
+            }
+            Err(e) => {
+                failed = true;
+                out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": format!("{e:#}") } }));
+                env_errors.push(json!({ "envId": g.label, "message": format!("{e:#}") }));
+                affected.extend(ids);
+            }
+        }
+    }
+    if let Some(path) = junit {
+        std::fs::write(path, bit_core::test_runner::junit_xml(&groups, &file_results, &ws.root))?;
+    }
+    if opts.summary {
+        // legacy aggregateTestResults: a component with test files or errors is tested
+        let mut with_tests: Vec<Value> = Vec::new();
+        for c in out.iter().flat_map(|e| e["data"]["components"].as_array().cloned().unwrap_or_default()) {
+            let files = c["results"]["testFiles"].as_array().cloned().unwrap_or_default();
+            let errs = c["errors"].as_array().map(|a| a.len()).unwrap_or(0);
+            if files.is_empty() && errs == 0 {
+                continue;
+            }
+            let sum = |k: &str| files.iter().map(|f| f[k].as_u64().unwrap_or(0)).sum::<u64>();
+            let has_error = errs > 0 || files.iter().any(|f| !f["error"].is_null());
+            let id = c["componentId"].as_str().unwrap_or_default();
+            let id = id.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i).unwrap_or(id);
+            with_tests.push(json!({ "id": id, "passed": sum("pass"), "failed": sum("failed"), "pending": sum("pending"), "hasError": has_error }));
+        }
+        let tested: std::collections::HashSet<String> = with_tests.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
+        let strip = |id: &bit_core::models::ComponentId| id.to_string().rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i.to_string()).unwrap_or_else(|| id.to_string());
+        let mut without: Vec<String> = Vec::new();
+        let mut by_env_error: Vec<String> = Vec::new();
+        for id in selected.iter().map(strip) {
+            if tested.contains(&id) {
+                continue;
+            }
+            if affected.iter().any(|a| a.rsplit_once('@').map(|(i, _)| i).unwrap_or(a) == id) {
+                by_env_error.push(id);
+            } else {
+                without.push(id);
+            }
+        }
+        let total = |k: &str| with_tests.iter().map(|c| c[k].as_u64().unwrap_or(0)).sum::<u64>();
+        let summary = json!({
+            "totals": {
+                "totalComponents": selected.len(),
+                "tested": with_tests.len(),
+                "withoutTests": without.len(),
+                "affectedByEnvError": by_env_error.len(),
+                "testsPassed": total("passed"),
+                "testsFailed": total("failed"),
+                "testsPending": total("pending"),
+            },
+            "componentsWithTests": with_tests,
+            "componentsWithoutTests": without,
+            "componentsAffectedByEnvError": by_env_error,
+            "envErrors": env_errors,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let started = Instant::now();
-    let groups = bit_core::test_runner::plan(&ws, args, unmodified)?;
+    let groups = env_filter(bit_core::test_runner::plan(&ws, args, unmodified)?, opts.env.as_deref());
     if groups.is_empty() {
         if args.is_empty() && !unmodified {
             println!(" {} no new or modified components with tests  {}", st.dim("·"), st.dim(bit_core::cmds!("({BIT} test -u tests every component)")));
@@ -1452,11 +1591,13 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) 
         if ci && !matches!(g.runner, bit_core::test_runner::Runner::Unsupported(_)) {
             bit_core::ci_format::group(&format!("{} · {n} component{} · {specs} spec file{}", g.label, if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" }));
         }
-        match &g.runner {
-            bit_core::test_runner::Runner::Unsupported(why) => {
-                results.push((g.label.clone(), n, None, why.clone()));
-                continue;
-            }
+        if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
+            results.push((g.label.clone(), n, None, why.clone()));
+            continue;
+        }
+        // (--summary: no tester output, only the headline after)
+        if !opts.summary { match &g.runner {
+            bit_core::test_runner::Runner::Unsupported(_) => {}
             bit_core::test_runner::Runner::Vitest { .. } => {
                 println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(&format!("vitest · {n} component{} · {specs} spec file{}", if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" })));
             }
@@ -1476,9 +1617,10 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) 
             bit_core::test_runner::Runner::EnvTester { .. } => {
                 println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(&format!("the env's own tester · {n} component{} · {specs} spec file{}", if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" })));
             }
-        }
+        } }
         let _ = std::fs::remove_file(&results_file);
-        let ok = bit_core::test_runner::run(&ws, g, (junit.is_some() || ci).then_some(results_file.as_path()))?;
+        let results_at = (junit.is_some() || ci).then_some(results_file.as_path());
+        let ok = if opts.summary { bit_core::test_runner::run_captured(&ws, g, results_at)?.0 } else { bit_core::test_runner::run(&ws, g, results_at)? };
         if junit.is_some() || ci {
             let read = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default();
             if ci {

@@ -35,18 +35,43 @@ async function main() {
   const options = mocharc ? require(path.join(mochaDir, 'lib', 'cli', 'config')).loadConfig(mocharc) : {};
   require(registerDir)({ extensions: ['.es6', '.es', '.jsx', '.js', '.mjs', '.ts', '.tsx'], ...(babelConfig ? require(babelConfig) : {}) });
   let failed = 0;
-  for (const { id, specs } of components) {
+  // `bitx test --json`: legacy's Tests, as Bit's MochaTester builds them (a TestResult per test: its titlePath, title,
+  // state, duration and error; per file its counts and the run's duration)
+  const legacy = [];
+  const plain = (e) => (e && typeof e === 'object' ? JSON.parse(JSON.stringify(e)) : e);
+  for (const { id, specs, componentDir } of components) {
     process.stdout.write(`\n ${id}\n`);
     const mocha = new Mocha({ reporter: 'spec', ...options });
     specs.forEach((f) => mocha.addFile(f));
+    const byFile = new Map(specs.map((f) => [f, []]));
+    const record = (test) => {
+      if (!test.state || !byFile.has(test.file)) return;
+      const r = { ancestor: test.titlePath(), name: test.title, status: test.state, duration: test.duration, error: undefined, failureErrOrStr: plain(test.err) };
+      byFile.get(test.file).push(r);
+    };
     try {
-      failed += await new Promise((resolve) => mocha.run((failures) => resolve(failures)));
+      const { failures, duration } = await new Promise((resolve) => {
+        const runner = mocha.run((failures) => resolve({ failures, duration: runner.stats && runner.stats.duration }));
+        runner.on('test end', record).on('fail', (test) => {
+          if (test.type !== 'test') record(test);
+        });
+      });
+      failed += failures;
+      const testFiles = specs.map((f) => {
+        const results = byFile.get(f) || [];
+        const count = (s) => results.filter((r) => r.status === s).length;
+        return { file: path.relative(componentDir || path.dirname(f), f), tests: results, pass: count('passed'), failed: count('failed'), pending: count('pending'), duration };
+      });
+      const errors = testFiles.flatMap((f) => f.error || f.tests.map((t) => t.failureErrOrStr)).filter(Boolean);
+      legacy.push({ componentId: id, results: { testFiles }, errors });
     } catch (err) {
       // a spec that doesn't load (syntax, a missing module) fails its component, like legacy
       process.stderr.write(`Mocha found an error while working on component "${id}". ${(err && err.stack) || err}\n`);
       failed += 1;
+      legacy.push({ componentId: id, results: { testFiles: [] }, errors: [plain(err)] });
     }
   }
+  if (process.env.BITX_TEST_LEGACY_JSON) require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components: legacy }));
   process.exit(failed ? 1 : 0);
 }
 

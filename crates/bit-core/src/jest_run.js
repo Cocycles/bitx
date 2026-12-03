@@ -46,6 +46,7 @@ async function main() {
   // in CI (where a missing snapshot fails the test)
   const { results } = await runCLI({ config: JSON.stringify(config), watchman: false, passWithNoTests: true }, [wsRoot]);
   if (process.env.BITX_TEST_RESULTS) writeResults(process.env.BITX_TEST_RESULTS, results);
+  if (process.env.BITX_TEST_LEGACY_JSON) writeLegacy(process.env.BITX_TEST_LEGACY_JSON, results, config, jestDir);
   // failed as legacy's JestTester counts it: a failed test, or a test file that didn't run (its exec error / failure
   // message). Jest's `success` is also false for a missed coverage threshold, which legacy doesn't fail a run on.
   const failed =
@@ -70,6 +71,78 @@ function writeResults(file, results) {
     })),
   }));
   require('fs').writeFileSync(file, JSON.stringify(files));
+}
+
+// `bitx test --json`: legacy's Tests for this run (Bit's JestTester buildTestsObj: per component its spec files' results,
+// the run's success and start, the defender jest tester's coverage - empty without --coverage - and the files'
+// errors as JestError objects serialize: their own code and type only)
+// env: BITX_TEST_COMPONENTS, JSON [{ id, specs: [absolute paths] }]
+function writeLegacy(file, results, config, jestDir) {
+  const fs = require('fs');
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  let formatResultsErrors;
+  try {
+    const core = path.dirname(require.resolve('@jest/core/package.json', { paths: [jestDir] }));
+    formatResultsErrors = require(require.resolve('jest-message-util', { paths: [jestDir, core] })).formatResultsErrors;
+  } catch {
+    formatResultsErrors = undefined;
+  }
+  const formatted = (r) => {
+    if (formatResultsErrors) {
+      try {
+        return formatResultsErrors([r], config, { noStackTrace: true }) || undefined;
+      } catch {
+        // below
+      }
+    }
+    return r.failureMessages && r.failureMessages.length ? r.failureMessages.join('\n') : undefined;
+  };
+  const jestError = (code, type) => {
+    const e = {};
+    if (code !== undefined) e.code = code;
+    if (type !== undefined) e.type = type;
+    return e;
+  };
+  const zero = { total: 0, covered: 0, skipped: 0, pct: 0 };
+  const coverage = { files: [], total: { lines: zero, functions: zero, statements: zero, branches: zero } };
+  const components = JSON.parse(process.env.BITX_TEST_COMPONENTS || '[]')
+    .map(({ id, specs }) => {
+      const mine = new Set(specs.map(real));
+      const files = (results.testResults || []).filter((t) => mine.has(real(t.testFilePath)) || specs.includes(t.testFilePath));
+      if (!files.length) return undefined;
+      const errors = [];
+      for (const t of files) {
+        // (legacy's run reports an exec error's type as "Error" - Jest's serialized error; in-band it has none)
+        if (t.testExecError) errors.push(jestError(t.testExecError.code, t.testExecError.type !== undefined ? t.testExecError.type : 'Error'));
+        else if (t.failureMessage) errors.push(jestError());
+      }
+      const testFiles = files.map((t) => {
+        const f = {
+          file: path.basename(t.testFilePath),
+          tests: (t.testResults || []).map((r) => {
+            const error = formatted(r);
+            const failed = r.status === 'failed';
+            return { ancestor: r.ancestorTitles, name: r.title, status: r.status, duration: r.duration, error: failed ? undefined : error, failureErrOrStr: failed ? error : undefined };
+          }),
+          pass: t.numPassingTests,
+          failed: t.numFailingTests,
+          pending: t.numPendingTests,
+          duration: t.perfStats ? t.perfStats.runtime : undefined,
+          slow: t.perfStats ? t.perfStats.slow : undefined,
+        };
+        if (t.testExecError) f.error = jestError();
+        return f;
+      });
+      return { componentId: id, results: { testFiles, success: results.success, start: results.startTime, coverage }, errors };
+    })
+    .filter(Boolean);
+  fs.writeFileSync(file, JSON.stringify({ components }));
 }
 
 main().catch((err) => {

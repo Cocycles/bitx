@@ -432,6 +432,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let p = &c["teambit.dependencies/dependency-resolver"]["policy"];
         ["dependencies", "devDependencies", "peerDependencies"].iter().any(|k| p[*k].as_object().is_some_and(|o| !o.is_empty()))
     });
+    // (the generator's envs are the root's too, as legacy installs them)
+    let policy_packages = policy_packages || ws.config()?.is_some_and(|c| !generator_env_packages(ws, &c).is_empty());
     if comps.is_empty() && !policy_packages {
         report.up_to_date = true;
         lock.node_modules_unchanged();
@@ -456,6 +458,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
             h.push_str(&format!("{}\n{}\n{}\n", dr["policy"], dr["overrides"], dr["aspectsAsPeers"]));
+            h.push_str(&format!("{}\n", cfg["teambit.generator/generator"]["envs"]));
         }
         for c in &comps {
             let graph = c.version.as_ref().and_then(|v| v.value["dependenciesGraphRef"].as_str()).unwrap_or("");
@@ -5170,6 +5173,13 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
                 out.insert(name.clone(), r.to_string());
             }
         }
+        // the generator's envs, as legacy's addConfiguredGeneratorEnvsToWorkspacePolicy adds them (the policy's own
+        // range wins): core envs and workspace components aside
+        for (name, range) in generator_env_packages(ws, &cfg) {
+            if !ws_packages.contains_key(&name) {
+                out.entry(name).or_insert(range);
+            }
+        }
     }
     if ws.is_manifest_mode() {
         if let Some(pj) = fs::read_to_string(ws.root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -5185,6 +5195,37 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
         }
     }
     Ok(out)
+}
+
+/// The packages of the envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`) and
+/// their versions: the one the id carries, else one the config gives that env elsewhere (`<env>@<version>` as an
+/// aspect / variant key), else the latest (legacy resolveEnvIdWithPotentialVersionForConfig). Core envs aside.
+fn generator_env_packages(ws: &Workspace, cfg: &Value) -> Vec<(String, String)> {
+    let own: HashSet<String> = ws.bitmap().map(|b| b.entries.iter().map(|e| e.id().to_string()).collect()).unwrap_or_default();
+    let mut keys: Vec<String> = Vec::new();
+    let mut walk = vec![cfg];
+    while let Some(v) = walk.pop() {
+        if let Some(o) = v.as_object() {
+            for (k, child) in o {
+                keys.push(k.clone());
+                walk.push(child);
+            }
+        }
+    }
+    crate::generator::configured_envs(Some(cfg))
+        .into_iter()
+        .filter_map(|env| {
+            let (id, ver) = match env.rsplit_once('@').filter(|(i, _)| !i.is_empty()) {
+                Some((i, v)) => (i.to_string(), v.to_string()),
+                None => (env.clone(), String::new()),
+            };
+            if crate::env_policy::is_core_env(&id) || own.contains(&id) {
+                return None;
+            }
+            let ver = if ver.is_empty() { keys.iter().find_map(|k| k.strip_prefix(&format!("{id}@")).map(String::from)).unwrap_or_else(|| "*".into()) } else { ver };
+            Some((crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&id).0), ver))
+        })
+        .collect()
 }
 
 /// Each component's own declared package ranges (component, name, range as declared, parsed), for what the workspace policy doesn't

@@ -47,4 +47,73 @@ if (!config.test.pool) config.test.pool = 'threads';
 
 const vitest = await startVitest('test', undefined, undefined, config);
 await vitest?.close();
+if (process.env.BITX_TEST_LEGACY_JSON && vitest) writeLegacy(process.env.BITX_TEST_LEGACY_JSON, vitest.state.getFiles(), Array.from(vitest.state.errorsSet || []));
+
+// `bitx test --json`: legacy's Tests as Bit's VitestTester builds them (report-utils getResultFromFiles: per test its
+// state, duration and first error's message - its ancestors left empty, as the tester does -, per file the counts and
+// its suites' errors, VitestError objects serialized as their own props)
+function writeLegacy(file, files, unhandled) {
+  const real = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  const state = (s) => ({ pass: 'passed', fail: 'failed', skip: 'skipped', todo: 'todo' })[s] || 'pending';
+  const plain = (e) => (e && typeof e === 'object' ? JSON.parse(JSON.stringify(e)) : e);
+  const vitestError = (stack) => (stack === undefined ? {} : { stack });
+  const traverse = (task) => {
+    const info = { resultList: [], pass: 0, failed: 0, pending: 0, duration: 0, slow: false, errorList: [] };
+    if (task.type === 'test') {
+      const error = task.result?.errors?.[0];
+      const errorStr = error?.message || error?.stack;
+      const status = state(task.result?.state);
+      if (status === 'passed') info.pass += 1;
+      else if (status === 'failed') info.failed += 1;
+      else if (status === 'pending') info.pending += 1;
+      info.duration += task.result?.duration || 0;
+      const failed = status === 'failed';
+      info.resultList.push({ ancestor: [], name: task.name, status, duration: task.result?.duration, error: failed ? undefined : errorStr, failureErrOrStr: failed ? errorStr : undefined });
+    }
+    if (task.type === 'suite') {
+      info.errorList.push(...(task.result?.errors || []));
+      for (const sub of task.tasks || []) {
+        const s = traverse(sub);
+        info.pass += s.pass;
+        info.failed += s.failed;
+        info.pending += s.pending;
+        info.duration += s.duration;
+        info.slow = info.slow || s.slow;
+        info.resultList.push(...s.resultList);
+        info.errorList.push(...s.errorList);
+      }
+    }
+    return info;
+  };
+  const components = JSON.parse(process.env.BITX_TEST_COMPONENTS || '[]').map(({ id, specs, componentDir }) => {
+    const mine = new Set(specs.map(real));
+    const tests = [];
+    const fileErrors = [];
+    for (const f of files.filter((f) => mine.has(real(f.filepath)))) {
+      const { resultList, pass, failed, pending, duration, slow, errorList } = traverse(f);
+      let fileError;
+      if (errorList.length) {
+        const message = errorList.map((e) => e.message || e.stack || '').join('\n');
+        const stack = errorList.map((e) => e.stack || '').join('\n');
+        fileError = { message, stack, name: 'VitestError' };
+        fileErrors.push(vitestError(stack));
+      }
+      tests.push({ file: path.relative(componentDir || path.dirname(f.filepath), f.filepath), tests: resultList, pass, failed, pending, duration, slow, error: fileError });
+    }
+    const errors = [];
+    for (const t of tests.flatMap((f) => f.tests)) {
+      if (t.error) errors.push(vitestError());
+      if (t.failureErrOrStr) errors.push(vitestError());
+    }
+    errors.push(...unhandled.map(plain), ...fileErrors);
+    return { componentId: id, results: { testFiles: tests, success: errors.length === 0, start: 0 }, errors };
+  });
+  fs.writeFileSync(file, JSON.stringify({ components }));
+}
 process.exit(process.exitCode ?? 0);
