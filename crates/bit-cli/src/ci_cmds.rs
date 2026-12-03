@@ -430,6 +430,18 @@ impl Summary {
         self.ripple_jobs = r.ripple_jobs.clone();
     }
 
+    /// The lane is on bit.cloud already (a run with nothing new to export still links it): its page.
+    fn note_hub_lane(&mut self, lane: &LaneId) {
+        if self.lane_url.is_some() {
+            return;
+        }
+        let Ok(ws) = ws() else { return };
+        if let Ok(bit_core::export::Target::Hub) = bit_core::export::resolve_target(&ws, &lane.scope) {
+            let (org, name) = lane.scope.split_once('.').unwrap_or((&lane.scope, &lane.scope));
+            self.lane_url = Some(format!("https://bit.cloud/{org}/{name}/~lane/{}", lane.name));
+        }
+    }
+
     /// The snaps were rebased onto a concurrent run's lane: their versions are the lane's heads now.
     fn rebased(&mut self, lane: &LaneId) -> Result<()> {
         let repo = bit_core::repo::Repository::open(&ws()?.scope_path)?;
@@ -1566,6 +1578,7 @@ fn pr_mirroring_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
         sum.lane_sync = Some(sync(mode, text, None));
         return pr_resetting_lane(st, lane, target, message, opts, original, git, sum, guard, opts.recreate_hash.as_deref());
     };
+    sum.note_hub_lane(lane);
     let decision = bit_core::lane_mirror::decide(remote.mirrored.as_ref(), target, &git_is_ancestor, &bitmap_changed_between);
     let previous = remote.mirrored.as_ref().map(|m| m.commit.as_str());
     match decision {

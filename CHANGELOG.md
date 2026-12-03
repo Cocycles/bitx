@@ -94,6 +94,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   It was fetched from a registry at the version its components were tagged with - a network round-trip on every
   install that plans, or, when the registry didn't have it, a second planning of the whole workspace. And an edit to
   its env.jsonc, or a component set to another env, now installs again: "already up to date" missed both.
+- The pull request's comment links the lane's name to its page on Bit Cloud, on every run, a run with nothing new to
+  export too (it named the lane in plain text, and linked Bit Cloud only after an export), and its change request
+  when it has one (`--change-request`).
 
 ## [0.1.0-alpha.15] - 2026-12-03
 

@@ -719,7 +719,16 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
 /// of the pull request sees why the lane's history changed.
 fn lane_line(sum: &Summary) -> String {
     let (Some(lane), Some(s)) = (&sum.lane, &sum.lane_sync) else { return String::new() };
-    format!("**Lane** {} {}.\n\n", imd::code(lane), s.text)
+    let name = match &sum.lane_url {
+        Some(u) => format!("[{}]({u})", imd::code(lane)),
+        None => imd::code(lane),
+    };
+    // its change request, when it has one (change requests are opt-in: `--change-request`)
+    let cr = match sum.change_request.as_ref().and_then(|c| Some((c.number?, c.url.clone()?))) {
+        Some((n, u)) => format!(" · change request [#{n}]({u})"),
+        None => String::new(),
+    };
+    format!("**Lane** {name} {}{cr}.\n\n", s.text)
 }
 
 /// Where to review the change on Bit Cloud, when its lane is there: the lane's changes (its change request's page
@@ -1350,6 +1359,12 @@ mod tests {
         assert!(!markdown(&summary(), &with_job(job("RUNNING", "RUNNING"), None), None).contains("**Lane**"));
         let mut s = summary();
         s.lane_sync = Some(LaneSync { mode: "reset-rewritten", text: "reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`)".into(), mirrors: Some("2222222".into()), previous: Some("1111111".into()) });
+        let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
+        // the lane links its page on Bit Cloud, and its change request when it has one
+        assert!(md.contains("**Lane** [`acme.shop/fix-cart`](https://bit.cloud/acme/shop/~lane/fix-cart) reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`) · change request [#3](https://bit.cloud/acme/shop/~change-requests/3).\n"), "{md}");
+        // no change request (they're opt-in) and no Bit Cloud lane: the name alone
+        s.change_request = None;
+        s.lane_url = None;
         let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
         assert!(md.contains("**Lane** `acme.shop/fix-cart` reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`).\n"), "{md}");
     }
