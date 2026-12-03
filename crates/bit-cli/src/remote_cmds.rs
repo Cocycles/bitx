@@ -1677,7 +1677,7 @@ pub(crate) fn force_local_build() -> bool {
 /// the components whose scope is a `file://` remote are built by default - bitx's compile and pack, nothing else will
 /// ever build them - unless `--skip-build`; their failures are warnings (the version is there, not installable as a
 /// package until built). Returns whether anything was built.
-fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core::snap::Snapped], opts: &LocalBuild, deploy: bit_core::build_pipeline::Deploy) -> Result<bool> {
+pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core::snap::Snapped], opts: &LocalBuild, deploy: bit_core::build_pipeline::Deploy) -> Result<bool> {
     let explicit = opts.build || (force_local_build() && !opts.skip_build);
     let file_scopes = bit_core::file_remote::remotes_at(&ws.root);
     let versions: Vec<(bit_core::models::ComponentId, String)> = snapped

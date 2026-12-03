@@ -132,6 +132,16 @@ fn switch_to_main_fetches_its_remote_updates_by_default() {
     assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
 }
 
+/// Hope's instruction after a lane is merged (hope-dev.ts): "suggest switching back with `bit switch main --head`" -
+/// main at its remote head.
+#[test]
+fn switch_main_head_as_hope_runs_it() {
+    let h = main_updated_on_remote();
+    sw(&h, "switch main --head -x");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.2", "{}", h.bitmap());
+    assert_eq!(current_lane(&h), "main");
+}
+
 /// switch to main when main has updates on the remote and the lane is on another scope › should fetch and switch to
 /// the head of main
 #[test]

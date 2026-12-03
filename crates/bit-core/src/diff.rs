@@ -304,7 +304,7 @@ fn compare(repo: &Repository, id: ComponentId, left: &Side, right: &Side, only: 
     Ok(ComponentDiff { id, from: left.label.clone(), to: right.label.clone(), files, deps, env, main_file, file_lists, configs, extension_lists })
 }
 
-pub(crate) fn file_diff(path: &str, status: FileStatus, old: &[u8], new: &[u8]) -> FileDiff {
+pub fn file_diff(path: &str, status: FileStatus, old: &[u8], new: &[u8]) -> FileDiff {
     let binary = old.contains(&0) || new.contains(&0) || std::str::from_utf8(old).is_err() || std::str::from_utf8(new).is_err();
     if binary {
         return FileDiff { path: path.to_string(), status, binary, added: 0, removed: 0, hunks: vec![] };

@@ -37,6 +37,8 @@ mod graph_view;
 mod graph_render;
 mod impact_markdown;
 mod ide;
+mod cloud_cmds;
+mod apply_cmd;
 mod doctor_view;
 mod script_view;
 mod debug_load_view;
@@ -128,6 +130,9 @@ fn main() {
     if std::env::var_os("BROWSERSLIST_IGNORE_OLD_DATA").is_none() {
         std::env::set_var("BROWSERSLIST_IGNORE_OLD_DATA", "1");
     }
+    // NODE_OPTIONS with BITX_NODE_OPTIONS first, and BITX_COMMAND: what every Node process bitx starts inherits
+    // (before any thread starts)
+    bit_core::node_env::prepare(&std::env::args_os().collect::<Vec<_>>());
     mask_secrets();
     log_panics();
     let r = run();

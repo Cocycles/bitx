@@ -150,6 +150,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   source, and it joins that workspace's Cargo or uv members.
 - Core envs `cocycles.envs/python`, `cocycles.envs/java` and `cocycles.envs/rust`; `export` refuses components on
   them until the `cocycles` scopes exist on bit.cloud (crates keep their current env for now, and export as before).
+- Bit Cloud's workspace commands, native, with the JSON their callers parse: `apply --file <f> --json` (files and
+  config into components from a JSON array: workspace components updated, missing ones imported, new ones created,
+  forks; then install, and `--snap` / `--tag` / `--push`), `get-deps <pattern> --json [-c] [--flat]`, `mini-status
+  --json` (`ms`, legacy's `{ modified, newComps }`), `import --json` (`{ importDetails, missingIds }`, the import's own
+  output on stderr), `log-file <filepath>` and `insights` (circular and duplicate dependencies). `apply` stays git's
+  when its arguments are git's; `bitx git apply` always is.
+- `lane merge --build` runs the build pipeline on the merge snaps, as `snap --build` (a failed build resets them).
+- `show -c`, and `-c` before the ids in `check-types`, `test` and `validate` (as agents write them), are accepted.
+- `BITX_NODE_OPTIONS`: Node options put first in `NODE_OPTIONS` for every Node process bitx starts, so a sandbox's
+  preload (a network guard, an env scrub) runs in `run`'s apps, dev servers, build tasks and tests; `BITX_COMMAND` names
+  the running command. `NODE_OPTIONS` itself always reaches them unchanged.
 
 ## [0.1.0-alpha.15] - 2026-12-03
 

@@ -404,6 +404,7 @@ name = "bit-cli"
 version = "0.1.0-alpha.15"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bit-core",
  "clap",
  "globset",

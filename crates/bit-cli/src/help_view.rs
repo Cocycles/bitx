@@ -13,9 +13,9 @@ use clap::CommandFactory;
 const GROUPS: &[(&str, &[&str])] = &[
     ("Start", &["init", "new", "install", "status", "list", "show", "search", "login"]),
     ("Develop", &["create", "templates", "fork", "add", "move", "rename", "remove", "compile", "build", "test", "lint", "format", "check-types", "validate", "start", "run", "app", "watch", "script"]),
-    ("Version & release", &["snap", "tag", "export", "api", "impact", "diff", "log", "blame", "checkout", "reset", "revert", "stash", "import", "deprecate", "undeprecate", "internalize", "delete", "recover", "artifacts", "pack"]),
+    ("Version & release", &["snap", "tag", "export", "api", "impact", "diff", "log", "blame", "log-file", "checkout", "reset", "revert", "stash", "import", "deprecate", "undeprecate", "internalize", "delete", "recover", "artifacts", "pack"]),
     ("Lanes & merge", &["lane", "switch", "merge"]),
-    ("Dependencies & envs", &["deps", "env", "aspect", "update", "uninstall", "link", "set-peer", "unset-peer", "why", "audit", "dependents", "graph", "use", "eject"]),
+    ("Dependencies & envs", &["deps", "env", "aspect", "update", "uninstall", "link", "set-peer", "unset-peer", "why", "audit", "dependents", "graph", "get-deps", "insights", "use", "eject"]),
     ("CI", &["ci", "ripple", "sign"]),
     ("Workspace & config", &["config", "scope", "ws-config", "eject-conf", "globals", "store", "clear-cache", "doctor", "mcp", "whoami", "logout", "version", "upgrade"]),
     (ADVANCED, &["cat", "cat-object", "cat-component", "cat-version-history", "cat-lane", "verify-scope", "pattern", "refactor", "run-action", "debug-load", "debug-deps", "debug-component"]),

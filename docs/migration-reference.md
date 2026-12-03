@@ -97,19 +97,25 @@ The legacy aliases work: `s`, `a`, `e`, `t`, `at`, `d`, `E`, `U`, `i`, `c`. Ever
 | `bit mcp-server` | `bitx mcp setup <editor>` | Configures Bit Cloud's hosted MCP. There's no local server. |
 | `bit lane switch` | `bitx switch` | |
 | `bit clone` | `bitx clone` | Also clones a single component, a scope, an org, or a lane (`--lane`). A git URL is refused: use `git clone`, then `bitx init` |
-| `bit fetch --lanes`, `bit remote` | Same | Treated as git's command when the arguments aren't Bit's |
+| `bit fetch --lanes`, `bit remote`, `bit apply` | Same | Treated as git's command when the arguments aren't Bit's (`bitx git apply` is always git's) |
 
 The other everyday commands (import, snap, checkout, merge, reset, lane, log, diff, show, deps, env, compile, lint,
 check-types, validate, login, doctor and more) keep their names and main flags.
 
 New in bitx: `impact`, `api --diff`, `audit`, `store prune`, `ci init`, `ci run` and `scope serve`.
 
+Bit Cloud's workspace commands are native too, with the JSON their callers parse: `apply --file <f> --json`
+(the cloud image's `teambit.dot-cli/apply`: files and config into components, imports, new components, forks; `--snap`,
+`--tag`, `--push`), `get-deps <pattern> --json [-c]`, `mini-status --json` (`ms`), `import --json`
+(`{ importDetails, missingIds }`), `log-file`, `insights` and `lane merge --build`. `show -c`, and `-c` before the ids
+in `check-types`, `test` and `validate`, are accepted.
+
 ### Not available yet
 
 | Legacy | Status |
 | --- | --- |
-| `cloud`, `details`, `local-only`, `log-file`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
-| `completion`, `mini-status`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
+| `cloud`, `details`, `local-only`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
+| `completion`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
 | `lane add-readme`, `lane remove-readme`, `lane remove-comp`, `lane eject` | Not yet |
 | `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose`, `deps circular` | Not yet |
 | `bit git set-merge-driver` | There's no `.bitmap` merge driver yet |
@@ -249,6 +255,8 @@ The same command prepares a machine that will lose network access later.
 | `BITX_KEYCHAIN=1`, `BITX_NO_KEYCHAIN=1` | Use, or never use, the OS keychain |
 | `BITX_IMPORTER` | `1` fetches through bit.cloud's importer |
 | `BITX_BINARY` | The binary the npm launcher runs |
+| `BITX_NODE_OPTIONS` | Node options put first in `NODE_OPTIONS` for every Node process bitx starts (a preload: `--require /path/guard.cjs`). See [Sandboxes](#sandboxes-preloading-into-every-node-process). |
+| `BITX_COMMAND` | Set by bitx for the processes it starts: the running command (`run`, `start`, `build`…) |
 | `BIT_CLOUD_TOKEN` | The bit.cloud token (CI). Same as `--token`. |
 | `BIT_CONFIG_USER_TOKEN` | The bit.cloud token, legacy name (`BIT_CLOUD_TOKEN` wins when both are set) |
 | `BIT_CONFIG_<KEY>` | Overrides a global config key |
@@ -258,6 +266,34 @@ The same command prepares a machine that will lose network access later.
 Debugging: `BITX_TRACE=1` (shows when a command is handed to git), `BITX_DEBUG=1`,
 `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`, `BITX_INSTALL_FP=1` (why an install ran again) and
 `BITX_TASK_CACHE_DEBUG=1`.
+
+### Sandboxes: preloading into every Node process
+
+Legacy Bit is a Node script, so a host could preload code into it by editing its launcher's `node` command line
+(`node --require guard.cjs --require env-scrub.cjs …/bit`), and the preload saw `process.argv[2] === 'run'`. bitx
+is a native binary: there's no launcher line to edit, and the Node processes it starts (the app `bitx run` starts in
+Bit's runtime and what it forks, `start`'s dev servers and previews, the env host, build tasks, testers, package
+scripts and what they run) aren't `bit run`. Instead bitx guarantees:
+
+- **`NODE_OPTIONS` is never dropped or rewritten.** bitx doesn't clear or rebuild any child's environment; every
+  process it starts inherits its own (an install's lifecycle scripts don't get bitx's `BIT_*` tokens; nothing else is
+  removed). A unit test fails any change that clears an environment or sets `NODE_OPTIONS`.
+- **`BITX_NODE_OPTIONS` goes first.** Set it to the preloads, and bitx puts it in front of `NODE_OPTIONS` before it
+  starts anything (once: a bitx started under bitx doesn't add it again). A caller's own `NODE_OPTIONS`
+  (`--max-old-space-size=…`) is kept after it and can't push the preload out.
+- **`BITX_COMMAND`** names the bitx command, for a preload that acts under `run` only.
+
+For Bit Cloud's guard and env scrub:
+
+```sh
+export BITX_NODE_OPTIONS="--require /home/user/.cache/node/preload.cjs --require /home/user/.cache/node/env-scrub.cjs"
+```
+
+and in each preload, `process.argv[2] === 'run'` becomes
+`process.argv[2] === 'run' || process.env.BITX_COMMAND === 'run'`. The env scrub then removes the variables from the
+app's own process (bitx itself, being native, still has them, as the legacy launcher's Node did before the scrub). Set
+`BITX_NODE_OPTIONS` where only bitx sees it (its wrapper, or the workspace's environment) when other Node tools on the
+machine shouldn't load the preloads.
 
 ## Troubleshooting
 

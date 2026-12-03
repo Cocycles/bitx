@@ -212,7 +212,7 @@ fn author_and_age(log: &serde_json::Value) -> Option<String> {
 
 /// `bitx lane merge <lane> [pattern]`
 #[allow(clippy::too_many_arguments)]
-pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: bool, workspace_only: bool, no_snap: bool, no_auto_snap: bool, message: Option<&str>, skip_fetch: bool, squash: Option<bool>, ignore_config_changes: bool, skip_install: bool, detach_head: bool, resolve_unrelated: Option<bit_core::merge::Strategy>, tag: bool, include_deps: bool, exclude_non_lane_comps: bool) -> Result<()> {
+pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: bool, workspace_only: bool, no_snap: bool, no_auto_snap: bool, message: Option<&str>, skip_fetch: bool, squash: Option<bool>, ignore_config_changes: bool, skip_install: bool, detach_head: bool, resolve_unrelated: Option<bit_core::merge::Strategy>, tag: bool, include_deps: bool, exclude_non_lane_comps: bool, build: bool) -> Result<()> {
     let st = Style::detect();
     let ws = workspace()?;
     let remote = bit_core::remote::Remote::new();
@@ -290,6 +290,13 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
         prog.finish();
         let s = s?;
         r.snapped = s.snapped.iter().map(|x| (x.id.clone(), x.hash.clone(), r.pending_snap.contains(&x.id.to_string()))).collect();
+        // --build (legacy's: the merge snaps get the build pipeline, as `snap --build`); a failed build resets them
+        if build {
+            let deploy = if tag { bit_core::build_pipeline::Deploy::Tag } else { bit_core::build_pipeline::Deploy::Snap };
+            crate::remote_cmds::build_new_versions(&ws, &st, &s.snapped, &crate::remote_cmds::LocalBuild { build: true, ..Default::default() }, deploy)?;
+        }
+    } else if build && r.snap_skipped.is_none() && !no_snap {
+        println!(" {} {}", st.dim("·"), st.dim("--build: no merge snaps to build"));
     }
     if !r.snapped.is_empty() {
         // the merge snaps are the components listed above; their dependents are snapped along (bitx status lists them)
