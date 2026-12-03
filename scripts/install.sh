@@ -147,6 +147,9 @@ chmod 755 "$TMP/x/bitx"
 mkdir -p "$INSTALL_DIR" || die "couldn't create $INSTALL_DIR"
 previous=
 if [ -x "$INSTALL_DIR/bitx" ]; then previous=$("$INSTALL_DIR/bitx" --version 2>/dev/null || true); fi
+# the release installed before (the marker this script writes), to tell a reinstall from an upgrade
+previous_release=
+if [ -f "$INSTALL_DIR/.bitx-install" ]; then previous_release=$(sed -n 's/^version=//p' "$INSTALL_DIR/.bitx-install" | head -n 1); fi
 staged=$INSTALL_DIR/.bitx.tmp.$$
 cp "$TMP/x/bitx" "$staged" || die "couldn't write to $INSTALL_DIR"
 chmod 755 "$staged"
@@ -154,10 +157,13 @@ mv -f "$staged" "$INSTALL_DIR/bitx" || { rm -f "$staged"; die "couldn't replace 
 # the install method, for `bitx version --verbose` (how to upgrade this copy)
 printf 'method=installer\nversion=%s\ntarget=%s\nsource=%s\n' "$VERSION" "$target" "$RELEASES_URL" >"$INSTALL_DIR/.bitx-install"
 
-if [ -n "$previous" ]; then
-  say "upgraded: $previous -> $("$INSTALL_DIR/bitx" --version 2>/dev/null)"
+now=$("$INSTALL_DIR/bitx" --version 2>/dev/null)
+if [ -n "$previous" ] && [ "$previous_release" = "$VERSION" ] && [ "$previous" = "$now" ]; then
+  say "already up to date: $now"
+elif [ -n "$previous" ]; then
+  say "upgraded: $previous -> $now"
 else
-  say "installed: $("$INSTALL_DIR/bitx" --version 2>/dev/null)"
+  say "installed: $now"
 fi
 
 # --- PATH -------------------------------------------------------------------------------------------------------

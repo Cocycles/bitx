@@ -195,6 +195,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `BITX_NODE_OPTIONS`: Node options put first in `NODE_OPTIONS` for every Node process bitx starts, so a sandbox's
   preload (a network guard, an env scrub) runs in `run`'s apps, dev servers, build tasks and tests; `BITX_COMMAND` names
   the running command. `NODE_OPTIONS` itself always reaches them unchanged.
+- The installers (`install.sh`, `install.ps1`) say "already up to date" when the release asked for is the one
+  installed, instead of "upgraded: X -> X".
 
 ## [0.1.0-alpha.15] - 2026-12-03
 
