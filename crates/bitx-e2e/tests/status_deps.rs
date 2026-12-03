@@ -88,7 +88,7 @@ fn blocking_issues(status: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
-        .filter(|i| i["isBlocker"] != false)
+        .filter(|i| i["isTagBlocker"] != false)
         .filter_map(|i| i["type"].as_str().map(str::to_string))
         .collect()
 }

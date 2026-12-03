@@ -33,6 +33,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
   the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
   (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.
+- `status --json` issues have legacy's fields: `description`, `solution`, `isTagBlocker`, `data` and `dataAsString`
+  (they had `isBlocker`). Tools that check `isTagBlocker`, as Bit Cloud does before a release, read every issue as
+  non-blocking: a component with missing packages, e.g. one `apply -x` had just created, didn't stop the release.
 
 ### Changed
 

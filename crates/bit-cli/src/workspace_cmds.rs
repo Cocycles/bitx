@@ -126,9 +126,13 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                     } else {
                         json!(d)
                     };
-                    json!({"type": t, "data": data, "isBlocker": true})
+                    issue_json(t, data, true)
                 })
-                    .chain(s.warnings.iter().map(|t| json!({"type": t, "isBlocker": false})))
+                    .chain(s.warnings.iter().map(|t| {
+                        // (legacy: ImportFromDirectory's data is file -> imports; the link/dist warnings' is `true`)
+                        let data = if *t == "ImportFromDirectory" { json!(s.issues.import_from_directory) } else { json!(true) };
+                        issue_json(t, data, false)
+                    }))
                     .collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "importPendingComponents": ids(&|s| s.import_pending),
@@ -409,6 +413,62 @@ fn invalid_label(s: &ComponentStatus) -> &'static str {
         "component files or directory were ignored (probably by .gitignore)"
     } else {
         "main-file was removed (use \"bit add\" with \"--main\" and \"--id\" flags to add a main file)"
+    }
+}
+
+/// An issue in status --json, in legacy's shape (IssuesList.toObjectIncludeDataAsString): type, description, solution,
+/// isTagBlocker, data, dataAsString. Bit Cloud's WorkspaceStatus decides whether the workspace can be tagged by
+/// `issue.isTagBlocker` (canTag, listBlockingIssues), so the flag must be there under legacy's name.
+fn issue_json(t: &str, data: serde_json::Value, blocker: bool) -> serde_json::Value {
+    let (description, solution) = legacy_issue_text(t).unwrap_or_else(|| issue_text(t));
+    json!({ "type": t, "description": description, "solution": solution, "isTagBlocker": blocker, "data": data, "dataAsString": issue_data_string(t, &data) })
+}
+
+/// Legacy's description and solution of its issue classes (@teambit/component-issues), as its status --json prints
+/// them; None for the issues bitx alone reports.
+fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install --add-missing-deps\" to fix both issues"),
+        "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
+        "UntrackedDependencies" => ("untracked file dependencies", "use \"bit add <file>\" to track untracked files as components"),
+        "ResolveErrors" => ("error found while resolving the file dependencies", "see the log for the full error"),
+        "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
+        "ParseErrors" => ("error found while parsing the file", "edit the file and fix the parsing error"),
+        "MissingDists" => ("missing dists", "run \"bit compile\""),
+        "MissingDependenciesOnFs" => ("non-existing dependency files", "make sure all files exists on your workspace"),
+        "ImportNonMainFiles" => ("importing non-main files", "the dependency should expose its API from the main file"),
+        "MultipleEnvs" => ("multiple envs", "set the desired env by running \"bit env set <component> <env>\", if it doesn't work, run \"bit aspect unset <component> <unwanted-env-id>\". to keep troubleshooting run \"bit aspect list <component-id>\""),
+        "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to source", "run \"bit link\""),
+        "CircularDependencies" => ("circular dependencies", "run `bit deps circular` to get the component-ids participating in the circular"),
+        "DuplicateComponentAndPackage" => ("tracked component added as a package", "either remove the package from the workspace.jsonc (bit uninstall) or remove the component (bit remove)"),
+        "MergeConfigHasConflict" => ("merge-conflict file has unresolved conflicts", "edit the merge-conflict file in the workspace root and resolve the conflicts"),
+        "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
+        "RemovedDependencies" | "RemovedEnv" | "DeprecatedDependencies" | "PinnedDependencies" | "SelfReference" => issue_text(t),
+        "ImportFromDirectory" => ("relative import from a directory", "change the import statement to a specific file"),
+        _ => return None,
+    })
+}
+
+/// Legacy's dataAsString: each issue's dataToString, `ISSUE_FORMAT_SPACE` (10 spaces) indented.
+fn issue_data_string(t: &str, data: &serde_json::Value) -> String {
+    const SPACE: &str = "          ";
+    let join = |v: &serde_json::Value| match v {
+        serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match (t, data) {
+        ("MissingPackagesDependenciesOnFs", serde_json::Value::Array(files)) => {
+            files.iter().map(|f| format!("{SPACE}{} -> {}", f["filePath"].as_str().unwrap_or_default(), join(&f["missingPackages"]))).collect::<Vec<_>>().join("\n")
+        }
+        ("MissingManuallyConfiguredPackages" | "MultipleEnvs" | "RemovedDependencies" | "DeprecatedDependencies" | "PinnedDependencies" | "DuplicateComponentAndPackage" | "NonLoadedEnv" | "RemovedEnv", d) => {
+            format!("{SPACE}{}", join(d))
+        }
+        // (bitx keeps these lists as `file -> imports` lines already)
+        (_, serde_json::Value::Array(lines)) => lines.iter().map(|l| format!("{SPACE}{}", join(l))).collect::<Vec<_>>().join("\n"),
+        // legacy's default: each key of the data object, `key -> value`
+        (_, serde_json::Value::Object(m)) => m.iter().map(|(k, v)| format!("{SPACE}{k} -> {}", join(v))).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
     }
 }
 
