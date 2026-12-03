@@ -32,6 +32,8 @@ curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh 
 
 # Windows (PowerShell): into %LOCALAPPDATA%\bitx\bin
 irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex
+# Windows (cmd): the same installer, through PowerShell
+powershell -c "irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex"
 
 # Homebrew (macOS, Linux)
 brew install cocycles/tap/bitx

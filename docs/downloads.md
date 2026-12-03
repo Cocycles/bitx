@@ -6,6 +6,7 @@ files and the same `SHA256SUMS`.
 ```sh
 curl -fsSL https://get.bit.dev/install.sh | sh                        # macOS, Linux
 irm https://get.bit.dev/install.ps1 | iex                             # Windows (PowerShell)
+powershell -c "irm https://get.bit.dev/install.ps1 | iex"             # Windows (cmd)
 curl -fsSL https://get.bit.dev/install.sh | sh -s -- --version 0.1.0  # a given version
 ```
 

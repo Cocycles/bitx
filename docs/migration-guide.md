@@ -32,6 +32,7 @@ bitx --version
 ```sh
 curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh   # macOS, Linux: ~/.bitx/bin
 irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex        # Windows: %LOCALAPPDATA%\bitx\bin
+powershell -c "irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex"  # Windows, from cmd
 brew install cocycles/tap/bitx                                                          # Homebrew
 ```
 
