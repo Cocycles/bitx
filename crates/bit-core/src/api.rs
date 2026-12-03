@@ -4622,6 +4622,55 @@ fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// A workspace package's current version, and whether its files differ from it (one of the version's files reads
+/// otherwise now, or is gone). None: not a component with a version.
+fn package_version(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str) -> Option<(crate::models::Version, bool)> {
+    let pdir = packages.dirs.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())?;
+    let e = bitmap.entries.iter().find(|e| pdir.ends_with(e.root_dir()) && !e.version().is_empty())?;
+    let v = crate::models::ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(repo, &h).ok().flatten())?;
+    let differs = v.value["files"].as_array().into_iter().flatten().any(|f| {
+        let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { return false };
+        let Ok(Some(obj)) = repo.load(hash) else { return true };
+        std::fs::read(pdir.join(rel)).map(|b| b != obj.body).unwrap_or(true)
+    });
+    Some((v, differs))
+}
+
+/// `modified_imports`' answers for the packages the code in `dirs` reaches through imports, worked out ahead - in
+/// parallel, a level of imports at a time - into `memo`: each package's imports and its version (what reading the
+/// components' files and their versions' objects one by one took, on a large change).
+fn prefetch_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, dirs: Vec<PathBuf>, memo: &mut ImportsMemo) {
+    use rayon::prelude::*;
+    let mut frontier: Vec<PathBuf> = dirs.into_iter().filter(|d| !memo.imports.contains_key(d)).collect();
+    frontier.sort();
+    frontier.dedup();
+    while !frontier.is_empty() {
+        let found: Vec<(PathBuf, Vec<String>)> = frontier.par_iter().map(|d| (d.clone(), imported_packages(packages, d))).collect();
+        let mut names: Vec<String> = found.iter().flat_map(|(_, i)| i.iter().cloned()).filter(|n| !memo.versions.contains_key(n)).collect();
+        names.sort();
+        names.dedup();
+        let versions: Vec<(String, Option<(crate::models::Version, bool)>)> = names.par_iter().map(|n| (n.clone(), package_version(repo, bitmap, packages, n))).collect();
+        for (d, i) in found {
+            memo.imports.insert(d, i);
+        }
+        let mut next: Vec<PathBuf> = Vec::new();
+        for (n, v) in versions {
+            // (one without a version isn't followed further: `modified_imports` doesn't look past it)
+            if v.is_some() {
+                if let Some((_, d)) = packages.dirs.iter().find(|(pn, _)| *pn == n) {
+                    if !memo.imports.contains_key(d) {
+                        next.push(d.clone());
+                    }
+                }
+            }
+            memo.versions.insert(n, v);
+        }
+        next.sort();
+        next.dedup();
+        frontier = next;
+    }
+}
+
 /// The workspace components whose packages the code in `dir` imports and whose files differ from their current
 /// versions - directly, or through the workspace packages it imports that import them (those come along, at their
 /// versions: an old tree's copy of one resolves its imports to the old versions next to it, not to the edited
@@ -4630,18 +4679,7 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
     fn version_of(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str, memo: &mut ImportsMemo) -> Option<(crate::models::Version, bool)> {
         memo.versions
             .entry(name.to_string())
-            .or_insert_with(|| {
-                let pdir = packages.dirs.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())?;
-                let e = bitmap.entries.iter().find(|e| pdir.ends_with(e.root_dir()) && !e.version().is_empty())?;
-                let v = crate::models::ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(repo, &h).ok().flatten())?;
-                // a file of the version that reads otherwise (or is gone) now
-                let differs = v.value["files"].as_array().into_iter().flatten().any(|f| {
-                    let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { return false };
-                    let Ok(Some(obj)) = repo.load(hash) else { return true };
-                    std::fs::read(pdir.join(rel)).map(|b| b != obj.body).unwrap_or(true)
-                });
-                Some((v, differs))
-            })
+            .or_insert_with(|| package_version(repo, bitmap, packages, name))
             .as_ref()
             .map(|(v, d)| (crate::models::Version { hash: v.hash.clone(), value: v.value.clone() }, *d))
     }
@@ -5079,6 +5117,7 @@ pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSe
     }
     crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
     let pass = refine(ws, &mut list, true, &mut |_, _| {});
+    crate::progress::log("api types: dependents compared");
     (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
 }
 
@@ -5251,7 +5290,7 @@ fn read_judged(dir: &Path, key: &str) -> Option<JudgedEntry> {
     serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()
 }
 
-/// Caches `entry` under `key` in `dir`, dropping entries not used for a week (every edit makes new keys)
+/// Caches `entry` under `key` in `dir` (`prune_judged` drops the stale ones, once a run)
 fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
     if crate::workspace::stat_cache::no_cache() || std::fs::create_dir_all(dir).is_err() {
         return;
@@ -5261,12 +5300,140 @@ fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
     if std::fs::write(&tmp, serde_json::to_vec(entry).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
     }
+}
+
+/// Drops the cached verdicts in `dir` not used for a week (every edit makes new keys)
+fn prune_judged(dir: &Path) {
+    if crate::workspace::stat_cache::no_cache() {
+        return;
+    }
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week) {
             let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// The old trees of a run (`write_old_trees`) out of the way: moved aside at once, and removed - with what earlier runs
+/// left aside (one that ended first) - while the command goes on.
+fn remove_old_trees(cache: &Path) {
+    let Some(parent) = cache.parent() else { return };
+    let aside = parent.join(format!(".removed-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    if std::fs::rename(cache, &aside).is_err() {
+        let _ = std::fs::remove_dir_all(cache);
+        return;
+    }
+    let parent = parent.to_path_buf();
+    std::thread::spawn(move || {
+        for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(".removed-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
+}
+
+/// A component TypeScript is to judge (`refine`): its changes, its directory, its current API and the changed workspace
+/// packages its old version imports (read before its old version is written), and its version.
+struct Todo<'a> {
+    id: &'a crate::models::ComponentId,
+    e: &'a crate::workspace::BitMapEntry,
+    list: &'a Vec<ApiChange>,
+    new_dir: PathBuf,
+    now: Option<PackageApi>,
+    deps: Option<Vec<(String, crate::models::Version)>>,
+    v: crate::models::Version,
+}
+
+/// A component's old version as written for TypeScript (`write_old_trees`).
+enum OldTree {
+    /// its tree's root, its directory there, its API read there, the changed packages it imports whose versions
+    /// couldn't be written (name, why), and how long writing and reading it took
+    Written { root: PathBuf, dir: PathBuf, api: PackageApi, dep_errors: Vec<(String, String)>, took: std::time::Duration },
+    /// its own version couldn't be written: why
+    Unwritten(String),
+}
+
+/// The old versions of the components to judge, written under `cache` for TypeScript to read beside the workspace:
+/// one tree for all of them - each at its directory, and each changed workspace package they import written once,
+/// under the tree's node_modules (an old tree's copy resolves its imports to the old versions next to it, not to the
+/// edited files), not once per component that imports it. (A component whose directory nests in another's gets a
+/// tree of its own: one version's files would land in the other's.) Written, and each one's API read, in parallel.
+fn write_old_trees(repo: &crate::repo::Repository, packages: &WorkspacePackages, cache: &Path, todo: &[Todo]) -> Vec<OldTree> {
+    use rayon::prelude::*;
+    let shared = cache.join("shared");
+    let roots: Vec<PathBuf> = todo
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let dir = Path::new(t.e.root_dir());
+            let nests = todo.iter().enumerate().any(|(j, o)| j != i && (Path::new(o.e.root_dir()).starts_with(dir) || dir.starts_with(o.e.root_dir())));
+            if nests {
+                cache.join(&t.v.hash[..t.v.hash.len().min(16)])
+            } else {
+                shared.clone()
+            }
+        })
+        .collect();
+    // each tree's changed packages, once: (root, name) → version
+    let mut wanted: std::collections::BTreeMap<(PathBuf, String), &crate::models::Version> = std::collections::BTreeMap::new();
+    for (t, root) in todo.iter().zip(&roots) {
+        for (name, dv) in t.deps.iter().flatten() {
+            wanted.entry((root.clone(), name.clone())).or_insert(dv);
+        }
+    }
+    let written: HashMap<(PathBuf, String), std::result::Result<PathBuf, String>> = wanted
+        .par_iter()
+        .map(|((root, name), dv)| {
+            let dir = root.join("node_modules").join(name);
+            let r = write_version(repo, dv, &dir).map(|main| {
+                before_package_json(&dir, name, &main);
+                dir
+            });
+            ((root.clone(), name.clone()), r.map_err(|e| format!("{e:#}")))
+        })
+        .collect();
+    // each tree's written packages, by name
+    let mut by_root: HashMap<PathBuf, HashMap<String, PathBuf>> = HashMap::new();
+    for ((root, name), r) in &written {
+        if let Ok(dir) = r {
+            by_root.entry(root.clone()).or_default().insert(name.clone(), dir.clone());
+        }
+    }
+    // (each one's own imports resolve as the workspace's copy of it resolves them - the old versions of the others
+    // in their place: a package with node_modules of its own gets the same links. One without finds the others where
+    // the workspace's copy finds them, up the tree - in the tree's node_modules, before the workspace's)
+    let mirrors: Vec<(&HashMap<String, PathBuf>, &String, &PathBuf, PathBuf)> = by_root
+        .values()
+        .flat_map(|w| w.iter().filter_map(move |(n, d)| packages.dirs.iter().find(|(pn, _)| pn == n).map(|(_, pdir)| (w, n, d, pdir.join("node_modules")))))
+        .filter(|(_, _, _, own)| own.is_dir())
+        .collect();
+    mirrors.par_iter().for_each(|(w, name, dir, own)| {
+        let others: HashMap<String, PathBuf> = w.iter().filter(|(n, _)| n != name).map(|(n, d)| (n.clone(), d.clone())).collect();
+        mirror_node_modules(own, &dir.join("node_modules"), &others);
+    });
+    let none = HashMap::new();
+    todo.par_iter()
+        .zip(roots.par_iter())
+        .map(|(t, root)| {
+            let started = std::time::Instant::now();
+            let dir = root.join(t.e.root_dir());
+            let main = match write_version(repo, &t.v, &dir) {
+                Ok(m) => m,
+                Err(e) => return OldTree::Unwritten(format!("{e:#}")),
+            };
+            let tree = by_root.get(root).unwrap_or(&none);
+            // a package with node_modules of its own (pnpm's isolated layout): the old tree gets the same links, the old
+            // versions of the changed imports in their place
+            if t.new_dir.join("node_modules").is_dir() {
+                mirror_node_modules(&t.new_dir.join("node_modules"), &dir.join("node_modules"), tree);
+            }
+            let dep_errors: Vec<(String, String)> = t.deps.iter().flatten().filter_map(|(name, _)| written.get(&(root.clone(), name.clone())).and_then(|r| r.as_ref().err()).map(|e| (name.clone(), e.clone()))).collect();
+            let api = package_api(&t.id.to_string(), &dir, &main);
+            OldTree::Written { root: root.clone(), dir, api, dep_errors, took: started.elapsed() }
+        })
+        .collect()
 }
 
 fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, before_judging: &mut BeforeJudging) -> TypesPass {
@@ -5300,16 +5467,34 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     let mut unwritten: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     // first what decides each component's verdicts, and whether an earlier run judged them already (cheap); then, for
     // the rest, their old versions written and read, and TypeScript run over them (what takes the time)
-    struct Todo<'a> {
-        id: &'a crate::models::ComponentId,
-        e: &'a crate::workspace::BitMapEntry,
-        list: &'a Vec<ApiChange>,
-        new_dir: PathBuf,
-        now: Option<PackageApi>,
-        deps: Option<Vec<(String, crate::models::Version)>>,
-        v: crate::models::Version,
-    }
     let mut todo: Vec<Todo> = Vec::new();
+    // (with probes, each one's current API - read in parallel: a parse of its files each)
+    let started = std::time::Instant::now();
+    let mut nows: HashMap<&crate::models::ComponentId, PackageApi> = if probes {
+        use rayon::prelude::*;
+        changes
+            .par_iter()
+            .filter_map(|(id, c)| c.as_ref().map(|_| id))
+            .filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| (id, package_api(&id.to_string(), &ws.root.join(e.root_dir()), e.main_file()))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    if probes {
+        crate::progress::log(&format!("api types: {} current APIs read in {:?}", nows.len(), started.elapsed()));
+    }
+    // (what the ones compared through their imports alone import, and those packages' versions - what the loop below
+    // asks for them - read ahead in parallel)
+    let early: Vec<PathBuf> = changes
+        .iter()
+        .filter(|(id, c)| c.as_ref().is_some_and(|l| !l.iter().any(|x| x.verdict == REVIEW)) && nows.get(id).is_some_and(|now| inferred_names(now).is_empty()))
+        .filter_map(|(id, _)| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| ws.root.join(e.root_dir())))
+        .collect();
+    if !early.is_empty() {
+        let started = std::time::Instant::now();
+        prefetch_imports(&repo, &bitmap, &packages, early, &mut modified_memo);
+        crate::progress::log(&format!("api types: their imports and those packages' versions read in {:?}", started.elapsed()));
+    }
     for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
         let has_review = list.iter().any(|x| x.verdict == REVIEW);
         if !probes && !has_review {
@@ -5317,7 +5502,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         }
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
         let new_dir = ws.root.join(e.root_dir());
-        let now = if probes { Some(package_api(&id.to_string(), &new_dir, e.main_file())) } else { None };
+        let now = if probes { nows.remove(id) } else { None };
         let has_inferred = now.as_ref().is_some_and(|now| !inferred_names(now).is_empty());
         // the workspace components it imports that changed since their versions: its own types may have changed
         // through theirs, its text the same (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed) - here
@@ -5363,54 +5548,44 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         let judging: std::collections::BTreeSet<crate::models::ComponentId> = todo.iter().map(|t| t.id.clone()).collect();
         before_judging(&standing, &judging);
     }
-    for Todo { id, e, list, new_dir, now, deps, v } in todo {
-        let now = now.unwrap_or_else(|| package_api(&id.to_string(), &new_dir, e.main_file()));
-        let deps = deps.unwrap_or_else(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
-        let old_dir = cache.join(&v.hash[..v.hash.len().min(16)]).join(e.root_dir());
-        let t = std::time::Instant::now();
-        let old_main = match write_version(&repo, &v, &old_dir) {
-            Ok(m) => m,
-            Err(err) => {
+    // each one's current API (read in parallel: a parse of its files each) and the changed workspace packages its old
+    // version imports (in order: memoized for the run)
+    {
+        use rayon::prelude::*;
+        todo.par_iter_mut().filter(|t| t.now.is_none()).for_each(|t| t.now = Some(package_api(&t.id.to_string(), &t.new_dir, t.e.main_file())));
+    }
+    let rest: Vec<PathBuf> = todo.iter().filter(|t| t.deps.is_none()).map(|t| t.new_dir.clone()).collect();
+    if !rest.is_empty() {
+        prefetch_imports(&repo, &bitmap, &packages, rest, &mut modified_memo);
+    }
+    for t in todo.iter_mut().filter(|t| t.deps.is_none()) {
+        t.deps = Some(modified_imports(&repo, &bitmap, &packages, &t.new_dir, &mut modified_memo));
+    }
+    let started = std::time::Instant::now();
+    let old_trees = write_old_trees(&repo, &packages, &cache, &todo);
+    if !todo.is_empty() {
+        crate::progress::log(&format!("api types: {} old versions written and read in {:?}", todo.len(), started.elapsed()));
+    }
+    for (Todo { id, list, new_dir, now, deps, .. }, tree) in todo.into_iter().zip(old_trees) {
+        let (now, deps) = (now.unwrap_or_default(), deps.unwrap_or_default());
+        let (old_root, old_dir, before) = match tree {
+            OldTree::Unwritten(err) => {
                 // said, not skipped: the verdict stands on syntax alone
-                crate::progress::log(&format!("api types: {id}'s version couldn't be written: {err:#}"));
-                unwritten.insert(id.to_string(), format!("its version couldn't be read: {err:#}"));
+                crate::progress::log(&format!("api types: {id}'s version couldn't be written: {err}"));
+                unwritten.insert(id.to_string(), format!("its version couldn't be read: {err}"));
                 continue;
             }
+            OldTree::Written { root, dir, api, dep_errors, took } => {
+                for (name, err) in dep_errors {
+                    unwritten.insert(id.to_string(), format!("the version of `{name}` it imports couldn't be read: {err}"));
+                }
+                if !deps.is_empty() {
+                    crate::progress::log(&format!("api types: {id}'s old version imports the old versions of {}", deps.iter().map(|(n, d)| format!("{n} ({})", &d.hash[..d.hash.len().min(8)])).collect::<Vec<_>>().join(", ")));
+                }
+                crate::progress::log(&format!("api types: old version of {id} written and read in {took:?}"));
+                (root, dir, api)
+            }
         };
-        // the old version's imports of those components resolve to their versions too, not to the edited files: next
-        // to it, under its tree's node_modules (found before the workspace's)
-        let old_root = cache.join(&v.hash[..v.hash.len().min(16)]);
-        let mut written: HashMap<String, PathBuf> = HashMap::new();
-        for (name, dv) in &deps {
-            let dir = old_root.join("node_modules").join(name);
-            match write_version(&repo, dv, &dir) {
-                Ok(main) => {
-                    before_package_json(&dir, name, &main);
-                    written.insert(name.clone(), dir);
-                }
-                Err(err) => {
-                    unwritten.insert(id.to_string(), format!("the version of `{name}` it imports couldn't be read: {err:#}"));
-                }
-            }
-        }
-        // (each one's own imports resolve as the workspace's copy of it resolves them - the old versions of the others
-        // in their place)
-        for name in written.keys() {
-            if let Some((_, pdir)) = packages.dirs.iter().find(|(n, _)| n == name) {
-                let others: HashMap<String, PathBuf> = written.iter().filter(|(n, _)| *n != name).map(|(n, d)| (n.clone(), d.clone())).collect();
-                mirror_node_modules(&pdir.join("node_modules"), &written[name].join("node_modules"), &others);
-            }
-        }
-        // a package with node_modules of its own (pnpm's isolated layout): the old tree gets the same links, the old
-        // versions of the changed imports in their place
-        if new_dir.join("node_modules").is_dir() {
-            mirror_node_modules(&new_dir.join("node_modules"), &old_dir.join("node_modules"), &written);
-        }
-        if !deps.is_empty() {
-            crate::progress::log(&format!("api types: {id}'s old version imports the old versions of {}", deps.iter().map(|(n, d)| format!("{n} ({})", &d.hash[..d.hash.len().min(8)])).collect::<Vec<_>>().join(", ")));
-        }
-        let before = package_api(&id.to_string(), &old_dir, &old_main);
-        crate::progress::log(&format!("api types: old version of {id} written and read in {:?}", t.elapsed()));
         let mut list = list.clone();
         let mut extra = typescript_probes(&before, &now, &list, probes);
         // every export reading the same, when a component it imports changed: compared through the types it names
@@ -5421,7 +5596,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         }
         list.extend(extra);
         if list.iter().any(|x| x.verdict == REVIEW) {
-            items.extend(typescript_items(&ws.root, &cache.join(&v.hash[..v.hash.len().min(16)]), &id.to_string(), &before, &old_dir, &now, &new_dir, &list));
+            items.extend(typescript_items(&ws.root, &old_root, &id.to_string(), &before, &old_dir, &now, &new_dir, &list));
             by_id.insert(id.to_string(), list);
         }
     }
@@ -5432,7 +5607,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     }
     let mut pass = judge_items(ws, items, &mut by_id);
     crate::progress::log(&format!("api types: TypeScript over {n_items} items in {:?} ({} from the cache)", t.elapsed(), hits.len()));
-    let _ = std::fs::remove_dir_all(&cache);
+    remove_old_trees(&cache);
     settle_probes(&mut by_id, &mut pass);
     // what this run judged, for the next one (not when TypeScript failed: the next run tries again)
     if pass.ran || (n_items == 0 && pass.skipped.is_none()) {
@@ -5445,6 +5620,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
             };
             write_judged(&judged_dir, &key, &entry);
         }
+        prune_judged(&judged_dir);
     }
     for (id, why) in unwritten {
         pass.partial.entry(id).or_insert(why);
@@ -5600,6 +5776,7 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
     }
     pass.ran = true;
     pass.version = v["version"].as_str().unwrap_or_default().to_string();
+    crate::progress::log(&format!("api types: TypeScript {}: programs created in {} ms, judged in {} ms", pass.version, v["timings"]["program"], v["timings"]["judge"]));
     // a component TypeScript failed on: its changes keep syntax's verdicts - said (not fully analysed), logged, and
     // never cached as judged
     for e in v["errors"].as_array().into_iter().flatten() {

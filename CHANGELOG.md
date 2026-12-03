@@ -40,6 +40,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the same, and `--json` output, generated files (CI workflows, agent instructions) and pull request comments say
   `bitx` either way, as does `--version` (the product's name). The Windows `bit.cmd` that `link --as bit` writes,
   and npm's launcher, pass the name on (`BITX_INVOKED_AS`).
+- `tag` and `ci merge`, comparing the auto-tagged dependents' API through their changed dependencies: the old
+  versions are written into one tree for all the dependents - each changed dependency's old version once, not once
+  per dependent importing it - and written, read and removed off the way in parallel; the dependents' current APIs
+  and imports are read in parallel; and the TypeScript pass answers its repeated questions about a type once. On a
+  design-system workspace, a tag taking 76 dependents along went from over three minutes to about fifteen seconds,
+  one taking 120 from about ten minutes to about thirty. The bumps, and what the tag says of them, are the same.
 
 ### Fixed
 

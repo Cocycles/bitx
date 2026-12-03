@@ -128,6 +128,53 @@ fn an_auto_tag_increment_given_keeps_its_bump_and_warns() {
     assert!(out.contains("with breaking API changes") && out.contains("button"), "{out}");
 }
 
+/// A label naming the tooltip's props, a field naming the label's (through it), a card naming the button's: dependents
+/// sharing the tooltip's old version, and one reaching it through another dependent.
+const LABEL: &str = "import type { TooltipProps } from '@my-scope/tooltip';\nexport interface LabelProps { text: string; hint?: TooltipProps }\nexport function label(p: LabelProps): string { return p.text; }\n";
+const FIELD: &str = "import type { LabelProps } from '@my-scope/label';\nimport { DELAY } from '@my-scope/tooltip';\nexport interface FieldProps { label: LabelProps; delay?: number }\nexport function field(p: FieldProps): number { return p.delay ?? DELAY; }\n";
+const CARD: &str = "import type { ButtonProps } from '@my-scope/button';\nexport interface CardProps { action: ButtonProps }\nexport function card(p: CardProps): string { return p.action.label; }\n";
+
+/// Each component's version and the line the tag printed for it.
+fn tagged(h: &Helper, out: &str, ids: &[&str]) -> Vec<(String, String, String)> {
+    ids.iter().map(|id| (id.to_string(), version(h, id), tag_line(out, id).trim().to_string())).collect()
+}
+
+/// The dependents' bumps don't depend on what's cached: a tag with no cache (`BITX_NO_CACHE=1`) and one with the
+/// caches of an earlier tag of the same change give every component the same version and the same reason - the
+/// dependents sharing the tooltip's old version, and the one reaching it through another dependent, included.
+#[test]
+fn dependent_bumps_are_the_same_cold_and_warm() {
+    let Some(h) = workspace("2.0.88", "2.1.20", "1.4.0") else {
+        return;
+    };
+    h.write("ui/label/index.ts", LABEL);
+    h.write("ui/field/index.ts", FIELD);
+    h.write("ui/card/index.ts", CARD);
+    for c in ["label", "field", "card"] {
+        h.bit(&format!("add ui/{c}"));
+    }
+    h.bit("link");
+    for (c, v) in [("label", "1.1.0"), ("field", "0.3.2"), ("card", "4.0.1")] {
+        h.bit(&format!("tag {c} --ver {v} -m first --skip-build"));
+    }
+    h.write("ui/tooltip/index.ts", TOOLTIP_NARROWED);
+    let ids = ["tooltip", "button", "badge", "label", "field", "card"];
+    let cold = h.run_with("tag -m narrowed --skip-build", &[("BITX_NO_CACHE", "1")]);
+    assert!(cold.ok, "{}", cold.out);
+    let cold_tagged = tagged(&h, &cold.out, &ids);
+    let expected = [("tooltip", "3.0.0"), ("button", "3.0.0"), ("badge", "1.4.1"), ("label", "2.0.0"), ("field", "0.4.0"), ("card", "5.0.0")];
+    for (id, v) in expected {
+        assert_eq!(version(&h, id), v, "{id}: {}", cold.out);
+    }
+    // the same change tagged again: once to fill the caches, then from them
+    h.bit("reset --all --head");
+    assert_eq!(version(&h, "card"), "4.0.1", "reset");
+    h.bit("tag -m narrowed --skip-build");
+    h.bit("reset --all --head");
+    let warm = h.bit("tag -m narrowed --skip-build");
+    assert_eq!(tagged(&h, &warm, &ids), cold_tagged, "cold:\n{}\nwarm:\n{warm}", cold.out);
+}
+
 /// The object of a file of the tooltip's version, by its content's hash (a source's object hash is its sha1).
 fn file_object(h: &Helper, content: &str) -> PathBuf {
     let tmp = h.root.join("content.tmp");
