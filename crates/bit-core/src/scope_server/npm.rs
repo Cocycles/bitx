@@ -142,7 +142,7 @@ impl NpmApi {
     /// `_attachments`). A version already there is refused, as npm's registry does.
     fn publish(&self, name: &str, body: &[u8]) -> Result<Response> {
         if !self.allow_publish {
-            return Ok(error(403, "this registry is read-only: start it with `bitx scope serve --allow-publish` to accept npm publish"));
+            return Ok(error(403, crate::cmds!("this registry is read-only: start it with `{BIT} scope serve --allow-publish` to accept npm publish")));
         }
         let doc: Value = serde_json::from_slice(body).context("the publish body isn't JSON")?;
         if doc["name"].as_str().is_some_and(|n| n != name) {

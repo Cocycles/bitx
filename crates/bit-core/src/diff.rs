@@ -6,6 +6,7 @@
 //! what that version changed. Without a pattern, every changed workspace component.
 
 use std::collections::{BTreeMap, BTreeSet};
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
@@ -102,7 +103,7 @@ pub fn diff(ws: &Workspace, remote: &crate::remote::Remote, opts: &DiffOptions) 
     // which components: the pattern's, else every changed one
     let entries: Vec<&crate::workspace::BitMapEntry> = if opts.patterns.is_empty() {
         if opts.version.is_some() {
-            bail!("a version needs a component: bitx diff <component> {}", opts.version.as_deref().unwrap_or_default());
+            bail!("a version needs a component: {BIT} diff <component> {}", opts.version.as_deref().unwrap_or_default());
         }
         let st = crate::status::status(ws)?;
         // with --parent, stored versions are compared: a deletion pending a snap is listed too (legacy's

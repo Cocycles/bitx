@@ -4,6 +4,7 @@
 //! the server would have responded with. What the method prints along the way goes to stderr (the IDE's log).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use bit_core::program::BIT;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -190,9 +191,9 @@ fn run_json(args: &[&str]) -> Result<Value> {
     let exe = std::env::current_exe()?;
     let out = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
     if !out.status.success() {
-        bail!("bitx {} failed", args.join(" "));
+        bail!("{BIT} {} failed", args.join(" "));
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("bitx {} didn't print JSON", args.join(" ")))
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
 /// legacy's adjustCheckoutResultsToIde, from the .bitmap before and after: the components whose version changed

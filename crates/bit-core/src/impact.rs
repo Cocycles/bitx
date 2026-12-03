@@ -553,7 +553,7 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     crate::api::settle_probes(&mut api_changes, &mut types);
     types.partial = partial;
     if !types.uncompared.is_empty() && !types.ran && types.skipped.is_none() {
-        types.skipped = Some("the workspace isn't installed (bitx install)".into());
+        types.skipped = Some(crate::cmds!("the workspace isn't installed ({BIT} install)").into());
     }
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(BaseApiChanges { seeds: seed_ids, api_changes, types })

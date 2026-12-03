@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::Parser;
+use bit_core::program::BIT;
 
 mod agents_view;
 mod background;
@@ -52,7 +52,11 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
     if bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
-        let msg = b"\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bitx export records it. Ctrl-C again to leave anyway\n";
+        let msg: &[u8] = if bit_core::program::is_bit() {
+            b"\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bit export records it. Ctrl-C again to leave anyway\n"
+        } else {
+            b"\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bitx export records it. Ctrl-C again to leave anyway\n"
+        };
         // async-signal-safe: write(2) only
         unsafe {
             libc::write(2, msg.as_ptr() as *const libc::c_void, msg.len());
@@ -93,7 +97,7 @@ mod win_ctrl {
         static WARNED: AtomicBool = AtomicBool::new(false);
         // CTRL_C_EVENT 0, CTRL_BREAK_EVENT 1
         if (ctrl == 0 || ctrl == 1) && bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
-            eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bitx export records it. Ctrl-C again to leave anyway");
+            eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next {} export records it. Ctrl-C again to leave anyway", bit_core::program::name());
             return 1; // handled: keep running
         }
         0 // the default: end the process
@@ -106,6 +110,8 @@ mod win_ctrl {
 }
 
 fn main() {
+    // the name it runs as (`bit` or `bitx`), before any thread: the commands its output names are spelled with it
+    bit_core::program::init();
     #[cfg(windows)]
     win_ctrl::install();
     // behave like other Unix tools when the reader goes away (`bitx list | head`)
@@ -148,7 +154,7 @@ fn log_panics() {
         bit_core::progress::log(&format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture()));
         print(info);
         let log = bit_core::platform::bitx_dir().join("logs").join("bitx.log");
-        eprintln!("bitx crashed: this is a bug. Please report it with {} (or `bitx doctor --archive`)", log.display());
+        eprintln!("bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --archive`)", log.display());
     }));
 }
 
@@ -172,10 +178,11 @@ fn run() -> Result<()> {
     // the top-level help is bitx's own (commands grouped by workflow, the workspace's mode); a command's is clap's
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(req) = help_view::request(args.get(1..).unwrap_or_default()) {
-        help_view::print(&req, help_view::NAME);
+        help_view::print(&req, bit_core::program::name());
         return Ok(());
     }
-    commands::Cli::parse_from(default_subcommands(args)).run()
+    let matches = commands::command().get_matches_from(default_subcommands(args));
+    <commands::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit()).run()
 }
 
 /// Legacy's `bit lane` without a sub-command lists the lanes, taking `lane list`'s flags (`bit lane -d`).

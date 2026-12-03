@@ -10,6 +10,7 @@
 //! `bitx checkout`. Lane components that aren't in the workspace are brought in (unless `workspace_only`).
 
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use serde_json::json;
 
 use crate::checkout::{CheckoutReport, Options, Strategy, To};
@@ -64,14 +65,14 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
     }
     if target == current {
         let name = target.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
-        bail!("already checked out to \"{name}\". to be up to date with the remote lane, run \"bitx checkout head\"");
+        bail!("already checked out to \"{name}\". to be up to date with the remote lane, run \"{BIT} checkout head\"");
     }
     // on main, local snaps would be left behind (and lost from sight): export or reset them first
     if current.is_none() {
         let staged = crate::export::staged(&repo, &bitmap, None)?;
         if !staged.is_empty() {
             bail!(
-                "{} component{} on main {} local snaps or tags that aren't exported ({}): export them first, or bitx reset",
+                "{} component{} on main {} local snaps or tags that aren't exported ({}): export them first, or {BIT} reset",
                 staged.len(),
                 if staged.len() == 1 { "" } else { "s" },
                 if staged.len() == 1 { "has" } else { "have" },
@@ -257,7 +258,7 @@ fn plan(
             continue;
         }
         let Some(model) = ModelComponent::load(repo, &id)? else {
-            report.skipped.push((id, "not in the local scope (bitx import it)".into()));
+            report.skipped.push((id, crate::cmds!("not in the local scope ({BIT} import it)").into()));
             continue;
         };
         let main_head = model.head();

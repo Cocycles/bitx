@@ -4,6 +4,7 @@
 //! it are refactored to the new package.
 
 use anyhow::{bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
 use crate::fs_version::WorkspaceContext;
@@ -51,7 +52,7 @@ pub fn rename(ws: &Workspace, source: &str, new_name: &str, opts: &RenameOptions
     let is_new = entry.is_new() || entry.version().is_empty();
     // snapped/tagged but not exported: legacy refuses (the local versions would be lost)
     if !is_new && crate::export::staged(&repo, &bitmap, None)?.iter().any(|s| s.id == source_id) {
-        bail!("{source_id} has snaps or tags that aren't exported: export them first, or bitx reset {source_id}");
+        bail!("{source_id} has snaps or tags that aren't exported: export them first, or {BIT} reset {source_id}");
     }
     let ws_default = ws.default_scope()?.unwrap_or_default();
     let source_scope = if source_id.scope.is_empty() { entry.value["defaultScope"].as_str().map(String::from).unwrap_or(ws_default.clone()) } else { source_id.scope.clone() };
@@ -310,7 +311,7 @@ fn rename_many(ws: &Workspace, moves: &[(ComponentId, String)], opts: &RenameOpt
     let tagged: Vec<String> = moves.iter().filter(|(id, _)| staged.iter().any(|s| s.id == *id)).map(|(id, _)| id.to_string()).collect();
     if !tagged.is_empty() {
         bail!(
-            "the following components are tagged/snapped but not exported:\n{}\nrenaming them will result in deprecating/deleting the current ones and creating new components, which is unnecessary.\nplease reset the components first (using \"bitx reset\") and then re-run the rename command",
+            "the following components are tagged/snapped but not exported:\n{}\nrenaming them will result in deprecating/deleting the current ones and creating new components, which is unnecessary.\nplease reset the components first (using \"{BIT} reset\") and then re-run the rename command",
             tagged.join(", ")
         );
     }

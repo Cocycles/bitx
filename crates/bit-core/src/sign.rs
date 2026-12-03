@@ -15,6 +15,7 @@
 //! pushed objects are the original scope's own, `--original-scope`): the signed Versions are what `--push` sends.
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 use crate::platform::Canonical;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -240,14 +241,14 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
     if !unsupported.is_empty() && !opts.partial {
         let lines: Vec<String> = unsupported.iter().map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
-        bail!("bitx sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
+        bail!("{BIT} sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
     }
     // 4. the build, native: never Bit's runtime - each env's own compiler (its TypeScript and tsconfig) as a plain
     // process, then bitx's pack. A sign replaces the version's build data, as legacy's does.
     // (`--tasks`: only those tasks, for components a core env builds - a crate, a Python project, a Java module;
     // a JavaScript pipeline doesn't take it yet)
     if !opts.tasks.is_empty() && !js_versions.is_empty() {
-        bail!("bitx sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
+        bail!("{BIT} sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
     }
     let originals: Vec<(String, Vec<u8>)> =
         versions.iter().map(|(_, _, h)| Ok((h.clone(), repo.read_compressed(h)?.ok_or_else(|| anyhow!("the Version {h} vanished"))?))).collect::<Result<_>>()?;

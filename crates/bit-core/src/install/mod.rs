@@ -21,6 +21,7 @@ pub mod scope_registry;
 pub mod semver_intersect;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1224,7 +1225,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     if frozen && !wanted.is_empty() {
         let list: Vec<String> = wanted.iter().take(8).map(|(n, r)| format!("{n}@{r}")).collect();
-        bail!("bit.lock is out of date: {} package(s) would be resolved ({}{}). run bitx install and commit bit.lock", wanted.len(), list.join(", "), if wanted.len() > 8 { ", …" } else { "" });
+        bail!("bit.lock is out of date: {} package(s) would be resolved ({}{}). run {BIT} install and commit bit.lock", wanted.len(), list.join(", "), if wanted.len() > 8 { ", …" } else { "" });
     }
     if !wanted.is_empty() {
         let t_res = Instant::now();
@@ -1421,7 +1422,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         if !to_resolve.is_empty() {
             if frozen {
-                bail!("bit.lock is out of date: overrides need versions it doesn't have ({}). run bitx install and commit bit.lock", to_resolve.iter().map(|(k, _, s)| format!("{k} → {s}")).collect::<Vec<_>>().join(", "));
+                bail!("bit.lock is out of date: overrides need versions it doesn't have ({}). run {BIT} install and commit bit.lock", to_resolve.iter().map(|(k, _, s)| format!("{k} → {s}")).collect::<Vec<_>>().join(", "));
             }
             let wanted: Vec<(String, String)> = to_resolve.iter().map(|(_, n, s)| (n.clone(), s.clone())).collect();
             let mut existing: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -2565,7 +2566,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     });
     if !unknown.is_empty() {
         if frozen {
-            bail!("bit.lock is out of date: {} package(s) have no recorded integrity. run bitx install and commit bit.lock", unknown.len());
+            bail!("bit.lock is out of date: {} package(s) have no recorded integrity. run {BIT} install and commit bit.lock", unknown.len());
         }
         crate::progress::phase("looking up package integrity", unknown.len());
     }
@@ -3433,7 +3434,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if frozen {
             // (an edited one was installed from: its versions are what bit.lock adopts next)
             if !kept && pnpm_lock::intact(&ws.root) && fs::read_to_string(ws.root.join(pnpm_lock::PNPM_LOCK))? != pnpm_lock::render(&lock) {
-                bail!("pnpm-lock.yaml is out of date: run bitx install and commit it");
+                bail!("pnpm-lock.yaml is out of date: run {BIT} install and commit it");
             }
         } else if kept {
             pnpm_lock::mark(&ws.root)?;
@@ -4255,11 +4256,11 @@ impl InstallLock {
                         continue;
                     }
                     if !said {
-                        eprintln!("bitx: waiting for another bitx install in this workspace (pid {})…", owner.unwrap_or(0));
+                        eprintln!("bitx: waiting for another {BIT} install in this workspace (pid {})…", owner.unwrap_or(0));
                         said = true;
                     }
                     if started.elapsed().as_secs() > 15 * 60 {
-                        return Err(anyhow::anyhow!("another bitx install (pid {}) has held this workspace for 15 minutes", owner.unwrap_or(0)));
+                        return Err(anyhow::anyhow!("another {BIT} install (pid {}) has held this workspace for 15 minutes", owner.unwrap_or(0)));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -5483,7 +5484,7 @@ fn pnpm_layout(ws: &Workspace, nm: &Path, regs: &Registries, plan: &pnpm_lock::P
     let written = if frozen {
         let want = bit_pnpm::lockfile_yaml(lock).map_err(|e| anyhow::anyhow!("{e}"))?;
         if fs::read_to_string(ws.root.join(pnpm_lock::PNPM_LOCK)).ok().as_deref() != Some(want.as_str()) {
-            bail!("pnpm-lock.yaml is out of date: run bitx install and commit it");
+            bail!("pnpm-lock.yaml is out of date: run {BIT} install and commit it");
         }
         false
     } else {

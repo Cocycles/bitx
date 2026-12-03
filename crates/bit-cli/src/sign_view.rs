@@ -96,7 +96,7 @@ pub fn print_nextgen(r: &SignReport, st: &Style, total_ms: u128, pushed: bool) {
     };
     println!(
         " {} · {} component{} · {} env{}{}",
-        st.bold("bitx sign"),
+        st.bold(bit_core::cmds!("{BIT} sign")),
         r.signed.len(),
         if r.signed.len() == 1 { "" } else { "s" },
         envs.len(),

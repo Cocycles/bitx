@@ -112,7 +112,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
     let lane = report.lane.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
     // on a lane components are snapped, never tagged (legacy's `bit tag` refuses on a lane): its dependents auto-snap
     let on_lane = report.lane.is_some();
-    let mut left = format!(" {} {} {}", st.bold("bitx status"), st.dim("·"), st.cyan(workspace_name));
+    let mut left = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} status")), st.dim("·"), st.cyan(workspace_name));
     if let Some(sc) = &common_scope {
         left.push_str(&format!(" {} {}", st.dim("·"), sc));
     }
@@ -186,10 +186,10 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         "CHANGED",
         changed.len(),
         match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review") || judging.contains(&s.id)), on_lane) {
-            (true, false) => "bitx api --diff · bitx diff · bitx tag",
-            (true, true) => "bitx api --diff · bitx diff · bitx snap",
-            (false, false) => "bitx diff · bitx tag",
-            (false, true) => "bitx diff · bitx snap",
+            (true, false) => bit_core::cmds!("{BIT} api --diff · {BIT} diff · {BIT} tag"),
+            (true, true) => bit_core::cmds!("{BIT} api --diff · {BIT} diff · {BIT} snap"),
+            (false, false) => bit_core::cmds!("{BIT} diff · {BIT} tag"),
+            (false, true) => bit_core::cmds!("{BIT} diff · {BIT} snap"),
         },
         changed
             .iter()
@@ -242,14 +242,14 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "NEW",
         new.len(),
-        "bitx snap · bitx tag",
+        bit_core::cmds!("{BIT} snap · {BIT} tag"),
         new.iter().map(|s| row(st.green("+"), &s.id, String::new())).collect(),
     );
     section(
         &mut out,
         "READY TO EXPORT",
         exportable.len(),
-        "bitx export",
+        bit_core::cmds!("{BIT} export"),
         exportable
             .iter()
             // (--verbose: every version, snaps by hash - legacy)
@@ -260,7 +260,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "BEHIND",
         behind.len(),
-        "the remote has newer snaps · bitx checkout head",
+        bit_core::cmds!("the remote has newer snaps · {BIT} checkout head"),
         behind
             .iter()
             .map(|s| {
@@ -273,7 +273,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "NEEDS MERGE",
         diverged.len(),
-        "you and the remote both added snaps · bitx merge",
+        bit_core::cmds!("you and the remote both added snaps · {BIT} merge"),
         diverged
             .iter()
             .map(|s| {
@@ -286,7 +286,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "UPDATES FROM MAIN",
         from_main.len(),
-        "main has snaps this lane doesn't · bitx lane merge main",
+        bit_core::cmds!("main has snaps this lane doesn't · {BIT} lane merge main"),
         from_main
             .iter()
             .map(|u| {
@@ -303,7 +303,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "SNAPPED",
         snapped.len(),
-        "bitx tag --snapped",
+        bit_core::cmds!("{BIT} tag --snapped"),
         snapped.iter().map(|s| row(st.cyan("◆"), &s.id, st.dim("head is a snap, tag pending"))).collect(),
     );
     let mut issue_rows: Vec<String> = issues
@@ -324,7 +324,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "NEW VERSIONS TO IMPORT",
         to_import.len(),
-        "bitx import",
+        bit_core::cmds!("{BIT} import"),
         to_import.iter().map(|s| row(st.cyan("↓"), &s.id, st.dim(&format!("{} isn't in the local scope yet", if s.version.is_empty() { "its version" } else { s.version.as_str() })))).collect(),
     );
     section(
@@ -338,21 +338,21 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "DURING MERGE",
         report.during_merge.len(),
-        if report.lane_merge { "bitx snap completes it · bitx lane merge-abort" } else { "bitx snap completes it · bitx merge --abort" },
+        if report.lane_merge { bit_core::cmds!("{BIT} snap completes it · {BIT} lane merge-abort") } else { bit_core::cmds!("{BIT} snap completes it · {BIT} merge --abort") },
         report.during_merge.iter().map(|i| row(st.yellow("⋯"), i, String::new())).collect(),
     );
     section(
         &mut out,
         "UNAVAILABLE ON MAIN",
         unavailable.len(),
-        "bitx checkout reset",
+        bit_core::cmds!("{BIT} checkout reset"),
         unavailable.iter().map(|s| row(st.yellow("⚠"), &s.id, String::new())).collect(),
     );
     section(
         &mut out,
         "REMOVED",
         removed_local.len() + removed_remote.len(),
-        "bitx recover",
+        bit_core::cmds!("{BIT} recover"),
         removed_local
             .iter()
             .map(|s| row(st.dim("✕"), &s.id, st.dim("soft-removed locally")))
@@ -406,25 +406,25 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
     let next = if !issues.is_empty() || !invalid.is_empty() {
         "fix the issues above"
     } else if !to_import.is_empty() {
-        "bitx import"
+        bit_core::cmds!("{BIT} import")
     } else if !report.during_merge.is_empty() {
-        "resolve any conflicts, then bitx snap"
+        bit_core::cmds!("resolve any conflicts, then {BIT} snap")
     } else if !diverged.is_empty() {
-        "bitx merge"
+        bit_core::cmds!("{BIT} merge")
     } else if (!changed.is_empty() || !new.is_empty()) && on_lane {
-        "bitx snap"
+        bit_core::cmds!("{BIT} snap")
     } else if !changed.is_empty() || !new.is_empty() {
-        "bitx tag   or   bitx snap"
+        bit_core::cmds!("{BIT} tag   or   {BIT} snap")
     } else if !dep_updates.is_empty() && on_lane {
-        "bitx snap   (records the dependency updates)"
+        bit_core::cmds!("{BIT} snap   (records the dependency updates)")
     } else if !dep_updates.is_empty() {
-        "bitx tag   (records the dependency updates)"
+        bit_core::cmds!("{BIT} tag   (records the dependency updates)")
     } else if !exportable.is_empty() {
-        "bitx export"
+        bit_core::cmds!("{BIT} export")
     } else if !behind.is_empty() {
-        "bitx checkout head"
+        bit_core::cmds!("{BIT} checkout head")
     } else if !from_main.is_empty() {
-        "bitx lane merge main"
+        bit_core::cmds!("{BIT} lane merge main")
     } else {
         ""
     };
@@ -602,7 +602,7 @@ pub(crate) fn invalid_reason(s: &ComponentStatus) -> &'static str {
     if s.missing_dir {
         "directory is missing"
     } else if s.import_pending {
-        "objects missing (bitx import)"
+        bit_core::cmds!("objects missing ({BIT} import)")
     } else if s.ignored_dir {
         "all files are ignored"
     } else {

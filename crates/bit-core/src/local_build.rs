@@ -9,6 +9,7 @@
 //! (`install::scope_registry`).
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -661,7 +662,7 @@ fn env_compile(ws: &Workspace, ids: &[String]) -> Result<Vec<(ComponentId, Strin
         }
         let Some(options) = &c.typescript else { continue };
         if !crate::compile::is_component_link_dir(&nm, &c.package) {
-            failed.push((c.id.clone(), format!("compile: node_modules/{} isn't this component's linked package (bitx link {})", c.package, c.id)));
+            failed.push((c.id.clone(), format!("compile: node_modules/{} isn't this component's linked package ({BIT} link {})", c.package, c.id)));
             continue;
         }
         let src = ws.root.join(&c.root_dir);
@@ -742,7 +743,7 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
     for (id, root_dir, pkg, options, ts) in targets {
         // TypeScript writes files in place: into the component's own linked package only, never an installed one's
         if !crate::compile::is_component_link_dir(&nm, pkg) {
-            failed.push((id.clone(), format!("declarations: node_modules/{pkg} isn't this component's linked package (bitx link {id})")));
+            failed.push((id.clone(), format!("declarations: node_modules/{pkg} isn't this component's linked package ({BIT} link {id})")));
             continue;
         }
         let src = ws.root.join(root_dir);

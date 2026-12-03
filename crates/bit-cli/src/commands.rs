@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use bit_core::program::BIT;
 use bit_core::platform::Canonical;
 use std::path::PathBuf;
 use std::process::Command;
@@ -7,6 +8,81 @@ use anyhow::{bail, Context, Result};
 use bit_core::models::{ComponentId, ModelComponent};
 use bit_core::repo::Repository;
 use clap::{Parser, Subcommand};
+
+/// The command line as clap sees it, for the name bitx runs as (`bit_core::program`): usage lines (`Usage: bit
+/// status …`), and the commands its help texts name (`bitx tag`, written for bitx) spelled with it.
+pub fn command() -> clap::Command {
+    let cmd = <Cli as clap::CommandFactory>::command().bin_name(bit_core::program::name());
+    if bit_core::program::is_bit() {
+        with_command_refs(cmd)
+    } else {
+        cmd
+    }
+}
+
+/// Whether `word` is a command bitx runs (`tag`, `lane`, a git command it passes on, …): `bitx <word>` in a text
+/// names a command, not the product.
+pub fn is_command(word: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let cli = <Cli as clap::CommandFactory>::command();
+            let mut names: std::collections::HashSet<String> =
+                cli.get_subcommands().flat_map(|c| std::iter::once(c.get_name().to_string()).chain(c.get_all_aliases().map(String::from))).collect();
+            names.extend(GIT_COMMANDS.iter().chain(&["git", "help", "clone", "remote", "fetch"]).map(|s| s.to_string()));
+            names
+        })
+        .contains(word)
+}
+
+/// `cmd`'s help texts (its own, its arguments', its subcommands') with their command references spelled with the
+/// program name.
+pub fn with_command_refs(mut cmd: clap::Command) -> clap::Command {
+    use bit_core::program::command_refs;
+    use std::borrow::Cow;
+    let fix = |s: Option<&clap::builder::StyledStr>| -> Option<String> {
+        let text = s?.to_string();
+        match command_refs(&text, &is_command) {
+            Cow::Owned(t) => Some(t),
+            Cow::Borrowed(_) => None,
+        }
+    };
+    if let Some(t) = fix(cmd.get_about()) {
+        cmd = cmd.about(t);
+    }
+    if let Some(t) = fix(cmd.get_long_about()) {
+        cmd = cmd.long_about(t);
+    }
+    if let Some(t) = fix(cmd.get_after_help()) {
+        cmd = cmd.after_help(t);
+    }
+    if let Some(t) = fix(cmd.get_after_long_help()) {
+        cmd = cmd.after_long_help(t);
+    }
+    if let Some(t) = fix(cmd.get_before_help()) {
+        cmd = cmd.before_help(t);
+    }
+    if let Some(t) = fix(cmd.get_before_long_help()) {
+        cmd = cmd.before_long_help(t);
+    }
+    let args: Vec<clap::Id> = cmd.get_arguments().map(|a| a.get_id().clone()).collect();
+    for id in args {
+        cmd = cmd.mut_arg(id, |mut a| {
+            if let Some(t) = fix(a.get_help()) {
+                a = a.help(t);
+            }
+            if let Some(t) = fix(a.get_long_help()) {
+                a = a.long_help(t);
+            }
+            a
+        });
+    }
+    let subs: Vec<String> = cmd.get_subcommands().map(|s| s.get_name().to_string()).collect();
+    for s in subs {
+        cmd = cmd.mut_subcommand(s, with_command_refs);
+    }
+    cmd
+}
 
 #[derive(Parser)]
 #[command(name = "bitx", version, about = "Software is a graph. Build it that way.", allow_external_subcommands = true)]
@@ -961,7 +1037,7 @@ enum Cmd {
     },
     /// Recompile components as their files change (only the components a change touches)
     Watch,
-    /// Show the global directories Bit and bitx use (cache, logs, config, package store)
+    /// Show the global directories of Bit and bitx (cache, logs, config, package store)
     Globals {
         #[arg(short, long)]
         json: bool,
@@ -2481,7 +2557,7 @@ impl Cli {
                     let _ = writeln!(out, "serving scope {} at {}", s.name, s.url);
                     let _ = out.flush();
                     let _ = writeln!(out, "   {} {}/npm{}", st.dim("npm registry"), s.url, if opts.allow_publish { " (accepts npm publish)" } else { " (read-only)" });
-                    let _ = writeln!(out, "   {} bitx remote add {}", st.dim("connect a workspace:"), s.url);
+                    let _ = writeln!(out, "   {} {BIT} remote add {}", st.dim("connect a workspace:"), s.url);
                     if !is_loopback_host(&opts.host) && opts.require_token.is_none() {
                         let _ = writeln!(out, " {} no authentication: anyone who reaches {} can read and export to this scope", st.yellow("⚠"), opts.host);
                     }
@@ -2578,7 +2654,7 @@ impl Cli {
                     bail!("the \"--ours\" and \"--theirs\" flags are deprecated. use \"--auto-merge-resolve\" instead");
                 }
                 if build {
-                    bail!("bitx merge --build isn't in bitx yet: merge, then bitx build");
+                    bail!("{BIT} merge --build isn't in bitx yet: merge, then {BIT} build");
                 }
                 crate::component_cmds::merge(pattern.as_deref(), auto_merge_resolve.as_deref(), manual, abort, resolve, no_snap, message.as_deref())
             }
@@ -2749,7 +2825,7 @@ impl Cli {
                 };
                 bit_core::workspace::init::init_bare(&dir, Some(name.as_str()), shared.as_deref())?;
                 println!(" ✓ initialized an empty bare bit scope {}", dir.display());
-                println!("   next › in a workspace: bitx remote add file://{}", dir.canonical().unwrap_or(dir.clone()).display());
+                println!("   next › in a workspace: {BIT} remote add file://{}", dir.canonical().unwrap_or(dir.clone()).display());
                 Ok(())
             }
             Cmd::Init { dir, default_scope, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, no_package_json, force, skip_interactive, agent, mcp, .. } => crate::remote_cmds::init(
@@ -2758,10 +2834,10 @@ impl Cli {
                 crate::agents_view::InitAgentFlags { agent, mcp, skip_interactive },
             ),
             Cmd::Mcp { cmd: None } => {
-                println!("{}", crate::agents_view::NO_LOCAL_SERVER);
+                println!("{}", crate::agents_view::no_local_server());
                 Ok(())
             }
-            Cmd::Mcp { cmd: Some(McpServerCmd::Start { .. }) } => bail!("{}", crate::agents_view::NO_LOCAL_SERVER),
+            Cmd::Mcp { cmd: Some(McpServerCmd::Start { .. }) } => bail!("{}", crate::agents_view::no_local_server()),
             Cmd::Mcp { cmd: Some(McpServerCmd::Setup { editor }) } => crate::agents_view::setup(&editor),
             Cmd::Mcp { cmd: Some(McpServerCmd::Rules { editor, print }) } => crate::agents_view::rules(&editor, print),
             // no ids (legacy's importAllComponents): every exported workspace component's latest objects, nothing written
@@ -2772,7 +2848,7 @@ impl Cli {
                 // writing every component as its remote has it is checkout's job (legacy importAccordingToBitMap)
                 if (merge.is_some() || override_local) && !all.is_empty() {
                     bail!(
-                        "bitx import with no ids and {} flag is not supported.\nto write the components from .bitmap file according to their remote, please use \"bitx checkout reset --all\"",
+                        "{BIT} import with no ids and {} flag is not supported.\nto write the components from .bitmap file according to their remote, please use \"{BIT} checkout reset --all\"",
                         if merge.is_some() { "--merge" } else { "--override" }
                     );
                 }
@@ -2817,7 +2893,7 @@ impl Cli {
                     }
                 }
                 if !moved.is_empty() {
-                    println!(" ✓ {} component{} updated from the remote lane (bitx checkout head to write them)", moved.len(), if moved.len() == 1 { "" } else { "s" });
+                    println!(" ✓ {} component{} updated from the remote lane ({BIT} checkout head to write them)", moved.len(), if moved.len() == 1 { "" } else { "s" });
                 }
                 if fetch_deps {
                     crate::remote_cmds::fetch_deps(&all)?;
@@ -2916,7 +2992,7 @@ impl Cli {
                     .filter(|(on, _)| *on)
                     .map(|(_, f)| f)
                     .collect();
-                bail!("bitx lane merge {} isn't in bitx yet", flags.join(" "))
+                bail!("{BIT} lane merge {} isn't in bitx yet", flags.join(" "))
             }
             Cmd::Lane(LaneCmd::Merge { lane, pattern, auto_merge_resolve, manual, workspace, no_snap, no_auto_snap, message, skip_fetch, squash, no_squash, ignore_config_changes, skip_dependency_installation, detach_head, resolve_unrelated, tag, include_deps, exclude_non_lane_comps, .. }) => {
                 let resolve_unrelated = match resolve_unrelated.as_deref() {
@@ -3034,8 +3110,8 @@ impl Cli {
             Cmd::Snap { ids, message, ignore_issues, unmodified, detach_head, skip_auto_snap, build, skip_build, skip_tests, skip_tasks, loose, ignore_build_errors, .. } => {
                 crate::remote_cmds::snap(&ids, &message, ignore_issues.as_deref(), unmodified, detach_head, skip_auto_snap, crate::remote_cmds::LocalBuild { build, skip_build, skip_tests, skip_tasks, loose, ignore_build_errors })
             }
-            Cmd::Tag { editor: Some(_), .. } => bail!("bitx tag --editor isn't in bitx yet: use -m, or --soft then --persist"),
-            Cmd::Tag { unmerged: true, .. } => bail!("bitx tag --unmerged isn't in bitx yet: complete the merge with bitx merge --resolve, then tag"),
+            Cmd::Tag { editor: Some(_), .. } => bail!("{BIT} tag --editor isn't in bitx yet: use -m, or --soft then --persist"),
+            Cmd::Tag { unmerged: true, .. } => bail!("{BIT} tag --unmerged isn't in bitx yet: complete the merge with {BIT} merge --resolve, then tag"),
             Cmd::Tag { ids, message, ver, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, from_api, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist, versions_file, ignore_newest_version, detach_head, rebuild_deps_graph, build, skip_build, skip_tests, skip_tasks, loose, ignore_build_errors, .. } => {
                 if rebuild_deps_graph {
                     crate::remote_cmds::rebuild_deps(&ids)?;
@@ -3098,7 +3174,7 @@ impl Cli {
                 Ok(())
             }
             Cmd::Reset { ids, all, head, force, silent, .. } => crate::remote_cmds::reset(&ids, all || (silent && ids.is_empty()), head, force),
-            Cmd::Checkout { interactive_merge: true, .. } => bail!("bitx checkout --interactive-merge isn't in bitx yet: use --auto-merge-resolve <manual|ours|theirs>"),
+            Cmd::Checkout { interactive_merge: true, .. } => bail!("{BIT} checkout --interactive-merge isn't in bitx yet: use --auto-merge-resolve <manual|ours|theirs>"),
             Cmd::Checkout { include_new_from_scope: true, to, .. } if to != "head" => bail!("--include-new-from-scope is only relevant when running \"bit checkout head\""),
             Cmd::Checkout { to, patterns, all, auto_merge_resolve, manual, force_ours, force_theirs, workspace_only, skip_dependency_installation, verbose, include_new_from_scope, .. } => {
                 let strategy = match (auto_merge_resolve, manual, force_ours, force_theirs) {
@@ -3362,7 +3438,7 @@ fn warn_dangling_global_bit_links() -> anyhow::Result<()> {
     let gone = bit_core::env_host::dangling_global_bit_links(&ws.root);
     if let Some(first) = gone.first() {
         let more = if gone.len() > 1 { format!(" and {} more", gone.len() - 1) } else { String::new() };
-        eprintln!("⚠ node_modules links {first}{more} to a Bit install that isn't on this machine: run `bitx install` to link them from bitx's runtime");
+        eprintln!("⚠ node_modules links {first}{more} to a Bit install that isn't on this machine: run `{BIT} install` to link them from bitx's runtime");
     }
     Ok(())
 }
@@ -3390,9 +3466,9 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
     // legacy commands bitx has no use for: why, instead of running legacy
     match first.as_str() {
         "capsule" => bail!("bitx doesn't use capsules: compile, build and test run on the workspace's components where they are"),
-        "ui-build" => bail!("bitx start serves its UI natively, there is nothing to pre-build"),
-        "outdated" => bail!("bitx update lists the outdated dependencies (pick which to update, or --yes for all)"),
-        "preview" => bail!("bitx start serves the components' previews natively (bitx build writes them for a deploy)"),
+        "ui-build" => bail!("{BIT} start serves its UI natively, there is nothing to pre-build"),
+        "outdated" => bail!("{BIT} update lists the outdated dependencies (pick which to update, or --yes for all)"),
+        "preview" => bail!("{BIT} start serves the components' previews natively ({BIT} build writes them for a deploy)"),
         _ => {}
     }
     if BIT_ONLY_COMMANDS.contains(&first.as_str()) {
@@ -3402,7 +3478,7 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
     // Bit's clone only, from bit.cloud - a git repository is git's to clone (`bitx git clone` reaches git
     // explicitly) - and Bit's remote when the arguments are Bit's (else git's)
     if first == "clone" {
-        let name = crate::help_view::NAME.to_string();
+        let name = bit_core::program::name().to_string();
         if crate::clone_cmds::wants_help(&args[1..]) {
             crate::clone_cmds::clone_help(&name);
             return Ok(());
@@ -3448,7 +3524,7 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
         .min_by_key(|(d, _)| *d)
         .map(|(_, k)| format!("\n\n  did you mean \"{k}\"?"))
         .unwrap_or_default();
-    bail!("unknown command \"{first}\"{hint}\n\n  bitx --help lists the commands; bitx git <command> runs any git command")
+    bail!("unknown command \"{first}\"{hint}\n\n  {BIT} --help lists the commands; {BIT} git <command> runs any git command")
 }
 
 /// A command one of the workspace's configured aspects registers on the CLI (legacy: their providers'
@@ -3726,7 +3802,7 @@ pub enum CiCmd {
         #[arg(long)]
         create_scopes: bool,
     },
-    /// Writes the CI file that runs `bitx ci run` (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps - the bit.cloud token is the BIT_CLOUD_TOKEN secret
+    /// Writes the CI file that installs @cocycles/bitx and runs its ci run step (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps - the bit.cloud token is the BIT_CLOUD_TOKEN secret
     Init {
         /// a GitHub Actions workflow (.github/workflows/bit.yml)
         #[arg(long, group = "ci_provider")]

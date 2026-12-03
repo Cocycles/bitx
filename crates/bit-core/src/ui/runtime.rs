@@ -5,6 +5,7 @@
 //! bundles as tarballs in the package store, the default preview as a small project bitx installs once.
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 
 use anyhow::{anyhow, Context, Result};
 
@@ -858,7 +859,9 @@ fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str)
     let exe = std::env::current_exe()?;
     let log = super::console::get().log_path().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let run = |args: &[String]| -> Result<()> {
-        let mut child = std::process::Command::new(&exe)
+        let mut child = std::process::Command::new(&exe);
+        crate::program::pass_to(&mut child);
+        let mut child = child
             .args(args)
             .current_dir(project)
             .stdin(std::process::Stdio::null())
@@ -895,7 +898,7 @@ fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str)
         // why it failed (a registry that didn't answer, a package not found): its last lines, not only that it did
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         let tail = lines[lines.len().saturating_sub(12)..].join("\n");
-        Err(anyhow!("bitx {} failed:\n{tail}", args.join(" ")))
+        Err(anyhow!("{BIT} {} failed:\n{tail}", args.join(" ")))
     };
     if !project.join(".bitmap").exists() {
         run(&["init".to_string()])?;

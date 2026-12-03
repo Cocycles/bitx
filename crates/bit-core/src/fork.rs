@@ -4,6 +4,7 @@
 //! configuration comes along, with `forkedFrom` unless `no_link`.
 
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
 use crate::fs_version::WorkspaceContext;
@@ -186,7 +187,7 @@ pub fn fork(ws: &Workspace, remote: &crate::remote::Remote, source: &str, target
     let target_scope = opts.scope.clone().unwrap_or(ws_default.clone());
     let target = ComponentId::new(&target_scope, &name);
     if bitmap.entries.iter().any(|e| e.id().name == name && (e.id().scope == target_scope || e.id().scope.is_empty())) {
-        bail!("there's already a workspace component named {name} - give the fork another name: bitx fork {source} <new-name>");
+        bail!("there's already a workspace component named {name} - give the fork another name: {BIT} fork {source} <new-name>");
     }
     let default_dir = ws_config["teambit.workspace/workspace"]["defaultDirectory"].as_str().unwrap_or("{scope}/{name}").to_string();
     let dir = opts.path.clone().unwrap_or_else(|| crate::import::component_dir(&default_dir, &target));

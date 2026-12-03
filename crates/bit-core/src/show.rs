@@ -6,6 +6,7 @@
 //! version other than the workspace's) is shown from its stored Version.
 
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Value};
 
 use crate::fs_version::WorkspaceContext;
@@ -92,10 +93,10 @@ pub fn show(ws: &Workspace, id_str: &str) -> Result<ShowReport> {
                 _ => id,
             };
             if id.scope.is_empty() {
-                bail!("no component \"{id_str}\" in the workspace or the local scope (one on bit.cloud: bitx show <scope/name> --remote)");
+                bail!("no component \"{id_str}\" in the workspace or the local scope (one on bit.cloud: {BIT} show <scope/name> --remote)");
             }
             let repo = repo.ok_or_else(|| anyhow!("no local scope here"))?;
-            let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("component \"{id}\" isn't in the workspace or the local scope (bitx import it, or bitx show --remote)"))?;
+            let m = ModelComponent::load(&repo, &id)?.ok_or_else(|| anyhow!("component \"{id}\" isn't in the workspace or the local scope ({BIT} import it, or {BIT} show --remote)"))?;
             let lane_head = bitmap.lane_id().and_then(|l| crate::heads::LaneId::parse(&l)).and_then(|l| crate::heads::Lane::load(&repo, &l).ok().flatten()).and_then(|l| l.head_of(&id).cloned());
             let hash = match wanted_version.as_deref() {
                 Some(v) => m.resolve(v).ok_or_else(|| anyhow!("{id} has no version {v} in the local scope"))?,

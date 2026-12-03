@@ -1,3 +1,4 @@
+pub mod program;
 pub mod device;
 pub mod hash;
 pub mod json;

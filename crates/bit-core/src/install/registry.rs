@@ -2,6 +2,7 @@
 //! content-addressed store verified by the lockfile integrity.
 
 use std::collections::HashMap;
+use crate::program::BIT;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -486,7 +487,7 @@ impl Downloader {
                 if !accept_published {
                     return Err(anyhow!(
                         "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
-                         bitx install --accept-registry-integrity accepts it and records it in bit.lock"
+                         {BIT} install --accept-registry-integrity accepts it and records it in bit.lock"
                     ));
                 }
                 let n = self

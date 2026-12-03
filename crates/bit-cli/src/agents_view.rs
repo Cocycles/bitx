@@ -4,6 +4,7 @@
 //! connect to Bit Cloud's hosted one (see bit_core::agents).
 
 use std::io::{BufRead, IsTerminal, Write};
+use bit_core::program::BIT;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
@@ -118,7 +119,7 @@ fn connect(dir: &Path, editor: CloudEditor, st: &Style) -> Result<Option<String>
     println!("\n{}", st.cyan(&format!("Connecting Bit Cloud MCP to {}...", editor.display_name())));
     match agents::create_cloud_mcp_config(editor, dir)? {
         Some(_) => println!("{} {}", st.green("✓"), st.green(&format!("Bit Cloud MCP connected to {}", editor.display_name()))),
-        None => println!("   {}", st.dim(&format!("{} exists: left as it is (bitx mcp setup {} adds Bit Cloud MCP to it)", shown(&editor.config_path(dir), dir), editor.key()))),
+        None => println!("   {}", st.dim(&format!("{} exists: left as it is ({BIT} mcp setup {} adds Bit Cloud MCP to it)", shown(&editor.config_path(dir), dir), editor.key()))),
     }
     agents::create_mcp_agent_rules(editor, dir)
 }
@@ -176,7 +177,7 @@ pub fn after_init(dir: &Path, created: bool, setup: &InitAgentSetup) -> Result<(
         println!("   External package manager mode enabled");
         println!("   Run {} (or {}/{}) to install dependencies", st.cyan("pnpm install"), st.cyan("yarn install"), st.cyan("npm install"));
     } else if i.generator.is_some() {
-        println!("   Run {} to install dependencies", st.cyan("bitx install"));
+        println!("   Run {} to install dependencies", st.cyan(bit_core::cmds!("{BIT} install")));
     }
     Ok(())
 }
@@ -323,9 +324,11 @@ pub fn rules(editor: &str, print: bool) -> Result<()> {
 }
 
 /// What bitx offers instead of legacy's local stdio MCP server.
-pub const NO_LOCAL_SERVER: &str = "bitx doesn't run a local MCP server: AI agents connect to Bit Cloud's hosted MCP server at https://mcp.bit.cloud/mcp.\n\
-connect one with:\n  bitx mcp setup <editor>   (claude-code, codex, cursor, windsurf, copilot)\n\
-and write its agent instructions with `bitx mcp rules <editor>`. see https://bit.cloud/docs/connect";
+pub fn no_local_server() -> &'static str {
+    bit_core::cmds!("bitx doesn't run a local MCP server: AI agents connect to Bit Cloud's hosted MCP server at https://mcp.bit.cloud/mcp.\n\
+connect one with:\n  {BIT} mcp setup <editor>   (claude-code, codex, cursor, windsurf, copilot)\n\
+and write its agent instructions with `{BIT} mcp rules <editor>`. see https://bit.cloud/docs/connect")
+}
 
 #[cfg(test)]
 mod tests {

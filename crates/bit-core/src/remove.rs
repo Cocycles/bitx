@@ -6,6 +6,7 @@
 //! workspace components import (they couldn't install it as a package instead).
 
 use std::collections::BTreeSet;
+use crate::program::BIT;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -266,7 +267,7 @@ pub fn delete(ws: &Workspace, opts: &DeleteOptions) -> Result<DeleteReport> {
     }
     let new: Vec<String> = bitmap.entries.iter().filter(|e| ids.contains(&e.id()) && (e.is_new() || e.version().is_empty())).map(|e| e.id().to_string()).collect();
     if !new.is_empty() {
-        bail!("new components aren't deleted, they're removed: bitx remove {}", new.join(" "));
+        bail!("new components aren't deleted, they're removed: {BIT} remove {}", new.join(" "));
     }
     let lane = match bitmap.lane_id().and_then(|l| LaneId::parse(&l)) {
         Some(l) => Lane::load(&repo, &l)?,
@@ -278,14 +279,14 @@ pub fn delete(ws: &Workspace, opts: &DeleteOptions) -> Result<DeleteReport> {
         }
         if !opts.update_main {
             if lane.is_new {
-                bail!("lane {} isn't exported: remove the components instead (bitx remove)", lane.id);
+                bail!("lane {} isn't exported: remove the components instead ({BIT} remove)", lane.id);
             }
             if opts.range.is_some() {
                 bail!("--range isn't needed when deleting from a lane (unless --update-main)");
             }
             let off: Vec<String> = ids.iter().filter(|id| !lane.components.contains_key(*id)).map(|id| id.to_string()).collect();
             if !off.is_empty() {
-                bail!("not on lane {}: {} - bitx remove takes them out of the workspace; --update-main deletes them from main once the lane is merged", lane.id, off.join(", "));
+                bail!("not on lane {}: {} - {BIT} remove takes them out of the workspace; --update-main deletes them from main once the lane is merged", lane.id, off.join(", "));
             }
         }
     }

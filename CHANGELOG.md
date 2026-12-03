@@ -34,6 +34,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   component depending on it.
 - `bitx version --verbose`: npm's global install under a prefix of its own (a Node install's directory on Windows)
   is npm's global install, and a pnpm, Yarn or Bun global install names its own upgrade command.
+- Run as `bit` (`link --as bit`, a binary installed as `bit`, any link or copy named `bit`), bitx spells the
+  commands it shows with `bit`: usage lines, help, hints (`next › bit tag`), errors ("run `bit import`"), notes and
+  progress; run as `bitx`, with `bitx`. The name is the only difference: behavior, exit codes and files written are
+  the same, and `--json` output, generated files (CI workflows, agent instructions) and pull request comments say
+  `bitx` either way, as does `--version` (the product's name). The Windows `bit.cmd` that `link --as bit` writes,
+  and npm's launcher, pass the name on (`BITX_INVOKED_AS`).
 
 ### Fixed
 

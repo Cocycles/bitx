@@ -3,6 +3,7 @@
 //! `defaultDirectory`, an entry in .bitmap, and the remote head in refs/remotes.
 
 use std::collections::{BTreeMap, HashMap};
+use crate::program::BIT;
 use std::fs;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -410,7 +411,7 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                         if !ours_has_theirs && !theirs_has_ours {
                             bail!(
                                 "{id} has diverged: the workspace and the remote each have snaps the other doesn't (pending merge).\n  \
-                                 merge them with bitx merge {id} (or bitx lane merge), or drop the local snaps with bitx reset {id}"
+                                 merge them with {BIT} merge {id} (or {BIT} lane merge), or drop the local snaps with {BIT} reset {id}"
                             );
                         }
                     }

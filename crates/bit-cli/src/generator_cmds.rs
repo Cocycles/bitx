@@ -2,6 +2,7 @@
 //! and new components from them.
 
 use anyhow::Result;
+use bit_core::program::BIT;
 use serde_json::json;
 
 use bit_core::generator::{CreateOptions, TemplateInfo};
@@ -33,7 +34,7 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
-    let usage = if ws.is_some() { "bitx create <template> <component-name>" } else { "bitx new <template> <workspace-name>" };
+    let usage = if ws.is_some() { bit_core::cmds!("{BIT} create <template> <component-name>") } else { bit_core::cmds!("{BIT} new <template> <workspace-name>") };
     println!(" {} {}  {}", st.bold("templates"), st.dim("·"), st.dim(usage));
     // groups in the order they come, as legacy's groupBy
     let mut groups: Vec<(String, Vec<&TemplateInfo>)> = Vec::new();
@@ -91,7 +92,7 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
     } else {
         crate::remote_cmds::install(false, false, false, false, false, false)?;
     }
-    println!("\n {} {}", st.dim("next ›"), st.bold("bitx snap   or   bitx start to see it"));
+    println!("\n {} {}", st.dim("next ›"), st.bold(bit_core::cmds!("{BIT} snap   or   {BIT} start to see it")));
     Ok(())
 }
 
@@ -115,9 +116,9 @@ pub fn new(template: &str, name: &str, opts: bit_core::generator::NewOptions) ->
     }
     let mut next = vec![format!("cd {name}")];
     if let Some(app) = &r.app_name {
-        next.push(format!("bitx run {app}"));
+        next.push(format!("{BIT} run {app}"));
     }
-    next.push("bitx start".into());
+    next.push(bit_core::cmds!("{BIT} start").into());
     println!("\n {} {}", st.dim("next ›"), st.bold(&next.join("   ")));
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! secret fails in a second with the exact steps to add it (not after an install, a build and a tag).
 
 use anyhow::{bail, Result};
+use bit_core::program::BIT;
 use bit_core::remote::{GlobalConfig, TOKEN_ENV};
 use bit_core::workspace::Workspace;
 
@@ -65,7 +66,7 @@ fn missing_message(scopes: &[String], env: &dyn Fn(&str) -> Option<String>, secr
             vec![
                 format!("create the token {}", token_page(scopes)),
                 format!("gh secret set {secret_name} -R {repo}   (or {server}/{repo}/settings/secrets/actions → New repository secret)"),
-                format!("run the workflow again{}", if secret.is_none() { format!(": its bitx step needs `{TOKEN_ENV}: ${{{{ secrets.{TOKEN_ENV} }}}}` in its env (`bitx ci init` writes it)") } else { String::new() }),
+                format!("run the workflow again{}", if secret.is_none() { format!(": its bitx step needs `{TOKEN_ENV}: ${{{{ secrets.{TOKEN_ENV} }}}}` in its env (`{BIT} ci init` writes it)") } else { String::new() }),
             ],
         )
     } else if has("GITLAB_CI") {
@@ -77,13 +78,13 @@ fn missing_message(scopes: &[String], env: &dyn Fn(&str) -> Option<String>, secr
             vec![
                 format!("create the token {}", token_page(scopes)),
                 format!("add it as the secret pipeline variable {secret_name}: the pipeline → Edit → Variables (keep this value secret)"),
-                format!("run the pipeline again{}", if secret.is_none() { format!(": its bitx step needs `{TOKEN_ENV}: $({TOKEN_ENV})` in its env (secret variables aren't passed otherwise; `bitx ci init --azure` writes it)") } else { String::new() }),
+                format!("run the pipeline again{}", if secret.is_none() { format!(": its bitx step needs `{TOKEN_ENV}: $({TOKEN_ENV})` in its env (secret variables aren't passed otherwise; `{BIT} ci init --azure` writes it)") } else { String::new() }),
             ],
         )
     } else if has("BITBUCKET_BUILD_NUMBER") {
         (format!("add the repository variable {TOKEN_ENV} ({what})"), vec![format!("create the token {}", token_page(scopes)), format!("add it as the secured repository variable {TOKEN_ENV}: Repository settings → Pipelines → Repository variables"), "run the pipeline again".into()])
     } else {
-        (format!("set {TOKEN_ENV} ({what}), or run `bitx login`"), vec![format!("create the token {}", token_page(scopes)), format!("in CI, add it as the secret {TOKEN_ENV}, passed to bitx as the environment variable {TOKEN_ENV}")])
+        (format!("set {TOKEN_ENV} ({what}), or run `{BIT} login`"), vec![format!("create the token {}", token_page(scopes)), format!("in CI, add it as the secret {TOKEN_ENV}, passed to bitx as the environment variable {TOKEN_ENV}")])
     };
     lines.push(format!("no bit.cloud token: {head}"));
     for (i, s) in steps.iter().enumerate() {

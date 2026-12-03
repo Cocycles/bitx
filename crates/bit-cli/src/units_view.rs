@@ -35,7 +35,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
     let units = &view.units;
     let mut out = String::new();
     // header
-    let mut left = format!(" {} {} {}", st.bold("bitx status"), st.dim("·"), st.cyan(workspace_name));
+    let mut left = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} status")), st.dim("·"), st.cyan(workspace_name));
     if let Some(b) = &view.branch {
         left.push_str(&format!(" {} {}", st.dim("·"), st.magenta(&format!("⎇ {b}"))));
     }
@@ -163,7 +163,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
     let changed = units.iter().filter(|u| u.modified).count();
     if changed > 0 {
         let what = if changed == 1 { "1 unit changed".to_string() } else { format!("{changed} units changed") };
-        out.push_str(&format!("\n {} {}  {}\n", st.dim("next ›"), st.bold("bitx impact"), st.dim(&format!("{what} · who uses the changes, and what they break"))));
+        out.push_str(&format!("\n {} {}  {}\n", st.dim("next ›"), st.bold(bit_core::cmds!("{BIT} impact")), st.dim(&format!("{what} · who uses the changes, and what they break"))));
     }
     out
 }

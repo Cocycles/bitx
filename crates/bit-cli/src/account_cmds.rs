@@ -1,6 +1,7 @@
 //! `bitx whoami`, `login`, `logout`, `version`, `config`.
 
 use anyhow::{bail, Result};
+use bit_core::program::BIT;
 
 use crate::pretty::Style;
 
@@ -8,7 +9,7 @@ pub fn whoami() -> Result<()> {
     let st = Style::detect();
     match bit_core::account::whoami()? {
         Some(u) => println!(" {} logged in as {}", st.green("✓"), st.bold(&u)),
-        None => bail!("you're not logged in. run \"bitx login\""),
+        None => bail!("you're not logged in. run \"{BIT} login\""),
     }
     Ok(())
 }
@@ -26,7 +27,7 @@ pub fn login(opts: &bit_core::account::LoginOptions) -> Result<()> {
                 println!("   {} ~/.npmrc has another token for bit.cloud's registry - a new login replaces it", st.yellow("!"));
             }
             if !std::io::stdin().is_terminal() {
-                println!("   {}", st.dim("bitx login --refresh-token logs in again (a new token, ~/.npmrc updated); bitx logout to switch accounts"));
+                println!("   {}", st.dim(bit_core::cmds!("{BIT} login --refresh-token logs in again (a new token, ~/.npmrc updated); {BIT} logout to switch accounts")));
                 return Ok(());
             }
             eprint!(" log in again to refresh your access token? [{}] ", if stale_npmrc { "Y/n" } else { "y/N" });

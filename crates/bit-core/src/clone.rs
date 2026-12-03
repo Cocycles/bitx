@@ -10,6 +10,7 @@
 //! lane itself: exactly its components. The workspace is a bitmap one (`bitx init --bitmap`), the legacy CLI's too.
 
 use std::collections::{BTreeSet, HashMap};
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::path::{Component, Path, PathBuf};
 
@@ -153,7 +154,7 @@ pub fn clone(raw_id: Option<&str>, dir: Option<&str>, opts: &CloneOptions) -> Re
     let probe = Remote::new();
     let target = parse_target(raw_id, opts.lane.as_deref(), |s| probe.is_configured_remote(s) || remote_name.as_deref() == Some(s))?;
     if opts.pattern.is_some() && !matches!(target, Target::Scope(_) | Target::Org(_)) {
-        bail!("--pattern filters the components of a scope or an org (bitx clone <org.scope | org> --pattern <glob>)");
+        bail!("--pattern filters the components of a scope or an org ({BIT} clone <org.scope | org> --pattern <glob>)");
     }
     let cwd = std::env::current_dir()?;
     let target_dir = resolve_through_existing_ancestors(&cwd.join(dir.map(String::from).unwrap_or_else(|| default_dir(&target))));

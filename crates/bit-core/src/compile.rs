@@ -4,6 +4,7 @@
 //! `transpileFile` (one file at a time, no type check) and BabelCompiler.
 
 use std::collections::{BTreeMap, HashMap};
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -259,7 +260,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
             let pkg_dir = nm.join(&t.package_name);
             if !is_component_link_dir(&nm, &t.package_name) {
                 return Err(anyhow!(
-                    "node_modules/{} isn't this component's linked package (an installed package, or a link into node_modules/.pnpm), and linking it failed{}: not compiled, so nothing is written into the installed package - run bitx link {}",
+                    "node_modules/{} isn't this component's linked package (an installed package, or a link into node_modules/.pnpm), and linking it failed{}: not compiled, so nothing is written into the installed package - run {BIT} link {}",
                     t.package_name,
                     link_error.as_deref().unwrap_or(""),
                     t.id
@@ -302,7 +303,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
             let still_linked = || {
                 anyhow::ensure!(
                     is_component_link_dir(&nm, &t.package_name),
-                    "node_modules/{} was replaced while compiling (no longer this component's linked package): not compiled, so nothing is written into the installed package - run bitx link {}",
+                    "node_modules/{} was replaced while compiling (no longer this component's linked package): not compiled, so nothing is written into the installed package - run {BIT} link {}",
                     t.package_name,
                     t.id
                 );
@@ -916,7 +917,7 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
     let pkg = component_package_name(&id);
     let dir = match ws_envs.get(env) {
         Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
-        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!("{env}@{version} is not installed (run bitx install)"))?,
+        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!("{env}@{version} is not installed (run {BIT} install)"))?,
     };
     // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
     // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own

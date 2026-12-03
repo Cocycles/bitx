@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use bit_core::program::BIT;
 use bit_core::platform::Canonical;
 use std::time::Instant;
 
@@ -41,8 +42,8 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
     let st = Style::detect();
     println!(" {} {} {}", st.green("✓"), st.bold("initialized a bit workspace"), st.dim(&ws.root.display().to_string()));
     match scope_from {
-        Some("the git remote") => println!("   {} default scope {} {}", st.dim("·"), st.bold(opts.default_scope.as_deref().unwrap_or_default()), st.dim("(from the git remote · bitx scope set <owner.scope> to change it)")),
-        Some(_) => println!("   {} default scope {} {}", st.yellow("⚠"), st.bold("my-scope"), st.dim("(a placeholder · bitx scope set <owner.scope> before you export)")),
+        Some("the git remote") => println!("   {} default scope {} {}", st.dim("·"), st.bold(opts.default_scope.as_deref().unwrap_or_default()), st.dim(bit_core::cmds!("(from the git remote · {BIT} scope set <owner.scope> to change it)"))),
+        Some(_) => println!("   {} default scope {} {}", st.yellow("⚠"), st.bold("my-scope"), st.dim(bit_core::cmds!("(a placeholder · {BIT} scope set <owner.scope> before you export)"))),
         None => {}
     }
     // (--manifest: what it finds shows on the next status)
@@ -141,7 +142,7 @@ pub fn fetch_bitmap_objects() {
     let st = Style::detect();
     println!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} .bitmap names, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
     if let Err(e) = import_quiet(wanted) {
-        println!(" {} {}", st.yellow("⚠"), st.dim(&format!("couldn't fetch them ({e:#}): bitx import gets them")));
+        println!(" {} {}", st.yellow("⚠"), st.dim(&format!("couldn't fetch them ({e:#}): {BIT} import gets them")));
     }
 }
 
@@ -201,7 +202,7 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     for i in imported.iter().take(shown) {
         let latest = if i.latest { st.dim(" (latest)") } else { String::new() };
         let dir = if i.root_dir.is_empty() { String::new() } else { st.dim(&format!("  → {}  {} files", i.root_dir, i.files)) };
-        let deleted = if i.deleted { st.yellow("  deleted (bitx delete)") } else { String::new() };
+        let deleted = if i.deleted { st.yellow(bit_core::cmds!("  deleted ({BIT} delete)")) } else { String::new() };
         println!("   {} {}@{}{latest}{dir}{deleted}", st.cyan("↓"), i.id, i.version);
         if !i.conflicts.is_empty() && merge == Some(bit_core::checkout::Strategy::Manual) {
             println!("     {}", st.yellow(&format!("(the following files were saved with conflicts {}) ", i.conflicts.join(", "))));
@@ -293,7 +294,7 @@ pub fn delete_hard(patterns: &[String], force: bool, silent: bool) -> Result<()>
     let mut blocked = false;
     for (scope, ids) in by_scope {
         let Some(dir) = remote.file_remote_dir(&scope) else {
-            anyhow::bail!("bitx delete --hard reaches scope directories (file://) only: {scope} isn't one");
+            anyhow::bail!("{BIT} delete --hard reaches scope directories (file://) only: {scope} isn't one");
         };
         let r = bit_core::file_remote::delete_components(&dir, &ids, force)?;
         if !r.removed.is_empty() {
@@ -428,7 +429,7 @@ pub fn checkout(opts: &bit_core::checkout::Options, verbose: bool, skip_install:
     }
     if n > 0 && !skip_install {
         if left_conflicts(&r) {
-            println!("\n {} {}", st.dim("·"), st.dim("dependencies not installed: resolve the conflicts, then bitx install"));
+            println!("\n {} {}", st.dim("·"), st.dim(bit_core::cmds!("dependencies not installed: resolve the conflicts, then {BIT} install")));
         } else {
             println!();
             install(false, false, false, false, false, false)?;
@@ -477,7 +478,7 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
     // offline-first: switched to what the local scope has; the remote is checked behind the scenes
     if !r.fetched && !opts.skip_fetch {
         refresh_heads_in_background();
-        println!("   {} {}", st.dim("·"), st.dim("from the local state · checking the remote in the background (bitx status shows if it moved; --fetch to fetch first)"));
+        println!("   {} {}", st.dim("·"), st.dim(bit_core::cmds!("from the local state · checking the remote in the background ({BIT} status shows if it moved; --fetch to fetch first)")));
     }
     let added = c.checked.iter().filter(|x| x.from.is_empty()).count();
     let updated = c.checked.len() - added;
@@ -532,7 +533,7 @@ pub fn switch(opts: &bit_core::switch::SwitchOptions, verbose: bool, skip_instal
     print_workspace_deps(&st, &c.workspace_deps);
     if !c.checked.is_empty() && !skip_install {
         if left_conflicts(c) {
-            println!("\n {} {}", st.dim("·"), st.dim("dependencies not installed: resolve the conflicts, then bitx install"));
+            println!("\n {} {}", st.dim("·"), st.dim(bit_core::cmds!("dependencies not installed: resolve the conflicts, then {BIT} install")));
         } else {
             println!();
             install(false, false, false, false, false, false)?;
@@ -683,15 +684,15 @@ pub fn ws_config_status() -> Result<()> {
     let rel = |p: &PathBuf| p.strip_prefix(&ws.root).unwrap_or(p).to_string_lossy().to_string();
     let label = |l: &str| st.dim(&format!("{l:<10}"));
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    println!(" {} {}", st.bold("bitx ws-config"), st.dim(&format!("· {name}")));
+    println!(" {} {}", st.bold(bit_core::cmds!("{BIT} ws-config")), st.dim(&format!("· {name}")));
     println!();
     println!(
         "   {} {}",
         label("writing"),
-        if s.enabled { format!("on {}", st.dim("· after every install (enableWorkspaceConfigWrite)")) } else { format!("off {}", st.dim("· bitx ws-config write writes them; enableWorkspaceConfigWrite: true writes them on install")) }
+        if s.enabled { format!("on {}", st.dim("· after every install (enableWorkspaceConfigWrite)")) } else { format!("off {}", st.dim(bit_core::cmds!("· {BIT} ws-config write writes them; enableWorkspaceConfigWrite: true writes them on install"))) }
     );
     if !s.written {
-        println!("   {} {}", label("files"), st.dim("none written by bitx yet · bitx ws-config write"));
+        println!("   {} {}", label("files"), st.dim(bit_core::cmds!("none written by bitx yet · {BIT} ws-config write")));
         return Ok(());
     }
     let healthy = s.missing.is_empty() && s.dangling.is_empty();
@@ -724,7 +725,7 @@ pub fn ws_config_status() -> Result<()> {
         println!("   {} {}", label(if i == 0 { "envs" } else { "" }), st.dim(&format!("{env}: {why}")));
     }
     if !healthy || s.stale || !s.envs_failed.is_empty() {
-        println!("\n {} {}", st.dim("next ›"), st.bold("bitx ws-config write"));
+        println!("\n {} {}", st.dim("next ›"), st.bold(bit_core::cmds!("{BIT} ws-config write")));
     }
     Ok(())
 }
@@ -745,7 +746,7 @@ pub fn lane_import(lane: &str, full: bool, skip_install: bool) -> Result<()> {
                 " {} {}  {}",
                 st.green("✓"),
                 st.bold(&format!("fetched lane {target} · {n} components")),
-                st.dim(&format!("still on lane {cur} · bitx lane switch {target} to work on it"))
+                st.dim(&format!("still on lane {cur} · {BIT} lane switch {target} to work on it"))
             );
             return Ok(());
         }
@@ -901,7 +902,7 @@ pub fn install_prefetching(force: bool, legacy_roots: bool, frozen: bool, verbos
 /// this install doesn't get Bit's runtime itself (another command's install, or BITX_RUNTIME=lazy)
 fn core_aspects_note(st: &Style, pending: bool, gets_runtime: bool) {
     if pending && (!gets_runtime || bit_core::ui::runtime::lazy()) {
-        println!("   {} {}", st.dim(&format!("{:<10}", "core")), st.dim(CORE_ASPECTS_PENDING_NOTE));
+        println!("   {} {}", st.dim(&format!("{:<10}", "core")), st.dim(core_aspects_pending_note()));
     }
 }
 
@@ -943,7 +944,7 @@ fn prune_after_install(st: &Style, ws: &Workspace) {
 fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, accept_registry_integrity: bool, skip_compile: bool, tolerated: &[String], prefetch: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     // in CI: the install's output folded into a group
-    let _group = bit_core::ci_format::Group::open("bitx install");
+    let _group = bit_core::ci_format::Group::open(bit_core::cmds!("{BIT} install"));
     // external package manager mode: installing with bitx means switching back to Bit's package manager (asked)
     if ws.config()?.is_some_and(|c| c["teambit.dependencies/dependency-resolver"]["externalPackageManager"] == true) {
         eprint!("this workspace is set to install with an external package manager. switch to Bit's package manager? [y/N] ");
@@ -1053,7 +1054,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         cleanup.push(format!("{} removed (no longer needed)", thousands(r.pruned)));
     }
     if r.prune_deferred > 0 {
-        cleanup.push(format!("{} no longer needed, kept while an app runs (bitx run): restart it to use the new versions", thousands(r.prune_deferred)));
+        cleanup.push(format!("{} no longer needed, kept while an app runs ({BIT} run): restart it to use the new versions", thousands(r.prune_deferred)));
     }
     if r.skipped_other_platforms > 0 {
         cleanup.push(format!("{} skipped (native builds for other platforms)", thousands(r.skipped_other_platforms)));
@@ -1112,7 +1113,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     // (in CI the checkout is thrown away: the committed lockfile is what's out of date - `bitx ci merge` commits it)
     let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
     if r.lock_written && ci {
-        lock.push("updated: the committed one doesn't match the workspace - run bitx install and commit it".into());
+        lock.push(bit_core::cmds!("updated: the committed one doesn't match the workspace - run {BIT} install and commit it").into());
     } else if r.lock_written {
         lock.push("updated: commit it so every machine and CI install these versions".into());
     }
@@ -1168,7 +1169,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflicts": conflicts_key }))?);
     if !r.peer_conflicts.is_empty() && seen_before && !verbose {
         let n = r.peer_conflicts.len();
-        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim("unchanged · bitx install --verbose"));
+        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(bit_core::cmds!("unchanged · {BIT} install --verbose")));
     } else if !r.peer_conflicts.is_empty() {
         let n = r.peer_conflicts.len();
         println!(
@@ -1184,7 +1185,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {pkg:<width$}  {}", st.dim(&who));
         }
         if n > shown {
-            println!("   {}", st.dim(&format!("+ {} more  (bitx install --verbose)", n - shown)));
+            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - shown)));
         }
     }
     // roots are off, and two apps would get different versions of a peer through shared components
@@ -1216,7 +1217,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             "\n {} {}  {}",
             st.yellow("⚠"),
             st.bold(&format!("{n} new package {} with known vulnerabilities", plural(n, "version", "versions"))),
-            st.dim("bitx audit for details")
+            st.dim(bit_core::cmds!("{BIT} audit for details"))
         );
         let shown = if verbose || by_pkg.len() <= 6 { by_pkg.len() } else { 5 };
         let rows: Vec<(String, String)> = by_pkg.iter().take(shown).map(|(name, versions, ids)| (format!("{name} {}", versions.join(", ")), ids.join(", "))).collect();
@@ -1225,7 +1226,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {pkg:<width$}  {}", st.dim(&ids));
         }
         if by_pkg.len() > shown {
-            println!("   {}", st.dim(&format!("+ {} more packages  (bitx install --verbose)", by_pkg.len() - shown)));
+            println!("   {}", st.dim(&format!("+ {} more packages  ({BIT} install --verbose)", by_pkg.len() - shown)));
         }
     }
     if let Some(why) = &r.osv_unavailable {
@@ -1249,7 +1250,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {p}");
         }
         if !verbose && n > 5 {
-            println!("   {}", st.dim(&format!("+ {} more  (bitx install --verbose)", n - 5)));
+            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
         }
     }
     if !r.resolve_skipped.is_empty() {
@@ -1276,7 +1277,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             shown.join(", "),
             if r.scripts_ignored.len() > 8 { format!(" + {} more", r.scripts_ignored.len() - 8) } else { String::new() }
         );
-        println!("   {}", st.dim("allow one: bitx install --allow-scripts=<package> (saved to workspace.jsonc allowScripts)"));
+        println!("   {}", st.dim(bit_core::cmds!("allow one: {BIT} install --allow-scripts=<package> (saved to workspace.jsonc allowScripts)")));
     }
     if !r.unresolved.is_empty() {
         println!("\n {} {}", st.yellow("⚠"), st.bold(&format!("{} {} the registry couldn't resolve (not installed)", r.unresolved.len(), plural(r.unresolved.len(), "package", "packages"))));
@@ -1323,10 +1324,10 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
             let comps = if r.compiled == 1 { "component" } else { "components" };
             rows.push(format!("   {} {} {comps} · {} up to date  {}", label("compiled"), thousands(r.compiled), thousands(r.up_to_date), st.dim(&duration(r.ms))));
             if !r.unsupported.is_empty() {
-                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{} need a compiler bitx doesn't have natively yet (bitx compile)", r.unsupported.len()))));
+                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{} need a compiler bitx doesn't have natively yet ({BIT} compile)", r.unsupported.len()))));
             }
             if !r.errors.is_empty() {
-                rows.push(format!("   {} {}", label(""), st.red(&format!("{} failed to compile (bitx compile)", r.errors.len()))));
+                rows.push(format!("   {} {}", label(""), st.red(&format!("{} failed to compile ({BIT} compile)", r.errors.len()))));
             }
         }
     }
@@ -1338,7 +1339,7 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
                 let kinds: Vec<String> = r.writers.iter().map(|(w, _, _)| w.clone()).collect();
                 rows.push(format!("   {} {} changed · {} up to date · {}  {}", label("config"), r.changed.len(), r.unchanged, kinds.join(", "), st.dim(&duration(started.elapsed().as_millis()))));
                 if !r.skipped.is_empty() {
-                    rows.push(format!("   {} {}", label(""), st.dim(&format!("{} you wrote left as they are (bitx ws-config write --force overrides them)", r.skipped.len()))));
+                    rows.push(format!("   {} {}", label(""), st.dim(&format!("{} you wrote left as they are ({BIT} ws-config write --force overrides them)", r.skipped.len()))));
                 }
                 // core envs' writers aren't supported: known, shown by `bitx ws-config`, not on every install
                 for (env, why) in r.envs_failed.iter().filter(|(_, w)| w != bit_core::ws_config::CORE_ENV_NOTE) {
@@ -1425,7 +1426,7 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) 
     let groups = bit_core::test_runner::plan(&ws, args, unmodified)?;
     if groups.is_empty() {
         if args.is_empty() && !unmodified {
-            println!(" {} no new or modified components with tests  {}", st.dim("·"), st.dim("(bitx test -u tests every component)"));
+            println!(" {} no new or modified components with tests  {}", st.dim("·"), st.dim(bit_core::cmds!("({BIT} test -u tests every component)")));
         } else {
             println!(" {} no spec files in the selected components", st.dim("·"));
         }
@@ -1640,7 +1641,7 @@ pub fn snap(ids: &[String], message: &str, ignore_issues: Option<&str>, unmodifi
         format!("{} → {}", st.dim(from), &s.hash[..7])
     });
     build_new_versions(&ws, &st, &r.snapped, &local_build, bit_core::build_pipeline::Deploy::Snap)?;
-    println!(" {} {}", st.dim("next ›"), "bitx export");
+    println!(" {} {}", st.dim("next ›"), bit_core::cmds!("{BIT} export"));
     Ok(())
 }
 
@@ -1704,7 +1705,7 @@ fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core::snap::Sna
         let ids: Vec<String> = snapped.iter().map(|s| s.id.to_string()).collect();
         let undone = match bit_core::reset::reset_with(ws, &ids, false, true, true) {
             Ok(_) => "the new versions were reset: nothing was created".to_string(),
-            Err(e) => format!("resetting the new versions failed ({e:#}): bitx reset them"),
+            Err(e) => format!("resetting the new versions failed ({e:#}): {BIT} reset them"),
         };
         anyhow::bail!("{}\n\n{undone}\n\nthe tasks' full output: {}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::output_log().display());
     }
@@ -1942,7 +1943,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     let api_error = types.as_ref().and_then(|t| t.api_error.clone());
     if let (Some(why), true) = (&api_error, api_bump.from_api) {
         prog.finish();
-        anyhow::bail!("API not checked: {why}\n  bitx tag bumps each component by its API change and couldn't work it out. fix the cause, or give the release type (--patch, --minor or --major) to tag without it");
+        anyhow::bail!("API not checked: {why}\n  {BIT} tag bumps each component by its API change and couldn't work it out. fix the cause, or give the release type (--patch, --minor or --major) to tag without it");
     }
     // the dependents a tag takes along: their API compared through their changed dependencies (against those
     // dependencies' versions), so a dependent whose API narrowed through one is bumped (or warned about) like one
@@ -1995,7 +1996,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
             let auto = if s.auto { st.dim("  (dependency bumped)") } else { String::new() };
             println!("   {} {}  {}{auto}", st.cyan("◇"), s.id, st.dim(s.tag.as_deref().unwrap_or("")));
         }
-        println!("   {}", st.dim("bitx tag --persist tags them · bitx reset --soft drops them"));
+        println!("   {}", st.dim(bit_core::cmds!("{BIT} tag --persist tags them · {BIT} reset --soft drops them")));
         return Ok(());
     }
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {n} component{}", if n == 1 { "" } else { "s" })), st.dim(&format!("{} ms", started.elapsed().as_millis())));
@@ -2052,7 +2053,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     let uncompared: Vec<String> = r.snapped.iter().filter(|s| s.auto && dependents.get(&s.id).is_some_and(|c| bit_core::api::bump(c) == "review")).map(|s| s.id.to_string()).collect();
     if !uncompared.is_empty() {
         let more = if uncompared.len() > 5 { format!(" +{} more", uncompared.len() - 5) } else { String::new() };
-        println!("   {}", st.dim(&format!("{}{more}: types naming their dependencies' couldn't be compared across the versions - bumped as patches (bitx api --diff <id> shows them)", uncompared.iter().take(5).cloned().collect::<Vec<_>>().join(", "))));
+        println!("   {}", st.dim(&format!("{}{more}: types naming their dependencies' couldn't be compared across the versions - bumped as patches ({BIT} api --diff <id> shows them)", uncompared.iter().take(5).cloned().collect::<Vec<_>>().join(", "))));
     }
     if !through.is_empty() {
         let list: Vec<String> = through.iter().take(5).map(|s| format!("{} ({})", s.id, dependents.get(&s.id).map(|c| bit_core::api::bump(c)).unwrap_or_default())).collect();
@@ -2071,18 +2072,18 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         let list: Vec<String> = unjudged.iter().take(3).map(|(id, v, why)| format!("{id} ({v}{})", why.as_deref().map(|w| format!(": comparing with its release failed - {w}")).unwrap_or_default())).collect();
         let more = if unjudged.len() > 3 { format!(" +{} more", unjudged.len() - 3) } else { String::new() };
         println!("   {} first tag, no release to compare the API with: {}{more} - bumped as a patch", st.yellow("⚠"), list.join(", "));
-        println!("     {}", st.dim("a git tag <package>@<version> or v<version>, or the version in the package's scope, marks the release; or bitx reset, then bitx tag --minor / --major"));
+        println!("     {}", st.dim(bit_core::cmds!("a git tag <package>@<version> or v<version>, or the version in the package's scope, marks the release; or {BIT} reset, then {BIT} tag --minor / --major")));
     }
     if !under_bumped.is_empty() {
         let hint = if api_bump.release_given { "the release type asked for is less than a major" } else { "tagged as a patch by default" };
-        println!("   {} {}", st.red("⚠"), format!("{} with breaking API changes {hint}: bitx tag --from-api bumps by the API (or --major)", under_bumped.join(", ")));
+        println!("   {} {}", st.red("⚠"), format!("{} with breaking API changes {hint}: {BIT} tag --from-api bumps by the API (or --major)", under_bumped.join(", ")));
     }
     if !reviewed.is_empty() {
-        println!("   {}", st.dim(&format!("{}: type changes bumped as features - bitx api --diff to check they don't break callers", reviewed.join(", "))));
+        println!("   {}", st.dim(&format!("{}: type changes bumped as features - {BIT} api --diff to check they don't break callers", reviewed.join(", "))));
     }
     // (built here: nothing is left for a remote build)
     if !build_new_versions(&ws, &st, &r.snapped, &local_build, bit_core::build_pipeline::Deploy::Tag)? {
-        println!("   {}", st.dim("bitx export to push them (Ripple builds them)"));
+        println!("   {}", st.dim(bit_core::cmds!("{BIT} export to push them (Ripple builds them)")));
     }
     Ok(())
 }
@@ -2262,7 +2263,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     let mut header_printed = false;
     let mut header = || {
         if !std::mem::replace(&mut header_printed, true) {
-            println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{} component{}, each built on its own, as CI and Ripple build them · output in {}/", selected.len(), if selected.len() == 1 { "" } else { "s" }, out.strip_prefix(&ws.root).unwrap_or(&out).display())));
+            println!(" {} {}  {}", st.bold(bit_core::cmds!("{BIT} build")), st.dim("·"), st.dim(&format!("{} component{}, each built on its own, as CI and Ripple build them · output in {}/", selected.len(), if selected.len() == 1 { "" } else { "s" }, out.strip_prefix(&ws.root).unwrap_or(&out).display())));
         }
     };
     for env in bit_core::core_envs::all() {
@@ -2413,7 +2414,7 @@ pub fn watch() -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let r = bit_core::compile::compile(&ws, &[], false)?;
-    println!(" {} {} {}", st.green("▸"), st.bold("bitx watch"), st.dim(&format!("· {} compiled, {} up to date · watching for changes (ctrl-c to stop)", r.compiled, r.up_to_date)));
+    println!(" {} {} {}", st.green("▸"), st.bold(bit_core::cmds!("{BIT} watch")), st.dim(&format!("· {} compiled, {} up to date · watching for changes (ctrl-c to stop)", r.compiled, r.up_to_date)));
     bit_core::watch::watch(&ws, |e| print_watch_event(&st, e))
 }
 
@@ -2431,7 +2432,7 @@ pub fn run_app_watching(app: Option<&str>, port: Option<u16>, skip_compile: bool
     println!(
         " {} {} {}  {}",
         st.green("▸"),
-        st.bold(&format!("bitx run {} -w", p.app.name)),
+        st.bold(&format!("{BIT} run {} -w", p.app.name)),
         st.dim(&format!("· {} · {}", p.app.app_type, p.app.id)),
         st.dim(&format!("ready in {} ms{compiled} · watching component changes", started.elapsed().as_millis()))
     );
@@ -2464,7 +2465,7 @@ pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Resu
     println!(
         " {} {} {}  {}",
         st.green("▸"),
-        st.bold(&format!("bitx run {}", p.app.name)),
+        st.bold(&format!("{BIT} run {}", p.app.name)),
         st.dim(&format!("· {} · {}", p.app.app_type, p.app.id)),
         st.dim(&format!("ready in {} ms{compiled}", started.elapsed().as_millis()))
     );
@@ -2493,7 +2494,7 @@ pub fn why(package: &str, all: bool, json_out: bool) -> Result<()> {
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     println!(
         " {} {} {}  {}",
-        st.bold(&format!("bitx why {package}")),
+        st.bold(&format!("{BIT} why {package}")),
         st.dim("·"),
         st.cyan(&name),
         st.dim(&format!("{} version{} · {} ms", w.versions.len(), if w.versions.len() == 1 { "" } else { "s" }, started.elapsed().as_millis()))
@@ -2568,7 +2569,7 @@ pub fn audit(all: bool, json_out: bool) -> Result<()> {
     }
     let summary: Vec<String> = ["MALICIOUS", "CRITICAL", "HIGH", "MODERATE", "MEDIUM", "LOW", "UNKNOWN"].iter().filter_map(|k| counts.get(*k).map(|n| format!("{n} {}", k.to_lowercase()))).collect();
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    println!(" {} {} {}  {}", st.bold("bitx audit"), st.dim("·"), st.cyan(&name), st.dim(&format!("{} package versions checked · {} ms", r.checked, started.elapsed().as_millis())));
+    println!(" {} {} {}  {}", st.bold(bit_core::cmds!("{BIT} audit")), st.dim("·"), st.cyan(&name), st.dim(&format!("{} package versions checked · {} ms", r.checked, started.elapsed().as_millis())));
     if r.findings.is_empty() {
         println!("\n {} no known-malicious or vulnerable versions", st.green("✓"));
         return Ok(());
@@ -2589,7 +2590,7 @@ pub fn audit(all: bool, json_out: bool) -> Result<()> {
     if r.findings.len() > limit {
         println!("\n   {}", st.dim(&format!("… {} more (--all, --json)", r.findings.len() - limit)));
     }
-    println!("\n   {}", st.dim("see who brings one in:  bitx why <package>"));
+    println!("\n   {}", st.dim(bit_core::cmds!("see who brings one in:  {BIT} why <package>")));
     Ok(())
 }
 
@@ -2718,7 +2719,7 @@ fn print_missing(missing: &[String], st: &Style) {
         return;
     }
     println!(" {} {}", st.yellow("⚠"), st.bold("missing components"));
-    println!("   {}", st.dim("the following components are missing from the remote in the requested version, try running \"bitx status\" to re-sync your .bitmap file\n   also, check that the requested version exists on main or the checked out lane"));
+    println!("   {}", st.dim(bit_core::cmds!("the following components are missing from the remote in the requested version, try running \"{BIT} status\" to re-sync your .bitmap file\n   also, check that the requested version exists on main or the checked out lane")));
     for id in missing {
         println!("   {} {}", st.red("✗"), id);
     }
@@ -2881,4 +2882,6 @@ pub fn run_action(name: &str, remote_name: &str, options: Option<&str>) -> Resul
 
 /// An install whose workspace needs Bit's core aspects linked while Bit's runtime isn't on the machine (an install never
 /// downloads it)
-const CORE_ASPECTS_PENDING_NOTE: &str = "Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `bitx link` now (~1 GB, once per machine)";
+fn core_aspects_pending_note() -> &'static str {
+    bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (~1 GB, once per machine)")
+}

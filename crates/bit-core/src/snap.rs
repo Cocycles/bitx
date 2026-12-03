@@ -10,6 +10,7 @@
 //! such changes are refused with a clear message.
 
 use std::collections::{BTreeMap, HashMap};
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -390,7 +391,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // an invalid component (no files left, its main file gone) can't be versioned (legacy refuses)
     let invalid: Vec<String> = candidates.iter().filter(|c| c.is_invalid() && !c.pending_delete).map(|c| c.id.to_string()).collect();
     if !invalid.is_empty() {
-        bail!("unable to {} invalid components (see \"bitx status\"): {}", if tagging.is_some() { "tag" } else { "snap" }, invalid.join(", "));
+        bail!("unable to {} invalid components (see \"{BIT} status\"): {}", if tagging.is_some() { "tag" } else { "snap" }, invalid.join(", "));
     }
     // components a merge left (unmerged.json) are snapped too, modified or not: their merge snap (only the ones
     // asked for, when components are named)
@@ -504,7 +505,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         })
         .collect();
     if !blocked.is_empty() {
-        bail!("issues found, fix them before snapping (see \"bitx status\"):\n{}", blocked.join("\n"));
+        bail!("issues found, fix them before snapping (see \"{BIT} status\"):\n{}", blocked.join("\n"));
     }
 
     // --soft: what would be tagged, recorded in .bitmap (`nextVersion`, like legacy's
@@ -604,7 +605,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let resolving_unrelated = unmerged.entry(&s.id).is_some_and(|e| e.get("unrelated").is_some_and(|u| !u.is_null()));
             if let Some(head) = head.filter(|h| *h != parent && !resolving_unrelated && !tagging.is_some_and(|o| o.ignore_newest || o.detach_head) && !DETACH.with(|d| d.get())) {
                 bail!(
-                    "unable to snap {}: the workspace has {} but the head is {}.\nrun \"bitx checkout head\" (or \"bit checkout head\") to be up to date, then snap your changes",
+                    "unable to snap {}: the workspace has {} but the head is {}.\nrun \"{BIT} checkout head\" (or \"bit checkout head\") to be up to date, then snap your changes",
                     s.id,
                     model.display_version(&parent),
                     model.display_version(&head)
@@ -1470,7 +1471,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let has_pkg = v["extensions"].as_array().is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PKG_ASPECT) && e["data"]["packageJsonModification"].is_object()));
             if !has_pkg && unrecorded_pkg_envs.insert(env.to_string()) {
                 crate::ui::console::get().line(&format!(
-                    " ⚠ {env}'s package.json props aren't known here (see ~/.bitx/logs/bitx.log): its components' new versions don't record them, and a build from them fails until they do (bitx install, then snap again)"
+                    " ⚠ {env}'s package.json props aren't known here (see ~/.bitx/logs/bitx.log): its components' new versions don't record them, and a build from them fails until they do ({BIT} install, then snap again)"
                 ));
             }
         }
@@ -2092,7 +2093,7 @@ fn throw_for_deps_from_another_lane(repo: &Repository, bitmap: &crate::workspace
             }
             if !is_part_of_lane_or_main(repo, lane, dep, version)? {
                 bail!(
-                    "unable to tag/snap {}, it has a dependency {dep}@{version} which is not part of current lane \"{}\" history.\none option to resolve this is installing {dep} via \"bitx install\", which installs the version from main.\nanother option, in case this dependency is not in main yet is to remove all references of this dependency in the code and then tag/snap.",
+                    "unable to tag/snap {}, it has a dependency {dep}@{version} which is not part of current lane \"{}\" history.\none option to resolve this is installing {dep} via \"{BIT} install\", which installs the version from main.\nanother option, in case this dependency is not in main yet is to remove all references of this dependency in the code and then tag/snap.",
                     c.id,
                     lane.id.name
                 );

@@ -205,7 +205,7 @@ function warnUnloadedEnvs(envs, components, expected) {
     const one = ids.length === 1;
     process.stderr.write(
       `⚠ Bit couldn't load the env ${env}, so ${ids.length} component${one ? '' : 's'} (${some}) build${one ? 's' : ''} with ${DEFAULT_ENV} instead and ${one ? 'its' : 'their'} tasks will likely fail for it.\n` +
-        `  The env's package is probably missing or out of date in node_modules: run \`bitx install\`, then build again.\n`
+        `  The env's package is probably missing or out of date in node_modules: run \`${process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx'} install\`, then build again.\n`
     );
   }
 }

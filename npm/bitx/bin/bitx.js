@@ -35,7 +35,14 @@ try {
   process.stderr.write(`error: ${e.message}\n`);
   process.exit(1);
 }
-const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', windowsHide: false });
+// the name it was run as, which bitx spells the commands it suggests with: `bit` where `bitx link --as bit` linked it
+// (npm's bin entries are symlinks on Unix, so this file's path as run ends in `bit`), else `bitx`. One set already
+// wins: the Windows `bit.cmd` that `bitx link --as bit` writes sets it, since npm's `.cmd` shims run this file by its
+// own path, which says bitx there.
+const env = { ...process.env };
+const invoked = path.basename(process.argv[1] || '').replace(/\.(js|cmd|exe)$/i, '');
+if (!env.BITX_INVOKED_AS && (invoked === 'bit' || invoked === 'bitx')) env.BITX_INVOKED_AS = invoked;
+const r = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit', windowsHide: false, env });
 if (r.error) {
   process.stderr.write(`error: running ${bin}: ${r.error.message}\n`);
   process.exit(1);

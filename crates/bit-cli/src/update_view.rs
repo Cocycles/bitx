@@ -2,6 +2,7 @@
 //! the new ranges written, then an install.
 
 use std::io::{IsTerminal, Read, Write};
+use bit_core::program::BIT;
 
 use anyhow::Result;
 use bit_core::update::{Bump, Outdated};
@@ -11,7 +12,7 @@ use crate::pretty::Style;
 
 pub fn update(patterns: &[String], yes: bool, bump: Bump) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
-    anyhow::ensure!(!ws.is_manifest_mode(), "bitx update works in a .bitmap workspace; in a manifest workspace, change the ranges in package.json and run bitx install");
+    anyhow::ensure!(!ws.is_manifest_mode(), "{BIT} update works in a .bitmap workspace; in a manifest workspace, change the ranges in package.json and run {BIT} install");
     let st = Style::detect();
     // "a,b c" → a, b, c (legacy splitPatterns)
     let patterns: Vec<String> = patterns.iter().flat_map(|p| p.split([',', ' '])).filter(|p| !p.is_empty()).map(String::from).collect();
@@ -42,7 +43,7 @@ pub fn update(patterns: &[String], yes: bool, bump: Bump) -> Result<()> {
                 println!("    {}", rendered[i]);
             }
         }
-        println!("\n {} run with --yes to update them all, or name the packages: bitx update <pattern> --yes", st.dim("·"));
+        println!("\n {} run with --yes to update them all, or name the packages: {BIT} update <pattern> --yes", st.dim("·"));
         return Ok(());
     };
     if picked.is_empty() {

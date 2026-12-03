@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+#[cfg(test)]
 use clap::CommandFactory;
 
 /// The workflow groups, in order: every visible command is in exactly one (a unit test keeps it so).
@@ -49,10 +50,6 @@ pub fn request(args: &[OsString]) -> Option<Request> {
     }
     asked.then_some(Request { all, bare: false })
 }
-
-/// The name help and usage texts use: always `bitx`, whatever the command was run as (a `bit` linked by
-/// `bitx link --as bit` behaves and reads exactly the same).
-pub const NAME: &str = "bitx";
 
 /// Where the help runs, which picks the flow the page shows (found cheaply: no network, no workspace loading).
 pub enum Here {
@@ -184,7 +181,7 @@ enum Cell {
 fn render(name: &str, here: &Here, st: &crate::pretty::Style) -> String {
     let cmd = |c: &str| Cell::Cmd(format!("{name} {c}"));
     let note = |s: &str| Cell::Note(s.to_string());
-    let mut out = format!("{}\n", title(name, st));
+    let mut out = format!("{}\n", title(st));
     // outside a workspace, what bitx is for
     if !matches!(here, Here::Workspace(..)) {
         out += "Understand and manage your software: every app, service and library, how they connect, and what each change breaks.\n";
@@ -246,8 +243,8 @@ fn render(name: &str, here: &Here, st: &crate::pretty::Style) -> String {
         Here::Repo { packages, manifest, ci } => {
             let found = match packages {
                 0 => String::new(),
-                1 => format!(" {name} found 1 package."),
-                n => format!(" {name} found {n} packages."),
+                1 => format!(" {} found 1 package.", bit_core::program::PRODUCT),
+                n => format!(" {} found {n} packages.", bit_core::program::PRODUCT),
             };
             out += &format!("This repo isn't a Bit workspace yet.{found}\n\n");
             vec![
@@ -301,8 +298,9 @@ fn table(rows: &[(&str, Vec<Cell>)], st: &crate::pretty::Style) -> String {
     out
 }
 
-fn title(name: &str, st: &crate::pretty::Style) -> String {
-    format!("{}: software is a graph. Build it that way.", st.bold(name))
+/// The product's name, whichever name it runs as.
+fn title(st: &crate::pretty::Style) -> String {
+    format!("{}: software is a graph. Build it that way.", st.bold(bit_core::program::PRODUCT))
 }
 
 fn footer(name: &str, st: &crate::pretty::Style) -> String {
@@ -312,7 +310,7 @@ fn footer(name: &str, st: &crate::pretty::Style) -> String {
 /// `help --all`: every command, grouped by workflow.
 fn render_all(name: &str, st: &crate::pretty::Style) -> String {
     let heading = |s: &str| st.paint("1;4", s);
-    let mut out = format!("{}\n\n{} {name} <COMMAND> [OPTIONS]\n", title(name, st), heading("Usage:"));
+    let mut out = format!("{}\n\n{} {name} <COMMAND> [OPTIONS]\n", title(st), heading("Usage:"));
     let groups = grouped();
     let width = groups.iter().flat_map(|(_, cmds)| cmds).map(|c| c.0.len()).max().unwrap_or(0) + 2;
     for (group, cmds) in &groups {
@@ -330,7 +328,7 @@ fn render_all(name: &str, st: &crate::pretty::Style) -> String {
 /// Every visible command with its one-line description (visible aliases appended, as clap shows them), in
 /// [`GROUPS`]' order; a command no group names goes under "Other" (before the advanced ones).
 fn grouped() -> Vec<(&'static str, Vec<(String, String)>)> {
-    let cli = crate::commands::Cli::command();
+    let cli = crate::commands::command();
     let line = |c: &clap::Command| {
         let about = c.get_about().map(|a| a.to_string()).unwrap_or_default();
         let aliases: Vec<&str> = c.get_visible_aliases().collect();

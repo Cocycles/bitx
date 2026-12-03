@@ -18,6 +18,7 @@
 //! anyway, the failed components unbuilt). The pull request's comment and check report that build (`report.rs`).
 
 use anyhow::{anyhow, bail, Context, Result};
+use bit_core::program::BIT;
 use bit_core::git_context::{Event as GitEvent, GitContext};
 use bit_core::heads::LaneId;
 use bit_core::remote::Remote;
@@ -494,7 +495,7 @@ impl Summary {
     fn print(&self, st: &Style) {
         // (the summary is the run's verdict: never folded away)
         bit_core::ci_format::finish(&format!("ci {}", self.command));
-        println!("\n {}", st.bold(&format!("📋 bitx ci {} summary", self.command)));
+        println!("\n {}", st.bold(&format!("📋 {BIT} ci {} summary", self.command)));
         let row = |k: &str, v: &str| println!("   {} {v}", st.dim(&format!("{k:<11}")));
         let status = match self.status {
             "failed" => st.red("failed"),
@@ -1292,7 +1293,7 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
             skip.push(t.clone());
         }
     }
-    println!(" {} {}  {}", st.bold("bitx ci pr"), st.dim("·"), st.dim(&format!("lane {lane}")));
+    println!(" {} {}  {}", st.bold(bit_core::cmds!("{BIT} ci pr")), st.dim("·"), st.dim(&format!("lane {lane}")));
     if !msg_skip.is_empty() {
         note(st, &format!("Skipping tasks from commit message: {}", msg_skip.join(", ")));
     }
@@ -1456,7 +1457,7 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export, lane deletion and rename", st.yellow("◌"));
-        note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: bitx lane remove {temp_id} --silent"));
+        note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: {BIT} lane remove {temp_id} --silent"));
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
         return Ok(());
@@ -1920,7 +1921,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
             bail!("--auto-merge-resolve must be one of the following: [ours, theirs, manual]");
         }
     }
-    println!(" {}", st.bold("bitx ci merge"));
+    println!(" {}", st.bold(bit_core::cmds!("{BIT} ci merge")));
     sum.lane = Some("main".into());
     // the merge exports to bit.cloud: without a token it fails now, before any work
     token::require(&ws()?, &[])?;
@@ -1999,8 +2000,8 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     }
     if r.workspace_deps.as_ref().is_some_and(|d| !d.conflicts.is_empty()) {
         println!(" {} workspace.jsonc conflicts detected during checkout", st.red("✖"));
-        note(&st, "to resolve them, run: bitx checkout head");
-        bail!("Cannot complete CI merge due to workspace.jsonc conflicts. Please run \"bitx checkout head\" and fix the conflicts manually.");
+        note(&st, bit_core::cmds!("to resolve them, run: {BIT} checkout head"));
+        bail!("Cannot complete CI merge due to workspace.jsonc conflicts. Please run \"{BIT} checkout head\" and fix the conflicts manually.");
     }
     let conflicted: Vec<String> = r.checked.iter().filter(|c| !c.conflicts.is_empty()).map(|c| c.id.to_string()).collect();
     if manual && !conflicted.is_empty() {
@@ -2008,7 +2009,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         for id in &conflicted {
             println!("   {}", st.yellow(&format!("- {id}")));
         }
-        note(&st, "to resolve them, run: bitx checkout head");
+        note(&st, bit_core::cmds!("to resolve them, run: {BIT} checkout head"));
         bail!("Cannot complete CI merge due to unresolved conflicts. Please resolve conflicts manually and try again.");
     }
 
@@ -2121,7 +2122,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         }
         // what `bitx tag` says of them too: a type change syntax couldn't judge went in as a feature
         if !reviewed.is_empty() {
-            println!("   {}", st.dim(&format!("{}: type changes bumped as features - bitx api --diff to check they don't break callers", reviewed.join(", "))));
+            println!("   {}", st.dim(&format!("{}: type changes bumped as features - {BIT} api --diff to check they don't break callers", reviewed.join(", "))));
         }
         if let Some(why) = &api_error {
             println!("   {} API not checked: {why}", st.yellow("⚠"));

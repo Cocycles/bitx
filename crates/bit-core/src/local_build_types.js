@@ -48,7 +48,7 @@ function loadTypeScript(dirs, compilerFirst) {
       return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
     } catch {}
   }
-  throw new Error(`no TypeScript to emit declarations with (looked in ${dirs.join(', ')}): bitx install typescript in the workspace`);
+  throw new Error(`no TypeScript to emit declarations with (looked in ${dirs.join(', ')}): ${process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx'} install typescript in the workspace`);
 }
 
 // A source map's `sources` as legacy's capsule has them: there the component's files are the capsule's root and its

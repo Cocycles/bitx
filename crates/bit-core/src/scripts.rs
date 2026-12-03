@@ -4,6 +4,7 @@
 //! here, from the workspace root.
 
 use anyhow::{bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Value};
 
 use crate::env_host::EnvHost;
@@ -101,7 +102,7 @@ pub fn run_shell(ws: &Workspace, command: &str) -> std::result::Result<String, S
 
 /// A function script, run in the env host with the env's components: what it logged, and its failure if it threw.
 pub fn run_function(ws: &Workspace, host: &EnvHost, g: &EnvGroup, name: &str) -> Result<(Vec<String>, Option<String>)> {
-    let Some(main) = &g.main else { bail!("{} isn't built (run bitx compile)", g.env_id) };
+    let Some(main) = &g.main else { bail!("{} isn't built (run {BIT} compile)", g.env_id) };
     let components: Vec<Value> = g.components.iter().map(|(id, dir)| json!({ "id": id.to_string(), "name": id.name, "scope": id.scope, "rootDir": ws.root.join(dir) })).collect();
     let r = host.call(json!({ "type": "script-run", "envId": g.env_id, "envMain": main, "name": name, "rootDir": ws.root, "components": components }))?;
     let logs = r["logs"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(String::from)).collect();

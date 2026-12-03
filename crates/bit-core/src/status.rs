@@ -1,6 +1,7 @@
 //! Workspace status (compat mode), mirroring scopes/component/status/status.main.runtime.ts.
 
 use std::collections::{HashMap, HashSet};
+use crate::program::BIT;
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -346,7 +347,7 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
                     // the remote couldn't say (offline, auth): .bitmap is left as it is - a version pulled from git
                     // isn't reverted to the local head because the remote couldn't be asked
                     Err(err) => {
-                        eprintln!(" ⚠ {}@{} isn't in the local scope and its remote couldn't be asked ({err:#}): .bitmap left as it is (bitx import fetches it)", e.id(), e.version());
+                        eprintln!(" ⚠ {}@{} isn't in the local scope and its remote couldn't be asked ({err:#}): .bitmap left as it is ({BIT} import fetches it)", e.id(), e.version());
                         continue;
                     }
                 }
@@ -373,7 +374,7 @@ fn dir_has_any_file(dir: &std::path::Path) -> bool {
 /// ComponentsPendingImport, which asks the remote too). Unreachable, or the remote lacks it too: fine.
 pub(crate) fn ensure_not_pending_import(id: &ComponentId, version: &str) -> Result<()> {
     if remote_has_tag(id, version).unwrap_or(false) {
-        anyhow::bail!("your workspace has outdated objects. please use \"bitx import\" to pull the latest objects from the remote scope\n(specifically: {id}@{version})");
+        anyhow::bail!("your workspace has outdated objects. please use \"{BIT} import\" to pull the latest objects from the remote scope\n(specifically: {id}@{version})");
     }
     Ok(())
 }
@@ -1161,7 +1162,7 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
         version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
     // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
-        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running bitx import --all-history to fix the corrupted objects", repo.object_path(h).display());
+        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
     }
     // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
     // (a nested map makes a broken nested workspace), so its absence isn't a change

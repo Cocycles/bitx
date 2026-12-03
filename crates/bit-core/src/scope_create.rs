@@ -154,7 +154,7 @@ pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &
             unknown => {
                 if !policy.create {
                     let why = match unknown {
-                        Ok(_) => "log in (`bitx login`) to create it if you're an admin of the owner".to_string(),
+                        Ok(_) => crate::cmds!("log in (`{BIT} login`) to create it if you're an admin of the owner").to_string(),
                         Err(e) => format!("bit.cloud couldn't say whether you may create it ({e:#}); admins of {owner} can, with `--create-scopes`"),
                     };
                     bail!("Scope {scope} doesn't exist on bit.cloud (or you can't access it): {why}, {ALTERNATIVES}. Nothing was exported.");

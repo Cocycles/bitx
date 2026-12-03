@@ -1,6 +1,7 @@
 //! Commands that change workspace components' configuration: deprecate, undeprecate.
 
 use anyhow::Result;
+use bit_core::program::BIT;
 use bit_core::models::ComponentId;
 use bit_core::workspace::Workspace;
 
@@ -145,7 +146,7 @@ fn report(changed: &[ComponentId], unchanged: &[ComponentId], verb: &str, unchan
     if !unchanged.is_empty() {
         println!("   {}", st.dim(&format!("{} {unchanged_state}", unchanged.len())));
     }
-    println!("\n {} {}", st.dim("next ›"), st.dim("bitx snap (or bitx tag), then bitx export to publish it"));
+    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} snap (or {BIT} tag), then {BIT} export to publish it")));
 }
 
 pub fn remove(patterns: &[String], force: bool, track: bool, keep_files: bool, silent: bool) -> Result<()> {
@@ -198,7 +199,7 @@ pub fn remove(patterns: &[String], force: bool, track: bool, keep_files: bool, s
         notes.push("still tracked, as new".into());
     }
     println!(" {} {} {}", st.green("✓"), st.bold(&format!("removed {what}")), st.dim(&notes.join(" · ")));
-    println!(" {}", st.dim("the remote scope is unchanged · bitx delete removes components there"));
+    println!(" {}", st.dim(bit_core::cmds!("the remote scope is unchanged · {BIT} delete removes components there")));
     Ok(())
 }
 
@@ -217,7 +218,7 @@ fn which(ids: &[ComponentId]) -> String {
 }
 
 fn next_snap(st: &Style) {
-    println!("\n {} {}", st.dim("next ›"), st.dim("bitx install, then bitx snap (or bitx tag) to record it"));
+    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} install, then {BIT} snap (or {BIT} tag) to record it")));
 }
 
 pub fn deps_set(pattern: &str, packages: &[String], dev: bool, peer: bool, optional: bool) -> Result<()> {
@@ -338,7 +339,7 @@ fn env_report(st: &Style, r: &bit_core::env_cmd::EnvReport, did: &str, unchanged
         let more = r.written.len().saturating_sub(4);
         println!("   {} {}{}", st.dim("written"), shown.join(", "), if more > 0 { st.dim(&format!(" +{more} more")) } else { String::new() });
     }
-    println!("\n {} {}", st.dim("next ›"), st.dim("bitx install (the env's dependencies), then bitx snap (or bitx tag)"));
+    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} install (the env's dependencies), then {BIT} snap (or {BIT} tag)")));
 }
 
 pub fn envs(json_out: bool) -> Result<()> {
@@ -363,7 +364,7 @@ pub fn envs(json_out: bool) -> Result<()> {
         let bar = "█".repeat((ids.len() * 24).div_ceil(most));
         println!("   {shown}{}  {} {}", " ".repeat(width.saturating_sub(shown.chars().count())), st.cyan(&bar), ids.len());
     }
-    println!("\n {} {}", st.dim("next ›"), st.dim("bitx env set <pattern> <env> · bitx env replace <current> <new>"));
+    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} env set <pattern> <env> · {BIT} env replace <current> <new>")));
     Ok(())
 }
 
@@ -376,7 +377,7 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
             anyhow::bail!("deleting components asks for confirmation: run it in a terminal, or pass --silent");
         }
         let scope = if range.is_some() { "versions matching the range" } else if !snaps.is_empty() { "the given snaps" } else { "every version" };
-        eprintln!(" {} {}", st.bold(&format!("delete {}", patterns.join(", "))), st.dim(&format!("· {scope}, on the remote after export (bitx recover undoes it)")));
+        eprintln!(" {} {}", st.bold(&format!("delete {}", patterns.join(", "))), st.dim(&format!("· {scope}, on the remote after export ({BIT} recover undoes it)")));
         eprint!(" continue? [y/N] ");
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
@@ -395,7 +396,7 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
     for (pkg, ver) in &r.pinned {
         println!("   {} {}", st.dim("pinned"), st.dim(&format!("{pkg}@{ver} in workspace.jsonc (dependents install it from main)")));
     }
-    println!("\n {} {}", st.dim("next ›"), st.dim("bitx snap (or bitx tag), then bitx export to delete it on the remote"));
+    println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} snap (or {BIT} tag), then {BIT} export to delete it on the remote")));
     Ok(())
 }
 
@@ -426,7 +427,7 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         }
     }
     if !r.restored.is_empty() || !r.undeleted.is_empty() {
-        println!("\n {} {}", st.dim("next ›"), st.dim("bitx snap (or bitx tag), then bitx export"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} snap (or {BIT} tag), then {BIT} export")));
     }
     Ok(())
 }
@@ -460,7 +461,7 @@ pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOption
     if !r.refactored.is_empty() {
         println!("   {} {}", label("imports"), st.dim(&format!("updated in {}", which(&r.refactored))));
     }
-    let hint = if r.refactored.is_empty() { "bitx install · bitx rename --refactor also updates the workspace's imports" } else { "bitx install, then bitx snap (or bitx tag)" };
+    let hint = if r.refactored.is_empty() { bit_core::cmds!("{BIT} install · {BIT} rename --refactor also updates the workspace's imports") } else { bit_core::cmds!("{BIT} install, then {BIT} snap (or {BIT} tag)") };
     println!("\n {} {}", st.dim("next ›"), st.dim(hint));
     Ok(())
 }
@@ -472,7 +473,7 @@ pub fn scope_rename(old: &str, new: &str, opts: &bit_core::rename::RenameOptions
     let reports = bit_core::rename::rename_scope(&ws, old, new, opts)?;
     if !skip_install && !reports.is_empty() {
         if let Err(e) = crate::remote_cmds::install(false, false, false, false, false, true) {
-            eprintln!("failed installing dependencies. error: {e:#}. run \"bitx install\" to retry.");
+            eprintln!("failed installing dependencies. error: {e:#}. run \"{BIT} install\" to retry.");
         }
     }
     link_and_compile_renamed(&ws, &reports);
@@ -600,7 +601,7 @@ pub fn fork(source: &str, target: Option<&str>, opts: bit_core::fork::ForkOption
         println!();
         crate::remote_cmds::install(false, false, false, false, false, false)?;
     } else {
-        println!("\n {} {}", st.dim("next ›"), st.dim("bitx install, then bitx snap (or bitx tag)"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} install, then {BIT} snap (or {BIT} tag)")));
     }
     Ok(())
 }
@@ -644,7 +645,7 @@ pub fn merge(pattern: Option<&str>, strategy: Option<&str>, manual: bool, abort:
             let what = if *is_merge { "merge snap" } else { "snap (dependency updated)" };
             println!(" {} {} {}", st.green("◆"), st.bold(&id.to_string()), st.dim(&format!("{what} {}", &h[..7.min(h.len())])));
         }
-        println!("\n {} {}", st.dim("next ›"), st.dim("bitx export"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} export")));
         return Ok(());
     }
     let strategy = match (strategy, manual) {
@@ -696,7 +697,7 @@ pub(crate) fn print_merge(st: &Style, components: &[bit_core::merge::ComponentMe
             let what = if *is_merge { "merge snap" } else { "snap (dependency updated)" };
             println!(" {} {} {}", st.green("◆"), id, st.dim(&format!("{what} {}", &h[..7.min(h.len())])));
         }
-        println!("\n {} {}", st.dim("next ›"), st.dim("bitx export"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} export")));
     } else if let Some(why) = snap_skipped {
         println!("\n {} {}", st.dim("next ›"), st.dim(why));
     }
@@ -900,7 +901,7 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
             );
         }
         if f > 0 && !fix {
-            println!(" {} {}", st.dim("next ›"), st.dim(&format!("bitx lint --fix fixes {f} of them")));
+            println!(" {} {}", st.dim("next ›"), st.dim(&format!("{BIT} lint --fix fixes {f} of them")));
         }
     } else {
         let files: usize = r.results.iter().map(|c| c.unformatted.len()).sum();
@@ -921,7 +922,7 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
             println!("\n {mark} {}  {}", st.bold(&summary), st.dim(&format!("{:.1}s", started.elapsed().as_secs_f32())));
         }
         if check && files > 0 {
-            println!(" {} {}", st.dim("next ›"), st.dim("bitx format"));
+            println!(" {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} format")));
         }
     }
     // a tool that failed an env's batch (a file it can't parse): its error, like legacy's
@@ -1032,7 +1033,7 @@ pub fn check_types(pattern: Option<&str>, unmodified: bool, strict: bool, json_o
     let started = std::time::Instant::now();
     let ids = bit_core::check_types::select(&ws, pattern, unmodified)?;
     if ids.is_empty() {
-        println!(" {} {}", st.dim("·"), st.dim("no new or modified components to check (bitx check-types -u checks all, or name them)"));
+        println!(" {} {}", st.dim("·"), st.dim(bit_core::cmds!("no new or modified components to check ({BIT} check-types -u checks all, or name them)")));
         return Ok(());
     }
     let prog = crate::progress_view::Progress::start("check-types");
@@ -1109,7 +1110,7 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
         if json_out {
             println!("[]");
         } else {
-            println!(" {} {}", st.dim("·"), st.dim("no new or modified components (bitx api -u shows all, or name them)"));
+            println!(" {} {}", st.dim("·"), st.dim(bit_core::cmds!("no new or modified components ({BIT} api -u shows all, or name them)")));
         }
         return Ok(());
     }
@@ -1305,9 +1306,9 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     if r.seeds.is_empty() {
         // (a workspace with no components at all isn't one where nothing changed: say what bitx found)
         if ws.bitmap().map(|b| b.entries.is_empty()).unwrap_or(false) {
-            println!(" {} {}", st.yellow("⚠"), "no components here: none of the repo's manifests names a package bitx could read (bitx status shows what it found)");
+            println!(" {} {}", st.yellow("⚠"), bit_core::cmds!("no components here: none of the repo's manifests names a package bitx could read ({BIT} status shows what it found)"));
         } else {
-            println!(" {} {}", st.dim("·"), st.dim("nothing changed (name components: bitx impact <pattern>)"));
+            println!(" {} {}", st.dim("·"), st.dim(bit_core::cmds!("nothing changed (name components: {BIT} impact <pattern>)")));
         }
         return Ok(());
     }
@@ -1330,7 +1331,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // header, like status
     let what = if r.seeds.len() == 1 { in_org(&r.seeds[0]) } else { plural(r.seeds.len(), "change") };
     let source = if r.remote && r.remote_error.is_none() { "bit.cloud + workspace" } else { "workspace only" };
-    let head = format!(" {} {} {}", st.bold("bitx impact"), st.dim("·"), what);
+    let head = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} impact")), st.dim("·"), what);
     let right = format!("{source} · {:.1}s", started.elapsed().as_secs_f32());
     println!("{head}{}{}", " ".repeat(term.saturating_sub(visible_len(&head) + right.len() + 1)), st.dim(&right));
     // the summary line: total, then where
@@ -1396,7 +1397,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                 }
             }
             if !details && changes.len() > 12 {
-                println!("     {}", st.dim(&format!("+{} more · bitx impact{} --details", changes.len() - 12, r.base.as_ref().map(|b| format!(" --base {b}")).unwrap_or_default())));
+                println!("     {}", st.dim(&format!("+{} more · {BIT} impact{} --details", changes.len() - 12, r.base.as_ref().map(|b| format!(" --base {b}")).unwrap_or_default())));
             }
         }
         // what the verdicts rest on
@@ -1492,7 +1493,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             }
         }
         if r.scopes.len() > top {
-            println!("   {}", st.dim(&format!("+{} more scopes · bitx impact --details", r.scopes.len() - top)));
+            println!("   {}", st.dim(&format!("+{} more scopes · {BIT} impact --details", r.scopes.len() - top)));
         }
     }
     // other organizations
@@ -1551,7 +1552,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             }
         }
         if r.changes.len() > top {
-            println!("   {}", st.dim(&format!("+{} more · bitx impact --details", r.changes.len() - top)));
+            println!("   {}", st.dim(&format!("+{} more · {BIT} impact --details", r.changes.len() - top)));
         }
     }
     if within_n > 0 {
@@ -1563,7 +1564,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             println!("   {} {}", fit(&in_org(c), w), st.dim(&format!("used by {}", names.join(", "))));
         }
         if r.within.len() > top {
-            println!("   {}", st.dim(&format!("+{} more · bitx impact --json", r.within.len() - top)));
+            println!("   {}", st.dim(&format!("+{} more · {BIT} impact --json", r.within.len() - top)));
         }
     }
     if r.public_only && r.remote_error.is_none() {
@@ -1607,7 +1608,7 @@ fn print_api_diff(changes: Vec<(ComponentId, Option<Vec<bit_core::api::ApiChange
     let (mut with, mut total) = (0, 0);
     for (id, c) in &changes {
         match c {
-            None => println!("\n {}  {}", st.bold(&id.to_string()), st.dim("new component · bitx api for its exports")),
+            None => println!("\n {}  {}", st.bold(&id.to_string()), st.dim(bit_core::cmds!("new component · {BIT} api for its exports"))),
             Some(c) if c.is_empty() => {}
             Some(c) => {
                 with += 1;

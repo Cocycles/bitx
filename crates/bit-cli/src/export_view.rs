@@ -24,7 +24,7 @@ pub fn export(opts: &ExportOptions, f: &Flags) -> Result<()> {
     let started = Instant::now();
     let remote = Remote::new();
     // in CI: the export's output in a group (not with --json: stdout is the document)
-    let _group = (!f.json).then(|| bit_core::ci_format::Group::open("bitx export"));
+    let _group = (!f.json).then(|| bit_core::ci_format::Group::open(bit_core::cmds!("{BIT} export")));
     let prog = (!f.json).then(|| crate::progress_view::Progress::start("export"));
     let r = bit_core::export::export_with(&ws, &remote, opts);
     if let Some(p) = prog {

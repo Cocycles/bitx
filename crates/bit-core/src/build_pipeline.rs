@@ -9,6 +9,7 @@
 //! when the builder reaches them, called back over the host's protocol.
 
 use std::collections::HashMap;
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -800,9 +801,9 @@ impl std::fmt::Display for HostIdle {
         }
         let importing = self.status.iter().chain(&self.line).any(|s| s.contains("importing") || s.contains("to load aspects"));
         if importing {
-            write!(f, "\nBit's runtime is importing components (an env or aspect) the local scope doesn't have, and bit.cloud doesn't answer: run `bitx install` while online to bring them, or the env isn't available offline")?;
+            write!(f, "\nBit's runtime is importing components (an env or aspect) the local scope doesn't have, and bit.cloud doesn't answer: run `{BIT} install` while online to bring them, or the env isn't available offline")?;
         } else {
-            write!(f, "\nan env may be waiting on something it can't reach (an env not available offline?): run `bitx install`, and see {}", output_log().display())?;
+            write!(f, "\nan env may be waiting on something it can't reach (an env not available offline?): run `{BIT} install`, and see {}", output_log().display())?;
         }
         write!(f, "\n(BITX_BUILD_IDLE_TIMEOUT sets the wait, e.g. 15m; 0 waits forever)")
     }

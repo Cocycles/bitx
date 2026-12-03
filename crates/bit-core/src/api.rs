@@ -5,6 +5,7 @@
 //! would infer (legacy's schema extractor, run by bit.cloud's build, is the compiler-accurate one).
 
 use std::collections::{HashMap, HashSet};
+use crate::program::BIT;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
@@ -4984,7 +4985,7 @@ fn write_version(repo: &crate::repo::Repository, v: &crate::models::Version, dir
         let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { continue };
         let obj = match repo.load(hash) {
             Ok(Some(obj)) => obj,
-            Ok(None) => anyhow::bail!("{rel} of version {} is missing from the local scope (object {hash}): bitx import fetches it", &v.hash[..v.hash.len().min(9)]),
+            Ok(None) => anyhow::bail!("{rel} of version {} is missing from the local scope (object {hash}): {BIT} import fetches it", &v.hash[..v.hash.len().min(9)]),
             Err(e) => anyhow::bail!("{rel} of version {} couldn't be read (object {hash}): {e:#}", &v.hash[..v.hash.len().min(9)]),
         };
         let path = dir.join(rel);
@@ -5450,7 +5451,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     }
     if !not_installed.is_empty() {
         pass.uncompared.extend(not_installed);
-        pass.skipped.get_or_insert_with(|| "the workspace isn't installed (bitx install)".into());
+        pass.skipped.get_or_insert_with(|| crate::cmds!("the workspace isn't installed ({BIT} install)").into());
     }
     for (id, entry) in hits {
         if !entry.version.is_empty() {
@@ -5531,7 +5532,7 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
                 && dirs.get(id).is_none_or(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)).is_none())
         });
         if typescript_review && !ws.root.join("node_modules").is_dir() {
-            pass.skipped = Some("the workspace isn't installed (bitx install)".into());
+            pass.skipped = Some(crate::cmds!("the workspace isn't installed ({BIT} install)").into());
         }
         return pass;
     }
@@ -5714,9 +5715,9 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
             // a version that can't be read is an error, not "new": a modified component read as new would have no
             // API change, and be tagged as a patch
             let unreadable = |why: String| anyhow::anyhow!("{id}@{}: its API couldn't be compared - {why}", e.version());
-            let model = crate::models::ModelComponent::load(&repo, &id).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable("it's missing from the local scope (bitx import)".into()))?;
-            let hash = model.resolve(e.version()).ok_or_else(|| unreadable("the local scope doesn't have that version (bitx import)".into()))?;
-            let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope (bitx import)")))?;
+            let model = crate::models::ModelComponent::load(&repo, &id).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(crate::cmds!("it's missing from the local scope ({BIT} import)").into()))?;
+            let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
+            let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
             let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
             Ok((id, Some(package_diff(&before, &now))))
         })

@@ -12,6 +12,7 @@
 //!   (a `'**'` would take those pushes away from it).
 
 use anyhow::{bail, Result};
+use bit_core::program::BIT;
 
 use super::managed::Insert;
 use super::outline::{flow_scalars, Node, Outline};
@@ -56,7 +57,7 @@ fn append(o: &Outline, parent: Option<Node>, content: String, what: &str) -> Res
     let Some(n) = parent else { return Ok(Insert { at: o.len(), indent: 0, within: 0..=o.len(), content }) };
     let inline = o.inline_value(n);
     if !inline.is_empty() && !o.is_item(n) {
-        bail!("{what} is written inline (`{}`): bitx ci init adds to a block-style one only - write it one entry per line and rerun", o.text(n.line).trim());
+        bail!("{what} is written inline (`{}`): {BIT} ci init adds to a block-style one only - write it one entry per line and rerun", o.text(n.line).trim());
     }
     let kids = o.children(Some(n));
     let indent = kids.first().map(|k| k.col).unwrap_or(n.col + 2);
@@ -119,7 +120,7 @@ fn azure(o: &Outline, parts: &Parts) -> Result<Plan> {
         return Ok(Plan { inserts: vec![append(o, Some(steps), format!("{header}{}{}", parts.prepare, parts.steps), "the pipeline's `steps:`")?], warnings: vec![warning] });
     }
     if o.child(None, "extends").is_some() {
-        bail!("azure-pipelines.yml extends a template: bitx ci init can't add a job to it - add bitx's job to the template, or give the pipeline its own `jobs:`");
+        bail!("azure-pipelines.yml extends a template: {BIT} ci init can't add a job to it - add bitx's job to the template, or give the pipeline its own `jobs:`");
     }
     Ok(Plan { inserts: vec![append(o, None, format!("{header}jobs:\n{}", indent(&job, 2)), "the pipeline")?], warnings: Vec::new() })
 }

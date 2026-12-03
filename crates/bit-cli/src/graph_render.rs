@@ -4,6 +4,7 @@
 //! it from the workspace.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use bit_core::program::BIT;
 use std::fmt::Write as _;
 
 use crate::pretty::{vlen, Style};
@@ -313,7 +314,7 @@ pub fn layered(m: &Model, marked: &BTreeSet<String>, st: &Style) -> String {
     rows(m, &groups, marked, st, &mut out);
     let cycles = m.cycles().len();
     if cycles > 0 {
-        let _ = writeln!(out, "\n {}", st.yellow(&format!("↻ {} (bitx graph --cycles)", plural(cycles, "dependency cycle", "dependency cycles"))));
+        let _ = writeln!(out, "\n {}", st.yellow(&format!("↻ {} ({BIT} graph --cycles)", plural(cycles, "dependency cycle", "dependency cycles"))));
     }
     out
 }

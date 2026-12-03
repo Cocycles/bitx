@@ -3,6 +3,7 @@
 //! (`teambit.dependencies/dependency-resolver`) until the next snap or tag records it.
 
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
 use crate::fs_version::{WorkspaceContext, DEP_RESOLVER_ASPECT};
@@ -61,7 +62,7 @@ fn load(ws: &Workspace, pattern: &str) -> Result<(crate::workspace::BitMap, Vec<
         // files gone (deleted by hand, or removed with --track): nothing to read its dependencies from
         if !ws.root.join(entry.root_dir()).is_dir() {
             if single {
-                bail!("{id}: its directory {} is missing (bitx checkout head {id} restores it, bitx remove {id} untracks it)", entry.root_dir());
+                bail!("{id}: its directory {} is missing ({BIT} checkout head {id} restores it, {BIT} remove {id} untracks it)", entry.root_dir());
             }
             eprintln!(" skipped {id}: its directory {} is missing", entry.root_dir());
             continue;

@@ -60,8 +60,13 @@ and puts back what `--force` moved aside. A plain bitx binary gets `bit` in the 
 `PATH`; `--dir <dir>` puts it somewhere else. A legacy `bit` that comes earlier on `PATH` (bvm's, for example)
 still runs first, and bitx tells you when that's the case.
 
-The commands below are written `bitx`, as the CI files bitx generates use it. If you installed with bvm, type
-`bit` instead.
+Run as `bit`, bitx spells the commands it shows with `bit`: `Usage: bit status`, `next › bit tag`, "run `bit
+import`". That's the only difference: it behaves the same, and `--json` output, the CI files `bitx ci init` writes
+and the pull request comments it posts are byte for byte the same (they say `bitx`, which CI installs). Any `bit`
+works this way: the link above, a binary installed as `bit`, or a copy named `bit`.
+
+The commands below are written `bitx`, as the CI files bitx generates use it. If you run bitx as `bit`, type `bit`
+instead.
 
 You need Node.js on `PATH`, because envs run their own compilers, testers and linters. Node.js 22 is
 recommended.

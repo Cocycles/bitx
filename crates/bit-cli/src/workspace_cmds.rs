@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use bit_core::program::BIT;
 
 use anyhow::{Context, Result};
 use bit_core::models::{ComponentId, ModelComponent, Version};
@@ -417,7 +418,7 @@ pub(crate) fn issue_text(t: &str) -> (&'static str, &'static str) {
         "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
         "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),
         "SelfReference" => ("a component has an import statement that points to itself", "edit the file and change the import statement to a relative path"),
-        "PinnedDependencies" => ("dependencies on workspace components with a version set by config (\"bit deps set\", variants or env), not the workspace version", "to use the workspace version, remove the version from the config, e.g. \"bitx deps unset <component> <package>\""),
+        "PinnedDependencies" => ("dependencies on workspace components with a version set by config (\"bit deps set\", variants or env), not the workspace version", bit_core::cmds!("to use the workspace version, remove the version from the config, e.g. \"{BIT} deps unset <component> <package>\"")),
         "DeprecatedDependencies" => ("dependencies used in the code were deprecated", "replace them with alternative dependencies. or remove them if not needed anymore"),
         "MergeConfigHasConflict" => ("components with conflicts in the merged config", "resolve the conflicts in the merge-conflict file at the workspace root, then snap"),
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
@@ -828,7 +829,7 @@ pub fn add(paths: Vec<String>, id: Option<String>, main: Option<String>, namespa
         println!(" {} {} {}  {}", st.green("✓"), what, st.bold(&a.id), st.dim(&format!("{} · {} file{} · main {}", a.root_dir, a.files.len(), if a.files.len() == 1 { "" } else { "s" }, a.main_file)));
     }
     if added.iter().any(|a| !a.existed) {
-        println!("   {}", st.dim("next › bitx install (links the new components), bitx status"));
+        println!("   {}", st.dim(bit_core::cmds!("next › {BIT} install (links the new components), {BIT} status")));
     }
     warn_about_remote_id_collisions(&ws, &added, &st);
     Ok(())
@@ -858,7 +859,7 @@ fn warn_about_remote_id_collisions(ws: &Workspace, added: &[bit_core::add::Added
     let Some(example) = on_remote.first() else { return };
     let list: Vec<String> = on_remote.iter().map(|id| format!("   - {id}")).collect();
     eprintln!(
-        " {} the following newly added component(s) already exist on the remote scope with the same id:\n{}\n   if you meant to work on the existing component, remove your local one and run \"bitx import {example}\".\n   if this is a new, unrelated component, rename yours to avoid the clash, e.g. \"bitx rename {} <new-name>\" (or \"bitx rename {} {} --scope <other-scope>\" to change only the scope).",
+        " {} the following newly added component(s) already exist on the remote scope with the same id:\n{}\n   if you meant to work on the existing component, remove your local one and run \"{BIT} import {example}\".\n   if this is a new, unrelated component, rename yours to avoid the clash, e.g. \"{BIT} rename {} <new-name>\" (or \"{BIT} rename {} {} --scope <other-scope>\" to change only the scope).",
         st.yellow("⚠"),
         list.join("\n"),
         example.name,
@@ -890,7 +891,7 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool)
         bitmap.available_on_lane().filter(|e| e.root_dir() != ".").partition(|e| bit_core::toolchain::Toolchain::of(&ws.root, &ws.root.join(e.root_dir())).is_some());
     let only: Vec<String> = if crates.is_empty() { Vec::new() } else { previewed.iter().map(|e| e.id().to_string()).collect() };
     // (a progress line until the UI prints: compiling and loading a big workspace take a while)
-    let prog = crate::progress_view::Progress::start("bitx start");
+    let prog = crate::progress_view::Progress::start(bit_core::cmds!("{BIT} start"));
     let mut compile_errors = Vec::new();
     if !skip_compilation && !previewed.is_empty() {
         bit_core::progress::phase(format!("compiling {} components", previewed.len()), 0);
@@ -965,7 +966,7 @@ fn quick_status(as_json: bool, classic: bool) -> Result<()> {
         return Ok(());
     }
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut out = format!(" {} {} {}  {}\n", st.bold("bitx status --quick"), st.dim("·"), st.cyan(&name), st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    let mut out = format!(" {} {} {}  {}\n", st.bold(bit_core::cmds!("{BIT} status --quick")), st.dim("·"), st.cyan(&name), st.dim(&format!("{} ms", started.elapsed().as_millis())));
     if modified.is_empty() && new.is_empty() {
         out.push_str(&format!("\n {} {}\n", st.green("✓"), st.bold("no new or modified components")));
     }
@@ -978,7 +979,7 @@ fn quick_status(as_json: bool, classic: bool) -> Result<()> {
             out.push_str(&format!("   {sym} {i}\n"));
         }
     }
-    out.push_str(&format!("\n {}\n", st.dim("files only: dependency, config and API changes aren't checked · bitx status checks everything")));
+    out.push_str(&format!("\n {}\n", st.dim(bit_core::cmds!("files only: dependency, config and API changes aren't checked · {BIT} status checks everything"))));
     print!("{out}");
     Ok(())
 }
