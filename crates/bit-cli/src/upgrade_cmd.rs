@@ -170,7 +170,7 @@ fn plan(exe: &Path, method: &Method, pinned: Option<&str>, target: Option<&str>)
             let brew = own.map(|b| b.display().to_string()).unwrap_or_else(|| "brew".into());
             Plan::Run(step(&brew, &["upgrade", "bitx"], prefix.map(|p| p.join("Cellar"))))
         }
-        Method::Installer { dir, source } => Plan::Run(installer_step(dir, source.as_deref(), pinned)),
+        Method::Installer { dir, source } => Plan::Run(installer_step(dir, source.as_deref(), pinned, target)),
         Method::Cargo => {
             let Some(v) = target else {
                 return Plan::Manual(format!("pass --version: cargo installs a release by its tag ({RELEASES})"));
@@ -222,9 +222,16 @@ fn quote(s: &str) -> String {
 }
 
 /// The installer again, into the same directory (`--dir`, always: the one this copy is in) and from the same mirror.
-fn installer_step(dir: &Path, source: Option<&str>, pinned: Option<&str>) -> Step {
+/// The installer script: GitHub's from its latest release; a mirror's (get.bit.dev, or any copy of the releases'
+/// layout) from the version's own files, `download/v<version>/`, which every mirror has - it has no `latest/download`
+/// redirect - else the mirror's root copy (get.bit.dev's `install.sh`) when no version is known (a dry run).
+fn installer_step(dir: &Path, source: Option<&str>, pinned: Option<&str>, target: Option<&str>) -> Step {
     let mirror = source.map(|s| s.trim_end_matches('/')).filter(|s| *s != RELEASES);
-    let url = format!("{}/latest/download", mirror.unwrap_or(RELEASES));
+    let url = match (mirror, pinned.or(target)) {
+        (None, _) => format!("{RELEASES}/latest/download"),
+        (Some(m), Some(v)) => format!("{m}/download/v{}", v.trim_start_matches('v')),
+        (Some(m), None) => m.to_string(),
+    };
     if cfg!(windows) {
         let ps = |s: &str| s.replace('\'', "''");
         let mut env = String::new();
@@ -274,7 +281,7 @@ fn writable(dir: &Path) -> bool {
 /// marked latest (from the installer's mirror, for an installer copy that came from one).
 fn latest_version(method: &Method) -> Result<String> {
     let agent: ureq::Agent = bit_core::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).max_redirects(0).build().into();
-    if let Ok(url) = std::env::var(LATEST_URL_ENV) {
+    if let Some(url) = std::env::var(LATEST_URL_ENV).ok().filter(|u| !u.is_empty()) {
         return latest_from_json(&agent, &url);
     }
     match method {
@@ -300,10 +307,23 @@ fn latest_release(agent: &ureq::Agent, releases: &str) -> Result<String> {
     let url = format!("{releases}/latest");
     let res = agent.head(&url).call().with_context(|| format!("couldn't reach {url}"))?;
     let location = res.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or_default();
-    match location.rsplit_once("/tag/") {
-        Some((_, tag)) if !tag.is_empty() => Ok(tag.trim_start_matches('v').to_string()),
-        _ => bail!("{url} names no release (answered {})", res.status()),
+    if let Some((_, tag)) = location.rsplit_once("/tag/").filter(|(_, t)| !t.is_empty()) {
+        return Ok(tag.trim_start_matches('v').to_string());
     }
+    // a mirror without the redirect (get.bit.dev): `latest` is a file holding the version, as the installers read it
+    if res.status().is_success() {
+        let mut res = agent.get(&url).call().with_context(|| format!("couldn't reach {url}"))?;
+        if res.status().is_success() {
+            let body = res.body_mut().read_to_string().unwrap_or_default();
+            let v = body.lines().next().unwrap_or_default().trim().trim_start_matches('v').to_string();
+            let mut parts = v.splitn(3, '.');
+            let numeric = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.chars().take_while(|c| c.is_ascii_digit()).count() > 0);
+            if numeric(parts.next()) && numeric(parts.next()) {
+                return Ok(v);
+            }
+        }
+    }
+    bail!("{url} names no release (answered {})", res.status())
 }
 
 /// Semver's order: numbers numerically, a pre-release before its release, pre-release identifiers numerically when
@@ -394,8 +414,15 @@ mod tests {
         let i = Method::Installer { dir: p("/opt/my tools"), source: Some("https://mirror.example/r/".into()) };
         assert_eq!(
             line("/opt/my tools/bitx", &i, Some("0.1.0"), None),
-            "curl -fsSL https://mirror.example/r/latest/download/install.sh | BITX_RELEASES_URL=https://mirror.example/r sh -s -- --dir '/opt/my tools' --version 0.1.0"
+            "curl -fsSL https://mirror.example/r/download/v0.1.0/install.sh | BITX_RELEASES_URL=https://mirror.example/r sh -s -- --dir '/opt/my tools' --version 0.1.0"
         );
+        // a mirror (get.bit.dev): the latest version's own installer, or the mirror's root one when none is known
+        let i = Method::Installer { dir: p("/home/u/.bitx/bin"), source: Some("https://get.bit.dev".into()) };
+        assert_eq!(
+            line("/home/u/.bitx/bin/bitx", &i, None, Some("0.1.0-alpha.17")),
+            "curl -fsSL https://get.bit.dev/download/v0.1.0-alpha.17/install.sh | BITX_RELEASES_URL=https://get.bit.dev sh -s -- --dir /home/u/.bitx/bin"
+        );
+        assert_eq!(line("/home/u/.bitx/bin/bitx", &i, None, None), "curl -fsSL https://get.bit.dev/install.sh | BITX_RELEASES_URL=https://get.bit.dev sh -s -- --dir /home/u/.bitx/bin");
         // cargo: the release's tag, into the same root
         assert_eq!(
             line("/home/u/.cargo/bin/bitx", &Method::Cargo, None, Some("0.1.0")),

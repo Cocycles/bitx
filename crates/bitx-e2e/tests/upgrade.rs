@@ -171,7 +171,7 @@ fn the_installer_reruns_into_the_same_directory() {
     } else {
         assert_eq!(
             line,
-            format!("curl -fsSL https://mirror.example/bitx/releases/latest/download/install.sh | BITX_RELEASES_URL=https://mirror.example/bitx/releases sh -s -- --dir {} --version 0.1.0", tools.display())
+            format!("curl -fsSL https://mirror.example/bitx/releases/download/v0.1.0/install.sh | BITX_RELEASES_URL=https://mirror.example/bitx/releases sh -s -- --dir {} --version 0.1.0", tools.display())
         );
     }
 }
@@ -228,6 +228,43 @@ fn check_compares_with_the_latest() {
     // the endpoint unreachable: --check fails, saying so
     let (success, out) = run(&root, &exe, &["upgrade", "--check"], &[]);
     assert!(!success && out.contains("couldn't find the latest bitx release"), "{out}");
+}
+
+/// An installer copy from a mirror without GitHub's releases/latest redirect (get.bit.dev): `latest` is a file
+/// holding the version. `--check` reads it from there, and the upgrade runs the mirror's own installer.
+#[test]
+fn an_installer_copy_from_a_mirror_reads_its_latest_file() {
+    let root = case_dir();
+    let tools = root.join("tools");
+    let exe = place(&tools, exe_name());
+    let mirror = serve_text("99.0.0\n".into());
+    std::fs::write(tools.join(".bitx-install"), format!("method=installer\nversion=0.1.0\ntarget=x\nsource={mirror}\n")).unwrap();
+    assert_eq!(installed_by(&root, &exe), "installer");
+    // (no latest-version stand-in: the mirror's own latest is what's read)
+    let out = ok(&root, &exe, &["upgrade", "--check"], &[("BITX_UPGRADE_LATEST_URL", "")]);
+    assert!(out.contains("bitx 99.0.0 is available"), "{out}");
+    if !cfg!(windows) {
+        // a dry run knows no version: the mirror's root installer; a pinned one: that version's own
+        let line = would_run(&ok(&root, &exe, &["upgrade", "--dry-run"], &[("BITX_UPGRADE_LATEST_URL", "")]));
+        assert_eq!(line, format!("curl -fsSL {mirror}/install.sh | BITX_RELEASES_URL={mirror} sh -s -- --dir {}", tools.display()));
+        let line = would_run(&ok(&root, &exe, &["upgrade", "--dry-run", "--version", "99.0.0"], &[]));
+        assert!(line.starts_with(&format!("curl -fsSL {mirror}/download/v99.0.0/install.sh | ")), "{line}");
+    }
+}
+
+/// A loopback HTTP server answering every request (HEAD or GET, no redirect) with `body` as text; its base URL.
+fn serve_text(body: String) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let head = buf[..n].starts_with(b"HEAD");
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), if head { "" } else { &body });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
 }
 
 /// A directory this user can't write: nothing runs, no sudo, the command printed for the user.
