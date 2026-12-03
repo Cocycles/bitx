@@ -1,0 +1,231 @@
+"""A Python package's public API, read with the standard library's ast (nothing imported, nothing run).
+
+argv: the project directory, its entry file (relative). Prints {"items": [...], "problems": [[file, why], ...]}:
+each item as bitx's ApiItem - signatures in the form bitx compares (`name(a: T, b?: U, ...rest): R`).
+
+The API is the entry module's: its `__all__` when it has one, else its public names (not `_x`) - its own
+definitions and what it re-exports from its own package (`from .money import Money`). Names imported from other
+packages are theirs, unless `__all__` lists them.
+"""
+import ast
+import json
+import os
+import sys
+
+ROOT = sys.argv[1]
+MAIN = sys.argv[2]
+problems = []
+parsed = {}
+
+
+def rel(path):
+    return os.path.relpath(path, ROOT).replace(os.sep, "/")
+
+
+def parse(path):
+    if path in parsed:
+        return parsed[path]
+    try:
+        with open(path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=path)
+    except (OSError, SyntaxError, ValueError) as e:
+        problems.append([rel(path), str(e).splitlines()[0] if str(e) else type(e).__name__])
+        tree = None
+    parsed[path] = tree
+    return tree
+
+
+def text(node):
+    if node is None:
+        return ""
+    try:
+        return ast.unparse(node)
+    except Exception:  # (Python < 3.9: no unparse)
+        return ""
+
+
+def params(args, method):
+    out = []
+    positional = list(args.posonlyargs) + list(args.args)
+    if method and positional and positional[0].arg in ("self", "cls"):
+        positional = positional[1:]
+    first_default = len(positional) - len(args.defaults)
+    for i, a in enumerate(positional):
+        ann = text(a.annotation)
+        out.append(a.arg + ("?" if i >= first_default else "") + (": " + ann if ann else ""))
+    if args.vararg is not None:
+        ann = text(args.vararg.annotation)
+        out.append("..." + args.vararg.arg + (": " + ann if ann else ""))
+    # keyword-only: by name, so their order isn't API - written sorted
+    kw = sorted(zip(args.kwonlyargs, args.kw_defaults), key=lambda p: p[0].arg)
+    for a, default in kw:
+        ann = text(a.annotation)
+        out.append(a.arg + ("?" if default is not None else "") + (": " + ann if ann else ""))
+    if args.kwarg is not None:
+        ann = text(args.kwarg.annotation)
+        out.append("..." + args.kwarg.arg + (": " + ann if ann else ""))
+    return ", ".join(out)
+
+
+def func_sig(name, node, method=False):
+    ret = text(node.returns)
+    return "%s(%s)%s" % (name, params(node.args, method), ": " + ret if ret else "")
+
+
+def decorators(node):
+    return [text(d).split("(")[0].split(".")[-1] for d in node.decorator_list]
+
+
+def literal_type(value):
+    if isinstance(value, ast.Constant):
+        return type(value.value).__name__ if value.value is not None else "None"
+    return {ast.List: "list", ast.Dict: "dict", ast.Tuple: "tuple", ast.Set: "set"}.get(type(value), "")
+
+
+def class_item(node, name, path):
+    bases = [text(b) for b in node.bases]
+    simple = [b.split(".")[-1].split("[")[0] for b in bases]
+    is_enum = any(b in ("Enum", "IntEnum", "StrEnum", "Flag", "IntFlag") for b in simple)
+    # implemented by consumers: a Protocol, an ABC
+    contract = any(b in ("Protocol", "ABC") for b in simple) or any(isinstance(k, ast.keyword) and k.arg == "metaclass" and text(k.value).endswith("ABCMeta") for k in node.keywords)
+    dataclass = "dataclass" in decorators(node)
+    members = []
+    fields = []
+    for s in node.body:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            decs = decorators(s)
+            internal = s.name.startswith("_") and not (s.name.startswith("__") and s.name.endswith("__"))
+            if s.name == "__init__":
+                members.append({"name": "constructor", "kind": "constructor", "signature": func_sig("constructor", s, method=True)})
+                continue
+            if s.name.startswith("__") and s.name.endswith("__") and s.name not in ("__call__", "__iter__", "__enter__", "__exit__", "__aenter__", "__aexit__", "__getitem__", "__len__", "__contains__"):
+                continue
+            if "property" in decs or "cached_property" in decs:
+                ret = text(s.returns)
+                members.append({"name": s.name, "kind": "getter", "signature": s.name + (": " + ret if ret else ""), "internal": internal})
+                continue
+            if any(d.endswith(".setter") for d in (text(d) for d in s.decorator_list)):
+                continue
+            # a contract's concrete methods are provided: implementers needn't write them
+            optional = contract and "abstractmethod" not in decs
+            shown = s.name + ("?" if optional else "")
+            static = "staticmethod" in decs or "classmethod" in decs
+            members.append({"name": s.name, "kind": "method", "signature": func_sig(shown, s, method=not ("staticmethod" in decs)), "is_static": static, "internal": internal})
+        elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+            n = s.target.id
+            ann = text(s.annotation)
+            if ann.startswith("ClassVar"):
+                members.append({"name": n, "kind": "property", "signature": n + ": " + ann, "is_static": True, "internal": n.startswith("_")})
+                continue
+            members.append({"name": n, "kind": "property", "signature": n + (": " + ann if ann else ""), "internal": n.startswith("_")})
+            fields.append((n, ann, s.value is not None))
+        elif isinstance(s, ast.Assign) and is_enum:
+            for t in s.targets:
+                if isinstance(t, ast.Name):
+                    members.append({"name": t.id, "kind": "property", "signature": "%s = %s" % (t.id, text(s.value))})
+    # a dataclass's generated __init__: its fields, in order (a default makes one optional)
+    if dataclass and not any(m["kind"] == "constructor" for m in members):
+        ps = ", ".join(n + ("?" if has_default else "") + (": " + ann if ann else "") for n, ann, has_default in fields if not ann.startswith("ClassVar"))
+        members.append({"name": "constructor", "kind": "constructor", "signature": "constructor(%s)" % ps})
+    kind = "enum" if is_enum else "interface" if contract else "class"
+    sig = "class %s%s" % (name, "(" + ", ".join(bases) + ")" if bases else "")
+    return {"name": name, "kind": kind, "signature": sig, "file": rel(path), "summary": sig, "members": members, "consumer_implemented": contract}
+
+
+def module_file(base_dir, module, level):
+    """The file of a relative import's module (`from ..x.y import z` in base_dir)."""
+    d = base_dir
+    for _ in range(level - 1):
+        d = os.path.dirname(d)
+    parts = module.split(".") if module else []
+    p = os.path.join(d, *parts)
+    for cand in (p + ".py", os.path.join(p, "__init__.py")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def module_api(path, depth=0):
+    """name -> item for what the module defines and re-exports from its own package; and its __all__."""
+    tree = parse(path)
+    if tree is None or depth > 8:
+        return {}, None, {}
+    defs = {}
+    foreign = {}
+    exported = None
+    base = os.path.dirname(path)
+    for s in tree.body:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            sig = func_sig(s.name, s)
+            defs[s.name] = {"name": s.name, "kind": "function", "signature": sig, "file": rel(path), "summary": sig}
+        elif isinstance(s, ast.ClassDef):
+            defs[s.name] = class_item(s, s.name, path)
+        elif isinstance(s, (ast.Assign, ast.AnnAssign)):
+            targets = s.targets if isinstance(s, ast.Assign) else [s.target]
+            for t in targets:
+                if not isinstance(t, ast.Name):
+                    continue
+                if t.id == "__all__" and s.value is not None:
+                    try:
+                        exported = [str(x) for x in ast.literal_eval(s.value)]
+                    except Exception:
+                        problems.append([rel(path), "__all__ isn't a literal list: read as every public name"])
+                    continue
+                ann = text(s.annotation) if isinstance(s, ast.AnnAssign) else literal_type(s.value)
+                sig = t.id + (": " + ann if ann else "")
+                defs[t.id] = {"name": t.id, "kind": "variable", "signature": sig, "file": rel(path), "summary": sig}
+        elif isinstance(s, ast.ImportFrom):
+            if s.level == 0:
+                for a in s.names:
+                    foreign[a.asname or a.name] = "from %s import %s" % (s.module or "", a.name)
+                continue
+            target = module_file(base, s.module or "", s.level)
+            if target is None:
+                # `from . import submodule`: a module, not a name of one
+                for a in s.names:
+                    sub = module_file(base, ((s.module + ".") if s.module else "") + a.name, s.level)
+                    if sub is not None:
+                        defs[a.asname or a.name] = {"name": a.asname or a.name, "kind": "module", "signature": "module " + (a.asname or a.name), "file": rel(sub), "summary": "module"}
+                continue
+            sub_defs, sub_all, _ = module_api(target, depth + 1)
+            for a in s.names:
+                if a.name == "*":
+                    names = sub_all if sub_all is not None else [n for n in sub_defs if not n.startswith("_")]
+                    for n in names:
+                        if n in sub_defs:
+                            defs[n] = dict(sub_defs[n], name=n)
+                    continue
+                if a.name in sub_defs:
+                    defs[a.asname or a.name] = dict(sub_defs[a.name], name=a.asname or a.name)
+                elif target.endswith("__init__.py"):
+                    # `from .pkg import submodule`
+                    sub = module_file(os.path.dirname(target), a.name, 1)
+                    if sub is not None:
+                        defs[a.asname or a.name] = {"name": a.asname or a.name, "kind": "module", "signature": "module " + a.name, "file": rel(sub), "summary": "module"}
+        elif isinstance(s, ast.Import):
+            for a in s.names:
+                foreign[a.asname or a.name.split(".")[0]] = "import " + a.name
+    return defs, exported, foreign
+
+
+def main():
+    path = os.path.join(ROOT, MAIN)
+    defs, exported, foreign = module_api(path)
+    items = []
+    if exported is not None:
+        for n in exported:
+            if n in defs:
+                items.append(dict(defs[n], name=n))
+            elif n in foreign:
+                items.append({"name": n, "kind": "re-export", "signature": foreign[n], "file": rel(path), "summary": foreign[n]})
+            else:
+                problems.append([rel(path), "__all__ names %s, which it doesn't define or import" % n])
+    else:
+        items = [dict(d, name=n) for n, d in defs.items() if not n.startswith("_")]
+    for i in items:
+        for k in ("members",):
+            i.setdefault(k, [])
+    print(json.dumps({"items": items, "problems": problems}))
+
+
+main()

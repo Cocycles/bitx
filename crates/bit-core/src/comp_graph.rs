@@ -165,6 +165,12 @@ pub(crate) fn workspace_deps(repo: &Repository, remote: &crate::remote::Remote, 
         let v = ws_ids.get(&c.id).cloned().unwrap_or_else(|| c.version.clone());
         out.push((c.id.clone(), v, kind));
     }
+    // a crate's, a Python project's, a Java module's: from its manifest
+    for (d, dev) in &st.manifest_deps {
+        if !out.iter().any(|(i, _, _)| i == d) {
+            out.push((d.clone(), ws_ids.get(d).cloned().unwrap_or_default(), if *dev { "dev" } else { "prod" }));
+        }
+    }
     let mut exts: Vec<(ComponentId, String)> = Vec::new();
     if let Some(env) = &st.issues.env {
         if let (cid, Some(v)) = ComponentId::parse_scoped(env) {

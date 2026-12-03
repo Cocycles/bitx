@@ -41,7 +41,7 @@ fn signer(h: &Helper, name: &str) -> PathBuf {
 
 /// `bitx <line>` in `dir` as the case's user: (succeeded, stdout and stderr).
 fn bitx(h: &Helper, dir: &Path, line: &str) -> (bool, String) {
-    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").env_remove("BITX_DEBUG").output().unwrap();
+    let out = Command::new(bin()).current_dir(dir).args(line.split_whitespace()).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).env_remove("BITX_DEBUG").output().unwrap();
     (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
@@ -216,6 +216,221 @@ fn the_default_view_the_legacy_lines_and_the_report() {
     assert!(ok, "{out}");
     assert!(out.contains("- (1/3) [Compiler: TSCompiler]") && out.contains("✔ (1/3) [Compiler: TSCompiler] Completed successfully in"), "{out}");
     assert!(out.contains("✔ Running build pipeline using 1 environment(s), total 3 tasks."), "{out}");
+}
+
+/// A Python project snapped without its build and exported: (the case, its `id@hash`). The workspace takes Python
+/// components (as `bitx init` writes it).
+fn exported_unbuilt_python() -> (Helper, String) {
+    exported_unbuilt_python_with("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n")
+}
+
+fn exported_unbuilt_python_with(source: &str) -> (Helper, String) {
+    exported_unbuilt_python_locked(source, None)
+}
+
+/// … with a uv.lock at the workspace root (`lock`): its snap records the dependency graph read from it.
+fn exported_unbuilt_python_locked(source: &str, lock: Option<&str>) -> (Helper, String) {
+    exported_unbuilt_python_files(source, lock, &[])
+}
+
+fn exported_unbuilt_python_files(source: &str, lock: Option<&str>, files: &[(&str, &str)]) -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    for (p, c) in files {
+        h.write(p, c);
+    }
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", source);
+    if let Some(lock) = lock {
+        h.write("uv.lock", lock);
+    }
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/money"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/money@{head}"))
+}
+
+#[test]
+fn sign_builds_a_python_project_with_its_own_toolchain() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_python();
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    assert_eq!(tasks, vec!["python:install", "python:compile", "python:test", "python:wheel"], "{data}");
+    let wheel = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("no wheel artifact: {data}"));
+    assert!(wheel["files"][0]["relativePath"].as_str().unwrap().ends_with(".whl"), "{wheel}");
+}
+
+/// `--tasks`: only those run (a project's tests left out); the others are recorded as skipped, the wheel still built
+#[test]
+fn sign_runs_only_the_tasks_asked_for() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    // (a failing test: run, it would fail the build)
+    let (h, id) = exported_unbuilt_python_files("def fmt(amount: int) -> str:\n    return f\"${amount}\"\n", None, &[("money/tests/test_fmt.py", "def test_fails():\n    assert False\n")]);
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --tasks python:install,python:compile,python:wheel"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "wheel"), "{data}");
+}
+
+#[test]
+fn a_python_project_that_doesnt_compile_records_a_failed_build() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_python_with("def fmt(amount: int) -> str\n    return 1\n");
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
+    let compile = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "compile").cloned().unwrap();
+    assert!(!compile["errors"].as_array().unwrap().is_empty(), "{compile}");
+}
+
+/// money requiring six 1.16.0, locked with six's real hashes (`six_hash`: its wheel's)
+fn six_lock(six_hash: &str) -> String {
+    format!("version = 1\nrequires-python = \">=3.9\"\n\n[[package]]\nname = \"acme-money\"\nversion = \"1.2.0\"\nsource = {{ editable = \"money\" }}\ndependencies = [{{ name = \"six\" }}]\n\n[[package]]\nname = \"six\"\nversion = \"1.16.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\nwheels = [{{ url = \"https://files.pythonhosted.org/packages/d9/5a/e7c31adbe875f2abbb91bd84cf2dc52d792b5a01506781dbcf25c91daf11/six-1.16.0-py2.py3-none-any.whl\", hash = \"sha256:{six_hash}\", size = 11053 }}]\n")
+}
+
+const SIX_WHEEL_SHA256: &str = "8abb2f1d86890a2dfb989f9a77cfcfd3e47c2a354b01111771326f8aa26e0254";
+
+#[test]
+fn sign_installs_exactly_what_the_python_projects_version_recorded() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let src = "import six\n\ndef fmt(amount: int) -> str:\n    return six.text_type(amount)\n";
+    let (h, id) = exported_unbuilt_python_locked(src, Some(&six_lock(SIX_WHEEL_SHA256)));
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap_or_else(|| panic!("no install task: {v}"));
+    assert_eq!(install["errors"], serde_json::json!([]), "{install}");
+}
+
+#[test]
+fn sign_refuses_a_python_dependency_whose_hash_isnt_the_recorded_one() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    // the recorded hash isn't six's: pip's --require-hashes refuses the download
+    let (h, id) = exported_unbuilt_python_locked("import six\n", Some(&six_lock(&"0".repeat(64))));
+    let scope = signer(&h, "signer");
+    let (_, out) = bitx(&h, &scope, &format!("sign {id} --save-locally --always-succeed"));
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "failed", "{out}\n{v}");
+    let install = builder_data(&v)["pipeline"].as_array().unwrap().iter().find(|t| t["taskName"] == "install").cloned().unwrap();
+    assert!(!install["errors"].as_array().unwrap().is_empty(), "{install}");
+}
+
+fn cargo_available() -> bool {
+    std::process::Command::new("cargo").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Two crates in a Cargo workspace (`cli` uses `core` through `[workspace.dependencies]`, and inherits its edition),
+/// tagged and exported unbuilt.
+fn exported_unbuilt_crates() -> (Helper, String) {
+    let h = Helper::with_remote(R);
+    h.write("Cargo.toml", "[workspace]\nmembers = [\"core\", \"cli\"]\nresolver = \"2\"\n\n[workspace.package]\nedition = \"2021\"\n\n[workspace.dependencies]\ncore = { path = \"core\", version = \"0.3.1\" }\n");
+    h.write("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.3.1\"\nedition.workspace = true\n");
+    h.write("core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+    h.write("cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"1.0.0\"\nedition.workspace = true\n\n[dependencies]\ncore = { workspace = true }\n");
+    h.write("cli/src/lib.rs", "pub fn three() -> i32 { core::add(1, 2) }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() { assert_eq!(super::three(), 3); }\n}\n");
+    h.write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"cli\"\nversion = \"1.0.0\"\ndependencies = [\n \"core\",\n]\n\n[[package]]\nname = \"core\"\nversion = \"0.3.1\"\n");
+    h.bit("add core --main src/lib.rs");
+    h.bit("add cli --main src/lib.rs");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    let comp = cat(&h, &h.ws, &format!("cat-component {R}/cli"));
+    let head = comp["head"].as_str().unwrap_or_else(|| panic!("no head: {comp}")).to_string();
+    (h, format!("{R}/cli@{head}"))
+}
+
+#[test]
+fn sign_builds_a_crate_from_its_version_without_the_repository() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let (h, id) = exported_unbuilt_crates();
+    // only cli: its graph names core, which the signer fetches and lays out next to it
+    let scope = signer(&h, "signer");
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --save-locally"));
+    assert!(ok, "{out}");
+    let v = version(&h, &scope, &id);
+    assert_eq!(v["buildStatus"], "succeed", "{out}\n{v}");
+    let data = builder_data(&v);
+    let tasks: Vec<String> = data["pipeline"].as_array().unwrap().iter().map(|t| format!("{}:{}", t["taskId"].as_str().unwrap(), t["taskName"].as_str().unwrap())).collect();
+    assert_eq!(tasks, vec!["cargo:fetch", "cargo:build", "cargo:test", "cargo:crate"], "{data}");
+    let krate = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "crate").unwrap_or_else(|| panic!("no crate artifact: {data}"));
+    assert!(krate["files"][0]["relativePath"].as_str().unwrap().ends_with(".crate"), "{krate}");
+}
+
+#[test]
+fn an_imported_crate_builds_in_the_importing_workspace() {
+    if !cargo_available() {
+        eprintln!("skipped: no cargo on this machine");
+        return;
+    }
+    let (h, _) = exported_unbuilt_crates();
+    // another workspace imports only cli: core comes along (no registry serves it yet), both become Cargo members,
+    // and cli's path dependency points at where core landed
+    let b = h.another_workspace("consumer", "acme.consumer");
+    let out = b.bit(&format!("import {R}/cli -x"));
+    assert!(out.contains("Cargo.toml") && out.contains("imported what they build with"), "{out}");
+    let root = b.read("Cargo.toml");
+    assert!(root.contains("[workspace]") && root.contains(&format!("{R}/cli")) && root.contains(&format!("{R}/core")), "{root}");
+    let cli = b.read(&format!("{R}/cli/Cargo.toml"));
+    assert!(cli.contains("path = \"../core\"") && cli.contains("edition = \"2021\"") && !cli.contains("workspace = true"), "{cli}");
+    let built = std::process::Command::new("cargo").args(["test", "-q"]).current_dir(&b.ws).output().unwrap();
+    assert!(built.status.success(), "{}{}", String::from_utf8_lossy(&built.stdout), String::from_utf8_lossy(&built.stderr));
+}
+
+#[test]
+fn an_imported_python_project_joins_the_importing_uv_workspace() {
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("pyproject.toml", "[tool.uv.workspace]\nmembers = [\"money\", \"billing\"]\n");
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(a):\n    return a\n");
+    h.write("billing/pyproject.toml", "[project]\nname = \"billing\"\nversion = \"0.1.0\"\ndependencies = [\"acme-money\"]\n\n[tool.uv.sources]\nacme-money = { workspace = true }\n");
+    h.write("billing/src/billing/__init__.py", "from acme_money import fmt\n");
+    h.write("uv.lock", "version = 1\nrequires-python = \">=3.9\"\n\n[[package]]\nname = \"acme-money\"\nversion = \"1.2.0\"\nsource = { editable = \"money\" }\n\n[[package]]\nname = \"billing\"\nversion = \"0.1.0\"\nsource = { editable = \"billing\" }\ndependencies = [{ name = \"acme-money\" }]\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("add billing --main src/billing/__init__.py");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    // a consumer with its own uv workspace imports billing: acme-money comes along, both join its members
+    let b = h.another_workspace("consumer", "acme.consumer");
+    b.write("pyproject.toml", "[tool.uv.workspace]\nmembers = []\n");
+    let out = b.bit(&format!("import {R}/billing -x"));
+    assert!(out.contains("imported what they build with"), "{out}");
+    let root = b.read("pyproject.toml");
+    assert!(root.contains(&format!("\"{R}/billing\"")) && root.contains(&format!("\"{R}/money\"")), "{root}");
 }
 
 /// my-env: an env component (`teambit.envs/env`) whose env.jsonc names a peer, `@ci/env-peer`, that the components on

@@ -127,7 +127,8 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
     std::fs::create_dir_all(&events_dir)?;
     poller.watch(&events_dir, RecursiveMode::NonRecursive)?;
     let events_dir = events_dir.canonical().unwrap_or(events_dir);
-    // components come from the manifests when there's no .bitmap: a new package (its package.json / Cargo.toml),
+    // components come from the manifests when there's no .bitmap: a new package (its package.json / Cargo.toml /
+    // pyproject.toml),
     // bit.lock or workspace.jsonc changing can add or remove components, and on Linux the root isn't watched
     // recursively - so the manifests are also re-read every couple of seconds (cheap: globs and small files)
     let manifest_mode = ws.is_manifest_mode();
@@ -136,7 +137,7 @@ pub fn watch(ws: &Workspace, mut on_event: impl FnMut(Event)) -> Result<()> {
         if skipped(rel) {
             return false;
         }
-        rel.file_name().is_some_and(|n| matches!(n.to_str(), Some(".bitmap" | "bit.lock" | "workspace.jsonc" | "package.json" | "Cargo.toml" | "pnpm-workspace.yaml")))
+        rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| matches!(n, ".bitmap" | "bit.lock" | "workspace.jsonc" | "pnpm-workspace.yaml") || crate::toolchain::MANIFESTS.contains(&n))
     };
     // read again now that everything is watched: a component added between the first read and the watchers starting
     // (a `bit add` right as the watch starts) is in neither - the read was before it, the watchers came after it (the

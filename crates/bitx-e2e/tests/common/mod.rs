@@ -197,6 +197,15 @@ pub fn bin() -> PathBuf {
     PathBuf::from(std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"))
 }
 
+/// The machine's Rust toolchain for a case's isolated HOME: rustup and cargo look under `$HOME/.rustup` and
+/// `$HOME/.cargo` unless told otherwise, so a case running cargo (a crate's build) points them at the real ones.
+#[allow(dead_code)]
+pub fn toolchain_env() -> Vec<(&'static str, PathBuf)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let of = |k: &str, dir: &str| std::env::var_os(k).map(PathBuf::from).unwrap_or_else(|| home.join(dir));
+    vec![("RUSTUP_HOME", of("RUSTUP_HOME", ".rustup")), ("CARGO_HOME", of("CARGO_HOME", ".cargo"))]
+}
+
 impl Helper {
     /// A fresh case with an initialized workspace (`.bitmap`, default scope `my-scope`).
     pub fn new() -> Self {
@@ -304,6 +313,7 @@ impl Helper {
             .args(split(line).into_iter().flat_map(|a| self.glob(a)))
             .env("HOME", self.root.join("home")).env("USERPROFILE", self.root.join("home")).env("LOCALAPPDATA", self.root.join("home").join("AppData").join("Local"))
             .env("CI", "1")
+            .envs(toolchain_env())
             .env("BITX_RUNTIME", "lazy")
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")

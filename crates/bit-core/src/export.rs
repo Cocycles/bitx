@@ -217,6 +217,29 @@ pub struct ExportOptions {
     pub ask_create_scope: Option<fn(&str) -> bool>,
 }
 
+/// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
+/// scope isn't on Bit Cloud, and an exported version records its env for good. `BITX_EXPORT_BITX_ENVS=1` lifts it for
+/// the check export to a test scope.
+fn bitx_env_guard(repo: &Repository, plans: &[Plan]) -> Result<()> {
+    if std::env::var("BITX_EXPORT_BITX_ENVS").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
+    let mut held: Vec<String> = Vec::new();
+    for p in plans {
+        let env = p.versions.iter().find_map(|h| crate::models::Version::load(repo, h).ok().flatten().and_then(|v| v.env()).filter(|e| crate::env_policy::is_bitx_env(e)));
+        if let Some(env) = env {
+            held.push(format!("{} ({})", p.id, env.split('@').next().unwrap_or(&env)));
+        }
+    }
+    if held.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "these components can't be exported yet - their env is built into bitx and not on bit.cloud yet:\n  {}\n  their versions stay in this workspace; everything else exports as usual once they're left out (bitx export <other components>)",
+        held.join("\n  ")
+    )
+}
+
 pub fn export(ws: &Workspace, remote: &crate::remote::Remote, dry_run: bool) -> Result<ExportReport> {
     export_with(ws, remote, &ExportOptions { dry_run, ..Default::default() })
 }
@@ -399,6 +422,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     }
     let mut report = ExportReport { lane: lane_id.clone(), ..Default::default() };
     // (a new lane goes anyway, with nothing staged: the remote gets the lane object - legacy exports it)
+    bitx_env_guard(&repo, &plans)?;
     if plans.is_empty() && !lane.as_ref().is_some_and(|l| l.is_new) {
         report.nothing_to_export = true;
         return Ok(report);

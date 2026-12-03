@@ -318,6 +318,8 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         issue_rows.push(format!("   {} {}", st.red("✖"), format!("circular: {}", cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → "))));
     }
     section(&mut out, "ISSUES", issue_rows.len(), "", issue_rows);
+    let cycle_rows: Vec<String> = report.allowed_cycles.iter().map(|cy| format!("   {} {}", st.dim("↻"), st.dim(&cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → ")))).collect();
+    section(&mut out, "CYCLES", cycle_rows.len(), "Python allows them; their units are tagged together", cycle_rows);
     section(
         &mut out,
         "NEW VERSIONS TO IMPORT",
@@ -580,6 +582,7 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
     match t {
         "MissingPackagesDependenciesOnFs" => "missing packages",
         "RelativeComponentsAuthored" => "relative import into",
+        "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",
         "MergeConfigHasConflict" => "config conflicts in merge-conflict",
         "PinnedDependencies" => "workspace dependency pinned by config",

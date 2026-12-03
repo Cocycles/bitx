@@ -149,10 +149,12 @@ pub fn package_api(id: &str, dir: &Path, main_file: &str) -> PackageApi {
 
 /// `package_api`, following re-exports of the workspace's other packages (`packages`) into their exports.
 pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::sync::Arc<WorkspacePackages>) -> PackageApi {
-    // a Rust crate: its public items, parsed
-    if main_file.ends_with(".rs") {
+    // a Python project: read by Python's own parser; a Java module: its public types (Kotlin's not read yet)
+    // a crate, a Python project, a Java module: its core env's reader (by its entry file: a JavaScript package
+    // with a Cargo.toml, napi-rs's, is read as JavaScript)
+    if let Some(env) = crate::core_envs::all().into_iter().find(|e| e.reads_api_of(main_file)) {
         let mut problems = Vec::new();
-        let mut items = crate::api_rust::crate_api(dir, main_file, &mut problems);
+        let mut items = env.api(dir, main_file, &mut problems);
         items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
         return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false, locals: Vec::new() };
     }
@@ -4477,6 +4479,9 @@ fn inferred(kind: &str, sig: &str) -> bool {
 /// syntax can't see a change behind them, so each goes to TypeScript as a change to review (`probe`).
 pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     let mut out = Vec::new();
+    if !typescript_api(now) {
+        return out;
+    }
     let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
         for n in new {
             let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
@@ -4773,7 +4778,17 @@ const DEPENDENT_LABEL: &str = "through `";
 
 /// The names of `api`'s exports whose types are left to inference (what can't be compared without TypeScript)
 pub fn inferred_names(api: &PackageApi) -> Vec<String> {
+    if !typescript_api(api) {
+        return Vec::new();
+    }
     api.items.iter().filter(|i| inferred(&i.kind, &i.signature) || i.members.iter().any(|m| !m.internal && inferred(&m.kind, &m.signature))).map(|i| i.name.clone()).collect()
+}
+
+/// A JavaScript or TypeScript package's API (no core env reads it): only there does TypeScript compare what the
+/// source leaves to inference. A crate's, a Python project's or a Java/Kotlin module's missing return type is
+/// unit/void, or not comparable by anything.
+fn typescript_api(api: &PackageApi) -> bool {
+    !crate::core_envs::all().iter().any(|e| e.reads_api_of(&api.main_file))
 }
 
 const PROBE_REASON: &str = "type left to inference";
@@ -5508,10 +5523,13 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
 pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Value>, changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) -> TypesPass {
     let mut pass = TypesPass::default();
     if items.is_empty() {
-        // (only a JS/TS package's review is TypeScript's to settle: a crate's isn't helped by installing the workspace)
+        // (only a JS/TS package's review is TypeScript's to settle: a crate's, a Python project's or a Java module's
+        // isn't helped by installing the workspace)
         let dirs: std::collections::HashMap<String, String> = ws.bitmap().map(|b| b.entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect()).unwrap_or_default();
-        let is_crate = |d: &String| ws.root.join(d).join("Cargo.toml").is_file() && !ws.root.join(d).join("package.json").is_file();
-        let typescript_review = changes.iter().any(|(id, cs)| cs.iter().any(|c| c.verdict == REVIEW) && dirs.get(id).is_none_or(|d| !is_crate(d)));
+        let typescript_review = changes.iter().any(|(id, cs)| {
+            cs.iter().any(|c| c.verdict == REVIEW)
+                && dirs.get(id).is_none_or(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)).is_none())
+        });
         if typescript_review && !ws.root.join("node_modules").is_dir() {
             pass.skipped = Some("the workspace isn't installed (bitx install)".into());
         }
@@ -5676,7 +5694,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v15";
+const API_CACHE_VERSION: &str = "v17";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {
