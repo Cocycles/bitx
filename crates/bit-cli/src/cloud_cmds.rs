@@ -55,6 +55,16 @@ pub fn mini_status_json(ws: &Workspace, pattern: Option<&str>, show_issues: bool
             .map(|c| json!({ "id": c["id"].as_str().map(|i| i.split('@').next().unwrap_or(i)), "issues": c["issues"] }))
             .collect();
         out["compWithIssues"] = Value::Array(issues);
+        // the modified components' public API changes (status's `modifiedDetails[].api`): the IDE marks breaking ones
+        // as they're saved, without a full status
+        let api_changes: Vec<Value> = status["modifiedDetails"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["id"].as_str().is_some_and(|id| wanted.contains(id)) && d.get("api").is_some())
+            .map(|d| json!({ "id": d["id"], "api": d["api"] }))
+            .collect();
+        out["apiChanges"] = Value::Array(api_changes);
     }
     Ok(out)
 }

@@ -1220,7 +1220,7 @@ pub fn api(pattern: Option<&str>, unmodified: bool, full: bool, diff: bool, synt
 }
 
 /// A directory removed when dropped (`bitx impact`'s temporary scope outside a workspace).
-struct TempDir(std::path::PathBuf);
+pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
 
 impl Drop for TempDir {
     fn drop(&mut self) {
@@ -1758,7 +1758,7 @@ pub(crate) fn uncompared_note(st: &Style, t: &bit_core::api::TypesPass) -> Optio
 
 /// `bitx impact` without `--base` in a manifest workspace none of whose packages has a version yet: the merge-base
 /// with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`, `master`), and how to say it
-fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(String, String)> {
+pub(crate) fn default_base(ws: &bit_core::workspace::Workspace) -> Option<(String, String)> {
     if !ws.is_manifest_mode() {
         return None;
     }

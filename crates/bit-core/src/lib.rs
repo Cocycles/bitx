@@ -37,6 +37,7 @@ pub mod from_scope;
 pub mod snap;
 pub mod version_builder;
 pub mod api;
+pub mod api_locate;
 pub mod api_rust;
 pub mod api_python;
 pub mod api_java;

@@ -164,7 +164,7 @@ pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&
 }
 
 /// Workspace dependents of each seed, transitively: dependent → the seeds it reaches.
-fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[ComponentId]) -> BTreeMap<ComponentId, BTreeSet<String>> {
+pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[ComponentId]) -> BTreeMap<ComponentId, BTreeSet<String>> {
     // reverse edges: dependency → its workspace dependents (the component dependencies status works with)
     let mut users: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
     for c in &st.components {
@@ -284,7 +284,7 @@ fn lane_impact(v: &Value, l: &crate::heads::LaneId, seed_ids: &[ComponentId]) ->
 
 /// Who uses `seed_ids`: the workspace's dependents and (unless offline) bit.cloud's, partitioned like bit.cloud's
 /// lane impact panel.
-fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[ComponentId], lane: Option<&crate::heads::LaneId>, offline: bool) -> Result<Impact> {
+pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[ComponentId], lane: Option<&crate::heads::LaneId>, offline: bool) -> Result<Impact> {
     // "your scope": the lane's; on main the changed components' own scope (the one most of them are in) - the
     // workspace's default scope is only where new components go, and can be another organization's entirely
     let lane_scope = match lane {
@@ -502,7 +502,7 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         let Some(e) = bitmap.entries.iter().find(|e| seed_ids.contains(&e.id()) && tmp.join(e.root_dir()) == *dir) else { continue };
         let to = tmp.join("node_modules").join(name);
         if copy_tree(dir, &to).is_ok() {
-            let pj: Value = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+            let pj = read_package_json(dir);
             crate::api::before_package_json(&to, name, &crate::api::entry_file_at(dir, e.main_file(), &pj));
         }
     }
@@ -514,14 +514,13 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let mut partial: BTreeMap<String, String> = BTreeMap::new();
     for id in &seed_ids {
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
-        let read_pj = |dir: &std::path::Path| -> Value { std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) };
         let (now_dir, before_dir) = (ws.root.join(e.root_dir()), tmp.join(e.root_dir()));
-        let now = crate::api::package_api_in(&id.to_string(), &now_dir, &crate::api::entry_file_at(&now_dir, e.main_file(), &read_pj(&now_dir)), &now_packages);
+        let now = crate::api::package_api_in(&id.to_string(), &now_dir, &crate::api::entry_file_at(&now_dir, e.main_file(), &read_package_json(&now_dir)), &now_packages);
         if let Some(why) = crate::api::partial_reason(&now) {
             partial.insert(id.to_string(), why);
         }
         let changes = if before_dir.is_dir() {
-            let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_pj(&before_dir)), &before_packages);
+            let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
             if let Some(why) = crate::api::partial_reason(&before) {
                 partial.entry(id.to_string()).or_insert(why);
             }
@@ -651,16 +650,25 @@ mod tests {
     }
 }
 
+/// A package directory's package.json; `Null` when it has none or it doesn't parse (a BOM is fine)
+pub fn read_package_json(dir: &std::path::Path) -> Value {
+    std::fs::read_to_string(dir.join("package.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null)
+}
+
+/// A package's published name: its package.json `name`, else a crate's, a Python project's, a Java module's
+pub fn package_name(dir: &std::path::Path) -> Option<String> {
+    package_name_in(dir, &read_package_json(dir))
+}
+
+/// [`package_name`] with the package.json already read
+pub fn package_name_in(dir: &std::path::Path, package_json: &Value) -> Option<String> {
+    package_json["name"].as_str().map(String::from).or_else(|| crate::toolchain::Toolchain::of_dir(dir).and_then(|t| crate::core_envs::of(t).package_name(dir)))
+}
+
 /// The git tag a package's release is marked with, for its manifest version: `<package>@<version>` (changesets,
 /// lerna), `<dir>@<version>`, `<package>-v<version>` (release-please, cargo-release), `v<version>`, `<version>`.
 pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
-    let d = ws.root.join(dir);
-    let name = std::fs::read_to_string(d.join("package.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
-        .and_then(|pj| pj["name"].as_str().map(String::from))
-        // a crate's, a Python project's, a Java module's published name
-        .or_else(|| crate::toolchain::Toolchain::of_dir(&d).and_then(|t| crate::core_envs::of(t).package_name(&d)));
+    let name = package_name(&ws.root.join(dir));
     let leaf = std::path::Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).filter(|l| l != ".");
     let mut candidates: Vec<String> = Vec::new();
     if let Some(n) = &name {
