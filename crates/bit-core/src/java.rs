@@ -831,6 +831,33 @@ pub fn module_version(root: &Path, dir: &Path) -> Option<String> {
         let prop = |d: &Path| properties_file(d).into_iter().find(|(k, _)| k == "version").map(|(_, v)| v);
         prop(dir).or_else(|| prop(root))
     })
+    // the root build script's own, then the one version the build's convention plugins set (okhttp's
+    // `version = "5.6.0-SNAPSHOT"` in build-logic's base conventions)
+    .or_else(|| gradle_build_file(root).filter(|_| !same_path(root, dir)).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|b| gradle_version(&b)).map(|v| v.value))
+    .or_else(|| convention_version(root))
+}
+
+/// The version the convention plugins of a Gradle build's included builds (and buildSrc) set at their top level, when
+/// they agree on one.
+fn convention_version(root: &Path) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = included_builds(&gradle_settings(root)?).into_iter().map(|d| root.join(d)).collect();
+    dirs.push(root.join("buildSrc"));
+    let mut found: Vec<String> = Vec::new();
+    for d in dirs.into_iter().filter(|d| d.is_dir() && d.starts_with(root)) {
+        let walk = ignore::WalkBuilder::new(d.join("src")).max_depth(Some(8)).build();
+        for e in walk.flatten() {
+            let name = e.file_name().to_string_lossy();
+            if !(name.ends_with(".gradle.kts") || name.ends_with(".gradle")) {
+                continue;
+            }
+            if let Some(v) = std::fs::read_to_string(e.path()).ok().and_then(|s| gradle_version(&s)) {
+                if !found.contains(&v.value) {
+                    found.push(v.value);
+                }
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 /// A pom value with its `${property}`s from the module's pom and the poms above it to the workspace root (Maven's
@@ -939,6 +966,33 @@ fn gradle_plugins(build: &str) -> Vec<String> {
 }
 
 // ---- the build tool --------------------------------------------------------------------------------------------
+
+/// A module's main source sets: `src/main`, and Kotlin Multiplatform's `src/<target>Main` (`commonMain`, `jvmMain`,
+/// `androidMain`, …) - not its tests'.
+pub fn main_source_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir.join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n == "main" || (n.ends_with("Main") && n.len() > 4)))
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// A source file's directory under its source root, as a package path: `src/jvmMain/kotlin/okhttp3/tls/X.kt` →
+/// `okhttp3/tls`.
+pub fn source_package_dir(file: &str) -> String {
+    let dir = file.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let parts: Vec<&str> = dir.split('/').collect();
+    match parts.as_slice() {
+        ["src", _set, lang, rest @ ..] if matches!(*lang, "java" | "kotlin") => rest.join("/"),
+        ["src", _set, rest @ ..] => rest.join("/"),
+        _ => dir.to_string(),
+    }
+}
 
 /// The build tool's command at `root`: its wrapper when the repo has one, else the installed tool.
 fn tool(root: &Path, t: BuildTool) -> Result<Command> {

@@ -1017,6 +1017,27 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
             }
             println!("{}", c.output.trim_end());
         }
+        // crates, Python projects, Java modules: no env linter runs for them yet - said, not a silent "0 linted"
+        if let Ok(bitmap) = ws.bitmap() {
+            let mut core: Vec<(&'static str, usize)> = Vec::new();
+            for id in &ids {
+                let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
+                if r.results.iter().any(|c| c.id == id.to_string()) {
+                    continue;
+                }
+                if let Some(env) = bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())) {
+                    let lang = env.toolchain().language();
+                    match core.iter_mut().find(|(l, _)| *l == lang) {
+                        Some((_, n)) => *n += 1,
+                        None => core.push((lang, 1)),
+                    }
+                }
+            }
+            if !core.is_empty() {
+                let what: Vec<String> = core.iter().map(|(l, n)| format!("{n} {l}")).collect();
+                println!(" {} {}", st.dim("·"), st.dim(&format!("not linted: {} component{} - bitx doesn't run their language's linter yet (clippy, ruff, the repository's checkstyle or ktlint)", what.join(", "), if core.iter().map(|(_, n)| n).sum::<usize>() == 1 { "" } else { "s" })));
+            }
+        }
         let (e, w, f) = r.results.iter().fold((0, 0, 0), |a, c| (a.0 + c.errors, a.1 + c.warnings, a.2 + c.fixable));
         let dirty = r.results.iter().filter(|c| c.errors + c.warnings > 0).count();
         let mark = if e > 0 { st.red("✖") } else if w > 0 { st.yellow("!") } else { st.green("✓") };

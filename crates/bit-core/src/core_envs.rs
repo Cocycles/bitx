@@ -514,8 +514,9 @@ impl CoreEnv for Java {
     fn provides(&self, dir: &Path) -> Vec<String> {
         // its packages, and its classes (`com.acme.money.Money` from Money.java / Money.kt): a package split across
         // modules (Maven's, Jenkins') is resolved by class
-        let mut out: Vec<String> = source_files(&dir.join("src/main"), &["java", "kt"], &JAVA)
+        let mut out: Vec<String> = crate::java::main_source_dirs(dir)
             .into_iter()
+            .flat_map(|d| source_files(&d, &["java", "kt"], &JAVA))
             .filter_map(|(rel, src)| {
                 let pkg = crate::java::declared_package(&src)?;
                 let stem = rel.rsplit('/').next()?.rsplit_once('.')?.0.to_string();
