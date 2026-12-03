@@ -178,6 +178,9 @@ fn assert_breaks_app(h: &Helper, r: &Value) {
     assert_eq!(call["verdict"], "breaks", "{r}");
     assert_names(h, &call["file"], "packages/app/index.ts");
     assert_eq!(call["line"], 2, "{r}");
+    // the package names, how a repository without Bit names its packages
+    assert_eq!(r["packages"][lib["id"].as_str().unwrap()], "lib", "{r}");
+    assert_eq!(r["packages"][call["dependent"].as_str().unwrap()], "app", "{r}");
 }
 
 /// packages never versioned have no last version to compare with: measured from where the branch left the default

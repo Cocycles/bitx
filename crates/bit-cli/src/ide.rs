@@ -784,7 +784,18 @@ fn api_impact(options: &Value) -> Result<Value> {
         }
         components.push(comp);
     }
-    let mut out = json!({ "components": components, "base": base_label });
+    // the package names of the changed components and their dependents: how a repository without Bit names them
+    let package_of = |dir: &Path| {
+        let pj = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        pj.and_then(|m| m["name"].as_str().map(String::from)).or_else(|| bit_core::cargo::crate_name(dir))
+    };
+    let mut packages = Map::new();
+    for id in api.keys().chain(dependents.keys()) {
+        if let Some(name) = by_id.get(id).and_then(|e| package_of(&comp_dir(&ws, e))) {
+            packages.insert(id.to_string(), json!(name));
+        }
+    }
+    let mut out = json!({ "components": components, "base": base_label, "packages": packages });
     match remote_impact {
         // the breakdown: your scope, the rest of your organization (by scope), other organizations
         Some(Ok(r)) => {
