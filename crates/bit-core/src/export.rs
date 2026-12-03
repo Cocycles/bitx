@@ -418,7 +418,9 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                 Ok(l) => l,
                 Err(e) => {
                     let msg = format!("{e:#}").to_lowercase();
-                    let missing_or_denied = ["not found", "permission denied", "access denied", "don't have access", "has no index.json", "is not a bit scope", "no such file"].iter().any(|m| msg.contains(m));
+                    // ("scope ID x is invalid": resolving a scope bit.cloud doesn't know - a missing scope, as legacy reads it)
+                    let missing_or_denied = ["not found", "permission denied", "access denied", "don't have access", "has no index.json", "is not a bit scope", "no such file"].iter().any(|m| msg.contains(m))
+                        || (msg.contains(&format!("scope id {} is invalid", scope.to_lowercase())));
                     if missing_or_denied && !crate::remote::is_unreachable(&e) {
                         continue;
                     }
