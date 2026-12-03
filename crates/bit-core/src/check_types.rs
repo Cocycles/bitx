@@ -83,7 +83,7 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
     if groups.is_empty() {
         return Ok(report);
     }
-    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed: check-types runs TypeScript, which needs it"))?;
+    let node = crate::env_host::node_binary().ok_or_else(|| anyhow!(crate::tools::missing(crate::tools::Tool::Node, "check-types (it runs TypeScript)")))?;
     let cache = ws.root.join("node_modules").join(".cache").join("bitx-tsbuildinfo");
     std::fs::create_dir_all(&cache)?;
     let script = std::env::temp_dir().join(format!("bitx-check-types-{}.js", std::process::id()));

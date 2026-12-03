@@ -803,7 +803,7 @@ impl CoreEnv for Cargo {
         "cargo test".into()
     }
     fn test_ready(&self, _ws: &Workspace) -> Result<()> {
-        crate::platform::which("cargo").map(|_| ()).ok_or_else(|| anyhow::anyhow!("cargo isn't installed (is the Rust toolchain installed?)"))
+        crate::tools::require(crate::tools::Tool::Cargo, "building and testing crates").map(|_| ())
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
         // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)

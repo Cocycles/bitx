@@ -599,7 +599,7 @@ fn venv_python(root: &Path) -> Option<PathBuf> {
 /// puts python.exe on PATH, and `python3` there is often only the Microsoft Store's stub.
 fn system_python() -> Result<PathBuf> {
     let order = if cfg!(windows) { ["python", "python3"] } else { ["python3", "python"] };
-    order.iter().find_map(|n| crate::platform::which(n)).context("Python isn't installed (no python3 or python on PATH)")
+    order.iter().find_map(|n| crate::platform::which(n)).ok_or_else(|| anyhow::anyhow!(crate::tools::missing(crate::tools::Tool::Python, "building and testing Python projects")))
 }
 
 /// The interpreter a project's commands run with: the workspace venv's, else the machine's.
@@ -677,6 +677,8 @@ pub fn install(root: &Path, dirs: &[String], force: bool) -> Result<Installed> {
             editables(&mut cmd, true);
             created && run(&mut cmd, root, "uv pip install")?
         }
+        // (a uv workspace's members resolve each other through `[tool.uv.sources]`, which pip can't read)
+        None if uv_workspace(root).is_some() => anyhow::bail!(crate::tools::missing(crate::tools::Tool::Uv, "installing this uv workspace's projects")),
         None => {
             let created = venv_python(root).is_some() || run(Command::new(system_python()?).args(["-m", "venv", VENV]), root, "python -m venv")?;
             if !created {

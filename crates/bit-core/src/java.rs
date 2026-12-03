@@ -947,8 +947,25 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
         BuildTool::Gradle => (if cfg!(windows) { "gradlew.bat" } else { "gradlew" }, "gradle"),
     };
     let w = root.join(wrapper);
-    let program = if w.is_file() { w } else { crate::platform::which(name).with_context(|| format!("{name} isn't installed (and the repo has no ./{wrapper})"))? };
-    let mut cmd = Command::new(program);
+    let mut cmd = if w.is_file() {
+        // (a wrapper checked out without its executable bit - from a version, or a zip - runs through sh)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::metadata(&w).is_ok_and(|m| m.permissions().mode() & 0o111 == 0) {
+                let mut c = Command::new("sh");
+                c.arg(&w);
+                c
+            } else {
+                Command::new(&w)
+            }
+        }
+        #[cfg(not(unix))]
+        Command::new(&w)
+    } else {
+        Command::new(crate::platform::which(name).ok_or_else(|| anyhow::anyhow!(crate::tools::missing(if t == BuildTool::Maven { crate::tools::Tool::Maven } else { crate::tools::Tool::Gradle }, &format!("building with {name}"))))?)
+    };
+    crate::tools::require(crate::tools::Tool::Java, &format!("building with {name}"))?;
     cmd.current_dir(root).stdin(Stdio::null());
     match t {
         BuildTool::Maven => cmd.args(["-B", "-q"]),
@@ -1189,7 +1206,7 @@ fn parent_relative_path(src: &str) -> Option<String> {
 pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let rel = |p: &Path| p.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
-    let mut add = |out: &mut Vec<(String, String)>, path: &Path| {
+    let add = |out: &mut Vec<(String, String)>, path: &Path| {
         if let (Some(r), Ok(src)) = (rel(path), std::fs::read_to_string(path)) {
             if !out.iter().any(|(k, _)| *k == r) {
                 out.push((r, src));
