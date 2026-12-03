@@ -6,6 +6,7 @@
 //! - `<from> <to>`
 
 use std::collections::HashSet;
+use crate::program::BIT;
 
 use anyhow::{bail, Result};
 
@@ -60,13 +61,13 @@ pub fn lane_diff(ws: &Workspace, remote: &crate::remote::Remote, values: &[Strin
     let (from_name, to_name) = match values {
         [] => {
             if current.is_none() {
-                bail!("you're on main: name the lanes to compare (bitx lane diff <from> [to])");
+                bail!("you're on main: name the lanes to compare ({BIT} lane diff <from> [to])");
             }
             (main.clone(), current_name.clone())
         }
         [from] => (from.clone(), current_name.clone()),
         [from, to] => (from.clone(), to.clone()),
-        _ => bail!("bitx lane diff takes up to two lanes: [from] [to]"),
+        _ => bail!("{BIT} lane diff takes up to two lanes: [from] [to]"),
     };
     let from_id = crate::lane_merge::resolve_lane(&repo, ws, &from_name)?;
     let to_id = crate::lane_merge::resolve_lane(&repo, ws, &to_name)?;
@@ -82,7 +83,7 @@ pub fn lane_diff_in_scope(scope_path: &std::path::Path, remote: &crate::remote::
         [] => bail!("expect \"values\" to include at least one arg - the lane name"),
         [to] => (main, to.clone()),
         [from, to] => (from.clone(), to.clone()),
-        _ => bail!("bitx lane diff takes up to two lanes: [from] [to]"),
+        _ => bail!("{BIT} lane diff takes up to two lanes: [from] [to]"),
     };
     let scope_name = repo.scope_json()?.and_then(|v| v["name"].as_str().map(String::from));
     let resolve = |s: &str| -> Result<Option<LaneId>> {
@@ -228,7 +229,7 @@ pub fn history_diff(ws: &Workspace, remote: &crate::remote::Remote, lane: Option
             }
             (walk_back(to - 1, false)?, to)
         }
-        _ => bail!("bitx lane history-diff takes up to two history ids"),
+        _ => bail!("{BIT} lane history-diff takes up to two history ids"),
     };
     let (from_item, to_item) = (&items[from], &items[to]);
     let to_comps = comps_of(to_item);

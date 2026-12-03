@@ -2,6 +2,7 @@
 //! content-addressed store verified by the lockfile integrity.
 
 use std::collections::HashMap;
+use crate::program::BIT;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,14 @@ fn configured_bit_registry() -> Option<String> {
         .clone()
 }
 
+/// [`BIT_DEFAULT_SOURCE`], naming Bit's config when its `registry` (a self-hosted bit.cloud's) is the one.
+fn bit_default_source() -> String {
+    if url_override("BITX_BIT_REGISTRY_URL").is_none() && configured_bit_registry().is_some() {
+        return "Bit's registry (`registry` in Bit's config): Bit's default, proxying npm".to_string();
+    }
+    BIT_DEFAULT_SOURCE.to_string()
+}
+
 fn url_override(var: &str) -> Option<String> {
     std::env::var(var).ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| !v.is_empty())
 }
@@ -42,12 +51,18 @@ fn url_override(var: &str) -> Option<String> {
 /// npm's abbreviated metadata, full metadata as the fallback
 pub const ABBREVIATED_METADATA: &str = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8";
 
+/// Where the default registry comes from when it is bit.cloud's: legacy's `installFromBitDevRegistry` (default true)
+/// replaces an unset or npm default registry with Bit's, which proxies npm for the packages it doesn't hold itself.
+pub const BIT_DEFAULT_SOURCE: &str = "bit.cloud's registry: Bit's default, proxying npm";
+
 /// Registry routing and credentials from npm's configuration (every source npm reads: see `npm_config`), plus the
 /// bit.cloud token.
 pub struct Registries {
     default: String,
-    /// where `default` comes from ("npm's default" without a configured one)
+    /// where `default` comes from ("npm's default" without a configured one, [`BIT_DEFAULT_SOURCE`] when Bit's)
     default_source: String,
+    /// the default is Bit's registry, put in place of npm's (it proxies npm): see [`Registries::load`]
+    bit_default: bool,
     scoped: HashMap<String, String>,
     scoped_source: HashMap<String, String>,
     npm: super::npm_config::NpmConfig,
@@ -56,27 +71,29 @@ pub struct Registries {
     /// cut a run of connections is not asked again this install (`Downloader::fetch_from`)
     hosts: std::sync::Mutex<HashMap<String, (u32, u32)>>,
     bit_token: Option<String>,
-    /// scopes bit.cloud's registry didn't answer for (not there, or no answer in time): not asked again
-    no_bit: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// scopes npm doesn't have that bit.cloud's registry served (legacy installs through it by default:
-    /// `installFromBitDevRegistry`): their packages come from it for the rest of the install
-    found_on_bit: std::sync::Mutex<HashMap<String, String>>,
-    /// versions (name, version) npm doesn't have that bit.cloud's registry serves (a package published to both,
-    /// whose newer versions - or snaps - are only on bit.cloud's: legacy, installing through bit.cloud's registry,
-    /// gets them): their tarballs come from it
-    bit_versions: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
-    /// a scoped package npm 404s is looked up on bit.cloud's registry (unless the workspace turns
-    /// `installFromBitDevRegistry` off, or an .npmrc routes the scope)
-    bit_fallback: bool,
     /// the file remotes' components as packages: asked before any registry
     scopes: super::scope_registry::ScopePackages,
 }
 
+/// Whether a default registry is npm's, the one legacy replaces with Bit's: registry.npmjs.org (legacy compares with
+/// `https://registry.npmjs.org/`, or that starting with the configured value, which may lack the trailing slash), or
+/// the stand-in for npm's (`BITX_NPM_REGISTRY_URL`, tests).
+fn is_npm_registry(uri: &str) -> bool {
+    let uri = uri.trim();
+    uri.is_empty() || uri == NPM_REGISTRY || format!("{NPM_REGISTRY}/").starts_with(uri) || uri.trim_end_matches('/') == npm_registry()
+}
+
 impl Registries {
+    /// legacy's `DependencyResolverMain.getRegistries`: npm's configuration's registries, then - with
+    /// `installFromBitDevRegistry` (default true) and a default registry that is unset or npm's - Bit's registry as
+    /// the default instead (`bit_registry()`: `registry` in Bit's config, else node-registry.bit.cloud), with the
+    /// user's bit.cloud token always sent to it: "bit registry will proxy it". A custom default registry (an
+    /// Artifactory) and the .npmrc's scope routes stay as configured. `BITX_BIT_CLOUD=off` keeps npm's (only a
+    /// loopback stand-in for Bit's registry, `BITX_BIT_REGISTRY_URL`, is put in its place then).
     pub fn load(workspace_root: &Path, bit_token: Option<String>) -> Self {
         let ws_config = crate::workspace::Workspace::find(workspace_root).ok().and_then(|ws| ws.config().ok().flatten());
         let dr = ws_config.as_ref().map(|c| c["teambit.dependencies/dependency-resolver"].clone()).unwrap_or(serde_json::Value::Null);
-        let bit_fallback = dr["installFromBitDevRegistry"] != false
+        let from_bit = dr["installFromBitDevRegistry"] != false
             // BITX_BIT_CLOUD=off: never ask bit.cloud's registry (sandboxed runs, tests that must stay off bit.cloud);
             // a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers
             && (std::env::var("BITX_BIT_CLOUD").map_or(true, |v| v != "off") || crate::ripple::is_loopback(&bit_registry()));
@@ -84,23 +101,37 @@ impl Registries {
         let npm = super::npm_config::NpmConfig::from_inputs(workspace_root, &sys);
         let globals = crate::remote::GlobalConfig::load();
         let network = super::network::install(super::network::Network::resolve(&npm, &sys, &dr, &|k| globals.get(k)));
-        let (default, default_source) = npm.registry().unwrap_or_else(|| (npm_registry(), "npm's default".to_string()));
+        let (default, default_source, bit_default) = match npm.registry() {
+            Some((r, s)) if !(from_bit && is_npm_registry(&r)) => (r, s, false),
+            Some((_, s)) => (bit_registry(), format!("{}, in place of npm's registry set in {s}", bit_default_source()), true),
+            None if from_bit => (bit_registry(), bit_default_source(), true),
+            None => (npm_registry(), "npm's default".to_string(), false),
+        };
         let scoped_full = npm.scoped_registries();
         Registries {
             default,
             default_source,
+            bit_default,
             scoped: scoped_full.iter().map(|(s, (r, _))| (s.clone(), r.clone())).collect(),
             scoped_source: scoped_full.into_iter().map(|(s, (_, src))| (s, src)).collect(),
             npm,
             network,
             hosts: Default::default(),
             bit_token,
-            found_on_bit: std::sync::Mutex::new(HashMap::new()),
-            no_bit: std::sync::Mutex::new(std::collections::HashSet::new()),
-            bit_versions: std::sync::Mutex::new(std::collections::HashSet::new()),
-            bit_fallback,
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
         }
+    }
+
+    /// Whether the default registry is Bit's, proxying npm (`installFromBitDevRegistry`).
+    pub fn bit_is_default(&self) -> bool {
+        self.bit_default
+    }
+
+    /// Whether `name` comes from npm: npm's registry itself, or Bit's default registry proxying it (not a scope an
+    /// .npmrc routes elsewhere, nor a custom default registry).
+    pub fn from_npm(&self, name: &str) -> bool {
+        let r = self.registry_for(name);
+        r == npm_registry() || (self.bit_default && r == self.default)
     }
 
     /// The default registry (no trailing slash) and where it was configured.
@@ -164,69 +195,16 @@ impl Registries {
 
     pub fn registry_for(&self, name: &str) -> String {
         if let Some(scope) = name.strip_prefix('@').and_then(|n| n.split('/').next()) {
-            let scope = format!("@{scope}");
-            if let Some(reg) = self.scoped.get(&scope) {
-                return reg.clone();
-            }
-            if let Some(reg) = self.found_on_bit.lock().unwrap().get(&scope) {
+            if let Some(reg) = self.scoped.get(&format!("@{scope}")) {
                 return reg.clone();
             }
         }
         self.default.clone()
     }
 
-    /// bit.cloud's registry, for a scoped package npm (the default) doesn't have: None when the fallback
-    /// doesn't apply. Once used, the scope stays routed there.
-    pub fn bit_fallback_for(&self, name: &str) -> Option<String> {
-        let scope = name.strip_prefix('@').and_then(|n| n.split('/').next())?;
-        let scope = format!("@{scope}");
-        if !self.bit_fallback || self.default != npm_registry() || self.scoped.contains_key(&scope) || self.found_on_bit.lock().unwrap().contains_key(&scope) {
-            return None;
-        }
-        if self.no_bit.lock().unwrap().contains(&scope) {
-            return None;
-        }
-        // a workspace scope directory remote (`file://`) or scope server (`http://`, a self-hosted scope): its
-        // components' packages are not on bit.cloud's registry
-        if crate::file_remote::remotes().contains_key(&scope[1..]) || crate::file_remote::http_remotes().contains_key(&scope[1..]) {
-            return None;
-        }
-        Some(bit_registry())
-    }
-
-    /// bit.cloud's registry didn't serve this package's scope: the rest of the install doesn't ask it again.
-    pub fn bit_missed(&self, name: &str) {
-        if let Some(scope) = name.strip_prefix('@').and_then(|n| n.split('/').next()) {
-            self.no_bit.lock().unwrap().insert(format!("@{scope}"));
-        }
-    }
-
-    /// `name@version` comes from bit.cloud's registry (npm doesn't have that version).
-    pub fn serve_from_bit(&self, name: &str, version: &str) {
-        self.bit_versions.lock().unwrap().insert((name.to_string(), version.to_string()));
-    }
-
-    /// The registry `name@version`'s tarball comes from: bit.cloud's for a version only it has, else the package's.
-    pub fn registry_for_version(&self, name: &str, version: &str) -> String {
-        if self.bit_versions.lock().unwrap().contains(&(name.to_string(), version.to_string())) {
-            return bit_registry();
-        }
-        self.registry_for(name)
-    }
-
-    pub fn route_scope_to(&self, name: &str, registry: &str) {
-        if let Some(scope) = name.strip_prefix('@').and_then(|n| n.split('/').next()) {
-            self.found_on_bit.lock().unwrap().insert(format!("@{scope}"), registry.to_string());
-        }
-    }
-
     /// pnpm's `registries` (`default` and scopes, with a trailing slash) and `authHeaderByUri` (`//host/path/` → header).
     pub fn pnpm_config(&self) -> (HashMap<String, String>, HashMap<String, String>) {
         let mut registries: HashMap<String, String> = self.scoped.iter().map(|(s, r)| (s.clone(), format!("{r}/"))).collect();
-        // (and the scopes this install found on bit.cloud's registry only)
-        for (s, r) in self.found_on_bit.lock().unwrap().iter() {
-            registries.entry(s.clone()).or_insert_with(|| format!("{r}/"));
-        }
         registries.insert("default".into(), format!("{}/", self.default));
         let mut auth: HashMap<String, String> = HashMap::new();
         for r in registries.values() {
@@ -239,13 +217,15 @@ impl Registries {
     }
 
     /// The `Authorization` header a request to `url` (for `registry`) carries: the credentials npm's configuration
-    /// has for the URL (or, on the registry's host, the registry's), else the user's bit.cloud token on bit.cloud's
-    /// registry.
+    /// has for the URL (or, on the registry's host, the registry's), else the user's bit.cloud token on Bit's
+    /// registry - the default one (`bit_registry()`), or a scope route to node-registry.bit.cloud (legacy's
+    /// `getBitAuthConfig` and `addAuthToScopedBitRegistries`: `user.token`, always sent).
     pub fn auth_header(&self, url: &str, registry: &str) -> Option<String> {
         if let Some(c) = self.npm.credential_for(url, Some(registry)) {
             return Some(c.header());
         }
-        if registry.starts_with(&bit_registry()) && url.starts_with(&bit_registry()) {
+        let bit = [bit_registry(), BIT_REGISTRY.to_string()];
+        if bit.iter().any(|b| registry.starts_with(b.as_str()) && url.starts_with(b.as_str())) {
             return self.bit_token.as_ref().map(|t| format!("Bearer {t}"));
         }
         None
@@ -254,7 +234,7 @@ impl Registries {
     /// `{registry}/{name}/-/{unscoped-name}-{version}.tgz`
     pub fn tarball_url(&self, name: &str, version: &str) -> String {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
-        format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for_version(name, version))
+        format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
 }
 
@@ -336,6 +316,9 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
         if n == 1 { "package" } else { "packages" },
         super::npm_config::redact(default)
     )];
+    if regs.bit_is_default() && super::npm_config::host_of(default).as_deref() == Some(host.as_str()) {
+        lines.push("bit.cloud's registry is Bit's default, serving npm's packages too (installFromBitDevRegistry): a network that blocks it can install from npm directly with \"installFromBitDevRegistry\": false in workspace.jsonc's teambit.dependencies/dependency-resolver".into());
+    }
     for scope in regs.scopes() {
         if let Some((r, s)) = regs.scoped_registry(&scope).filter(|(r, _)| super::npm_config::host_of(r).as_deref() == Some(host.as_str())) {
             lines.push(format!("{scope}:registry {}/ (from {s})", super::npm_config::redact(r)));
@@ -352,6 +335,17 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
     Some(lines)
 }
 
+/// Where [`Downloader::dist_integrity`] records `name@version`'s integrity once it looked it up
+fn integrity_cache_file(name: &str, version: &str) -> PathBuf {
+    crate::platform::bitx_dir().join("cache").join("integrity").join(crate::hash::sha1_hex(format!("{name}@{version}").as_bytes()))
+}
+
+/// `name@version`'s integrity as [`Downloader::dist_integrity`] recorded it (a published version's never changes), without
+/// the registry: None when it was never looked up on this machine
+pub fn cached_integrity(name: &str, version: &str) -> Option<String> {
+    std::fs::read_to_string(integrity_cache_file(name, version)).ok().map(|s| s.trim().to_string()).filter(|i| !i.is_empty())
+}
+
 /// `~/.bitx/store/v1/<sha512-hex>/` holds an extracted package (the tarball's `package/` contents).
 pub struct Store {
     pub root: PathBuf,
@@ -359,9 +353,7 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> Result<Self> {
-        let base = std::env::var_os("BITX_STORE").map(PathBuf::from).unwrap_or_else(|| {
-            crate::platform::home_dir().join(".bitx").join("store")
-        });
+        let base = crate::platform::store_dir();
         let root = base.join("v1");
         fs::create_dir_all(&root)?;
         Ok(Self { root })
@@ -437,9 +429,8 @@ impl Downloader {
             extract(&packed.bytes, &store.path_for(integrity)?)?;
             return Ok((packed.bytes.len(), None));
         }
-        let registry = regs.registry_for_version(name, version);
+        let registry = regs.registry_for(name);
         let integrity_failed = |e: &anyhow::Error| format!("{e:#}").contains("integrity check failed");
-        let not_found = |e: &anyhow::Error| format!("{e:#}").contains("HTTP 404");
         let first = match self.fetch_from(regs, store, &registry, &regs.tarball_url(name, version), integrity) {
             // the same version can be a different tarball on a scoped registry than on npm (bit.cloud
             // repacks @teambit packages published to npm too); the recorded integrity says which one: npm's - through
@@ -451,15 +442,15 @@ impl Downloader {
                 self.fetch_from(regs, store, &npm, &npm_url, integrity)
                     .map_err(|npm_err| anyhow!("{e:#} (from {registry}); {npm}: {npm_err:#}"))
             }
-            // ...and the other way: a lockfile legacy Bit wrote records bit.cloud's tarball (legacy installs through
-            // bit.cloud's registry by default), not npm's of the same version (@pnpm/network.ca-file@1.0.2, published
-            // by Bit, has a different tarball on each) - or a version npm doesn't have at all, only bit.cloud's
-            // registry (resolved there by an earlier install: bit.lock records the version, not where it came from)
-            Err(e) if registry == npm_registry() && (integrity_failed(&e) || not_found(&e)) && regs.bit_fallback_for(name).is_some() => {
+            // ...and through Bit's default registry: a package it holds itself and npm has too (@pnpm/network.ca-file
+            // @1.0.2, published by Bit, has a different tarball on each), whose bit.lock records npm's tarball (written
+            // by an install from npm directly - `installFromBitDevRegistry: false`, or another machine's - bit.lock
+            // records the version and integrity, not where it came from): npm's own, from npm, the registry Bit's proxies
+            Err(e) if regs.bit_default && registry == regs.default && integrity_failed(&e) => {
                 let unscoped = name.rsplit('/').next().unwrap_or(name);
-                let bit = bit_registry();
-                let bit_url = format!("{bit}/{name}/-/{unscoped}-{version}.tgz");
-                self.fetch_from(regs, store, &bit, &bit_url, integrity).map_err(|bit_err| anyhow!("{e:#}; {bit}: {bit_err:#}"))
+                let npm = npm_registry();
+                let npm_url = format!("{npm}/{name}/-/{unscoped}-{version}.tgz");
+                self.fetch_from(regs, store, &npm, &npm_url, integrity).map_err(|npm_err| anyhow!("{e:#} (from {registry}); {npm}: {npm_err:#}"))
             }
             r => r,
         };
@@ -475,7 +466,7 @@ impl Downloader {
                 if !accept_published {
                     return Err(anyhow!(
                         "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
-                         bitx install --accept-registry-integrity accepts it and records it in bit.lock"
+                         {BIT} install --accept-registry-integrity accepts it and records it in bit.lock"
                     ));
                 }
                 let n = self
@@ -616,8 +607,8 @@ impl Downloader {
         }
         // a published version's integrity never changes: one looked up before, whose tarball the store holds, is
         // known without the registry (an install from dependency graphs - bitx sign - works offline on a warm store)
-        let cache = crate::platform::bitx_dir().join("cache").join("integrity").join(crate::hash::sha1_hex(format!("{name}@{version}").as_bytes()));
-        if let Some(i) = std::fs::read_to_string(&cache).ok().map(|s| s.trim().to_string()).filter(|i| Store::open().is_ok_and(|st| st.has(i))) {
+        let cache = integrity_cache_file(name, version);
+        if let Some(i) = cached_integrity(name, version).filter(|i| Store::open().is_ok_and(|st| st.has(i))) {
             return Ok(i);
         }
         let i = self.dist_integrity_uncached(regs, name, version)?;
@@ -628,28 +619,9 @@ impl Downloader {
     }
 
     fn dist_integrity_uncached(&self, regs: &Registries, name: &str, version: &str) -> Result<String> {
-        let registry = regs.registry_for_version(name, version);
+        let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let mut v = match self.get_json(regs, &registry, &url) {
-            Ok(v) => v,
-            // a package npm doesn't have at all (a Bit component's package, only on bit.cloud's registry): asked there below
-            Err(e) if registry == npm_registry() && format!("{e:#}").contains("HTTP 404") && regs.bit_fallback_for(name).is_some() => serde_json::Value::Null,
-            Err(e) => return Err(e).with_context(|| format!("fetching metadata of {name}")),
-        };
-        // a version npm doesn't have: bit.cloud's registry's, when it has it (as legacy, installing through it, finds it)
-        let mut registry = registry;
-        if v["versions"][version].is_null() && registry == npm_registry() {
-            if let Some(bit) = regs.bit_fallback_for(name) {
-                let bit_url = format!("{bit}/{}", name.replacen('/', "%2F", 1));
-                if let Ok(b) = self.get_json_within(regs, &bit, &bit_url, ABBREVIATED_METADATA, Duration::from_secs(15)) {
-                    if !b["versions"][version].is_null() {
-                        regs.serve_from_bit(name, version);
-                        v = b;
-                        registry = bit;
-                    }
-                }
-            }
-        }
+        let v = self.get_json(regs, &registry, &url).with_context(|| format!("fetching metadata of {name}"))?;
         let dist = &v["versions"][version]["dist"];
         dist["integrity"]
             .as_str()
@@ -844,36 +816,54 @@ mod retry_tests {
         assert_eq!(ms(1, "x responded with HTTP 503 (retry after 600 s)"), 30_000);
     }
 
-    /// A version npm doesn't have that bit.cloud's registry serves: its tarball comes from bit.cloud's registry, the
-    /// package's other versions from npm; the bit.cloud token goes to bit.cloud's registry only.
-    #[test]
-    fn a_bit_only_version_comes_from_bit_cloud() {
+    fn regs_with(default: &str, bit_default: bool, scoped: &[(&str, &str)]) -> (Registries, PathBuf) {
         let dir = std::env::temp_dir().join(format!("bitx-regs-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         // (no .npmrc read: the routing as it is without one)
         let regs = Registries {
-            default: npm_registry(),
-            default_source: "npm's default".into(),
-            scoped: HashMap::new(),
+            default: default.to_string(),
+            default_source: BIT_DEFAULT_SOURCE.into(),
+            bit_default,
+            scoped: scoped.iter().map(|(s, r)| (s.to_string(), r.to_string())).collect(),
             scoped_source: HashMap::new(),
             npm: Default::default(),
             network: super::super::network::current(),
             hosts: Default::default(),
             bit_token: Some("test-token".into()),
-            no_bit: Default::default(),
-            found_on_bit: Default::default(),
-            bit_versions: Default::default(),
-            bit_fallback: true,
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
         };
-        let name = "@teambit/mdx.ui.mdx-scope-context";
-        regs.serve_from_bit(name, "1.1.1");
-        assert_eq!(regs.tarball_url(name, "1.1.1"), format!("{}/{name}/-/mdx.ui.mdx-scope-context-1.1.1.tgz", bit_registry()));
-        assert_eq!(regs.tarball_url(name, "1.0.7"), format!("{}/{name}/-/mdx.ui.mdx-scope-context-1.0.7.tgz", npm_registry()));
-        assert_eq!(regs.registry_for(name), npm_registry(), "the package's other versions stay npm's");
-        let bit_url = format!("{}/{name}", bit_registry());
-        assert!(regs.auth_header(&bit_url, &bit_registry()).is_some_and(|t| t == "Bearer test-token"));
+        (regs, dir)
+    }
+
+    /// Bit's registry as the default (proxying npm): every package's metadata and tarball from it, a Bit
+    /// component's and npm's alike, with the bit.cloud token; a scope routed elsewhere goes there, without it.
+    #[test]
+    fn bit_default_serves_every_package_and_gets_the_token() {
+        let (regs, dir) = regs_with(&bit_registry(), true, &[("@other", "https://other.example/npm")]);
+        for name in ["@teambit/mdx.ui.mdx-scope-context", "react"] {
+            assert_eq!(regs.registry_for(name), bit_registry());
+            assert!(regs.from_npm(name), "{name}");
+        }
+        assert_eq!(regs.tarball_url("react", "18.2.0"), format!("{}/react/-/react-18.2.0.tgz", bit_registry()));
+        assert_eq!(regs.registry_for("@other/util"), "https://other.example/npm");
+        assert!(!regs.from_npm("@other/util"));
+        assert!(regs.auth_header(&format!("{}/react", bit_registry()), &bit_registry()).is_some_and(|t| t == "Bearer test-token"));
+        assert!(regs.auth_header("https://other.example/npm/@other%2Futil", "https://other.example/npm").is_none());
+        // (a scope routed to node-registry.bit.cloud gets the token too, legacy's addAuthToScopedBitRegistries)
+        assert!(regs.auth_header(&format!("{BIT_REGISTRY}/@acme%2Fx"), BIT_REGISTRY).is_some());
         assert!(regs.auth_header(&format!("{}/x", npm_registry()), &npm_registry()).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// npm's registry as configured, the ones legacy replaces with Bit's: unset, registry.npmjs.org with or without
+    /// its trailing slash; never a custom one.
+    #[test]
+    fn which_defaults_are_npms() {
+        for r in ["", "https://registry.npmjs.org", "https://registry.npmjs.org/"] {
+            assert!(is_npm_registry(r), "{r}");
+        }
+        for r in ["https://artifactory.example/api/npm/npm", "https://registry.yarnpkg.com", "http://registry.npmjs.org"] {
+            assert!(!is_npm_registry(r), "{r}");
+        }
     }
 }

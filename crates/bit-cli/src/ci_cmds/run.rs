@@ -23,6 +23,7 @@
 //! snaps compared against the remote lane), so a rerun of the same event creates nothing twice and tags nothing twice.
 
 use anyhow::{anyhow, bail, Result};
+use bit_core::program::BIT;
 use bit_core::change_request::{ChangeRequest, ChangeRequests, GitSource};
 use bit_core::ci_event::{self, Action, Detected, PullRequest};
 use bit_core::heads::LaneId;
@@ -77,7 +78,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
             run_event(&st, &opts, &det, &mut sum, &mut guard)
         }
         None => Err(anyhow!(
-            "bitx ci run found no CI event: it reads GitHub Actions' GITHUB_EVENT_NAME and GITHUB_EVENT_PATH, GitLab CI's CI_PIPELINE_SOURCE, Azure Pipelines' BUILD_REASON or Bitbucket Pipelines' BITBUCKET_* variables (other CI providers aren't supported yet).\nrun the step itself instead: bitx ci verify (every commit), bitx ci pr (a pull request's lane), bitx ci merge (after merging to the default branch)"
+            "{BIT} ci run found no CI event: it reads GitHub Actions' GITHUB_EVENT_NAME and GITHUB_EVENT_PATH, GitLab CI's CI_PIPELINE_SOURCE, Azure Pipelines' BUILD_REASON or Bitbucket Pipelines' BITBUCKET_* variables (other CI providers aren't supported yet).\nrun the step itself instead: {BIT} ci verify (every commit), {BIT} ci pr (a pull request's lane), {BIT} ci merge (after merging to the default branch)"
         )),
     };
     let report_opts = ReportOptions { wait: opts.wait, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: opts.simulate, dry_run: opts.dry_run && !opts.no_export, no_export: opts.no_export };
@@ -132,10 +133,10 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     let action = ci_event::plan(&det.event, &default);
     sum.event = Some(det.name.clone());
     sum.action = Some(action_name(&action, opts.change_request));
-    println!(" {} {}  {}", st.bold("bitx ci run"), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action, opts.change_request))));
+    println!(" {} {}  {}", st.bold(bit_core::cmds!("{BIT} ci run")), st.dim("·"), st.dim(&format!("{} event {} → {}", det.provider, det.name, action_name(&action, opts.change_request))));
     let undelivered = ci_event::undelivered(det.provider);
     if !undelivered.is_empty() {
-        note(st, &format!("{} runs no pipeline for {}: archive such a lane with `bitx lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
+        note(st, &format!("{} runs no pipeline for {}: archive such a lane with `{BIT} lane remove --remote <lane>`", det.provider, undelivered.join(" or ")));
     }
     // a pull request's run reports to it from here on, so a failure below (no token, a bad --lane) is on its
     // comment and check run too
@@ -187,7 +188,7 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
             sum.status = "no-action";
             sum.set_git(None);
             println!(" {} nothing to do: {reason}", st.dim("·"));
-            note(st, "the explicit steps: bitx ci verify (every commit) · bitx ci pr (a pull request's lane) · bitx ci merge (after a merge)");
+            note(st, bit_core::cmds!("the explicit steps: {BIT} ci verify (every commit) · {BIT} ci pr (a pull request's lane) · {BIT} ci merge (after a merge)"));
             Ok(())
         }
     }
@@ -343,7 +344,7 @@ fn git_source(pull: &PullRequest, det: &Detected) -> GitSource {
 fn api(st: &Style, sum: &mut Summary) -> Result<Option<ChangeRequests>> {
     let api = ChangeRequests::new()?;
     if !api.logged_in() {
-        println!(" {} not logged in to bit.cloud (bitx login, or BIT_CLOUD_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
+        println!(" {} not logged in to bit.cloud ({BIT} login, or BIT_CLOUD_TOKEN in CI): the change request is skipped", st.yellow("⚠"));
         sum.change_request = Some(CrOutcome { note: Some("not logged in".into()), ..CrOutcome::new("skipped") });
         return Ok(None);
     }

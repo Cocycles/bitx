@@ -5,6 +5,7 @@
 //! the workspace's changes since (none, usually: the files are just written).
 
 use std::path::PathBuf;
+use crate::program::BIT;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -189,7 +190,7 @@ pub fn load(ws: &Workspace, remote: &crate::remote::Remote, stash_id: Option<&st
         Some(id) => {
             let p = stash_dir(ws).join(format!("{}.json", id.trim_end_matches(".json")));
             if !p.is_file() {
-                bail!("no stash {id} (bitx stash list)");
+                bail!("no stash {id} ({BIT} stash list)");
             }
             p
         }

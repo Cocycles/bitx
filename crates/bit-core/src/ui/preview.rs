@@ -115,6 +115,11 @@ pub struct Previews {
     ports: Mutex<std::collections::HashSet<u16>>,
     /// once per process, like Bit's (the link files' names)
     stamp: u128,
+    /// dev server processes started before the workspace was loaded (`prewarm`), by the server they're for
+    prewarmed: Mutex<HashMap<usize, Child>>,
+    /// the component packages (real paths) start's compile rewrote after `prewarm`: a prewarmed process that loaded
+    /// code from one is stale
+    recompiled: Mutex<Vec<PathBuf>>,
 }
 
 impl Drop for Previews {
@@ -124,7 +129,117 @@ impl Drop for Previews {
                 let _ = c.kill();
             }
         }
+        for (_, mut c) in self.prewarmed.lock().unwrap().drain() {
+            stop(&mut c);
+        }
     }
+}
+
+/// The preview host script, where every start in the workspace finds it: node_modules/.cache/bitx/preview, named by
+/// its content (written once - not a file per process in the system's temp dir, which kept them all, and where a
+/// busy one made creating a file take seconds)
+fn host_script(root: &Path) -> PathBuf {
+    let dir = root.join("node_modules/.cache/bitx/preview");
+    let script = dir.join(format!("host-{}.cjs", &crate::hash::sha1_hex(SCRIPT.as_bytes())[..16]));
+    if std::fs::read(&script).ok().as_deref() != Some(SCRIPT.as_bytes()) {
+        let _ = std::fs::create_dir_all(&dir);
+        if crate::platform::write_replacing(&script, SCRIPT.as_bytes()).is_err() {
+            // (a workspace bitx can't write into: the temp dir)
+            let tmp = std::env::temp_dir().join(format!("bitx-preview-host-{}.cjs", std::process::id()));
+            let _ = std::fs::write(&tmp, SCRIPT);
+            return tmp;
+        }
+    }
+    script
+}
+
+/// The servers the last start warmed (node_modules/.cache/bitx/preview/warm.json): what `prewarm` starts next time
+fn warm_file(root: &Path) -> PathBuf {
+    root.join("node_modules/.cache/bitx/preview/warm.json")
+}
+
+/// What a dev server's process is started with: the env it loads before it gets the rest of its job
+fn pre_job(main: &str, dir: &Path, default: bool) -> Value {
+    json!({ "id": main, "dir": dir, "isDefault": default })
+}
+
+/// A dev server's Node process for `pre` (`pre_job`): it loads the env, then waits for its job on stdin. Its output
+/// goes to start's log.
+fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<Child> {
+    let log = root.join("node_modules/.cache/bitx/start.log");
+    let stderr = match std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        Ok(f) => Stdio::from(f),
+        Err(_) => Stdio::null(),
+    };
+    let child = crate::env_host::node_command(node)
+        .arg("--max-old-space-size=4096")
+        .arg(script)
+        .arg("serve")
+        .arg(root)
+        .arg(pre.to_string())
+        .current_dir(root)
+        // its job, then bitx's word that files changed (see `compiled`)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .with_context(|| format!("starting {}", node.display()))?;
+    // stopped with bitx, however bitx ends (a closed terminal, a kill): see `children`
+    crate::children::register(child.id());
+    Ok(child)
+}
+
+/// A dev server's job, as the first line on its stdin
+fn send_job(c: &mut Child, line: &str) -> Result<()> {
+    use std::io::Write;
+    let stdin = c.stdin.as_mut().ok_or_else(|| anyhow!("the dev server has no stdin"))?;
+    stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).context("sending the dev server its job")
+}
+
+fn stop(c: &mut Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+    crate::children::unregister(c.id());
+}
+
+/// Dev server processes started at the very start of `bitx start` (before compiling and loading the workspace): the
+/// servers the last start warmed, each loading its env meanwhile - most of a dev server's start when its build is
+/// cached. `Previews::claim_prewarmed` gives those still planned the same way to their servers; the rest are
+/// stopped. With them, the compile cache as it was when they started: what start's compile rewrites since (a
+/// workspace env, a component it loads) makes a process that loaded it stale, and its server starts a new one.
+struct Prewarm {
+    procs: Vec<(Value, Child)>,
+    compiled: Option<serde_json::Map<String, Value>>,
+}
+static PREWARMED: Mutex<Option<Prewarm>> = Mutex::new(None);
+
+/// The compile cache's entries (package → content key: compile.rs's `CACHE`)
+fn compile_cache(root: &Path) -> Option<serde_json::Map<String, Value>> {
+    std::fs::read(root.join("node_modules").join(crate::compile::CACHE)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned())
+}
+
+/// Start the dev server processes the last start in `root` warmed (see `PREWARMED`); `BITX_PREVIEW_PREWARM=0` doesn't.
+pub fn prewarm(root: &Path) {
+    if std::env::var_os("BITX_PREVIEW_PREWARM").is_some_and(|v| v == "0") {
+        return;
+    }
+    let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
+    let Some(list) = std::fs::read(warm_file(&real)).ok().and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok()) else { return };
+    let Some(node) = crate::env_host::node_binary() else { return };
+    let script = host_script(&real);
+    // (read before any process starts: what changes after is what they may have loaded as it was)
+    let compiled = compile_cache(&real);
+    let mut procs = Vec::new();
+    for pre in list.into_iter().take(4) {
+        // (an env no longer where it was installed: nothing to load)
+        if !pre["dir"].as_str().is_some_and(|d| Path::new(d).is_dir()) {
+            continue;
+        }
+        if let Ok(c) = spawn_server(&node, &script, &real, &pre) {
+            procs.push((pre, c));
+        }
+    }
+    *PREWARMED.lock().unwrap() = Some(Prewarm { procs, compiled });
 }
 
 /// An installed env's package: the workspace's link for a workspace env, else its version in node_modules/.pnpm.
@@ -172,8 +287,7 @@ impl Previews {
         // the real path: bundler rules match the files' resolved paths (macOS's /tmp is /private/tmp)
         let real = root.canonical().unwrap_or_else(|_| root.to_path_buf());
         let node = crate::env_host::node_binary();
-        let script = std::env::temp_dir().join(format!("bitx-preview-host-{}.cjs", std::process::id()));
-        let _ = std::fs::write(&script, SCRIPT);
+        let script = host_script(&real);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let previews = Previews {
             root: real,
@@ -186,6 +300,8 @@ impl Previews {
             servers: Mutex::new(HashMap::new()),
             ports: Mutex::new(Default::default()),
             stamp,
+            prewarmed: Mutex::new(HashMap::new()),
+            recompiled: Mutex::new(Vec::new()),
         };
         let mut order: Vec<String> = Vec::new();
         for c in &snap.comps {
@@ -429,6 +545,47 @@ impl Previews {
         out
     }
 
+    /// The servers `warm` (about to start) take the processes `prewarm` started for them - the same env, from the same
+    /// directory - and the rest are stopped; `warm` is what the next start prewarms.
+    pub fn claim_prewarmed(&self, warm: &[usize]) {
+        let pres: Vec<(usize, Value)> = {
+            let plan = self.plan.read().unwrap();
+            warm.iter().filter_map(|&i| plan.envs.get(&plan.groups[i].main).map(|e| (i, pre_job(&plan.groups[i].main, &e.dir, plan.groups[i].default)))).collect()
+        };
+        let (mut started, before) = match PREWARMED.lock().unwrap().take() {
+            Some(p) => (p.procs, p.compiled),
+            None => (Vec::new(), None),
+        };
+        // the packages compiled since they started (all of them, when there was no compile cache yet)
+        let before = before.unwrap_or_default();
+        *self.recompiled.lock().unwrap() = compile_cache(&self.root)
+            .unwrap_or_default()
+            .iter()
+            .filter(|(pkg, key)| before.get(*pkg) != Some(*key))
+            .map(|(pkg, _)| {
+                let dir = self.root.join("node_modules").join(pkg);
+                dir.canonical().unwrap_or(dir)
+            })
+            .collect();
+        let mut claimed = self.prewarmed.lock().unwrap();
+        for (i, pre) in &pres {
+            if let Some(at) = started.iter().position(|(p, _)| p == pre) {
+                claimed.insert(*i, started.remove(at).1);
+            }
+        }
+        for (_, mut c) in started {
+            stop(&mut c);
+        }
+        let list = Value::Array(pres.into_iter().map(|(_, p)| p).collect());
+        let file = warm_file(&self.root);
+        if std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).as_ref() != Some(&list) {
+            if let Some(d) = file.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = crate::platform::write_replacing(&file, list.to_string().as_bytes());
+        }
+    }
+
     pub fn ensure(&self, i: usize, snap: &Snapshot) -> Result<u16> {
         let (server, start) = {
             let mut servers = self.servers.lock().unwrap();
@@ -501,44 +658,50 @@ impl Previews {
             // its bundler's persistent cache: node_modules/.cache/bitx/<bundler>/<cacheName>-<n> (cleared by name below)
             "cacheName": cache_name(&g.main),
         });
-        let job_file = std::env::temp_dir().join(format!("bitx-preview-{}-{i}.json", std::process::id()));
-        std::fs::write(&job_file, serde_json::to_vec(&job)?)?;
         let console = super::console::get();
         console.server(&display, super::console::State::Compiling(std::time::Instant::now()));
-        // the dev server's own output: the log file (the terminal shows its state)
+        let pre = pre_job(&g.main, &main.dir, g.default);
+        // the process `prewarm` started for this server (its env loaded meanwhile), else a new one; then its job
         let spawn = {
-            let (node, script, root, job_file) = (node.clone(), self.script.clone(), self.root.clone(), job_file.clone());
+            let (node, script, root, pre) = (node.clone(), self.script.clone(), self.root.clone(), pre.clone());
+            move || spawn_server(&node, &script, &root, &pre)
+        };
+        let job_line = format!("{job}\n");
+        let fresh = {
+            let job_line = job_line.clone();
             move || -> Result<Child> {
-                let log = super::console::get().log_path().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
-                let stderr = match log {
-                    Some(f) => Stdio::from(f),
-                    None => Stdio::null(),
-                };
-                crate::env_host::node_command(&node)
-                    .arg("--max-old-space-size=4096")
-                    .arg(&script)
-                    .arg("serve")
-                    .arg(&root)
-                    .arg(&job_file)
-                    .current_dir(&root)
-                    // (bitx's word that files changed: see `compiled`)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(stderr)
-                    .spawn()
-                    .with_context(|| format!("starting {}", node.display()))
+                let mut c = spawn()?;
+                if let Err(e) = send_job(&mut c, &job_line) {
+                    stop(&mut c);
+                    return Err(e);
+                }
+                Ok(c)
             }
         };
-        let mut child = spawn()?;
+        let prewarmed = self.prewarmed.lock().unwrap().remove(&i);
+        console.detail(&format!("[preview] {display}: {}", if prewarmed.is_some() { "the process started with bitx start takes its job" } else { "starting its process" }));
+        // a prewarmed process is told what was compiled since it started: it's stale if it loaded any of it
+        let mut pre_job_value = job.clone();
+        pre_job_value["recompiled"] = json!(*self.recompiled.lock().unwrap());
+        let mut child = match prewarmed {
+            Some(mut c) => match send_job(&mut c, &format!("{pre_job_value}\n")) {
+                Ok(()) => c,
+                // (gone meanwhile: a new one)
+                Err(_) => {
+                    stop(&mut c);
+                    fresh()?
+                }
+            },
+            None => fresh()?,
+        };
         let mut out = child.stdout.take().unwrap();
-        // stopped with bitx, however bitx ends (a closed terminal, a kill): see `children`
         let mut pid = child.id();
-        crate::children::register(pid);
         server.state.lock().unwrap().child = Some(child);
         let (server, name, t0, root, main_env) = (server.clone(), display, std::time::Instant::now(), self.root.clone(), g.main.clone());
         std::thread::spawn(move || {
             let mut first = true;
             let mut retried = false;
+            let mut stale: Option<String> = None;
             loop {
                 for line in BufReader::new(&mut out).lines().map_while(Result::ok) {
                     let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
@@ -571,6 +734,8 @@ impl Previews {
                                 console.line(&format!(" {} {name}: {errors} compile error{}{what}{log}", console.yellow("⚠"), if errors == 1 { "" } else { "s" }));
                             }
                         }
+                        // (a prewarmed process that loaded code compiled since: a new one, below)
+                        Some("stale") => stale = Some(ev["file"].as_str().unwrap_or_default().to_string()),
                         Some("failed") => {
                             let err = ev["error"].as_str().unwrap_or("failed").to_string();
                             super::console::get().server(&name, super::console::State::Failed(err.lines().next().unwrap_or("failed").to_string()));
@@ -584,16 +749,24 @@ impl Previews {
                 }
                 // (its output ended: it exited)
                 crate::children::unregister(pid);
+                if let Some(file) = stale.take() {
+                    super::console::get().detail(&format!("[preview] {name}: its early process loaded code compiled since ({file}): starting a new one"));
+                    if let Ok(mut c) = fresh() {
+                        out = c.stdout.take().unwrap();
+                        pid = c.id();
+                        server.state.lock().unwrap().child = Some(c);
+                        continue;
+                    }
+                }
                 // gone before its first build, without an error of its own: rspack aborting on its persistent cache - one
                 // left half-written by a dev server killed mid-save panics every start after ("should have connection").
                 // Started once more without it
                 if first && !retried && server.state.lock().unwrap().failed.is_none() && clear_build_cache(&root, &main_env) {
                     retried = true;
                     super::console::get().detail(&format!("{name} exited during its first build: started again without its build cache"));
-                    if let Ok(mut c) = spawn() {
+                    if let Ok(mut c) = fresh() {
                         out = c.stdout.take().unwrap();
                         pid = c.id();
-                        crate::children::register(pid);
                         server.state.lock().unwrap().child = Some(c);
                         continue;
                     }

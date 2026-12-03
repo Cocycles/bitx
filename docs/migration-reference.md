@@ -12,6 +12,20 @@ This is the reference for the [migration guide](migration-guide.md).
 | installer (macOS, Linux) | `bitx` | `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh \| sh` (`--version`, `--dir`, `--modify-path`, `--quiet`) |
 | installer (Windows) | `bitx` | `irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 \| iex` (`-Version`, `-Dir`, `-ModifyPath`, `-Quiet`) |
 | Homebrew | `bitx` | `brew install cocycles/tap/bitx`, `brew upgrade bitx` |
+| cargo-binstall (the release's binary) | `bit` | `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` |
+| cargo (a build from source) | `bit` | `cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli` |
+
+`bitx upgrade` upgrades a copy the way it was installed, with that method's own command, printed before it runs:
+npm's (or pnpm's, Yarn's, Bun's) global install, Homebrew, the installer (same directory, same mirror) or cargo. It
+never installs one method over another, never uses sudo (a directory you can't write is reported, with the command),
+and never touches a classic `bit`. For a project's devDependency or bvm it says what to run. `--check` compares with
+the latest release (npm's `latest` tag for an npm install, else GitHub's latest release), `--version <v>` pins one
+(not with Homebrew, whose tap has the latest only), and `--dry-run` prints the command without running it.
+
+cargo names the command after the crate's binary, `bit`, so put its directory after the classic CLI's on `PATH`, or
+rename it. bitx isn't on crates.io (it depends on pnpm's crates from git), so `cargo binstall` and `cargo install`
+take the repository (`--git`) and a release's tag; `cargo binstall bitx` would look for an unrelated crate.
+`cargo binstall` downloads the same archive and checks nothing beyond HTTPS; the installers verify `SHA256SUMS`.
 
 This page writes commands as `bitx`, as the generated CI files do. With bvm's default, type `bit`.
 With bvm, `bvm link bit-legacy <legacy version>` keeps the legacy CLI available as `bit-legacy`.
@@ -83,19 +97,25 @@ The legacy aliases work: `s`, `a`, `e`, `t`, `at`, `d`, `E`, `U`, `i`, `c`. Ever
 | `bit mcp-server` | `bitx mcp setup <editor>` | Configures Bit Cloud's hosted MCP. There's no local server. |
 | `bit lane switch` | `bitx switch` | |
 | `bit clone` | `bitx clone` | Also clones a single component, a scope, an org, or a lane (`--lane`). A git URL is refused: use `git clone`, then `bitx init` |
-| `bit fetch --lanes`, `bit remote` | Same | Treated as git's command when the arguments aren't Bit's |
+| `bit fetch --lanes`, `bit remote`, `bit apply` | Same | Treated as git's command when the arguments aren't Bit's (`bitx git apply` is always git's) |
 
 The other everyday commands (import, snap, checkout, merge, reset, lane, log, diff, show, deps, env, compile, lint,
 check-types, validate, login, doctor and more) keep their names and main flags.
 
-New in bitx: `impact`, `api --diff`, `audit`, `store prune`, `ci init`, `ci run` and `scope serve`.
+New in bitx: `impact`, `api --diff`, `audit`, `store prune`, `ci init`, `ci run`, `scope serve` and `scope update`.
+
+Bit Cloud's workspace commands are native too, with the JSON their callers parse: `apply --file <f> --json`
+(the cloud image's `teambit.dot-cli/apply`: files and config into components, imports, new components, forks; `--snap`,
+`--tag`, `--push`), `get-deps <pattern> --json [-c]`, `mini-status --json` (`ms`), `import --json`
+(`{ importDetails, missingIds }`), `log-file`, `insights` and `lane merge --build`. `show -c`, and `-c` before the ids
+in `check-types`, `test` and `validate`, are accepted.
 
 ### Not available yet
 
 | Legacy | Status |
 | --- | --- |
-| `cloud`, `details`, `local-only`, `log-file`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
-| `completion`, `mini-status`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
+| `cloud`, `details`, `local-only`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
+| `completion`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
 | `lane add-readme`, `lane remove-readme`, `lane remove-comp`, `lane eject` | Not yet |
 | `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose`, `deps circular` | Not yet |
 | `bit git set-merge-driver` | There's no `.bitmap` merge driver yet |
@@ -149,19 +169,69 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 `bitx install --frozen` fails instead of changing `bit.lock`. Jobs that only snap and export can set
 `BITX_RUNTIME=lazy`.
 
+**Bit's runtime ahead of time.** Bit's runtime (~1 GB in `~/.bitx/runtime`) otherwise downloads on first use: during
+`bitx install` when the workspace's envs need it, else on the first command that runs Bit's code. `bitx store
+install-runtime` downloads it now, outside any workspace, with the default preview and the core templates. It reads
+the same npm configuration as an install (`.npmrc`, `npm_config_*`, proxies), does nothing when the runtime is
+current, and updates an outdated one in place. `--json` reports what it installed. Pruning never removes what it
+installed: it all counts as in use by the current runtime.
+
+In a Docker image (an import capsule, a CI image):
+
+```dockerfile
+RUN npm i -g @cocycles/bitx && bitx store install-runtime
+```
+
+To warm a CI cache in a setup step, key it on the bitx version: the runtime only changes with it. (`bitx start`'s
+prebuilt UI goes to `~/.bitx/store`, which the store cache above holds.)
+
+```yaml
+- id: bitx
+  run: echo "version=$(bitx --version)" >> "$GITHUB_OUTPUT"
+- uses: actions/cache@v4
+  with:
+    path: ~/.bitx/runtime
+    key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
+- run: bitx store install-runtime
+```
+
+The same command prepares a machine that will lose network access later.
+
 <!-- TODO(maintainers): recommend whether to cache ~/.bitx/runtime in CI (the generated files don't). -->
+
+### Ripple CI
+
+What Bit Cloud's Ripple CI runs, from a new bare scope, natively (never Bit's runtime: each env's own tools run as
+plain processes):
+
+| Legacy | bitx | Note |
+| --- | --- | --- |
+| `bit sign <ids> --lane <id> --multiple --push --save-exit-code-file <f>` | Same | `--multiple` is legacy's default since it was deprecated (sign from a new bare scope, components of any scopes): accepted, nothing changes. `--report-dir <dir>` adds a report per component ([sign-report.md](sign-report.md)). |
+| `bit update-dependencies '<json>' --lane <id>`, `--tag`, `--push` | Same | Snaps (or tags) each component's current version with the dependencies given at their exact versions (a lane's head, else the highest tag the range allows), builds it, saves and pushes it. A failed build fails the command and saves nothing. |
+| `bit update-dependencies '<json>' --simulation --lane <id>` | Same | Lane simulations: the versions to snap and the dependencies taken as given, saved in the scope, never pushed |
+| `bit _tag '<json>' --push --rebuild --increment <level>` | Same | Each snap becomes a tag: its build data copied when every snap was built successfully (the snaps marked hidden) and the tag pipeline run on it - the tag packed, and published with `npm publish` when its pkg config publishes to an external registry - else built again (`--rebuild`, legacy's `--rebuild-artifacts`) |
+
+The legacy global config keys Ripple sets (`bitx config set`, or legacy's `config.json`, which bitx imports when it
+has no config of its own):
+
+| Key | bitx |
+| --- | --- |
+| `capsules_root_base_dir` | Where `sign`, `update-dependencies` and `_tag` build (their workspace), instead of the scope's `tmp` |
+| `capsules_build_components_base_dir` | The builds' directory inside `capsules_root_base_dir` (relative to it), as legacy's build capsules |
+| `package-manager.cache` | The package store (as `BITX_STORE`, which wins) |
+| `use_dated_capsules`, `capsules_scopes_aspects_base_dir`, `capsules_scopes_aspects_dated_dir`, `cache_lock_only_capsules` | Ignored: they place the capsules legacy loads a scope's aspects and envs in; bitx reads envs without loading them |
 
 ## Behaviour differences
 
 | Area | What changed |
 | --- | --- |
 | Aspects | One version per aspect per workspace: a workspace aspect is linked from the workspace, others get the policy's range, else their highest version. Off: `"aspectsAsPeers": false`. |
-| Install | Repeat installs are no-ops. Transient registry errors are retried. Versions only on bit.cloud resolve without an `.npmrc`. |
+| Install | Repeat installs are no-ops. Transient registry errors are retried. Installs go through bit.cloud's registry by default, as in legacy, so packages and versions only on bit.cloud resolve without an `.npmrc`. |
 | New versions | Versions published in the last 24 hours aren't picked unless `minimumReleaseAge` is set. Your own scopes are exempt. |
 | API verdicts | `status`, `api --diff`, `tag` and `ci merge` share them: breaking, feature, compatible, review. `@internal` exports are ignored, and `@beta` breaks are reviews. |
 | Lanes | `status` suggests snap and lists the dependents that will be auto-snapped. `lane import` and `switch` finish fetching in the background. |
 | Build caches | Preview and lint results are reused per component (`~/.bitx/cache/tasks`). `clear-cache` clears them, and `BITX_TASK_CACHE=0` turns them off. |
-| Store | Pruned daily at the end of an install: packages unused for 30 days and runtimes unused for 7. `bitx store prune [--dry-run] [--max-age-days N]`. |
+| Store | Pruned daily at the end of an install: packages unused for 30 days and runtimes unused for 7. `bitx store prune [--dry-run] [--max-age-days N]`. `bitx store install-runtime` downloads Bit's runtime ahead of time. |
 | Export | Runs no lint or type checks. |
 | Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
 | Keychain | Opt-in (`BITX_KEYCHAIN=1`) |
@@ -177,7 +247,7 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | `lockfile` | `"pnpm"` keeps `pnpm-lock.yaml` in sync with `bit.lock`, in the legacy install's form (with `rootComponents`): a legacy `bit install` keeps it as is, and bitx keeps a legacy-written one. |
 | `legacyRoots` | Also write `.bit_roots` |
 | `minimumReleaseAge`, `minimumReleaseAgeExclude` | Release-age policy, in minutes (default 1440) |
-| `installFromBitDevRegistry` | `false` stops looking up packages on bit.cloud |
+| `installFromBitDevRegistry` | Default `true`: as in legacy, bit.cloud's registry replaces an unset or npm default registry and serves npm's packages too. `false` installs from npm directly. A custom default registry is never replaced. |
 | `allowScripts` | Install-script policy, as in legacy |
 
 `teambit.git/ci` keys: `useExplicitBumpKeywords`, `useConventionalCommitsForVersionBump`.
@@ -199,7 +269,7 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | `BITX_STATUS_LIVE` | `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
 | `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
-| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs) |
+| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |
 | `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |
 | `BITX_CODEQUALITY_REPORT` | GitLab Code Quality report path |
 | `BITX_GIT_CONTEXT_PROVIDERS` | Send the git context from non-GitHub CIs |
@@ -207,6 +277,8 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 | `BITX_KEYCHAIN=1`, `BITX_NO_KEYCHAIN=1` | Use, or never use, the OS keychain |
 | `BITX_IMPORTER` | `1` fetches through bit.cloud's importer |
 | `BITX_BINARY` | The binary the npm launcher runs |
+| `BITX_NODE_OPTIONS` | Node options put first in `NODE_OPTIONS` for every Node process bitx starts (a preload: `--require /path/guard.cjs`). See [Sandboxes](#sandboxes-preloading-into-every-node-process). |
+| `BITX_COMMAND` | Set by bitx for the processes it starts: the running command (`run`, `start`, `build`…) |
 | `BIT_CLOUD_TOKEN` | The bit.cloud token (CI). Same as `--token`. |
 | `BIT_CONFIG_USER_TOKEN` | The bit.cloud token, legacy name (`BIT_CLOUD_TOKEN` wins when both are set) |
 | `BIT_CONFIG_<KEY>` | Overrides a global config key |
@@ -216,6 +288,34 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 Debugging: `BITX_TRACE=1` (shows when a command is handed to git), `BITX_DEBUG=1`,
 `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`, `BITX_INSTALL_FP=1` (why an install ran again) and
 `BITX_TASK_CACHE_DEBUG=1`.
+
+### Sandboxes: preloading into every Node process
+
+Legacy Bit is a Node script, so a host could preload code into it by editing its launcher's `node` command line
+(`node --require guard.cjs --require env-scrub.cjs …/bit`), and the preload saw `process.argv[2] === 'run'`. bitx
+is a native binary: there's no launcher line to edit, and the Node processes it starts (the app `bitx run` starts in
+Bit's runtime and what it forks, `start`'s dev servers and previews, the env host, build tasks, testers, package
+scripts and what they run) aren't `bit run`. Instead bitx guarantees:
+
+- **`NODE_OPTIONS` is never dropped or rewritten.** bitx doesn't clear or rebuild any child's environment; every
+  process it starts inherits its own (an install's lifecycle scripts don't get bitx's `BIT_*` tokens; nothing else is
+  removed). A unit test fails any change that clears an environment or sets `NODE_OPTIONS`.
+- **`BITX_NODE_OPTIONS` goes first.** Set it to the preloads, and bitx puts it in front of `NODE_OPTIONS` before it
+  starts anything (once: a bitx started under bitx doesn't add it again). A caller's own `NODE_OPTIONS`
+  (`--max-old-space-size=…`) is kept after it and can't push the preload out.
+- **`BITX_COMMAND`** names the bitx command, for a preload that acts under `run` only.
+
+For Bit Cloud's guard and env scrub:
+
+```sh
+export BITX_NODE_OPTIONS="--require /home/user/.cache/node/preload.cjs --require /home/user/.cache/node/env-scrub.cjs"
+```
+
+and in each preload, `process.argv[2] === 'run'` becomes
+`process.argv[2] === 'run' || process.env.BITX_COMMAND === 'run'`. The env scrub then removes the variables from the
+app's own process (bitx itself, being native, still has them, as the legacy launcher's Node did before the scrub). Set
+`BITX_NODE_OPTIONS` where only bitx sees it (its wrapper, or the workspace's environment) when other Node tools on the
+machine shouldn't load the preloads.
 
 ## Troubleshooting
 

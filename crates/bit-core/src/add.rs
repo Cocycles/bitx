@@ -2,6 +2,7 @@
 //! decided like legacy's `bit add`. Files aren't touched.
 
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use crate::platform::Canonical;
 use serde_json::{json, Map, Value};
 
@@ -80,10 +81,10 @@ pub fn add(ws: &Workspace, opts: &AddOptions) -> Result<Vec<Added>> {
     // and it tracks nothing but the root
     let tracks_root = opts.paths.iter().any(|p| rel_of(p).is_ok_and(|r| r.is_empty()));
     if tracks_root && !opts.root && !has_root {
-        bail!("unable to track the workspace root without the --root flag.\nif that is what you want, run \"bitx add . --root\". to track a component, pass its directory, e.g. \"bitx add my-component\"");
+        bail!("unable to track the workspace root without the --root flag.\nif that is what you want, run \"{BIT} add . --root\". to track a component, pass its directory, e.g. \"{BIT} add my-component\"");
     }
     if opts.root && !tracks_root {
-        bail!("the --root flag tracks the workspace root, but none of the given paths is the workspace root.\nrun \"bitx add . --root\" from the workspace root, or drop the flag to track the given paths as ordinary components");
+        bail!("the --root flag tracks the workspace root, but none of the given paths is the workspace root.\nrun \"{BIT} add . --root\" from the workspace root, or drop the flag to track the given paths as ordinary components");
     }
     for raw in &opts.paths {
         let abs = opts.cwd.join(raw);
@@ -91,7 +92,7 @@ pub fn add(ws: &Workspace, opts: &AddOptions) -> Result<Vec<Added>> {
         let is_root = root_dir.is_empty();
         let root_dir = if is_root { crate::workspace::files::WORKSPACE_ROOT_DIR.to_string() } else { root_dir };
         if !abs.is_dir() {
-            bail!("\"{raw}\" isn't a directory: bitx add tracks directories");
+            bail!("\"{raw}\" isn't a directory: {BIT} add tracks directories");
         }
         let roots: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
         let existing = bitmap.entries.iter().find(|e| e.root_dir() == root_dir).cloned();
@@ -116,7 +117,7 @@ pub fn add(ws: &Workspace, opts: &AddOptions) -> Result<Vec<Added>> {
         let base_name = match (&existing, &opts.id) {
             (Some(e), None) => e.name().to_string(),
             (_, Some(id)) => id.trim_matches('/').to_string(),
-            (None, None) if is_root => bail!("the workspace-root component needs a name: bitx add . --root -i <name>"),
+            (None, None) if is_root => bail!("the workspace-root component needs a name: {BIT} add . --root -i <name>"),
             (None, None) => valid_id_chunk(root_dir.rsplit('/').next().unwrap_or(&root_dir)),
         };
         let name = match &opts.namespace {

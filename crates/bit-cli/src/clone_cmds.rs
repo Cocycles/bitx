@@ -88,7 +88,7 @@ fn in_git_repo() -> bool {
 }
 
 #[derive(Parser)]
-#[command(name = "bitx clone", about = "create a workspace from bit.cloud: a workspace, a component, a scope, an org, or a lane")]
+#[command(name = bit_core::cmds!("{BIT} clone"), about = "create a workspace from bit.cloud: a workspace, a component, a scope, an org, or a lane")]
 struct CloneArgs {
     /// what to clone: a workspace (its workspace-root component, org.scope/workspace), a component
     /// (org.scope/name[@version]), a scope (org.scope) or an org (org). none with --lane: the lane itself
@@ -145,7 +145,7 @@ pub fn clone_help(name: &str) {
          A git repository: git clone <url>, then {n} init (or {n} install if it's already a Bit workspace).",
         bit_core::clone::ORG_CONFIRM_ABOVE
     );
-    let mut cmd = CloneArgs::command()
+    let mut cmd = crate::commands::with_command_refs(CloneArgs::command())
         .bin_name(format!("{n} clone"))
         .about("Clone from bit.cloud into a new workspace: a workspace, a component, a scope, an org, or a lane")
         .override_usage(usage)
@@ -199,7 +199,7 @@ fn confirm_org(plan: &bit_core::clone::OrgPlan, yes: bool) -> Result<()> {
 }
 
 pub fn clone(args: Vec<OsString>) -> Result<()> {
-    let name = crate::help_view::NAME.to_string();
+    let name = bit_core::program::name().to_string();
     let mut a = CloneArgs::try_parse_from(std::iter::once(OsString::from("clone")).chain(args)).map_err(|e| anyhow!("{e}"))?;
     // `--lane <lane> <x>`: x is the directory unless it is an id - a component's (a `/`) or a scope's (a dot, or a
     // remote's name); a lone name is the directory (an org as of a lane gives its directory too)
@@ -282,7 +282,7 @@ pub fn clone(args: Vec<OsString>) -> Result<()> {
 }
 
 #[derive(Parser)]
-#[command(name = "bitx remote", about = "the scopes this workspace (or, with -g, every workspace) imports from and exports to")]
+#[command(name = bit_core::cmds!("{BIT} remote"), about = "the scopes this workspace (or, with -g, every workspace) imports from and exports to")]
 struct RemoteArgs {
     #[command(subcommand)]
     cmd: Option<RemoteCmd>,

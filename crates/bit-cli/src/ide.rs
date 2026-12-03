@@ -3,7 +3,8 @@
 //! the request body (`{ "args": [...], "options": {...} }`) comes on stdin (or `--body`), and stdout gets the JSON
 //! the server would have responded with. What the method prints along the way goes to stderr (the IDE's log).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use bit_core::program::BIT;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +50,7 @@ fn dispatch(endpoint: &str, args: &[Value], options: &Map<String, Value>) -> Res
 
 /// While it lives, what's written to stdout goes to stderr (the method's own output, and its child processes'):
 /// stdout is the response only.
-struct StdoutToStderr {
+pub(crate) struct StdoutToStderr {
     #[cfg(unix)]
     saved: libc::c_int,
     #[cfg(windows)]
@@ -67,7 +68,7 @@ const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 
 impl StdoutToStderr {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let _ = std::io::stdout().flush();
         #[cfg(unix)]
         unsafe {
@@ -170,7 +171,7 @@ fn version_of(ws: &Workspace, repo: &Repository, id: &str) -> Result<(ComponentI
     Ok((cid, v))
 }
 
-fn source(repo: &Repository, hash: &str) -> String {
+pub(crate) fn source(repo: &Repository, hash: &str) -> String {
     repo.load(hash).ok().flatten().map(|o| String::from_utf8_lossy(&o.body).to_string()).unwrap_or_default()
 }
 
@@ -180,19 +181,19 @@ fn versions(ws: &Workspace) -> BTreeMap<String, String> {
 }
 
 /// Runs a bitx command in this process, as the CLI would (its output goes to stderr).
-fn run_cli(args: &[&str]) -> Result<()> {
+pub(crate) fn run_cli(args: &[&str]) -> Result<()> {
     let cli = crate::commands::Cli::try_parse_from(std::iter::once("bitx").chain(args.iter().copied())).map_err(|e| anyhow!("{e}"))?;
     cli.run()
 }
 
 /// Runs a bitx command with `--json` in a child process: its stdout parsed (its stderr goes through).
-fn run_json(args: &[&str]) -> Result<Value> {
+pub(crate) fn run_json(args: &[&str]) -> Result<Value> {
     let exe = std::env::current_exe()?;
     let out = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
     if !out.status.success() {
-        bail!("bitx {} failed", args.join(" "));
+        bail!("{BIT} {} failed", args.join(" "));
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("bitx {} didn't print JSON", args.join(" ")))
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
 /// legacy's adjustCheckoutResultsToIde, from the .bitmap before and after: the components whose version changed
@@ -288,16 +289,9 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// legacy's `mini-status [pattern]`: new and modified components and their issues, from `status`.
+/// legacy's `mini-status [pattern]`: new and modified components and their issues (`bitx mini-status --json`).
 fn mini_status(pattern: Option<&str>) -> Result<Value> {
-    let status = run_json(&["status", "--json"])?;
-    let ws = workspace()?;
-    let bitmap = ws.bitmap()?;
-    let only: Option<String> = pattern.map(|p| entry(&ws, &bitmap, p).map(|e| e.id().to_string())).transpose()?;
-    let keep = |id: &str| only.as_deref().is_none_or(|o| o == id);
-    let ids = |key: &str| -> Vec<Value> { status[key].as_array().into_iter().flatten().filter(|v| v.as_str().is_some_and(keep)).cloned().collect() };
-    let issues: Vec<Value> = status["componentsWithIssues"].as_array().into_iter().flatten().filter(|c| c["id"].as_str().is_some_and(keep)).cloned().collect();
-    Ok(json!({ "modified": ids("modifiedComponents"), "newComps": ids("newComponents"), "compWithIssues": issues }))
+    crate::cloud_cmds::mini_status_json(&workspace()?, pattern, true)
 }
 
 /// `import` (legacy ImportCmd.json): the components asked for (none: the .bitmap's) imported; which came, which
@@ -358,6 +352,7 @@ fn ide(method: &str, args: &[Value]) -> Result<Value> {
             Ok(json!(reader.status(e)?.0))
         }
         "getDataToInitSCM" => data_to_init_scm(),
+        "getApiImpact" => api_impact(args.first().unwrap_or(&Value::Null)),
         "getModifiedByConfig" => modified_by_config(),
         "getConfigForDiff" => {
             let ws = workspace()?;
@@ -659,6 +654,170 @@ fn data_to_init_scm() -> Result<Value> {
     Ok(Value::Object(out))
 }
 
+/// What the modified components' public API changes do, for the IDE to mark in the code: each change where it's
+/// declared now, the workspace components that use the component (transitively), and each place a direct dependent
+/// uses what changed in a way that breaks it or needs a look. `remote`: also bit.cloud's dependents (a network call).
+/// Paths are absolute, lines and columns 1-based.
+///
+/// What the changes are measured from, as `bitx impact`: `base` (a git revision) when given; else, in a workspace whose
+/// packages were never versioned, where the branch left the default branch; else each component's last version. A
+/// repository that isn't a Bit workspace but has packages is read as `bitx init` would see it, with nothing written to
+/// it.
+fn api_impact(options: &Value) -> Result<Value> {
+    let remote = options["remote"].as_bool().unwrap_or(false);
+    let (ws, _unmanaged) = match workspace() {
+        Ok(ws) => (ws, None),
+        Err(e) => {
+            let cwd = std::env::current_dir()?;
+            let scope = crate::component_cmds::TempDir(std::env::temp_dir().join(format!("bitx-ide-impact-{}", std::process::id())));
+            match Workspace::unmanaged(&cwd, &scope.0)? {
+                Some(ws) => (ws, Some(scope)),
+                None => return Err(e),
+            }
+        }
+    };
+    let bitmap = ws.bitmap()?;
+    let by_id: HashMap<ComponentId, &BitMapEntry> = bitmap.entries.iter().map(|e| (e.id(), e)).collect();
+    // (commit, label): the git revision the changes are measured from
+    let base: Option<(String, String)> = match options["base"].as_str().filter(|b| !b.trim().is_empty()) {
+        Some(b) => Some((b.trim().to_string(), b.trim().to_string())),
+        None => crate::component_cmds::default_base(&ws),
+    };
+    // the changes, and the exports TypeScript couldn't compare (types left to inference: a change behind them can't be seen)
+    let (st, mut api, not_compared): (bit_core::status::StatusReport, BTreeMap<ComponentId, Vec<bit_core::api::ApiChange>>, BTreeMap<String, Vec<String>>) = match &base {
+        Some((commit, _)) => {
+            // the comparison with the revision and the status don't need each other: side by side
+            let (since, st) = std::thread::scope(|s| {
+                let status = s.spawn(|| bit_core::status::status(&ws));
+                let since = bit_core::impact::api_changes_since(&ws, commit, None, true);
+                (since, status.join().map_err(|_| anyhow!("status panicked")))
+            });
+            let since = since?;
+            let ids: HashMap<String, &ComponentId> = by_id.keys().map(|id| (id.to_string(), id)).collect();
+            let api = since.api_changes.into_iter().filter_map(|(id, c)| ids.get(&id).map(|i| ((*i).clone(), c))).collect();
+            (st??, api, since.types.uncompared)
+        }
+        None => {
+            let st = bit_core::status::status(&ws)?.with_judged_api(&ws);
+            let api = st.api.clone().unwrap_or_default();
+            (st, api, BTreeMap::new())
+        }
+    };
+    api.retain(|_, c| !c.is_empty());
+    let base_label = base.as_ref().map(|(_, label)| label.clone());
+    if api.is_empty() {
+        return Ok(json!({ "components": [], "base": base_label }));
+    }
+    let seeds: Vec<ComponentId> = api.keys().cloned().collect();
+    // dependent → the changed components it reaches; and each changed component's direct users (they import it:
+    // the ones whose code can use what changed)
+    let dependents = bit_core::impact::workspace_dependents(&st, &seeds);
+    let mut direct: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();
+    for c in &st.components {
+        for d in c.fs_component_deps.iter().filter(|d| api.contains_key(*d)) {
+            direct.entry(d.clone()).or_default().push(c.id.clone());
+        }
+    }
+    // the uses of what changed, each direct dependent scanned once for all the changes (TypeScript given the changed
+    // components' old sources, as `bitx impact`); a use's specifier (`lib`, `lib/sub`) names the component it's of:
+    // its package name, as `consumers` names it (package.json's `name`, else Bit's package name)
+    let all_changes: BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.iter().map(|(id, c)| (id.to_string(), c.clone())).collect();
+    let seed_strs: Vec<String> = all_changes.keys().cloned().collect();
+    let targets = bit_core::consumers::targets_for(&ws, &all_changes, &seed_strs, base.as_ref().map(|(commit, _)| commit.as_str()));
+    let mut owners: Vec<(String, &ComponentId)> = api
+        .keys()
+        .filter_map(|id| {
+            let e = by_id.get(id)?;
+            let name = bit_core::impact::read_package_json(&comp_dir(&ws, e))["name"].as_str().map(String::from);
+            Some((name.unwrap_or_else(|| bit_core::deps::detect::component_package_name(id)), id))
+        })
+        .collect();
+    // the longest name first: `@acme/ui` doesn't take `@acme/ui-kit`'s uses, nor `@acme/ui/sub`'s owner a shorter one
+    owners.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    let owner_of = |spec: &str| owners.iter().find(|(name, _)| spec == name || spec.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'))).map(|(_, id)| (*id).clone());
+    let mut uses: BTreeMap<ComponentId, Vec<Value>> = BTreeMap::new();
+    let scanned: BTreeSet<&ComponentId> = direct.values().flatten().collect();
+    for dependent in scanned {
+        let Some(de) = by_id.get(dependent) else { continue };
+        let ddir = comp_dir(&ws, de);
+        for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses {
+            let Some(id) = owner_of(&u.package) else { continue };
+            uses.entry(id).or_default().push(json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note }));
+        }
+    }
+    // bit.cloud's dependents of the changed components, broken down as `bitx impact` does
+    let remote_impact: Option<Result<bit_core::impact::Impact>> = remote.then(|| bit_core::impact::impact_for(&ws, &st, &seeds, st.lane.as_ref(), false));
+    // the package names of the changed components and their dependents: how a repository without Bit names them
+    let mut packages = Map::new();
+    let mut components = Vec::new();
+    for (id, changes) in &api {
+        let Some(e) = by_id.get(id) else { continue };
+        let dir = comp_dir(&ws, e);
+        let package_json = bit_core::impact::read_package_json(&dir);
+        if let Some(name) = bit_core::impact::package_name_in(&dir, &package_json) {
+            packages.insert(id.to_string(), json!(name));
+        }
+        // the entry as the comparison read it (a manifest's `types`/`exports` entry when measured from a revision)
+        let main_file = if base.is_some() { bit_core::api::entry_file_at(&dir, e.main_file(), &package_json) } else { e.main_file().to_string() };
+        let now = bit_core::api::package_api(&id.to_string(), &dir, &main_file);
+        let located = bit_core::api_locate::locate(&dir, &now, changes);
+        let changes_json: Vec<Value> = changes
+            .iter()
+            .zip(located)
+            .map(|(c, at)| {
+                let mut v = json!(c);
+                if let Some(at) = at {
+                    v["file"] = json!(path_str(&dir.join(&at.file)));
+                    v["line"] = json!(at.line);
+                    v["column"] = json!(at.column);
+                }
+                v
+            })
+            .collect();
+        let users: BTreeSet<String> = dependents.iter().filter(|(_, reached)| reached.contains(&id.to_string())).map(|(d, _)| d.to_string()).collect();
+        let mut comp = json!({
+            "id": id.to_string(),
+            "bump": bit_core::api::bump(changes),
+            "changes": changes_json,
+            "dependents": users,
+            "uses": uses.remove(id).unwrap_or_default(),
+        });
+        if let Some(names) = not_compared.get(&id.to_string()) {
+            comp["notCompared"] = json!(names);
+        }
+        // the dependents only bit.cloud knows: its count includes the workspace's own
+        if let Some(Ok(r)) = &remote_impact {
+            let on_cloud = r.changes.iter().find(|c| c.component_id.split('@').next() == Some(id.to_string().as_str())).map(|c| c.component_ids.iter().filter(|d| !users.contains(d.split('@').next().unwrap_or(d))).count()).unwrap_or(0);
+            comp["remoteDependents"] = json!(on_cloud);
+        }
+        components.push(comp);
+    }
+    for id in dependents.keys().filter(|id| !api.contains_key(*id)) {
+        if let Some(name) = by_id.get(id).and_then(|e| bit_core::impact::package_name(&comp_dir(&ws, e))) {
+            packages.insert(id.to_string(), json!(name));
+        }
+    }
+    let mut out = json!({ "components": components, "base": base_label, "packages": packages });
+    match remote_impact {
+        // the breakdown: your scope, the rest of your organization (by scope), other organizations
+        Some(Ok(r)) => {
+            let entities = |list: &[bit_core::impact::ImpactEntity]| list.iter().map(|x| json!({ "id": x.id, "count": x.count })).collect::<Vec<_>>();
+            out["remote"] = json!({
+                "total": r.total,
+                "laneScope": r.lane_scope,
+                "inScope": r.components.len(),
+                "scopes": entities(&r.scopes),
+                "accounts": entities(&r.accounts),
+                "publicOnly": r.public_only,
+                "error": r.remote_error,
+            });
+        }
+        Some(Err(e)) => out["remote"] = json!({ "error": e.to_string() }),
+        None => {}
+    }
+    Ok(out)
+}
+
 fn join_linux(dir: &str, rel: &str) -> String {
     match dir {
         "" | "." => rel.to_string(),
@@ -706,7 +865,7 @@ fn config_for_diff(version: &Value, modified: &[String]) -> Value {
 }
 
 /// The workspace's Version of each entry (as snap would build it), with the model it came from.
-fn built(ws: &Workspace, bitmap: &BitMap, entries: &[&BitMapEntry]) -> Result<Vec<(ComponentId, bit_core::show::Built)>> {
+pub(crate) fn built(ws: &Workspace, bitmap: &BitMap, entries: &[&BitMapEntry]) -> Result<Vec<(ComponentId, bit_core::show::Built)>> {
     let ctx = bit_core::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
@@ -919,10 +1078,10 @@ fn lane_diff_for_ide(ws: &Workspace, r: &bit_core::lane_diff::LaneDiffReport) ->
 
 // ---- file history ----
 
-struct FileLog {
-    file_hash: String,
-    parent_file_hash: Option<String>,
-    json: Value,
+pub(crate) struct FileLog {
+    pub(crate) file_hash: String,
+    pub(crate) parent_file_hash: Option<String>,
+    pub(crate) json: Value,
 }
 
 /// The component and the component-relative path of a workspace file.
@@ -946,7 +1105,7 @@ fn file_in_component(ws: &Workspace, bitmap: &BitMap, file: &str) -> Option<(Str
 
 /// legacy's getFileHistoryHashes: the versions that changed the file, oldest first, with the file's hash and its
 /// hash in the parent.
-fn file_history(file: &str) -> Result<Vec<FileLog>> {
+pub(crate) fn file_history(file: &str) -> Result<Vec<FileLog>> {
     let ws = workspace()?;
     let bitmap = ws.bitmap()?;
     let Some((id, rel)) = file_in_component(&ws, &bitmap, file) else { return Ok(vec![]) };

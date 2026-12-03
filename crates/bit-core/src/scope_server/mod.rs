@@ -23,6 +23,7 @@
 pub mod npm;
 
 use std::io::Read;
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,9 +68,9 @@ pub fn serve(opts: &ServeOptions, ready: impl FnOnce(&ScopeServer)) -> Result<()
         .scope_json()?
         .and_then(|sj| sj["name"].as_str().map(String::from))
         .filter(|n| !n.is_empty())
-        .ok_or_else(|| anyhow!("{} is not a bare scope (no scope name in its scope.json): create one with `bitx init --bare <name>`", dir.display()))?;
+        .ok_or_else(|| anyhow!("{} is not a bare scope (no scope name in its scope.json): create one with `{BIT} init --bare <name>`", dir.display()))?;
     if dir.join(".bitmap").exists() || dir.join("workspace.jsonc").exists() {
-        bail!("{} is a workspace: `bitx scope serve` serves a bare scope directory (`bitx init --bare <name>`)", dir.display());
+        bail!("{} is a workspace: `{BIT} scope serve` serves a bare scope directory (`{BIT} init --bare <name>`)", dir.display());
     }
     let listener = std::net::TcpListener::bind((opts.host.as_str(), opts.port)).with_context(|| format!("listening on {}:{}", opts.host, opts.port))?;
     let addr = listener.local_addr()?;
@@ -410,7 +411,7 @@ pub fn scope_dir(arg: Option<&Path>) -> Result<PathBuf> {
     if dir.join("scope.json").is_file() {
         return Ok(dir);
     }
-    bail!("{} is not a bare scope (no scope.json): create one with `bitx init --bare <name>`", dir.display())
+    bail!("{} is not a bare scope (no scope.json): create one with `{BIT} init --bare <name>`", dir.display())
 }
 
 #[cfg(test)]

@@ -1,7 +1,10 @@
 // bitx start's preview host: an env's own preview (its dev server), run from its package without Bit's runtime.
-// argv: <mode probe|serve|build> <workspace root> <job json file>
+// argv: <mode probe|serve|build> <workspace root> <job: a JSON file, or JSON itself>
 //   probe: [{ id, dir }] → one JSON line per env: { id, devEnvId, mounter, docsTemplate, hostDependencies, previewConfig } | { id, error }
-//   serve: { id, related, dir, entry, port, hostDependencies } → JSON lines { event: listening|compiling|done, … }
+//   serve: { id, dir, isDefault } → loads the env, then reads the rest of its job as the first line on stdin
+//     ({ id, related, dir, entry, port, hostDependencies, … }) → JSON lines { event: listening|compiling|done, … }.
+//     bitx starts it before it has loaded the workspace (the env's code takes seconds to load), and sends the job
+//     once it knows the server's entries and port.
 // What the env's code reaches for is what Bit's ServiceHandlerContext gives it: envId, createLogger,
 // getAspect(workspace | pubsub).
 
@@ -53,6 +56,7 @@ function mdxHint(e, context) {
   if (at < 0) return msg;
   return `${msg}\n  → ${path.basename(file)} line ${at + 1}: ${lines[at].trim()}\n    code-block attributes are read as JSX: quote the value (live="true") or drop it (live)`;
 }
+let reported = false;
 class WebpackBitReporterPlugin {
   apply(compiler) {
     compiler.hooks.invalid.tap('bitx', () => out({ event: 'compiling' }));
@@ -62,6 +66,8 @@ class WebpackBitReporterPlugin {
       const messages = (info.errors || []).map((e) => mdxHint(e, context));
       // every error, in full, to the log (the terminal shows the first)
       for (const m of messages) process.stderr.write(`[compile error] ${m}\n\n`);
+      if (!reported) process.stderr.write(`[preview] ${job && job.id}: first build ${stats.endTime - stats.startTime} ms (${Math.round(process.uptime() * 1000)} ms after the process started)\n`);
+      reported = true;
       out({ event: 'done', ms: stats.endTime - stats.startTime, errors: messages.length, warnings: (info.warnings || []).length, message: messages[0] ? messages[0].slice(0, 400) : undefined });
     });
   }
@@ -85,34 +91,112 @@ function refreshAllLocal(rules) {
   }
 }
 
-// rspack's persistent cache for a dev server, per env (node_modules/.cache/bitx/rspack/<env>): a restart's first
-// build reads the modules unchanged since the last one instead of building them all again - most of a preview's
-// wait. Its own when the env's config sets one; BITX_PREVIEW_CACHE=0 turns it off.
-// webpack envs (the mdx env) get webpack's filesystem cache the same way (node_modules/.cache/bitx/webpack/<env>):
-// their first build otherwise takes most of a minute on every start.
-function persistentCache(c, i, rspack) {
+// The bundler's persistent cache for a dev server, per env (node_modules/.cache/bitx/<bundler>/<env>-<n>): a
+// restart's first build reads the modules unchanged since the last one instead of building them all again - most of
+// a preview's wait. Its own when the env's config sets one; BITX_PREVIEW_CACHE=0 turns it off.
+// rspack 1.x keeps it under `experiments.cache` (from 1.2; its top-level `cache` is only a boolean - an object there
+// was a memory cache, so every start built everything again), rspack 2 under `cache`; webpack envs (the mdx env) get
+// webpack's filesystem cache.
+// What decides a cached module beyond its own files - the config's loaders, rules, aliases and plugins, this host,
+// the bundler's version - is the cache's version: a config built differently (an env upgraded, a dependency
+// reinstalled with other options) starts a fresh cache instead of reusing modules built another way.
+function persistentCache(c, i, bundler) {
   if (process.env.BITX_PREVIEW_CACHE === '0') return;
+  const { rspack, version: bundlerVersion } = bundler;
   // (turned off, or the env's own - a webpack env asking for its in-memory cache, webpack's default, gets this one)
   if (c.cache === false || (c.cache && typeof c.cache === 'object' && (rspack || c.cache.type !== 'memory'))) return;
+  const [major, minor] = String(bundlerVersion || '').split('.').map((n) => parseInt(n, 10));
+  // rspack before 1.2 has no persistent cache
+  if (rspack && !(major >= 2 || (major === 1 && minor >= 2))) return;
+  if (rspack && major < 2 && c.experiments && c.experiments.cache !== undefined && c.experiments.cache !== true) return;
   const id = String(job.id || 'preview');
   // (named by bitx, which clears it: see clear_build_cache)
   const name = `${job.cacheName || 'preview'}-${i}`;
-  const version = `${id}|2`; // (bumped: a cache from before the snapshot below kept components as they were)
-  c.cache = rspack
-    ? { type: 'persistent', name, version, storage: { type: 'filesystem', directory: path.join(wsRoot, 'node_modules', '.cache', 'bitx', 'rspack') } }
-    : { type: 'filesystem', name, version, cacheDirectory: path.join(wsRoot, 'node_modules', '.cache', 'bitx', 'webpack') };
+  const version = `${id}|3|${configHash(c, bundlerVersion)}`;
+  const dir = path.join(wsRoot, 'node_modules', '.cache', 'bitx', rspack ? 'rspack' : 'webpack');
   // only pnpm's store is the package manager's (a package there changes only with its version): the workspace's
-  // components compile into node_modules/<package>/dist, and by rspack's default (all of node_modules managed) a
+  // components compile into node_modules/<package>/dist, and by the bundlers' default (all of node_modules managed) a
   // component changed while no dev server ran was served from the cache as it was
   // (webpack takes the managed directory from the regex's first group)
-  c.snapshot = { ...(c.snapshot || {}), managedPaths: [/^(.+?[\\/]node_modules[\\/]\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])/] };
+  const managedPaths = [/^(.+?[\\/]node_modules[\\/]\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])/];
+  if (rspack) cacheDirs.push(path.join(dir, name));
+  if (rspack && major < 2) {
+    c.cache = true;
+    c.experiments = { ...(c.experiments || {}), cache: { type: 'persistent', version, snapshot: { managedPaths }, storage: { type: 'filesystem', directory: path.join(dir, name) } } };
+  } else if (rspack) {
+    c.cache = { type: 'persistent', version, snapshot: { managedPaths }, storage: { type: 'filesystem', directory: path.join(dir, name) } };
+  } else {
+    c.cache = { type: 'filesystem', name, version, cacheDirectory: dir };
+    c.snapshot = { ...(c.snapshot || {}), managedPaths };
+  }
 }
 
-function devConfig(config, rspack) {
+// rspack keeps each cache version in a directory of its own (<cache dir>/<version digest>) and never removes one: a
+// config built differently since (an env upgraded) left the old one behind, hundreds of MB. Once a dev server's
+// first build is done, the versions there unused for a day go - not the newest (this one), nor one another start
+// may be using.
+const cacheDirs = [];
+function pruneCacheVersions() {
+  const DAY = 24 * 60 * 60 * 1000;
+  for (const dir of cacheDirs.splice(0)) {
+    // (a version's last use: its newest entry - rspack rewrites its storage_meta on every save, and a directory's
+    // own time changes only when an entry is added or removed)
+    const used = (p) => Math.max(fs.statSync(p).mtimeMs, ...fs.readdirSync(p).map((n) => fs.statSync(path.join(p, n)).mtimeMs));
+    let versions;
+    try {
+      versions = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.')).map((e) => ({ p: path.join(dir, e.name), t: used(path.join(dir, e.name)) }));
+    } catch {
+      continue;
+    }
+    const newest = Math.max(...versions.map((v) => v.t));
+    for (const v of versions) {
+      if (v.t < newest && Date.now() - v.t > DAY) fs.rm(v.p, { recursive: true, force: true }, () => {});
+    }
+  }
+}
+
+// A digest of what in a bundler config decides how modules build: every option but those that only say where the
+// build starts and how it's served (entries - files, which the cache tracks itself - the dev server, logging, the
+// cache), with functions by their source, regular expressions by theirs and plugins by their class and options.
+// Nothing here may change between two starts of the same config (a port, a process id): the cache would never hit.
+function configHash(c, bundlerVersion) {
+  const seen = new WeakSet();
+  const skip = new Set(['entry', 'devServer', 'infrastructureLogging', 'cache', 'stats', 'watchOptions']);
+  const walk = (v, depth) => {
+    if (v === null || v === undefined) return v === null ? null : '[undefined]';
+    if (typeof v === 'function') return `[fn ${v.name || ''} ${String(v).slice(0, 2000)}]`;
+    if (typeof v !== 'object') return v;
+    if (v instanceof RegExp) return `[re ${String(v)}]`;
+    if (seen.has(v) || depth > 8) return '[seen]';
+    seen.add(v);
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    const out = {};
+    const cls = v.constructor && v.constructor !== Object ? v.constructor.name : undefined;
+    if (cls) out['[class]'] = cls;
+    for (const k of Object.keys(v).sort()) {
+      if (depth === 0 && skip.has(k)) continue;
+      out[k] = walk(v[k], depth + 1);
+    }
+    return out;
+  };
+  let text;
+  try {
+    text = JSON.stringify(walk(c, 0));
+  } catch (e) {
+    // (unreadable: a cache that holds only for this start)
+    text = `${Date.now()}-${Math.random()}`;
+  }
+  let host = '';
+  try {
+    host = fs.readFileSync(__filename, 'utf8');
+  } catch {}
+  return require('crypto').createHash('sha1').update(`${bundlerVersion}\n${process.version}\n${host}\n${text}`).digest('hex').slice(0, 16);
+}
+
+function devConfig(config, bundler) {
   const all = Array.isArray(config) ? config : [config];
   for (const [i, c] of all.entries()) {
     if (c && typeof c === 'object') {
-      persistentCache(c, i, rspack);
       c.optimization = { ...(c.optimization || {}), concatenateModules: false };
       if (c.module) refreshAllLocal(c.module.rules);
       // React Refresh's error overlay: an env's overlay module can predate the plugin's interface (refresh
@@ -123,7 +207,10 @@ function devConfig(config, rspack) {
       for (const p of c.plugins || []) {
         const ov = p && p.constructor && /ReactRefresh/i.test(p.constructor.name) && p.options && p.options.overlay;
         if (ov && typeof ov === 'object' && ov.module && !String(ov.module).includes('bitx-refresh-overlay')) {
-          const dir = path.join(require('os').tmpdir(), `bitx-refresh-overlay-${process.pid}`, 'node_modules');
+          // (named by the module it wraps, not this process: the shim's path is part of the config the persistent
+          // cache is keyed on)
+          const tag = require('crypto').createHash('sha1').update(String(ov.module)).digest('hex').slice(0, 12);
+          const dir = path.join(require('os').tmpdir(), `bitx-refresh-overlay-${tag}`, 'node_modules');
           fs.mkdirSync(dir, { recursive: true });
           const shim = path.join(dir, 'overlay.mjs');
           const fns = ['showCompileError', 'clearCompileError', 'handleRuntimeError', 'clearRuntimeErrors'];
@@ -134,14 +221,20 @@ function devConfig(config, rspack) {
           const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
           const rel = path.relative(real(dir), real(String(ov.module)));
           const spec = path.isAbsolute(rel) ? String(ov.module) : (rel.startsWith('.') ? rel : `./${rel}`).split(path.sep).join('/');
-          fs.writeFileSync(
-            shim,
+          const src =
             `import * as ns from ${JSON.stringify(spec)};\n` +
-              `const m = Object.assign({}, ns.default && typeof ns.default === 'object' ? ns.default : {}, ns);\n` +
-              `const noop = () => {};\n` +
-              fns.map((f) => `export const ${f} = typeof m.${f} === 'function' ? m.${f} : noop;\n`).join('') +
-              `export default { ${fns.join(', ')} };\n`
-          );
+            `const m = Object.assign({}, ns.default && typeof ns.default === 'object' ? ns.default : {}, ns);\n` +
+            `const noop = () => {};\n` +
+            fns.map((f) => `export const ${f} = typeof m.${f} === 'function' ? m.${f} : noop;\n`).join('') +
+            `export default { ${fns.join(', ')} };\n`;
+          // (shared by dev servers starting together: written whole, by a rename, and only when it differs)
+          let had;
+          try { had = fs.readFileSync(shim, 'utf8'); } catch {}
+          if (had !== src) {
+            const tmp = `${shim}.${process.pid}.tmp`;
+            fs.writeFileSync(tmp, src);
+            fs.renameSync(tmp, shim);
+          }
           ov.module = shim;
         }
       }
@@ -149,6 +242,8 @@ function devConfig(config, rspack) {
       const alias = (c.resolve && c.resolve.alias) || {};
       const shown = Object.keys(alias).filter((k) => /^(react|react-dom|@mdx-js\/react)\b/.test(k)).map((k) => `${k} -> ${alias[k]}`);
       if (shown.length) process.stderr.write(`[aliases] ${shown.join('\n          ')}\n`);
+      // last: the cache is keyed on the config as it builds
+      persistentCache(c, i, bundler);
     }
   }
   return config;
@@ -180,12 +275,20 @@ function invalidate(files) {
     if (mine.length) w.invalidateWithChangesAndRemovals(new Set(mine), new Set());
   }
 }
+// stdin's lines: the first is the dev server's job (serve), the rest bitx's word that files changed
+let onJob = null;
 function listenForChanges() {
   require('readline')
     .createInterface({ input: process.stdin })
     .on('line', (line) => {
       try {
         const m = JSON.parse(line);
+        if (onJob) {
+          const f = onJob;
+          onJob = null;
+          f(m);
+          return;
+        }
         if (Array.isArray(m.invalidate)) invalidate(m.invalidate);
       } catch (e) {
         process.stderr.write(`[bitx] ${e}
@@ -198,8 +301,16 @@ function wrapRspack(core, rspack) {
   const orig = typeof core === 'function' ? core : core.rspack;
   if (typeof orig !== 'function') return core;
   const fn = function (config, ...rest) {
-    const compiler = orig.call(this, devConfig(config, rspack), ...rest);
+    const compiler = orig.call(this, devConfig(config, { rspack: !!rspack, version: core.rspackVersion || core.version || '' }), ...rest);
     if (rspack) track(compiler);
+    if (rspack && compiler && compiler.hooks && compiler.hooks.done) {
+      let pruned = false;
+      compiler.hooks.done.tap('bitx-cache-prune', () => {
+        if (pruned) return;
+        pruned = true;
+        setTimeout(pruneCacheVersions, 5000).unref();
+      });
+    }
     return compiler;
   };
   Object.assign(fn, core);
@@ -242,7 +353,7 @@ Module._load = function (request, ...rest) {
   return m;
 };
 process.chdir(wsRoot);
-const job = JSON.parse(fs.readFileSync(jobFile, 'utf8'));
+let job = /^\s*[[{]/.test(jobFile) ? JSON.parse(jobFile) : JSON.parse(fs.readFileSync(jobFile, 'utf8'));
 
 // bitx's default preview, for components whose env runs only on Bit's runtime (core envs, older aspect envs):
 // the rspack React preview modern envs use, set up the way bitdev's node env sets it up
@@ -279,12 +390,15 @@ function envContext(id, pub) {
     return { info: log, warn: log, error: log, debug: () => {}, trace: () => {}, console: log, consoleSuccess: log, consoleFailure: log, consoleWarning: log, setStatusLine: () => {}, clearStatusLine: () => {}, off: () => {}, on: () => {}, createLongProcessLogger: () => ({ logProgress: () => {}, end: () => {} }) };
   };
   // node_modules paths webpack may treat as immutable: everything but the workspace's component packages
-  // (Bit's generateNodeModulesPattern for webpack, pnpm layout)
-  const packages = (job && job.packages) || [];
-  const managed = packages.length
-    ? [new RegExp(`^(.+?[\\/]node_modules[\\/]\\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/](?!(${packages.map((p) => p.replace(/\//g, '[\\/]')).join('|')}))).+`)]
-    : [];
-  const workspace = { path: wsRoot, getComponentPathsRegExps: () => managed };
+  // (Bit's generateNodeModulesPattern for webpack, pnpm layout) - the job's when asked (a dev server's job comes
+  // after its env is loaded)
+  const managed = () => {
+    const packages = (job && job.packages) || [];
+    return packages.length
+      ? [new RegExp(`^(.+?[\\/]node_modules[\\/]\\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/](?!(${packages.map((p) => p.replace(/\//g, '[\\/]')).join('|')}))).+`)]
+      : [];
+  };
+  const workspace = { path: wsRoot, getComponentPathsRegExps: () => managed() };
   const pubsub = { pub: pub || (() => {}), sub: () => {} };
   const aspects = { 'teambit.workspace/workspace': workspace, 'teambit.harmony/pubsub': pubsub };
   return {
@@ -323,11 +437,35 @@ async function serve() {
   // from the start, not once listening: its first build can take minutes, and a bitx gone meanwhile (a closed
   // terminal, a kill) left the server building - and serving - on its own
   exitWithParent();
-  listenForChanges();
-  const { id, related, dir, entry, port, hostDependencies, isDefault, hostRootDir } = job;
-  const ctx = envContext(id);
-  const env = loadEnv(dir, isDefault);
+  const t0 = Date.now();
+  const ctx = envContext(job.id);
+  const env = loadEnv(job.dir, job.isDefault);
   const preview = env.preview()(ctx);
+  const loaded = Date.now();
+  // the rest of the job, from bitx: the env it was started for (bitx sends a job only to a process loading its env)
+  const pre = job;
+  job = await new Promise((resolve) => {
+    onJob = resolve;
+    listenForChanges();
+  });
+  if (job.id !== pre.id || job.dir !== pre.dir || !!job.isDefault !== !!pre.isDefault) throw new Error(`a job for ${job.id} sent to the dev server loading ${pre.id}`);
+  // started before bitx compiled (`recompiled`: the component packages it rewrote since, real paths): code loaded from
+  // one of them - a workspace env, a component it imports - may be the old build. Said, and bitx starts a new process
+  const recompiled = (job.recompiled || []).filter(Boolean);
+  if (recompiled.length) {
+    const within = (f) => recompiled.some((d) => f === d || f.startsWith(d.endsWith(path.sep) ? d : d + path.sep));
+    let envReal = job.dir;
+    try { envReal = fs.realpathSync(job.dir); } catch {}
+    const hit = within(envReal) ? envReal : Object.keys(require.cache).find(within);
+    if (hit) {
+      // (exiting once it's written: a pipe's write is asynchronous on macOS)
+      process.stdout.write(JSON.stringify({ event: 'stale', file: hit }) + '\n', () => process.exit(0));
+      return;
+    }
+  }
+  // (the log says where a server's start went: loading the env, waiting for bitx, building)
+  process.stderr.write(`[preview] ${job.id}: env loaded in ${loaded - t0} ms, job ${Date.now() - loaded} ms later\n`);
+  const { id, related, dir, entry, port, hostDependencies, hostRootDir } = job;
   const devServerContext = {
     id,
     entry,

@@ -15,7 +15,7 @@ pub fn known_dirs() -> Vec<(&'static str, PathBuf)> {
     let legacy = GlobalConfig::legacy_dir();
     let capsules = GlobalConfig::load().get("global_capsules_base_dir").map(PathBuf::from).unwrap_or_else(|| legacy.join("capsules"));
     let bitx = crate::platform::bitx_dir();
-    let store = std::env::var_os("BITX_STORE").map(PathBuf::from).unwrap_or_else(|| bitx.join("store"));
+    let store = crate::platform::store_dir();
     vec![
         ("Global Dir", root.clone()),
         ("Log file", legacy.join("logs").join("debug.log")),

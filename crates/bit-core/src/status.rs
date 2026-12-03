@@ -1,6 +1,7 @@
 //! Workspace status (compat mode), mirroring scopes/component/status/status.main.runtime.ts.
 
 use std::collections::{HashMap, HashSet};
+use crate::program::BIT;
 
 use anyhow::Result;
 use rayon::prelude::*;
@@ -287,7 +288,15 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
         let mut synced = false;
         for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()) {
             let id = e.id();
-            let Some(model) = ModelComponent::load(r, &id).ok().flatten() else { continue };
+            let model = match ModelComponent::load(r, &id) {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                // unreadable isn't missing: .bitmap isn't synced from it, and that's said
+                Err(err) => {
+                    eprintln!(" ⚠ {id}: its component object in the local scope couldn't be read ({err:#}): .bitmap left as it is");
+                    continue;
+                }
+            };
             let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
             let exported = model.value["remotes"].as_array().is_some_and(|a| !a.is_empty());
             let new = e.is_new();
@@ -305,29 +314,43 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
         }
         // a version the scope doesn't have (a reset dropped it, .bitmap kept): back to the scope's head (legacy) - the
         // models read in parallel, the entries checked in order
-        let models: Vec<Option<ModelComponent>> =
-            bitmap.entries.par_iter().map(|e| if !e.is_new() && !e.version().is_empty() { ModelComponent::load(r, &e.id()).ok().flatten() } else { None }).collect();
+        let models: Vec<Option<_>> = bitmap.entries.par_iter().map(|e| (!e.is_new() && !e.version().is_empty()).then(|| ModelComponent::load(r, &e.id()))).collect();
         for (e, model) in bitmap.entries.iter_mut().zip(models) {
-            if e.is_new() || e.version().is_empty() {
-                continue;
-            }
-            let Some(model) = model else {
-                // tagged here, never exported, and the scope lost it (re-initialized): new again (legacy)
-                if e.scope().is_empty() {
-                    if let Some(o) = e.value.as_object_mut() {
-                        o.insert("version".into(), "".into());
-                        synced = true;
+            let Some(model) = model else { continue };
+            let model = match model {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    // tagged here, never exported, and the scope lost it (re-initialized): new again (legacy)
+                    if e.scope().is_empty() {
+                        if let Some(o) = e.value.as_object_mut() {
+                            o.insert("version".into(), "".into());
+                            synced = true;
+                        }
                     }
+                    continue;
                 }
-                continue;
+                // unreadable isn't missing: the entry isn't reset to new, and that's said
+                Err(err) => {
+                    eprintln!(" ⚠ {}: its component object in the local scope couldn't be read ({err:#}): .bitmap left as it is", e.id());
+                    continue;
+                }
             };
             if model.resolve(e.version()).is_some() {
                 continue;
             }
             // the remote has that version: the objects are outdated, not .bitmap - left as it is, and the component
             // status says it's pending import (legacy ComponentsPendingImport: listed, not an error)
-            if !e.scope().is_empty() && remote_has_tag(&e.id(), e.version()) {
-                continue;
+            if !e.scope().is_empty() {
+                match remote_has_tag(&e.id(), e.version()) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    // the remote couldn't say (offline, auth): .bitmap is left as it is - a version pulled from git
+                    // isn't reverted to the local head because the remote couldn't be asked
+                    Err(err) => {
+                        eprintln!(" ⚠ {}@{} isn't in the local scope and its remote couldn't be asked ({err:#}): .bitmap left as it is ({BIT} import fetches it)", e.id(), e.version());
+                        continue;
+                    }
+                }
             }
             let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
             if let Some(o) = e.value.as_object_mut() {
@@ -350,17 +373,22 @@ fn dir_has_any_file(dir: &std::path::Path) -> bool {
 /// A .bitmap version the local scope lacks that the component's remote has: the objects are outdated (legacy
 /// ComponentsPendingImport, which asks the remote too). Unreachable, or the remote lacks it too: fine.
 pub(crate) fn ensure_not_pending_import(id: &ComponentId, version: &str) -> Result<()> {
-    if remote_has_tag(id, version) {
-        anyhow::bail!("your workspace has outdated objects. please use \"bitx import\" to pull the latest objects from the remote scope\n(specifically: {id}@{version})");
+    if remote_has_tag(id, version).unwrap_or(false) {
+        anyhow::bail!("your workspace has outdated objects. please use \"{BIT} import\" to pull the latest objects from the remote scope\n(specifically: {id}@{version})");
     }
     Ok(())
 }
 
-/// Whether the component's remote scope has the tag `version`. Unreachable: false.
-fn remote_has_tag(id: &ComponentId, version: &str) -> bool {
+/// Whether the component's remote scope has the tag `version`: a remote answering that it doesn't have the component
+/// (or the scope) is `false`; one that couldn't be asked (unreachable, refused) is the error.
+fn remote_has_tag(id: &ComponentId, version: &str) -> Result<bool> {
     let opts = serde_json::json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": true });
-    let Ok(fetched) = crate::remote::Remote::new().fetch(&id.scope, &[id.object_hash()], opts) else { return false };
-    fetched.iter().filter(|f| f.object.kind == crate::object::ObjectType::Component).filter_map(|f| f.object.json_value().ok()).any(|c| c["versions"][version].is_string())
+    let fetched = match crate::remote::Remote::new().fetch(&id.scope, &[id.object_hash()], opts) {
+        Ok(f) => f,
+        Err(e) if !crate::remote::is_unreachable(&e) && format!("{e:#}").to_lowercase().contains("not found") => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(fetched.iter().filter(|f| f.object.kind == crate::object::ObjectType::Component).filter_map(|f| f.object.json_value().ok()).any(|c| c["versions"][version].is_string()))
 }
 
 fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
@@ -374,7 +402,9 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let t0 = std::time::Instant::now();
     let lap = |what: &str| crate::progress::log(&format!("status: {what} at {} ms", t0.elapsed().as_millis()));
     let mut bitmap = ws.bitmap()?;
-    let repo = Repository::open(&ws.scope_path).ok();
+    // no scope yet is no scope; one that can't be opened (an interrupted commit that can't be recovered) is an error,
+    // not every component pending import
+    let repo = if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() { Some(Repository::open(&ws.scope_path)?) } else { None };
     if let Some(r) = &repo {
         // (read-only: the synced .bitmap isn't written, so it's the one in memory)
         if sync_bitmap_with_scope(ws, &mut bitmap, r)? && !crate::read_only::on() {
@@ -921,10 +951,11 @@ fn component_status(
         }
         let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
         let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
-        if let Ok((fs_c, issues)) = from_filesystem(ctx, entry, &files, &hashes, &empty) {
-            st.issues = issues;
-            st.fs_component_deps = fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect();
-        }
+        // (an error detecting them is the status's, as for a snapped component: no dependencies would drop it from
+        // its dependencies' dependents, and no issues would let it be snapped)
+        let (fs_c, issues) = from_filesystem(ctx, entry, &files, &hashes, &empty).map_err(|e| anyhow::anyhow!("{}: detecting its dependencies: {e:#}", st.id))?;
+        st.issues = issues;
+        st.fs_component_deps = fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect();
         // the same link/dist warnings as a snapped component (legacy reports them for new ones too); never for
         // the workspace root, it isn't linked or compiled
         if crate::toolchain::Toolchain::of(&ws.root, &dir).is_none() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
@@ -1131,7 +1162,7 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
         version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
     // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
     if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
-        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running bitx import --all-history to fix the corrupted objects", repo.object_path(h).display());
+        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running {BIT} import --all-history to fix the corrupted objects", repo.object_path(h).display());
     }
     // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
     // (a nested map makes a broken nested workspace), so its absence isn't a change
@@ -1157,7 +1188,8 @@ fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache,
 /// changes. Writes nothing but the file-hash cache.
 pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId>)> {
     let bitmap = ws.bitmap()?;
-    let repo = Repository::open(&ws.scope_path).ok();
+    // (as `status`: no scope yet is no scope, one that can't be opened is an error - not every component unmodified)
+    let repo = if ws.scope_path.join("objects").is_dir() || ws.scope_path.join("scope.json").is_file() { Some(Repository::open(&ws.scope_path)?) } else { None };
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
@@ -1171,11 +1203,13 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
             if e.version().is_empty() {
                 return Ok((id, true, false));
             }
-            // (legacy: no version in the scope - nothing to compare with - isn't modified)
-            let version = repo.as_ref().and_then(|r| {
-                ModelComponent::load(r, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(r, &h).ok().flatten()).map(|v| (r, v))
-            });
-            let Some((r, version)) = version else { return Ok((id, false, false)) };
+            // (legacy: no version in the scope - nothing to compare with - isn't modified; an object that can't be read
+            // is an error, not "unmodified")
+            let Some(r) = repo.as_ref() else { return Ok((id, false, false)) };
+            let unreadable = |err: anyhow::Error| anyhow::anyhow!("{id}: its objects in the local scope couldn't be read: {err:#}");
+            let Some(model) = ModelComponent::load(r, &id).map_err(unreadable)? else { return Ok((id, false, false)) };
+            let Some(hash) = model.resolve(e.version()) else { return Ok((id, false, false)) };
+            let Some(version) = Version::load(r, &hash).map_err(unreadable)? else { return Ok((id, false, false)) };
             if !ws.root.join(e.root_dir()).is_dir() {
                 return Ok((id, false, false));
             }

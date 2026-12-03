@@ -1,0 +1,425 @@
+// @bit-no-check - runs with the consumer's (else the workspace's) typescript: not bit-core's own dependency
+// bitx impact --repo worker: which of a consumer's files stop compiling because of the workspace's changes, and where.
+// The consumer's code is type-checked twice with its own compiler options (the nearest tsconfig.json, else strict
+// defaults): once against the workspace as it is now, and once with the changed components' files as they were
+// (their old sources read in place of the new ones - every other file, and every module resolution, the same).
+// Only the files whose imports reach a changed component are checked, and only those with errors now are checked
+// against the old sources; an error at a position and code the old sources have too isn't the change's.
+// stdin: {"root", "files": [abs], "wsRoot", "outside": bool, "packages": [[name, dir, main|null]],
+//         "overlays": [{"dir": abs, "files": {rel: text}}]}
+//   → stdout: {"version", "checked": [abs], "diags": [{"file", "line", "code", "msg", "spec", "export"}], "ms": {}}
+'use strict';
+const { createRequire } = require('module');
+const fs = require('fs');
+const path = require('path');
+
+function loadTypeScript(roots) {
+  let last;
+  for (const root of roots) {
+    try {
+      return createRequire(path.join(root, 'package.json'))('typescript');
+    } catch (e) {
+      last = e;
+    }
+  }
+  for (const root of roots) {
+    try {
+      const bit = fs.realpathSync(path.join(root, 'node_modules', '@teambit', 'bit'));
+      const tsAspect = require.resolve('@teambit/typescript', { paths: [bit] });
+      return require(require.resolve('typescript', { paths: [path.dirname(tsAspect)] }));
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw last || new Error('no typescript');
+}
+
+const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const realCache = new Map();
+function real(p) {
+  let r = realCache.get(p);
+  if (r === undefined) {
+    try {
+      r = fs.realpathSync.native(p);
+    } catch {
+      r = p;
+    }
+    realCache.set(p, r);
+  }
+  return r;
+}
+const under = (p, dir) => p === dir || p.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+
+let input = '';
+process.stdin.on('data', (d) => (input += d));
+process.stdin.on('end', () => {
+  const req = JSON.parse(input);
+  let ts;
+  try {
+    ts = loadTypeScript([req.root, req.wsRoot]);
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ error: `typescript isn't installed: ${e.message}` }));
+    return;
+  }
+  try {
+    process.stdout.write(JSON.stringify(run(ts, req)));
+  } catch (e) {
+    process.stdout.write(JSON.stringify({ version: ts.version, error: String((e && e.stack) || e) }));
+  }
+});
+
+function run(ts, req) {
+  const t0 = Date.now();
+  const wsRoot = real(req.wsRoot);
+  const overlays = req.overlays.map((o) => ({ dir: real(o.dir), files: new Map(Object.entries(o.files)) }));
+  const packages = req.packages.map(([name, dir, main]) => ({ name, dir: real(dir), main: main && path.join(real(dir), main) }));
+  // the old source of a path in a changed component: its text, null (not a file then), or undefined (not overlaid)
+  const overlaid = (p) => {
+    if (!CODE.test(p)) return undefined;
+    for (const o of overlays) {
+      let r = under(p, o.dir) ? p : undefined;
+      if (r === undefined && fs.existsSync(p)) {
+        const rp = real(p);
+        if (under(rp, o.dir)) r = rp;
+      }
+      if (r !== undefined) {
+        const rel = path.relative(o.dir, r).split(path.sep).join('/');
+        return o.files.has(rel) ? o.files.get(rel) : null;
+      }
+    }
+    return undefined;
+  };
+  const inOverlay = (p) => overlays.some((o) => under(p, o.dir));
+
+  // the consumer's files by their compiler options: the nearest tsconfig.json up to its root
+  const root = real(req.root);
+  const configs = new Map();
+  const optionsFor = (file) => {
+    let d = path.dirname(file);
+    for (;;) {
+      const c = path.join(d, 'tsconfig.json');
+      if (configs.has(c)) return configs.get(c);
+      if (fs.existsSync(c)) {
+        const read = ts.readConfigFile(c, ts.sys.readFile);
+        const opts = read.error ? null : ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(c)).options;
+        configs.set(c, opts);
+        if (opts) return opts;
+      }
+      if (d === root || !under(d, root)) break;
+      const up = path.dirname(d);
+      if (up === d) break;
+      d = up;
+    }
+    return null;
+  };
+  const defaults = {
+    strict: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler || ts.ModuleResolutionKind.NodeJs,
+    jsx: ts.JsxEmit.ReactJSX,
+    esModuleInterop: true,
+    allowImportingTsExtensions: true,
+    resolveJsonModule: true,
+    types: [],
+  };
+  const fixed = (o) => ({ ...o, noEmit: true, skipLibCheck: true, incremental: false, composite: false, declaration: false, declarationMap: false, emitDeclarationOnly: false, sourceMap: false, tsBuildInfoFile: undefined, rootDir: undefined, outDir: undefined, configFilePath: undefined });
+  const groups = new Map();
+  const given = new Map();
+  for (const f of req.files) {
+    const rf = real(f);
+    given.set(rf, f);
+    const opts = fixed(optionsFor(rf) || defaults);
+    const key = JSON.stringify(opts, Object.keys(opts).sort());
+    if (!groups.has(key)) groups.set(key, { options: opts, files: [] });
+    groups.get(key).files.push(rf);
+  }
+
+  const sourceCache = new Map();
+  const out = { version: ts.version, checked: [], diags: [], ms: {} };
+  for (const [k, g] of groups) judgeGroup(g, k);
+  out.ms.total = Date.now() - t0;
+  return out;
+
+  function makeHost(options, before, edges, gkey) {
+    const host = ts.createCompilerHost(options, true);
+    const fileExists = (p) => {
+      if (before) {
+        const o = overlaid(p);
+        if (o !== undefined) return o !== null;
+      }
+      return ts.sys.fileExists(p);
+    };
+    const readFile = (p) => {
+      if (before) {
+        const o = overlaid(p);
+        if (o !== undefined) return o === null ? undefined : o;
+      }
+      return ts.sys.readFile(p);
+    };
+    host.fileExists = fileExists;
+    host.readFile = readFile;
+    host.realpath = real;
+    host.getSourceFile = (fileName, languageVersion, onError) => {
+      const text = readFile(fileName);
+      if (text === undefined) {
+        if (onError) onError(`can't read ${fileName}`);
+        return undefined;
+      }
+      const format = typeof languageVersion === 'object' ? languageVersion.impliedNodeFormat : undefined;
+      const key = `${gkey}\u0000${fileName}\u0000${format}`;
+      const hit = sourceCache.get(key);
+      if (hit && hit.text === text) return hit.sf;
+      const sf = ts.createSourceFile(fileName, text, languageVersion, true);
+      sourceCache.set(key, { text, sf });
+      return sf;
+    };
+    const cache = ts.createModuleResolutionCache(host.getCurrentDirectory(), (x) => host.getCanonicalFileName(x), options);
+    const resolutionHost = { fileExists, readFile, realpath: real, directoryExists: (d) => ts.sys.directoryExists(d), getCurrentDirectory: () => host.getCurrentDirectory(), getDirectories: (d) => ts.sys.getDirectories(d), trace: undefined };
+    // a workspace package, from outside the workspace (or into its build output): its source in the workspace
+    const workspacePackage = (name) => packages.find((p) => name === p.name || name.startsWith(p.name + '/'));
+    const node10 = ts.ModuleResolutionKind.Node10 || ts.ModuleResolutionKind.NodeJs;
+    const BUILD = /[\\/](dist|build|lib|out|esm|cjs|types)[\\/]/;
+    const resolveOne = (name, containingFile, redirected, mode) => {
+      let r = ts.resolveModuleName(name, containingFile, options, resolutionHost, cache, redirected, mode);
+      const pkg = name.startsWith('.') ? undefined : workspacePackage(name);
+      if (pkg) {
+        const got = r.resolvedModule && real(r.resolvedModule.resolvedFileName);
+        const intoBuild = got && under(got, pkg.dir) && BUILD.test(got.slice(pkg.dir.length));
+        if (!got || !under(got, wsRoot) || intoBuild) {
+          let alt = ts.resolveModuleName(name, path.join(wsRoot, '__bitx_consumer__.ts'), options, resolutionHost, undefined, undefined, mode);
+          const altFile = alt.resolvedModule && real(alt.resolvedModule.resolvedFileName);
+          if (!altFile || !under(altFile, wsRoot) || (under(altFile, pkg.dir) && BUILD.test(altFile.slice(pkg.dir.length)))) {
+            alt = undefined;
+            if (name === pkg.name && pkg.main && fileExists(pkg.main)) {
+              alt = { resolvedModule: { resolvedFileName: pkg.main, extension: extensionOf(pkg.main), isExternalLibraryImport: false } };
+            } else {
+              const sub = name === pkg.name ? '.' : './' + name.slice(pkg.name.length + 1);
+              const a = ts.resolveModuleName(sub, path.join(pkg.dir, '__bitx_consumer__.ts'), { ...options, moduleResolution: node10 }, resolutionHost);
+              if (a.resolvedModule) alt = a;
+            }
+          }
+          if (alt && alt.resolvedModule) {
+            r = { ...alt, resolvedModule: { ...alt.resolvedModule, isExternalLibraryImport: false } };
+          }
+        }
+      }
+      if (r.resolvedModule) {
+        const file = real(r.resolvedModule.resolvedFileName);
+        let e = edges.get(containingFile);
+        if (!e) edges.set(containingFile, (e = new Map()));
+        e.set(name, file);
+      }
+      return r;
+    };
+    const modeOf = (sf, lit) => {
+      try {
+        return ts.getModeForUsageLocation ? ts.getModeForUsageLocation(sf, lit, options) : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    if (ts.versionMajorMinor >= '5.0') {
+      host.resolveModuleNameLiterals = (lits, containingFile, redirected, _opts, containingSourceFile) => lits.map((lit) => resolveOne(lit.text, containingFile, redirected, modeOf(containingSourceFile, lit)));
+    } else {
+      host.resolveModuleNames = (names, containingFile, _reused, redirected) => names.map((n) => resolveOne(n, containingFile, redirected, undefined).resolvedModule);
+    }
+    host.resolveOne = resolveOne;
+    return host;
+  }
+
+  function judgeGroup(g, gkey) {
+    const edges = new Map();
+    let t = Date.now();
+    // the files whose imports reach a changed component, through any number of others: their imports read without
+    // parsing (and not into installed packages), so only those files go into the programs
+    const host = makeHost(g.options, false, edges, gkey);
+    const seen = new Set();
+    const queue = [...g.files];
+    const ESM = ts.ModuleKind.ESNext;
+    const CJS = ts.ModuleKind.CommonJS;
+    while (queue.length) {
+      const f = queue.pop();
+      if (seen.has(f)) continue;
+      seen.add(f);
+      const text = ts.sys.readFile(f);
+      if (text === undefined) continue;
+      const pre = ts.preProcessFile(text, true, true);
+      for (const imp of pre.importedFiles) {
+        let r = host.resolveOne(imp.fileName, f, undefined, ESM);
+        if (!r.resolvedModule) r = host.resolveOne(imp.fileName, f, undefined, CJS);
+        const to = r.resolvedModule && real(r.resolvedModule.resolvedFileName);
+        if (to && !seen.has(to) && !/[\\/]node_modules[\\/]/.test(to) && CODE.test(to) && !to.endsWith('.d.ts')) queue.push(to);
+      }
+    }
+    const users = new Map();
+    for (const [from, e] of edges) for (const to of e.values()) {
+      if (!users.has(to)) users.set(to, new Set());
+      users.get(to).add(from);
+    }
+    const affected = new Set();
+    const stack = [];
+    for (const f of new Set([...edges.keys(), ...users.keys()])) if (inOverlay(f)) { affected.add(f); stack.push(f); }
+    while (stack.length) {
+      const f = stack.pop();
+      for (const u of users.get(f) || []) if (!affected.has(u)) { affected.add(u); stack.push(u); }
+    }
+    const candidates = g.files.filter((f) => affected.has(f) && !inOverlay(f));
+    out.ms.graph = (out.ms.graph || 0) + Date.now() - t;
+    if (!candidates.length) return;
+    // (both programs have the same roots: what a program holds decides some errors - globals declared in its files)
+    t = Date.now();
+    const after = ts.createProgram(candidates, g.options, host);
+    out.ms.afterProgram = (out.ms.afterProgram || 0) + Date.now() - t;
+    t = Date.now();
+    const now = new Map();
+    for (const f of candidates) {
+      const sf = after.getSourceFile(f);
+      if (!sf) continue;
+      out.checked.push(given.get(f) || f);
+      const ds = after.getSemanticDiagnostics(sf).filter((d) => d.file && d.start !== undefined && d.category === ts.DiagnosticCategory.Error);
+      if (ds.length) now.set(f, ds);
+    }
+    out.ms.afterCheck = (out.ms.afterCheck || 0) + Date.now() - t;
+    if (!now.size) return;
+    // the files with errors now, against the old sources: an error both have isn't the change's
+    t = Date.now();
+    const before = ts.createProgram(candidates, g.options, makeHost(g.options, true, new Map(), gkey));
+    const checker = after.getTypeChecker();
+    for (const [f, ds] of now) {
+      const sf = before.getSourceFile(f);
+      const had = new Map();
+      for (const d of sf ? before.getSemanticDiagnostics(sf) : []) {
+        if (d.start === undefined) continue;
+        const k = `${d.start}:${d.code}`;
+        had.set(k, (had.get(k) || 0) + 1);
+      }
+      for (const d of ds) {
+        const k = `${d.start}:${d.code}`;
+        if (had.get(k) > 0) {
+          had.set(k, had.get(k) - 1);
+          continue;
+        }
+        const { spec, exp } = attribute(d.file, d.start, checker, edges, affected);
+        out.diags.push({
+          file: given.get(f) || f,
+          line: d.file.getLineAndCharacterOfPosition(d.start).line + 1,
+          code: d.code,
+          msg: ts.flattenDiagnosticMessageText(d.messageText, ' ').slice(0, 300),
+          spec,
+          export: exp,
+        });
+      }
+    }
+    out.ms.before = (out.ms.before || 0) + Date.now() - t;
+  }
+
+  // what the error is a use of: the nearest import (from a module that reaches a change) named around it - the
+  // element, call or access it's in, else anywhere in its statement, else the file's first such import
+  function attribute(sf, pos, checker, edges, affected) {
+    const resolved = edges.get(sf.fileName) || new Map();
+    const importOf = (id) => {
+      if (!id || !ts.isIdentifier(id)) return undefined;
+      let sym;
+      try {
+        sym = checker.getSymbolAtLocation(id);
+      } catch {
+        return undefined;
+      }
+      const decl = sym && sym.declarations && sym.declarations[0];
+      if (!decl) return undefined;
+      let imp;
+      let exp;
+      if (ts.isImportSpecifier(decl)) {
+        imp = decl.parent.parent.parent;
+        exp = (decl.propertyName || decl.name).text;
+      } else if (ts.isImportClause(decl)) {
+        imp = decl.parent;
+        exp = 'default';
+      } else if (ts.isNamespaceImport(decl)) {
+        imp = decl.parent.parent;
+        exp = ts.isPropertyAccessExpression(id.parent) && id.parent.expression === id ? id.parent.name.text : ts.isQualifiedName(id.parent) && id.parent.left === id ? id.parent.right.text : '*';
+      } else {
+        return undefined;
+      }
+      if (!imp || !ts.isImportDeclaration(imp) || !ts.isStringLiteral(imp.moduleSpecifier)) return undefined;
+      const spec = imp.moduleSpecifier.text;
+      const file = resolved.get(spec);
+      if (!file || !affected.has(file)) return undefined;
+      return { spec, exp };
+    };
+    const named = (n) => {
+      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) return [leftmost(n.tagName)];
+      if (ts.isCallExpression(n) || ts.isNewExpression(n)) return [leftmost(n.expression)];
+      if (ts.isPropertyAccessExpression(n)) return [leftmost(n.expression)];
+      if (ts.isTypeReferenceNode(n)) return [leftmost(n.typeName)];
+      if (ts.isIdentifier(n)) return [n];
+      return [];
+    };
+    let n = nodeAt(sf, pos);
+    let statement;
+    while (n && n !== sf) {
+      for (const id of named(n)) {
+        const hit = importOf(id);
+        if (hit) return hit;
+      }
+      const p = n.parent;
+      if (p && (ts.isSourceFile(p) || ts.isBlock(p) || ts.isModuleBlock(p) || ts.isCaseClause(p) || ts.isDefaultClause(p) || ts.isClassElement(n) || ts.isTypeElement(n))) statement = statement || n;
+      if (n.parent === sf) break;
+      n = n.parent;
+    }
+    const scan = (node) => {
+      let found;
+      const visit = (x) => {
+        if (found) return;
+        if (ts.isIdentifier(x)) found = importOf(x);
+        else ts.forEachChild(x, visit);
+      };
+      visit(node);
+      return found;
+    };
+    for (const s of [statement, n]) {
+      const hit = s && scan(s);
+      if (hit) return hit;
+    }
+    for (const st of sf.statements) {
+      if (!ts.isImportDeclaration(st) || !ts.isStringLiteral(st.moduleSpecifier)) continue;
+      const file = resolved.get(st.moduleSpecifier.text);
+      if (file && affected.has(file)) {
+        const c = st.importClause;
+        const first = c && (c.name ? 'default' : c.namedBindings && ts.isNamedImports(c.namedBindings) && c.namedBindings.elements[0] ? (c.namedBindings.elements[0].propertyName || c.namedBindings.elements[0].name).text : '*');
+        return { spec: st.moduleSpecifier.text, exp: first || '*' };
+      }
+    }
+    return { spec: '', exp: '' };
+  }
+
+  function extensionOf(f) {
+    for (const x of ['.d.ts', '.d.mts', '.d.cts', '.tsx', '.ts', '.mts', '.cts', '.jsx', '.js', '.mjs', '.cjs', '.json']) if (f.endsWith(x)) return x;
+    return '.ts';
+  }
+
+  function leftmost(e) {
+    while (e) {
+      if (ts.isIdentifier(e)) return e;
+      if (ts.isPropertyAccessExpression(e)) e = e.expression;
+      else if (ts.isQualifiedName(e)) e = e.left;
+      else if (ts.isJsxNamespacedName && ts.isJsxNamespacedName(e)) return undefined;
+      else if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e)) e = e.expression;
+      else return undefined;
+    }
+    return undefined;
+  }
+
+  function nodeAt(sf, pos) {
+    let found = sf;
+    const visit = (n) => {
+      if (pos >= n.getStart(sf) && pos < n.getEnd()) {
+        found = n;
+        ts.forEachChild(n, visit);
+      }
+    };
+    ts.forEachChild(sf, visit);
+    return found;
+  }
+}

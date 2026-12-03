@@ -5,6 +5,7 @@
 //! projects run with pytest from the workspace's .venv (its own test file patterns), all in one process.
 
 use std::collections::BTreeMap;
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -198,7 +199,7 @@ pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Re
 /// report per-file results (Jest) writes them there as JSON (an array of [`FileResult`]).
 pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool> {
     // (only the env's testers need Node: a Python-only workspace may not have it)
-    let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed (bitx test runs the env's tester with it)"));
+    let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed ({BIT} test runs the env's tester with it)"));
     let status = match &group.runner {
         Runner::CoreEnv(t) => {
             let components: Vec<(String, Vec<String>)> = group.components.iter().map(|c| (c.root_dir.clone(), c.specs.clone())).collect();
@@ -435,7 +436,7 @@ fn env_runner(ws: &Workspace, env: &str) -> Runner {
     let pkg = crate::deps::detect::component_package_name(&id);
     let nm = ws.root.join("node_modules");
     let Some(dir) = crate::compile::find_package_version(&nm, &pkg, ver.as_deref().unwrap_or("")).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")) else {
-        return Runner::Unsupported(format!("{env} isn't installed (run bitx install)"));
+        return Runner::Unsupported(format!("{env} isn't installed (run {BIT} install)"));
     };
     if let Some(runner) = tester_of(&dir, 0) {
         // an env's own tester: the env itself is loaded (its tester() may be inherited)
@@ -486,7 +487,7 @@ fn core_runner(ws: &Workspace, env: &str, core: &str, config: Option<PathBuf>) -
         .filter(|p| p.exists());
     match (config, jest) {
         (Some(config), Some(jest)) => Runner::Jest { jest, config, snapshot_resolver },
-        _ => Runner::Unsupported(format!("{env}'s Jest tester needs Bit's runtime installed (run bitx install)")),
+        _ => Runner::Unsupported(format!("{env}'s Jest tester needs Bit's runtime installed (run {BIT} install)")),
     }
 }
 

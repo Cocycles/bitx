@@ -16,6 +16,7 @@ pub mod schema;
 pub mod server;
 
 use std::net::TcpStream;
+use crate::program::BIT;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -146,7 +147,7 @@ fn plan_new_envs(ui: &Arc<Ui>, snap: &model::Snapshot) {
         let planned = p.plan_new(&snap, &envs);
         let console = console::get();
         for e in &planned.missing {
-            console.line(&format!(" {} new env {e} isn't installed: run bitx install to preview its components", console.yellow("⚠")));
+            console.line(&format!(" {} new env {e} isn't installed: run {BIT} install to preview its components", console.yellow("⚠")));
         }
         for (e, why) in &planned.failed {
             console.line(&format!(" {} new env {e} has no preview server: {why}", console.yellow("⚠")));
@@ -169,7 +170,9 @@ fn plan_new_envs(ui: &Arc<Ui>, snap: &model::Snapshot) {
 }
 
 /// The page a preview frame shows for a component bitx can't preview (yet)
-const NO_PREVIEW: &str = r#"<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#6b7280;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa"><div style="text-align:center;max-width:420px"><div style="font-size:15px;color:#374151;margin-bottom:6px">No live preview</div><div style="font-size:13px">This component's env runs on Bit's runtime (a core or aspect env), which bitx start doesn't run natively yet. <code>bitx start --bit-runtime</code> previews it.</div></div></body></html>"#;
+fn no_preview() -> &'static str {
+    crate::cmds!(r#"<!doctype html><html><body style="font-family:system-ui,sans-serif;color:#6b7280;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#fafafa"><div style="text-align:center;max-width:420px"><div style="font-size:15px;color:#374151;margin-bottom:6px">No live preview</div><div style="font-size:13px">This component's env runs on Bit's runtime (a core or aspect env), which {BIT} start doesn't run natively yet. <code>{BIT} start --bit-runtime</code> previews it.</div></div></body></html>"#)
+}
 
 pub struct App(pub Arc<Ui>);
 
@@ -239,7 +242,7 @@ impl server::App for App {
                 if p.ends_with("/preview-assets") {
                     return Response::new(404, "application/json", r#"{"error":"not found"}"#);
                 }
-                Response::new(200, "text/html; charset=utf-8", NO_PREVIEW)
+                Response::new(200, "text/html; charset=utf-8", no_preview())
             }
             (_, p) if p.starts_with("/api/") => Response::not_found(),
             ("GET" | "HEAD", p) => match ui.file(p) {
@@ -407,11 +410,12 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
     let snap = ui.model.snapshot();
     let previews = preview::Previews::plan(&ui.model.ws.root, &snap);
     let warm = previews.to_warm(&snap);
+    previews.claim_prewarmed(&warm);
     let n = snap.comps.len();
     ready();
     console.line(&format!(
         " {} {} {}",
-        console.bold("bitx start"),
+        console.bold(crate::cmds!("{BIT} start")),
         console.dim("·"),
         console.dim(&format!(
             "{} · {n} component{} · {} preview server{} · {:.1}s",
@@ -471,7 +475,7 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
         // never silently: without the watcher the UI stops following changes
         if let Err(e) = watched {
             let console = console::get();
-            console.line(&format!(" {} stopped watching for changes: {e:#} (restart bitx start)", console.red("✗")));
+            console.line(&format!(" {} stopped watching for changes: {e:#} (restart {BIT} start)", console.red("✗")));
         }
     });
     on_url(&url);

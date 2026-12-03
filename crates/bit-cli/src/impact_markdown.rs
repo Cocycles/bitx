@@ -54,12 +54,26 @@ pub struct Options<'a> {
     pub heading: &'a str,
     /// whether the dependents were looked up: without, "nothing uses them" can't be said
     pub dependents: bool,
+    /// what a tag (or the merge) bumping by the API gives each unit (`bit_core::snap::api_tag_preview`): the Bump
+    /// column says that - the release type applied and the versions - rather than the verdict's bump alone
+    pub next: Option<&'a std::collections::BTreeMap<String, bit_core::snap::TagPreview>>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Options { component_url: None, top: 5, rows: 10, heading: "####", dependents: true }
+        Options { component_url: None, top: 5, rows: 10, heading: "####", dependents: true, next: None }
     }
+}
+
+/// What a tag bumping by the API gives each unit of the report: the Bump column's versions.
+pub fn tag_previews(ws: &bit_core::workspace::Workspace, r: &Impact) -> std::collections::BTreeMap<String, bit_core::snap::TagPreview> {
+    let bumps: std::collections::BTreeMap<String, &str> = r.api_changes.iter().filter(|(_, c)| !c.is_empty()).map(|(id, c)| (id.clone(), bit_core::api::bump(c))).collect();
+    bit_core::snap::api_tag_preview(ws, &bumps)
+}
+
+/// Why the API changes couldn't be worked out, when they couldn't: the report says the API wasn't checked.
+pub fn api_error(r: &Impact) -> Option<&str> {
+    r.types.as_ref().and_then(|t| t.api_error.as_deref())
 }
 
 impl Options<'_> {
@@ -240,10 +254,35 @@ fn bump_cell(changes: &[ApiChange]) -> &'static str {
     }
 }
 
+/// The Bump column: what a tag (or the merge) bumping by the API does - the release type it applies and the
+/// versions (`2.0.88 → 3.0.0`), with why it differs from the verdict's bump (below 1.0 the minor is the major; a
+/// type change to review goes in as a feature). Without a preview, the verdict's bump.
+fn bump_cell_for(changes: &[ApiChange], preview: Option<&bit_core::snap::TagPreview>) -> String {
+    let Some(p) = preview else { return bump_cell(changes).to_string() };
+    let label = if p.release == "major" { "**major**".to_string() } else { p.release.clone() };
+    let versions = match (&p.from, &p.to) {
+        (Some(f), Some(t)) => format!(" · {f} → {t}"),
+        (None, Some(t)) => format!(" · {t}"),
+        _ => String::new(),
+    };
+    let below_one = p.asked != p.release;
+    let why = match (bit_core::api::bump(changes), below_one) {
+        ("review", true) => " (to review: bumped as a feature; 0.x: a feature bumps the patch)",
+        ("review", false) => " (to review: bumped as a feature)",
+        ("major", true) => " (0.x: a breaking change bumps the minor)",
+        ("minor", true) => " (0.x: a feature bumps the patch)",
+        _ => "",
+    };
+    format!("{label}{versions}{why}")
+}
+
 /// The report's one line: how many public API changes, then the ones that need attention and the bump they call
 /// for - `✅ No public API changes`, `🟢 2 API changes · 2 features (minor)`, `⚠️ 2 API changes · 1 to review`,
 /// `🔴 3 API changes · 1 breaking (major)`.
 pub fn headline(r: &Impact) -> String {
+    if api_error(r).is_some() {
+        return "⚠️ API not checked".into();
+    }
     let public: Vec<&ApiChange> = r.api_changes.values().flatten().filter(|c| c.verdict != INTERNAL).collect();
     let count = |v: &str| public.iter().filter(|c| c.verdict == v).count();
     let total = plural(public.len(), "API change");
@@ -291,7 +330,8 @@ fn api_section(r: &Impact, o: &Options) -> String {
     let since = r.base.as_deref().map(|b| format!(" · since {}", code(b))).unwrap_or_default();
     let mut md = String::new();
     if r.api_changes.is_empty() {
-        if !r.seeds.is_empty() {
+        // (not when the API couldn't be checked: that's said instead)
+        if !r.seeds.is_empty() && api_error(r).is_none() {
             let since = r.base.as_deref().map(|b| format!(" since {}", code(b))).unwrap_or_default();
             md.push_str(&format!("{} changed{since}, with no public API change.\n\n", plural(r.seeds.len(), "unit")));
         }
@@ -302,7 +342,7 @@ fn api_section(r: &Impact, o: &Options) -> String {
         for (id, changes) in ordered(r) {
             let owned: Vec<ApiChange> = changes.iter().map(|c| (*c).clone()).collect();
             for (i, c) in changes.iter().enumerate() {
-                let (comp, bump) = if i == 0 { (o.component(id, bare(id)), bump_cell(&owned).to_string()) } else { (String::new(), String::new()) };
+                let (comp, bump) = if i == 0 { (o.component(id, bare(id)), bump_cell_for(&owned, o.next.and_then(|n| n.get(id.as_str())))) } else { (String::new(), String::new()) };
                 rows.push(format!("| {} | {} | {} | {bump} |\n", cell(&comp), cell(&format!("{} {}", code(&c.name), what(c))), verdict_cell(&c.verdict)));
             }
         }
@@ -322,6 +362,10 @@ fn api_section(r: &Impact, o: &Options) -> String {
 /// What the verdicts rest on, and what couldn't be compared.
 fn types_notes(r: &Impact) -> String {
     let mut md = String::new();
+    // nothing found because nothing could be compared: not "no API change"
+    if let Some(why) = api_error(r) {
+        md.push_str(&format!("> ⚠️ API not checked: {}\n\n", text(why.lines().next().unwrap_or(why))));
+    }
     let reviews = r.api_changes.values().flatten().filter(|c| c.verdict == REVIEW).count();
     if let Some(t) = &r.types {
         let line = if t.ran && reviews == 0 && !r.api_changes.is_empty() {
@@ -544,6 +588,26 @@ mod tests {
         }
         let want = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("no golden file {} (BITX_UPDATE_GOLDEN=1 writes it)", path.display()));
         assert_eq!(md, want, "{name}: the rendered report differs from {} (BITX_UPDATE_GOLDEN=1 rewrites it)", path.display());
+    }
+
+    /// The Bump column from the tag's preview: the release type applied and the versions, with why it differs from
+    /// the verdict's bump - what the merge tags, below 1.0 too.
+    #[test]
+    fn bump_column_says_what_the_merge_tags() {
+        let preview = |asked: &str, release: &str, from: &str, to: &str| bit_core::snap::TagPreview { asked: asked.into(), release: release.into(), from: Some(from.into()), to: Some(to.into()) };
+        let breaking = vec![ch("f", "removed", BREAKING, None, None, Some("export removed"))];
+        let feature = vec![ch("g", "added", FEATURE, None, None, None)];
+        let review = vec![ch("h", "changed", REVIEW, None, None, Some("type changed"))];
+        assert_eq!(bump_cell_for(&breaking, Some(&preview("major", "minor", "0.1.26", "0.2.0"))), "minor · 0.1.26 → 0.2.0 (0.x: a breaking change bumps the minor)");
+        assert_eq!(bump_cell_for(&feature, Some(&preview("minor", "patch", "0.1.26", "0.1.27"))), "patch · 0.1.26 → 0.1.27 (0.x: a feature bumps the patch)");
+        assert_eq!(bump_cell_for(&breaking, Some(&preview("major", "major", "2.0.88", "3.0.0"))), "**major** · 2.0.88 → 3.0.0");
+        assert_eq!(bump_cell_for(&review, Some(&preview("minor", "minor", "2.0.88", "2.1.0"))), "minor · 2.0.88 → 2.1.0 (to review: bumped as a feature)");
+        assert_eq!(bump_cell_for(&review, None), "minor or major");
+        // the API not checked: never "no public API changes"
+        let mut r = base(vec![]);
+        r.types = Some(bit_core::api::TypesPass { api_error: Some("acme.shop/cart@1.0.0: its version is missing".into()), ..Default::default() });
+        assert_eq!(headline(&r), "⚠️ API not checked");
+        assert!(body(&r, &Options::default()).contains("API not checked: acme.shop/cart@1.0.0"), "{}", body(&r, &Options::default()));
     }
 
     #[test]

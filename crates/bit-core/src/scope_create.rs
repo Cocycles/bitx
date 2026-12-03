@@ -28,6 +28,8 @@ pub trait Cloud {
 #[derive(Debug, Default, Clone)]
 pub struct NewScope {
     pub description: Option<String>,
+    /// the scope's display name on bit.cloud (default: generated, or the scope's name)
+    pub display_name: Option<String>,
     pub public: bool,
     /// the packages going into it (bit.cloud generates the scope's display name, description and icon from them)
     pub packages: Vec<crate::package_naming::PackageHint>,
@@ -57,7 +59,7 @@ impl Cloud for crate::remote::Remote {
     }
     fn create_scope(&self, owner: &str, name: &str, new: &NewScope) -> Result<()> {
         let packages = serde_json::Value::Array(new.packages.iter().map(|p| p.to_json()).collect());
-        crate::remote::Remote::create_scope(self, owner, name, new.description.as_deref(), new.public, &packages)
+        crate::remote::Remote::create_scope(self, owner, name, new.description.as_deref(), new.display_name.as_deref(), new.public, &packages)
     }
 }
 
@@ -152,7 +154,7 @@ pub fn ensure(cloud: &dyn Cloud, scopes: &[String], policy: &Policy, packages: &
             unknown => {
                 if !policy.create {
                     let why = match unknown {
-                        Ok(_) => "log in (`bitx login`) to create it if you're an admin of the owner".to_string(),
+                        Ok(_) => crate::cmds!("log in (`{BIT} login`) to create it if you're an admin of the owner").to_string(),
                         Err(e) => format!("bit.cloud couldn't say whether you may create it ({e:#}); admins of {owner} can, with `--create-scopes`"),
                     };
                     bail!("Scope {scope} doesn't exist on bit.cloud (or you can't access it): {why}, {ALTERNATIVES}. Nothing was exported.");

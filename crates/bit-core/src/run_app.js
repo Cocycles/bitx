@@ -5,6 +5,9 @@
 // (runtime_harness.js and deps_cache_guard.js are prepended: path, Module, redirectEnvRoots, redirectAspectCapsules,
 // guardDependenciesCache, skipCompileCascade)
 
+// the command name bitx runs as (`bit` or `bitx`), for the commands a message tells to run
+const BIT_CMD = process.env.BITX_COMMAND_NAME === 'bit' ? 'bit' : 'bitx';
+
 async function main() {
   const [bitDir, wsRoot, appId, appName, port] = process.argv.slice(2);
   process.chdir(wsRoot);
@@ -26,7 +29,7 @@ async function main() {
   const id = await workspace.resolveComponentId(appId);
   // only this app, not every component (ApplicationMain.listAppsComponents' poolIds)
   const loaded = await application.loadAllAppsAsAspects([id]);
-  if (!loaded.length) throw new Error(`${appId} could not be loaded as an app (its env may not be installed: run bitx install)`);
+  if (!loaded.length) throw new Error(`${appId} could not be loaded as an app (its env may not be installed: run ${BIT_CMD} install)`);
   logLine(`run: ${appName} and its aspects loaded (${took()})`);
   process.stderr.write(`bitx: ${appName} loaded in ${((Date.now() - t0) / 1000).toFixed(1)}s, preparing its env…\n`);
   // build the app context from the component we already know (ApplicationMain.runApp looks the app up
@@ -106,12 +109,12 @@ async function whyNotRegistered(workspace, application, id, appId, appName) {
   if (cause) {
     const msg = String((cause && cause.message) || cause).trim();
     const missing = (cause && /MODULE_NOT_FOUND/.test(String(cause.code))) || /Cannot find (module|package)|no compiled app file|dist[\\/]/.test(msg);
-    return `app ${appName} (${appId}) failed to load: ${msg}${missing ? `\n(compiled output is missing: run bitx compile, and fix what it reports)` : ''}`;
+    return `app ${appName} (${appId}) failed to load: ${msg}${missing ? `\n(compiled output is missing: run ${BIT_CMD} compile, and fix what it reports)` : ''}`;
   }
   const names = application.listApps().map((a) => a.name).filter(Boolean);
   const own = typeof application.listAppsById === 'function' ? (application.listAppsById(id) || []).map((a) => a.name) : [];
   if (own.length) return `${appId} registers its app as ${own.map((n) => `"${n}"`).join(', ')}, not "${appName}"`;
-  return `app ${appName} isn't registered by ${appId}: its plugin loaded without registering an app${names.length ? ` (apps registered: ${names.join(', ')})` : ''} - run bitx compile ${appId} if its dist is stale`;
+  return `app ${appName} isn't registered by ${appId}: its plugin loaded without registering an app${names.length ? ` (apps registered: ${names.join(', ')})` : ''} - run ${BIT_CMD} compile ${appId} if its dist is stale`;
 }
 
 // whatever the app forked goes with it, however this process exits: an app type's own 'exit' hooks stop its server
@@ -159,6 +162,6 @@ for (const [sig, code] of [['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]]) 
 
 main().catch((err) => {
   logLine(`run: failed: ${String((err && err.message) || err).split('\n')[0]}`);
-  process.stderr.write(`bitx run failed: ${(err && err.stack) || err}\n`);
+  process.stderr.write(`${BIT_CMD} run failed: ${(err && err.stack) || err}\n`);
   process.exit(1);
 });

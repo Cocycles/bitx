@@ -3,6 +3,7 @@
 //! `package/` like `npm pack`, named `<scope>-<name>-<version>.tgz` (npm's naming for scoped packages).
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -27,17 +28,17 @@ pub const WORKSPACE_LINK_ONLY: [&str; 3] = ["_bit_local", "exported", "source"];
 /// the current directory); an existing tarball is replaced only with `override_existing`.
 pub fn pack(ws: &Workspace, id_str: &str, out_dir: Option<&Path>, override_existing: bool) -> Result<Packed> {
     let bitmap = ws.bitmap()?;
-    let entry = crate::show::find_entry(ws, &bitmap.entries, id_str).ok_or_else(|| anyhow!("component \"{id_str}\" isn't in the workspace (bitx import it to pack it)"))?;
+    let entry = crate::show::find_entry(ws, &bitmap.entries, id_str).ok_or_else(|| anyhow!("component \"{id_str}\" isn't in the workspace ({BIT} import it to pack it)"))?;
     let (_, wanted) = crate::models::ComponentId::parse(id_str);
     if let Some(v) = wanted.filter(|v| v != entry.version()) {
-        bail!("bitx packs a component at its workspace version ({}), not {v}: bitx checkout {v} {} first", if entry.version().is_empty() { "new" } else { entry.version() }, entry.id());
+        bail!("bitx packs a component at its workspace version ({}), not {v}: {BIT} checkout {v} {} first", if entry.version().is_empty() { "new" } else { entry.version() }, entry.id());
     }
     let id = entry.id();
     let ws_config = ws.config()?.unwrap_or(Value::Null);
     let package_name = crate::rename::package_name_for(&ws_config, &id, entry.root_dir());
     let pkg_dir = ws.root.join("node_modules").join(&package_name);
     let pj_path = pkg_dir.join("package.json");
-    let mut pj: Value = serde_json::from_slice(&std::fs::read(&pj_path).with_context(|| format!("{} isn't linked in node_modules: run bitx link (or bitx install) first", package_name))?)?;
+    let mut pj: Value = serde_json::from_slice(&std::fs::read(&pj_path).with_context(|| format!("{} isn't linked in node_modules: run {BIT} link (or {BIT} install) first", package_name))?)?;
     // the workspace link's own markers aren't part of the published package
     if let Some(o) = pj.as_object_mut() {
         for k in WORKSPACE_LINK_ONLY {

@@ -2,6 +2,7 @@
 //! (scopes/scope/objects/models/lane.ts Lane.create + LaneHistory), in one transaction.
 
 use std::path::Path;
+use crate::program::BIT;
 
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -433,14 +434,14 @@ fn staged_on_main(repo: &Repository, bitmap: &crate::workspace::bitmap::BitMap) 
         if !tags.is_empty() {
             errors.push(format!("{id} - has tags that were not exported ({})", tags.join(", ")));
         } else if e.version() != head {
-            errors.push(format!("{id} - the workspace is on {}, not on the main head {head}. run \"bitx checkout head\" to fix it", e.version()));
+            errors.push(format!("{id} - the workspace is on {}, not on the main head {head}. run \"{BIT} checkout head\" to fix it", e.version()));
         } else {
             out.push(Staged { id, model, head, remote_head: heads.remote_head.clone(), local });
         }
     }
     if !errors.is_empty() {
         bail!(
-            "unable to create a lane, the following components have snaps or tags on main that were not exported and can't be moved to the new lane.\nexport or reset them first (see \"bitx status\"), or fix as suggested:\n{}",
+            "unable to create a lane, the following components have snaps or tags on main that were not exported and can't be moved to the new lane.\nexport or reset them first (see \"{BIT} status\"), or fix as suggested:\n{}",
             errors.join("\n")
         );
     }

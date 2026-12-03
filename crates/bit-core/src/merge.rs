@@ -5,6 +5,7 @@
 //! `no_snap`). A component only the remote moved is fast-forwarded (checked out to its remote head).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -149,7 +150,7 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
         let Some(target) = target else {
             if opts.pattern.is_some() {
                 let where_ = lane_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| format!("{}/main", id.scope));
-                failures.push(format!("{id} - unable to find a remote head of it in \"{where_}\" (bitx import / bitx checkout head first)"));
+                failures.push(format!("{id} - unable to find a remote head of it in \"{where_}\" ({BIT} import / {BIT} checkout head first)"));
             }
             continue;
         };
@@ -168,7 +169,7 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
             continue;
         }
         if in_merge {
-            failures.push(format!("{id} - it's during a merge already: snap it (or bitx merge --resolve / --abort)"));
+            failures.push(format!("{id} - it's during a merge already: snap it (or {BIT} merge --resolve / --abort)"));
             continue;
         }
         let st = status.components.iter().find(|s| s.id == id);
@@ -271,11 +272,11 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
     let snap_skipped = if plans.is_empty() {
         None
     } else if opts.no_snap {
-        Some("--no-snap: snap them when ready (bitx snap)".to_string())
+        Some(crate::cmds!("--no-snap: snap them when ready ({BIT} snap)").to_string())
     } else if any_markers {
-        Some("conflicts are left in files: resolve them, then bitx snap (it completes the merge)".to_string())
+        Some(crate::cmds!("conflicts are left in files: resolve them, then {BIT} snap (it completes the merge)").to_string())
     } else if any_config_conflicts {
-        Some("configuration conflicts are in the merge-conflict file: resolve them, then bitx snap (it completes the merge)".to_string())
+        Some(crate::cmds!("configuration conflicts are in the merge-conflict file: resolve them, then {BIT} snap (it completes the merge)").to_string())
     } else {
         let ids: Vec<String> = plans.iter().map(|p| p.id.to_string()).collect();
         let r = crate::snap::snap(ws, opts.message.as_deref().unwrap_or(""), &ids)?;

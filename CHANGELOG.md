@@ -8,6 +8,223 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Added
 
+- A download mirror for the release assets, served at https://get.bit.dev once it's set up: each release's archives,
+  installers and SHA256SUMS uploaded to a Google Cloud Storage bucket at GitHub's layout (write-once, keyless through
+  Workload Identity Federation), with `latest`, `install.sh` and `install.ps1` at its root. The installers read a
+  mirror's `latest` file when there's no GitHub redirect. Until the mirror is configured, releases are unchanged.
+- `bitx scope update <owner>.<name>` (`--display-name`, `--description`, `--visibility public|private`, `--json`):
+  changes a bit.cloud scope's settings through the mutation its settings page uses, for scope admins; a non-admin is
+  told who can. Settings the scope already has send nothing (exit 0).
+- `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
+  `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
+  repository builds). The component is written as the repository writes its others and where it keeps them,
+  registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
+- `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
+  `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
+- **Release pull request** (`ci run --release-mode pr`, manifest mode's default): a merge to the default branch tags
+  nothing and pushes nothing to it. CI keeps one pull request from `bitx/release` (`teambit.git/ci.releaseBranch`)
+  with the next versions - each component's bump from its API change since its last release, its dependents
+  patched - written in `bit.lock` and the manifests, and a table of them with their API changes; every merge
+  regenerates it. Merging it tags exactly those versions, builds with `--build` and exports. Nothing is left to
+  release: an open one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `--release-mode on-merge` (and
+  `teambit.git/ci.release`) keeps legacy's tag, export and commit-back on every merge - a `.bitmap` workspace's
+  default.
+- `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
+  request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
+  bitx in CI before it exports.
+
+### Fixed
+
+- `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
+  unknown argument.
+- `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
+  the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
+  (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.
+
+### Changed
+
+- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`) and writes them
+  into the manifests, so a release pull request shows its numbers. `tag` settles a soft tag whose version is already
+  released (the lock wasn't committed back after its release), instead of tagging it again.
+- `ci run --build` builds once: its verify step only checks the status, and the build pipeline before the export
+  builds and tests what the run exports. It built everything twice before.
+- `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
+  out from their versions) and build it once, with the repository's feature set and target directory: its compiled
+  dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
+  unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
+  bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
+- `test` and `ci verify` run the repository's own test command when its root manifest declares one
+  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml).
+- `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
+  1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
+  cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,
+  rules, aliases, plugins), the bundler version and bitx's preview host, so a config that builds differently starts a
+  fresh cache. Changed files invalidate their modules as before. Versions left unused for a day are removed. The
+  servers the last start warmed now load their env while `start` compiles and loads the workspace (a process that
+  loaded code `start` then recompiled, such as a workspace env, is replaced by a new one). The preview host script
+  lives in `node_modules/.cache/bitx/preview` instead of a new file per run in the system's temp dir, and the env
+  host's script no longer stays in the temp dir when a signal ends `start`. `BITX_PREVIEW_PREWARM=0` turns the early
+  start off; `BITX_PREVIEW_CACHE=0` still turns the cache off.
+
+## [0.1.0-alpha.16] - 2026-12-03
+
+### Added
+
+- `scope create --display-name <name>`: the scope's display name on bit.cloud, instead of the one generated from its
+  components (or its name).
+- `bitx upgrade`: upgrades bitx the way it was installed, with that method's own command, printed before it runs:
+  npm's global install (into the same prefix), pnpm, Yarn or Bun's global install, Homebrew (`brew upgrade bitx`),
+  the installer again (same directory, same mirror) or cargo (the latest release's tag). It never installs one method
+  over another and never uses sudo: a directory you can't write is reported with the command. `--check` says whether
+  a newer release exists (npm's `latest` for an npm install, else GitHub's latest release), `--version <v>` pins one,
+  `--dry-run` prints the command and runs nothing. A project's dependency, bvm and other copies get what to run.
+- cargo-binstall installs the release's prebuilt binary:
+  `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` (from this release's tag on).
+- A post-release workflow (`install-smoke`) installs each published release with install.sh (sh, dash), install.ps1,
+  npm and Homebrew on Linux, macOS and Windows, and checks the version, the detected install method and `--help`.
+- `store install-runtime`: downloads Bit's runtime ahead of time, with the default preview, the core templates and the
+  prebuilt UI, outside any workspace, for Docker images, CI cache warm-up and machines that go offline. It uses the
+  install's npm configuration, does nothing when the runtime is current and updates an outdated one in place.
+  `--json` reports what it installed. `--version` accepts only the Bit version bitx runs on. Store pruning keeps the
+  prebuilt UI, the preview runtime and the schema extractor's TypeScript as packages the runtime uses, however long
+  they go unused.
+- `update-dependencies '<json>'` (`--lane`, `--tag`, `--push`, `--simulation`), what Ripple CI runs to update a
+  component's dependents: from a new bare scope, each component's current version (its lane head on a lane) is
+  snapped or tagged with the dependencies given at their exact versions - the lane's head, else the highest tag the
+  range allows - its Version recorded as legacy records it (dependency entries and the dependency-resolver data at
+  the new versions, flattened dependencies and edges recomputed, the `ci` log), built natively, saved and pushed. A
+  failed build fails the command and saves nothing. `--simulation` takes the versions to snap and the dependencies as
+  given and never pushes.
+- `_tag '<json>'` (`--push`, `--rebuild`, `--increment`), what Ripple CI runs to release after a merge: each snap
+  becomes a tag with the snap's log and the dependencies at their exact versions, its build data copied from the
+  snap when every snap was built successfully (the snaps marked hidden), else built again.
+- `_tag` from built snaps runs legacy's tag pipeline on the copied build: each tag is packed (the snap's files and
+  artifacts with the snap's package.json at the tag's version and dependency versions) and, for a component whose
+  pkg config publishes to an external registry (`packageJson.publishConfig` or `packageJson.name`), published with
+  `npm publish` - releases made by Ripple CI reach npm as they did with legacy. A failed publish fails the tag.
+- `sign --report-dir <dir>`: a report per component build - `summary.json`, and per component its status, tasks,
+  errors, artifacts and its own log (format `bitx-sign-report/1`, in `docs/sign-report.md`). One component failing
+  doesn't keep the others' reports from being written.
+- The legacy config keys Ripple sets: `capsules_root_base_dir` with `capsules_build_components_base_dir` is where
+  `sign`, `update-dependencies` and `_tag` build, `package-manager.cache` is the package store (`BITX_STORE` wins);
+  the aspect-capsule keys (`use_dated_capsules`, `capsules_scopes_aspects_base_dir`) are ignored, bitx doesn't load
+  aspects into capsules.
+- `search` asks bit.cloud as well as the workspace, as legacy's search does: bit.cloud's results are filtered by the
+  owner of the workspace's default scope (`--owners` names others, `--skip-auto-owner` none), a failed query is listed
+  while the others answer, and `BITX_BIT_CLOUD=off` searches the workspace only.
+
+### Changed
+
+- `install` that plans again (a changed manifest, lock or env): the package store is looked up, and the packages'
+  manifests read, in parallel, and each component's directory is listed once per install instead of once per
+  component depending on it.
+- `bitx version --verbose`: npm's global install under a prefix of its own (a Node install's directory on Windows)
+  is npm's global install, and a pnpm, Yarn or Bun global install names its own upgrade command.
+- Run as `bit` (`link --as bit`, a binary installed as `bit`, any link or copy named `bit`), bitx spells the
+  commands it shows with `bit`: usage lines, help, hints (`next › bit tag`), errors ("run `bit import`"), notes and
+  progress; run as `bitx`, with `bitx`. The name is the only difference: behavior, exit codes and files written are
+  the same, and `--json` output, generated files (CI workflows, agent instructions) and pull request comments say
+  `bitx` either way, as does `--version` (the product's name). The Windows `bit.cmd` that `link --as bit` writes,
+  and npm's launcher, pass the name on (`BITX_INVOKED_AS`).
+- `tag` and `ci merge`, comparing the auto-tagged dependents' API through their changed dependencies: the old
+  versions are written into one tree for all the dependents - each changed dependency's old version once, not once
+  per dependent importing it - and written, read and removed off the way in parallel; the dependents' current APIs
+  and imports are read in parallel; and the TypeScript pass answers its repeated questions about a type once. On a
+  design-system workspace, a tag taking 76 dependents along went from over two minutes to about 13 seconds, one
+  taking 120 from over eight minutes to about 20. The bumps, and what the tag says of them, are the same.
+- `install` goes through bit.cloud's registry by default, as legacy Bit does (`installFromBitDevRegistry`, default
+  `true`): when the default registry is unset or npm's, bit.cloud's registry (or the `registry` in Bit's config)
+  takes its place and serves npm's packages too, with your bit.cloud token sent to it when you're logged in, and
+  anonymous access otherwise. A custom default registry (an Artifactory) and an `.npmrc`'s scope routes are never
+  replaced; `installFromBitDevRegistry: false` installs from npm directly. This replaces asking npm first and falling
+  back to bit.cloud. A `bit.lock` that records npm's tarball of a package bit.cloud repacks still installs: that
+  tarball comes from npm. `bitx doctor` and the "couldn't reach" message name bit.cloud's registry as Bit's default.
+
+### Fixed
+
+- `impact --repo` (and the CI report's `--impact-repo`): a consumer's code is now type-checked with TypeScript when
+  node and TypeScript are there - with the consumer's own compiler options (its nearest tsconfig.json, else strict
+  defaults), against the workspace now and with the changed components' old sources - so each break is reported on
+  the line that no longer compiles, and what still compiles isn't flagged. Breaks that reach a consumer through
+  another component's API (a theme's `Spacing` losing a key used through `<Stack spacing>`, props derived from
+  another component's) are found; a narrowed parameter, a widened return or a type changed elsewhere no longer reads
+  as "safe"; a workspace compiled without `strictNullChecks` isn't told `string` → `string | undefined` breaks it.
+  Only the files whose imports reach a change are checked, and only those with errors against the old sources
+  too. `BITX_IMPACT_TYPESCRIPT=off` judges by syntax alone.
+- `impact --repo` by syntax (no TypeScript): a callable's change that isn't a required parameter added breaks its
+  calls (it was "safe" when they passed enough arguments); a member's change is felt only where the member is set
+  (a JSX attribute, an object key), read (`.member`, destructured) or - when it's now required - left out, not at
+  every use of its owner; a value narrowed out of a union is reported where it's written (`case "basil"`); a type
+  named only in an annotation that still compiles isn't flagged; an enum member's new value is to review; and a
+  re-export (`export * from`) is "re-exports", not "breaks".
+- `impact --repo`: "N files use the packages safely" no longer counts files with a use that breaks.
+- `impact --repo`: a `.bitmap` or a changed package's package.json that can't be read is the consumer's error
+  ("unknown"), not a guessed package name that made every repository read as safe.
+- `api --diff`, `status`, `impact`: a member removed or changed in a declaration that isn't exported but is part of
+  an exported type (`type Base = { wrap?: … }` in `export type StackProps = Base & …`) is a change of that type
+  (`StackProps.wrap` removed); it was "no API change".
+- `impact` on an exported lane: the API changes are computed there too (it reported none, so every `--repo` was
+  safe), and bit.cloud's lane impact failing is said (`remoteError`) with the workspace's dependents instead. An API
+  reading that fails is an error, no longer "no API changes".
+- `tag` and `ci merge`: an auto-tagged dependent whose own API narrowed through a dependency it imports (its text
+  the same: `tooltip?: Omit<TooltipProps, …>` when `TooltipProps` narrowed) is bumped by that change - against the
+  dependency's old version, with the same rules as a component's own change (a major, or below 1.0 a minor: 0.0.71
+  → 0.1.0). It always got a patch. The tag says which dependents' APIs changed and through what, and
+  `--auto-tag-increment` still decides when given (warned about when it's less than the change).
+- The same, through a chain of workspace components (theme → stack → card): the old versions of the components in
+  between are compared too, reading the old versions of what they import.
+- `api --diff` and the bumps by it: a generic function's parameter typed with its own type parameter (`keyof D`,
+  `(keyof T)[]`) read as breaking on every comparison through a dependency ("keyof D no longer accepted (now keyof
+  D)"); two declarations' type parameters are compared by identity now, as `D` alone already was. A dependent whose
+  types TypeScript can't compare across the versions is bumped as a patch, and the tag lists it.
+- The pull request comment's Bump column says what the merge tags: the release type applied and the versions
+  (`minor · 0.1.26 → 0.2.0 (0.x: a breaking change bumps the minor)`, `minor · 2.0.88 → 2.1.0 (to review: bumped
+  as a feature)`). Below 1.0 it said "major" or "minor" while the merge bumped the minor or patch. `ci merge` prints
+  the note `tag` prints for type changes bumped as features.
+- `ci merge` after a pull request's merge compares the API with the components' last versions, which it bumps
+  from. It compared with the pull request base's merge-base - the merged commit itself - so nothing read as changed
+  and every component was tagged as a patch. The comment says its changes are since the base, the Bump from each
+  unit's last version.
+- An API that couldn't be worked out (status failed, a version or one of its files missing from the local scope)
+  was read as no API change: `tag` and `ci merge` tagged everything as a patch, the comment said "No public API
+  changes", `--fail-on` passed. A tag or merge bumping by the API now stops with "API not checked: <reason>" (a
+  release type given tags without it, said), and the report and `impact` say "API not checked".
+- A version whose files can't all be read is an error, not an old API without those exports (minor instead of
+  major); a component the TypeScript pass failed on is said ("not fully analysed") and its verdict isn't cached.
+- `status`: a remote that couldn't be asked (offline, auth) no longer rewrites `.bitmap` to the local head; a
+  component object that can't be read isn't treated as missing (the entry reset to new); a scope whose interrupted
+  commit can't be recovered is an error, not every component pending import; a new component's dependency
+  detection error is the status's, as a snapped component's is. `status --quick` stops on a scope or an object it
+  can't read too, instead of listing those components as unmodified.
+- An interrupted commit's journal that can't be parsed stops with an error instead of being deleted (the commit was
+  left half done); journals are written whole, then renamed into place.
+- `export` of a lane: a scope that couldn't be asked whether it has a new component's name stops the export
+  instead of skipping the check (the lane could never be merged).
+- `impact --repo`: directories that can't be read are listed as unreadable; `impact --base` errors when the
+  workspace's path can't be resolved instead of finding nothing changed; a manifest-mode first tag whose release
+  couldn't be compared says why instead of "no release to compare with".
+- `build`, `compile`: a workspace inside a dot-directory (a `.claude/worktrees` checkout, a clone under `~/.cache`)
+  builds its `*.docs.mdx` files as any other. A compiler judges a file by its path, and its glob patterns never
+  match through a dot-directory: the MDX compiler's docs patterns missed, so the docs file was neither compiled nor
+  copied to dist, and the preview failed with "Can't resolve …/dist/<name>.docs.mdx". The directories above the
+  component are judged without their dots now; the component's own paths as they are.
+- `ci merge` says why a merged pull request's lane wasn't archived (the git host's error, the branch's lane not
+  found); a failed `ci run` whose pull request host can't be reached says the comment wasn't posted.
+- `install`: a package directory deleted from node_modules - one only another package depends on, not just a root's -
+  is laid out again. The install said "already up to date" and left the package missing. Each install records the
+  package directories it laid out, and the next one checks they're all there before it says so (a few milliseconds
+  for 3,000 packages); an install that plans checks every package the plan lays out, so one deleted before this
+  version is repaired too.
+- `install`: a workspace moved or copied to another directory is linked again: its component packages linked the
+  files where it was (a renamed folder left them dangling, a copy used the original's files) while install said
+  "already up to date".
+- `install`: a workspace env (one of the workspace's components) is read from the workspace for its env.jsonc peers.
+  It was fetched from a registry at the version its components were tagged with - a network round-trip on every
+  install that plans, or, when the registry didn't have it, a second planning of the whole workspace. And an edit to
+  its env.jsonc, or a component set to another env, now installs again: "already up to date" missed both.
+- The pull request's comment links the lane's name to its page on Bit Cloud, on every run, a run with nothing new to
+  export too (it named the lane in plain text, and linked Bit Cloud only after an export), and its change request
+  when it has one (`--change-request`).
 - **Python, Rust and Java/Kotlin components**, next to JavaScript ones, in manifest mode. A component is a package
   folder: a `pyproject.toml` project (a uv workspace's members, a repository of independent projects, or the root's
   own), a crate (a Cargo workspace's members and the crates its `[patch]` points at), a Maven module or a Gradle
@@ -32,36 +249,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   source, and it joins that workspace's Cargo or uv members.
 - Core envs `cocycles.envs/python`, `cocycles.envs/java` and `cocycles.envs/rust`; `export` refuses components on
   them until the `cocycles` scopes exist on bit.cloud (crates keep their current env for now, and export as before).
-- `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
-  `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
-  repository builds). The component is written as the repository writes its others and where it keeps them,
-  registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
-- `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
-  `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
-- **Release pull request** (`ci run --release-mode pr`, manifest mode's default): a merge to the default branch tags
-  nothing and pushes nothing to it. CI keeps one pull request from `bitx/release` (`teambit.git/ci.releaseBranch`)
-  with the next versions - each component's bump from its API change since its last release, its dependents
-  patched - written in `bit.lock` and the manifests, and a table of them with their API changes; every merge
-  regenerates it. Merging it tags exactly those versions, builds with `--build` and exports. Nothing is left to
-  release: an open one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `--release-mode on-merge` (and
-  `teambit.git/ci.release`) keeps legacy's tag, export and commit-back on every merge - a `.bitmap` workspace's
-  default.
-
-### Changed
-
-- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`) and writes them
-  into the manifests, so a release pull request shows its numbers. `tag` settles a soft tag whose version is already
-  released (the lock wasn't committed back after its release), instead of tagging it again.
-- `ci run --build` builds once: its verify step only checks the status, and the build pipeline before the export
-  builds and tests what the run exports. It built everything twice before.
-
-- `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
-  out from their versions) and build it once, with the repository's feature set and target directory: its compiled
-  dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
-  unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
-  bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
-- `test` and `ci verify` run the repository's own test command when its root manifest declares one
-  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml).
+- Bit Cloud's workspace commands, native, with the JSON their callers parse: `apply --file <f> --json` (files and
+  config into components from a JSON array: workspace components updated, missing ones imported, new ones created,
+  forks; then install, and `--snap` / `--tag` / `--push`), `get-deps <pattern> --json [-c] [--flat]`, `mini-status
+  --json` (`ms`, legacy's `{ modified, newComps }`), `import --json` (`{ importDetails, missingIds }`, the import's own
+  output on stderr), `log-file <filepath>` and `insights` (circular and duplicate dependencies). `apply` stays git's
+  when its arguments are git's; `bitx git apply` always is.
+- `lane merge --build` runs the build pipeline on the merge snaps, as `snap --build` (a failed build resets them).
+- `show -c`, and `-c` before the ids in `check-types`, `test` and `validate` (as agents write them), are accepted.
+- `BITX_NODE_OPTIONS`: Node options put first in `NODE_OPTIONS` for every Node process bitx starts, so a sandbox's
+  preload (a network guard, an env scrub) runs in `run`'s apps, dev servers, build tasks and tests; `BITX_COMMAND` names
+  the running command. `NODE_OPTIONS` itself always reaches them unchanged.
+- The installers (`install.sh`, `install.ps1`) say "already up to date" when the release asked for is the one
+  installed, instead of "upgraded: X -> X".
 
 ## [0.1.0-alpha.15] - 2026-12-03
 
@@ -574,7 +774,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.15...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.16...HEAD
+[0.1.0-alpha.16]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.15...v0.1.0-alpha.16
 [0.1.0-alpha.15]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.14...v0.1.0-alpha.15
 [0.1.0-alpha.14]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.13...v0.1.0-alpha.14
 [0.1.0-alpha.13]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.12...v0.1.0-alpha.13

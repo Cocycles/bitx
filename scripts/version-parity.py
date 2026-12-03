@@ -12,7 +12,8 @@ usage: version-parity.py <installed-workspace> <workdir> [options] [scenario ...
 
 Snap/tag hashes are random (sha1 of a uuid) in both tools, so every Version hash the run wrote, and the .bitmap's new
 snap hashes, become SELF; dates, batch ids, task start/end times and lane-history uuids are dropped; artifact files are
-compared by content (tarballs by their members). Everything else must match.
+compared by content (tarballs by their members). Everything else must match. Without `--build` in --flags, bitx
+runs with `--skip-build`: it builds versions of file:// scopes by default (legacy leaves them `pending`).
 
 Never publishes: both runs get `--skip-tasks PublishComponents`, and npm reads a copy of ~/.npmrc without its auth
 tokens - a preflight `npm whoami` against bit.cloud and npmjs must fail, or nothing runs. (A PATH shim isn't enough:
@@ -499,7 +500,10 @@ def run(bin_, ws, side, name, extra, env):
         pre_out = f'$ {PRE[name]}\n{p.stdout}{p.stderr}\n'
         if p.returncode != 0:
             return False, pre_out
-    r = sh(f'{bin_} {A.cmd} {COMP} -m "parity {name}" {publish_guard(A.flags)} {extra}', ws, env)
+    # bitx builds a version whose scope is a file:// remote by default (nothing else ever will: no Ripple behind it),
+    # where legacy leaves it `pending` - by design, not a parity gap. Without --build both are compared unbuilt
+    own = ' --skip-build' if side == 'B' and not re.search(r'(^|\s)--(build|skip-build)\b', A.flags) else ''
+    r = sh(f'{bin_} {A.cmd} {COMP} -m "parity {name}" {publish_guard(A.flags)}{own} {extra}', ws, env)
     out = pre_out + r.stdout + r.stderr
     with open(f'{WORK}/{name}-{side}.out', 'w') as f:
         f.write(out)

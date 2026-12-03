@@ -8,6 +8,7 @@
 //! than `bitx ripple` - `bitx ci pr --wait` - can find a job, wait for it and summarize what broke.
 
 use std::io::{BufRead, BufReader};
+use crate::program::BIT;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -497,7 +498,7 @@ impl Client {
     }
 
     fn ensure_authenticated(&self) -> Result<&str> {
-        self.token.as_deref().ok_or_else(|| anyhow!("You are not logged in. Please run \"bitx login\" first."))
+        self.token.as_deref().ok_or_else(|| anyhow!("You are not logged in. Please run \"{BIT} login\" first."))
     }
 
     /// A Ripple CI GraphQL request: its `data` (null when absent), or the API's errors
@@ -986,7 +987,7 @@ pub fn plan_simulation(ctx: &WorkspaceContext, flags: &SimulateFlags) -> Result<
         }
     };
     if is_current && ctx.lane_never_exported {
-        bail!("lane \"{lane_id}\" was never exported. a simulation runs against the lane on bit.cloud, run \"bitx export\" first");
+        bail!("lane \"{lane_id}\" was never exported. a simulation runs against the lane on bit.cloud, run \"{BIT} export\" first");
     }
     let mut network = SimulateNetwork { scope_ids: split_list(flags.scopes.as_deref()), owner_ids: split_list(flags.owners.as_deref()), exclude_scope_ids: split_list(flags.exclude_scopes.as_deref()) };
     let defaulted = network.scope_ids.is_none() && network.owner_ids.is_none();

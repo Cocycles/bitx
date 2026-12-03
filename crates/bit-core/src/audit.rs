@@ -2,6 +2,7 @@
 //! vulnerabilities), from the graph `bitx install` saved, with severity, who uses it and the fix.
 
 use std::collections::{BTreeMap, HashMap};
+use crate::program::BIT;
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -27,7 +28,7 @@ pub struct AuditReport {
 }
 
 pub fn audit(ws: &Workspace) -> Result<AuditReport> {
-    let graph: Value = serde_json::from_slice(&std::fs::read(ws.root.join("node_modules").join(GRAPH_FILE)).map_err(|_| anyhow!("no installed graph yet: run bitx install"))?)?;
+    let graph: Value = serde_json::from_slice(&std::fs::read(ws.root.join("node_modules").join(GRAPH_FILE)).map_err(|_| anyhow!("no installed graph yet: run {BIT} install"))?)?;
     let nodes = graph["nodes"].as_object().cloned().unwrap_or_default();
     // every installed name@version (peer variants are the same package)
     let mut versions: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();

@@ -9,6 +9,7 @@ pub mod manifest_version;
 pub mod stat_cache;
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 
 use anyhow::{bail, Context, Result};
 
@@ -44,7 +45,7 @@ impl Workspace {
                 }
                 // legacy's pathHasScope: a scope.json without its objects isn't a scope (`bitx init` fixes it)
                 if scope_path.join("scope.json").is_file() && !scope_path.join("objects").is_dir() {
-                    bail!("scope not found at {}\nplease run \"bitx init\" to re-initialize the local-scope", d.display());
+                    bail!("scope not found at {}\nplease run \"{BIT} init\" to re-initialize the local-scope", d.display());
                 }
                 return Ok(Self { root: d.to_path_buf(), scope_path });
             }
@@ -189,9 +190,9 @@ pub fn not_a_workspace(start: &Path) -> String {
     match Workspace::unmanaged_root(start) {
         Some(root) => {
             let manifest = crate::toolchain::root_manifest(&root);
-            format!("This repo isn't a Bit workspace yet: run `bitx init` (keeps your {manifest}). To see what your changes break first: `bitx impact`.")
+            format!("This repo isn't a Bit workspace yet: run `{BIT} init` (keeps your {manifest}). To see what your changes break first: `{BIT} impact`.")
         }
-        None => "No Bit workspace here: `bitx init` to start one, or `bitx clone <workspace|component|scope|org>`.".to_string(),
+        None => crate::cmds!("No Bit workspace here: `{BIT} init` to start one, or `{BIT} clone <workspace|component|scope|org>`.").to_string(),
     }
 }
 

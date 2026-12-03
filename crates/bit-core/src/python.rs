@@ -6,6 +6,7 @@
 //! `kind`), as a crate's go in `[package.metadata.bit]`.
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -1203,7 +1204,7 @@ pub fn pytest(root: &Path) -> Result<PathBuf> {
     let python = python(root)?;
     let ok = Command::new(&python).args(["-c", "import pytest"]).current_dir(root).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !ok {
-        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev` dependency group, or optional dependencies), then bitx install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
+        anyhow::bail!("pytest isn't installed in {}: add it to a project's dev dependencies (a `dev` dependency group, or optional dependencies), then {BIT} install", if venv_python(root).is_some() { VENV } else { "this machine's Python" });
     }
     Ok(python)
 }

@@ -23,6 +23,7 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 pub fn spawn(workspace_root: &Path, scope: &Path, args: &[&std::ffi::OsStr]) -> std::io::Result<()> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(args).current_dir(workspace_root).stdout(Stdio::null()).stderr(Stdio::null());
+    bit_core::program::pass_to(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

@@ -13,7 +13,8 @@
 #   -Dir DIR       where bitx.exe goes (BITX_INSTALL_DIR; default: %LOCALAPPDATA%\bitx\bin)
 #   -ModifyPath    add DIR to the user PATH (BITX_MODIFY_PATH=1)
 #   -Quiet         print errors and warnings only (BITX_QUIET=1)
-# BITX_RELEASES_URL points at a mirror of https://github.com/Cocycles/bitx/releases (same layout).
+# BITX_RELEASES_URL points at a mirror of https://github.com/Cocycles/bitx/releases (same layout; without GitHub's
+# releases/latest redirect, the mirror's releases/latest is a file holding the version, as on https://get.bit.dev).
 param(
   [string]$Version = $env:BITX_VERSION,
   [string]$Dir = $env:BITX_INSTALL_DIR,
@@ -60,7 +61,13 @@ function Install-Bitx {
       elseif ($r.BaseResponse.PSObject.Properties['RequestMessage']) { $landed = $r.BaseResponse.RequestMessage.RequestUri.AbsoluteUri }
     } catch { $landed = $null }
     if ($landed -match '/tag/v?([^/]+)$') { $Version = $Matches[1] }
-    else { throw "couldn't find the latest bitx release at $releases/latest (pre-releases are never ""latest""): pass -Version; versions: $releases" }
+    else {
+      # no redirect: a mirror (get.bit.dev), whose releases/latest is a file holding the version
+      try { $Version = "$((Invoke-WebRequest -Uri "$releases/latest" -UseBasicParsing).Content)".Trim() } catch { $Version = '' }
+      if ($Version -notmatch '^[0-9]+\.[0-9]') {
+        throw "couldn't find the latest bitx release at $releases/latest (pre-releases are never ""latest""): pass -Version; versions: $releases"
+      }
+    }
   }
   if ($Version -notmatch '^[A-Za-z0-9.+-]+$') { throw "not a version: $Version" }
 
@@ -102,6 +109,10 @@ function Install-Bitx {
     Get-ChildItem -Path $Dir -Filter 'bitx.exe.old-*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $previous = $null
     if (Test-Path $exe) { $previous = (& $exe --version 2>$null) }
+    # the release installed before (the marker this script writes), to tell a reinstall from an upgrade
+    $previousRelease = $null
+    $marker = Join-Path $Dir '.bitx-install'
+    if (Test-Path $marker) { $previousRelease = (Get-Content $marker | Where-Object { $_ -like 'version=*' } | Select-Object -First 1) -replace '^version=', '' }
     $staged = Join-Path $Dir "bitx.exe.tmp-$PID"
     Copy-Item -Path $new -Destination $staged -Force
     if (Test-Path $exe) {
@@ -113,7 +124,7 @@ function Install-Bitx {
     # the install method, for `bitx version --verbose` (how to upgrade this copy)
     Set-Content -Path (Join-Path $Dir '.bitx-install') -Encoding ascii -Value @("method=installer", "version=$Version", "target=$target", "source=$releases")
     $now = (& $exe --version 2>$null)
-    if ($previous) { Say "upgraded: $previous -> $now" } else { Say "installed: $now" }
+    if ($previous -and $previousRelease -eq $Version -and $previous -eq $now) { Say "already up to date: $now" } elseif ($previous) { Say "upgraded: $previous -> $now" } else { Say "installed: $now" }
   } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }

@@ -5,6 +5,7 @@
 //! bitx writes the files, tracks the component and sets its env as legacy does.
 
 use std::path::PathBuf;
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
@@ -254,7 +255,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
         info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| t.aspect_id == a));
     }
-    let info = info.ok_or_else(|| anyhow!("template \"{template}\" was not found{}. bitx templates lists them", opts.aspect.as_deref().map(|a| format!(" in {a}")).unwrap_or_default()))?;
+    let info = info.ok_or_else(|| anyhow!("template \"{template}\" was not found{}. {BIT} templates lists them", opts.aspect.as_deref().map(|a| format!(" in {a}")).unwrap_or_default()))?;
 
     // the ids and where they go
     let default_scope = ws.default_scope()?;
@@ -596,7 +597,7 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
         let ws = Workspace::find(&path)?;
         let remote = crate::remote::Remote::new();
         if starter["import"].as_array().is_some_and(|a| !a.is_empty()) {
-            bail!("the starter \"{template}\" imports components, which bitx new doesn't support yet");
+            bail!("the starter \"{template}\" imports components, which {BIT} new doesn't support yet");
         }
         // forks: envs first (the items without an env), as legacy sortComponentsToFork
         let mut forks: Vec<Value> = starter["fork"].as_array().cloned().unwrap_or_default();

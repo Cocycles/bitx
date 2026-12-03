@@ -2,6 +2,7 @@
 //! graph-cmd.ts): the graph in the terminal (graph_render.rs), as Mermaid, DOT or JSON, or legacy's image.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use bit_core::program::BIT;
 
 use anyhow::{bail, Result};
 use bit_core::dependents::DependentInfo;
@@ -124,7 +125,7 @@ pub fn graph(id: Option<&str>, remote: Option<&str>, opts: &GraphOpts) -> Result
     // store, removed when the command ends)
     let _read_only = bit_core::read_only::enable();
     if let Some(layout) = opts.layout.as_deref().filter(|l| *l != "dot") {
-        bail!("bitx graph lays graphs out as \"dot\" only, not \"{layout}\" (drop --layout)");
+        bail!("{BIT} graph lays graphs out as \"dot\" only, not \"{layout}\" (drop --layout)");
     }
     if let Some(target) = remote_target(id, remote)? {
         // a name the workspace doesn't have, taken for a scope or an org: say both when neither is there
@@ -362,7 +363,7 @@ fn remote_target(id: Option<&str>, remote: Option<&str>) -> Result<Option<Target
     let name = match (id, remote) {
         (_, Some(r)) => match id.or(Some(r).filter(|r| !r.is_empty())) {
             Some(n) => n,
-            None => bail!("bitx graph --remote: name the scope (org.scope) or the org to draw"),
+            None => bail!("{BIT} graph --remote: name the scope (org.scope) or the org to draw"),
         },
         (Some(x), None) => {
             if x.contains(['/', '*', '?', '{', '[', ',', '!', '$', '@']) {
@@ -378,7 +379,7 @@ fn remote_target(id: Option<&str>, remote: Option<&str>) -> Result<Option<Target
         (None, None) => return Ok(None),
     };
     if name.contains('/') {
-        bail!("bitx graph draws a remote scope (org.scope) or an org, not a remote component (\"{name}\"): import it, or drop --remote");
+        bail!("{BIT} graph draws a remote scope (org.scope) or an org, not a remote component (\"{name}\"): import it, or drop --remote");
     }
     Ok(Some(if name.contains('.') { Target::Scope(name.to_string()) } else { Target::Org(name.to_string()) }))
 }

@@ -116,7 +116,8 @@ pub fn examine(d: Diagnosis, t: &Target) -> Result<ExamineResult> {
 /// Credentials are never shown, only where they're set.
 fn npm_registry(t: &Target) -> ExamineResult {
     let root = t.workspace.as_ref().map(|w| w.root.clone()).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let regs = crate::install::registry::Registries::load(&root, None);
+    // (with the bit.cloud token an install sends: Bit's default registry gets it)
+    let regs = crate::install::registry::Registries::load(&root, crate::remote::GlobalConfig::load().token());
     let (default, source) = regs.default_registry();
     let redact = crate::install::npm_config::redact;
     let mut lines = vec![format!("registry {}/ (from {source})", redact(default))];
@@ -140,7 +141,7 @@ fn npm_registry(t: &Target) -> ExamineResult {
         .map(|(src, key, vars)| format!("{key} in {src} uses {}, which isn't set", vars.iter().map(|v| format!("${{{v}}}")).collect::<Vec<_>>().join(", ")))
         .collect();
     problems.extend(regs.network().warnings.iter().cloned());
-    let data = json!({ "registry": format!("{}/", redact(default)), "source": source, "settings": lines, "configFiles": read });
+    let data = json!({ "registry": format!("{}/", redact(default)), "source": source, "bitDefault": regs.bit_is_default(), "settings": lines, "configFiles": read });
     if problems.is_empty() {
         return ExamineResult::passed(NPM_REGISTRY, Some(data));
     }

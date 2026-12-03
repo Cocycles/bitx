@@ -5,6 +5,7 @@
 //! in `<scope>/last-merged` for `bitx lane merge-abort`.
 
 use std::fs;
+use crate::program::BIT;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -136,7 +137,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     };
     let other_id = resolve_lane(&repo, ws, &opts.lane)?;
     if other_id == current_id {
-        bail!("unable to merge lane \"{}\", you're already at this lane. to get updates, simply run \"bitx checkout head\"", opts.lane);
+        bail!("unable to merge lane \"{}\", you're already at this lane. to get updates, simply run \"{BIT} checkout head\"", opts.lane);
     }
     let current_name = current_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
     let other_name = other_id.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
@@ -290,7 +291,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         let marked_deleted = entry.is_some_and(|e| e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == true && r["removeOnMain"] != true));
         let version_deleted = entry.and_then(|e| model.resolve(e.version())).is_some_and(|h| crate::import::head_is_deleted(&repo, &h));
         if marked_deleted && !version_deleted {
-            failures.push(format!("{id} - component is locally deleted, please snap and export first or undo by bitx recover"));
+            failures.push(format!("{id} - component is locally deleted, please snap and export first or undo by {BIT} recover"));
             continue;
         }
         // deleted on this lane (snapped): it stays deleted, unless the other lane is ahead (it recovered it there) or
@@ -299,7 +300,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             || (marked_deleted && version_deleted);
         let deleted_but_unrelated = ours_deleted && other_id.is_some() && our_head.as_deref().is_some_and(|h| unrelated_to(&repo, remote, id, h, other_head, &current_id, &other_id));
         if ours_deleted && !deleted_but_unrelated && !(other_id.is_some() && our_head.as_deref().is_some_and(|h| remote_is_ahead(&repo, id, h, other_head))) {
-            report.skipped.push((id.clone(), format!("deleted on {current_name} (bitx recover it to merge it)")));
+            report.skipped.push((id.clone(), format!("deleted on {current_name} ({BIT} recover it to merge it)")));
             continue;
         }
         // (not in the workspace - deleted from it: the other side's version comes in, recorded as unrelated to ours)
@@ -325,7 +326,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             continue;
         }
         if unmerged.entry(id).is_some() {
-            failures.push(format!("{id} - it's during a merge already: snap it (or bitx merge --resolve / --abort, bitx lane merge-abort)"));
+            failures.push(format!("{id} - it's during a merge already: snap it (or {BIT} merge --resolve / --abort, {BIT} lane merge-abort)"));
             continue;
         }
         // the current head: the lane's, else the workspace's version, else main's (a lane-only component
@@ -428,7 +429,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
                     };
                     unrelated.push((id.clone(), current_head.clone(), other_head.clone(), on_lane, unrelated_head, unrelated_lane, other_lane, strategy == Strategy::Theirs));
                 }
-                (Some(_), None) => failures.push(format!("{id} - unable to resolve unrelated when on main: switch to {other_name} and run \"bitx lane merge main --resolve-unrelated\"")),
+                (Some(_), None) => failures.push(format!("{id} - unable to resolve unrelated when on main: switch to {other_name} and run \"{BIT} lane merge main --resolve-unrelated\"")),
                 _ => failures.push(format!("{id} - its histories on {current_name} and {other_name} have no snap in common (--resolve-unrelated merges them anyway)")),
             }
             continue;
@@ -673,11 +674,11 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     report.snap_skipped = if snap_ids.is_empty() {
         None
     } else if opts.no_snap || opts.no_auto_snap {
-        Some("not snapped (--no-snap): snap them when ready (bitx snap)".into())
+        Some(crate::cmds!("not snapped (--no-snap): snap them when ready ({BIT} snap)").into())
     } else if any_markers {
-        Some("conflicts are left in files: resolve them, then bitx snap (it completes the merge)".into())
+        Some(crate::cmds!("conflicts are left in files: resolve them, then {BIT} snap (it completes the merge)").into())
     } else if any_config_conflicts {
-        Some("configuration conflicts are in the merge-conflict file: resolve them, then bitx snap (it completes the merge)".into())
+        Some(crate::cmds!("configuration conflicts are in the merge-conflict file: resolve them, then {BIT} snap (it completes the merge)").into())
     } else if opts.defer_snap {
         report.pending_snap = snap_ids.clone();
         None
@@ -805,7 +806,7 @@ pub fn merge_move(ws: &Workspace, new_name: &str, scope: Option<&str>) -> Result
     let dir = repo.path.join("last-merged");
     let current = ws.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l)).ok_or_else(|| anyhow!("merge-move works on a lane: the current lane is the one reset"))?;
     let lane = Lane::load(&repo, &current)?.ok_or_else(|| anyhow!("lane {current} isn't in the local scope"))?;
-    let before = std::fs::read(dir.join("lane")).map_err(|_| anyhow!("unable to merge-move: there's no lane-merge to move (or bitx export ran since)"))?;
+    let before = std::fs::read(dir.join("lane")).map_err(|_| anyhow!("unable to merge-move: there's no lane-merge to move (or {BIT} export ran since)"))?;
     // the new lane starts from the current state, then the current lane is put back
     let created = crate::lane::create(ws, new_name, scope)?;
     let path = repo.object_path(&lane.hash);
@@ -818,7 +819,7 @@ pub fn merge_abort(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec
     let repo = Repository::open(&ws.scope_path)?;
     let dir = repo.path.join("last-merged");
     if !dir.is_dir() {
-        bail!("unable to abort the last lane-merge: there's no lane-merge to abort (or bitx export ran since)");
+        bail!("unable to abort the last lane-merge: there's no lane-merge to abort (or {BIT} export ran since)");
     }
     if !dir.join("bitmap").exists() {
         bail!("unable to abort the last lane-merge: the bitmap is missing from {}", dir.display());

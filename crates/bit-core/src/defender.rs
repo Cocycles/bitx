@@ -4,6 +4,7 @@
 //! returned as unsupported, with why.
 
 use std::collections::BTreeMap;
+use crate::program::BIT;
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -129,8 +130,8 @@ pub(crate) fn env_main(nm: &std::path::Path, env_id: &str, ver: &str) -> std::re
         // a package without a *.bit-env.js built: a workspace env not compiled, or an aspect-style env (it extends a
         // core env inside Bit's framework)
         Some(d) if d.join("dist").is_dir() => "an aspect-based env (no *.bit-env.js): it runs inside Bit".to_string(),
-        Some(_) => "the env isn't built yet (bitx compile)".to_string(),
-        None => format!("{env_id}{at} isn't installed (bitx install)"),
+        Some(_) => crate::cmds!("the env isn't built yet ({BIT} compile)").to_string(),
+        None => format!("{env_id}{at} isn't installed ({BIT} install)"),
     })
 }
 
@@ -309,7 +310,7 @@ pub(crate) fn env_job_base(ws: &Workspace, nm: &std::path::Path, bitmap: &crate:
         match crate::compile::find_package_version(&nm, "@teambit/react", "").or_else(react_from_runtime) {
             Some(d) => Some(d),
             None => {
-                return Err("a core env: Bit's runtime (@teambit/react) isn't installed (bitx install)".into());
+                return Err(crate::cmds!("a core env: Bit's runtime (@teambit/react) isn't installed ({BIT} install)").into());
             }
         }
     } else {
@@ -347,7 +348,7 @@ pub(crate) fn env_job_base(ws: &Workspace, nm: &std::path::Path, bitmap: &crate:
                     std::path::PathBuf::new()
                 }
                 (_, None) => {
-                    return Err("an aspect-based env: Bit's runtime (@teambit/react) isn't installed (bitx install)".into());
+                    return Err(crate::cmds!("an aspect-based env: Bit's runtime (@teambit/react) isn't installed ({BIT} install)").into());
                 }
                 (None, _) => {
                     return Err(why);

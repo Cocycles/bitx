@@ -193,7 +193,36 @@ pub fn isolate_npm_config(c: &mut Command, home: &Path) {
     c.env("NPM_CONFIG_GLOBALCONFIG", home.join(".npm-globalconfig"));
 }
 
+/// The binary under test, run as `bitx`: it spells the commands its output suggests with the name it runs as, and the
+/// cases expect `bitx`. BITX_E2E_BIN itself when it's named bitx; else (cargo builds it as `bit`) a `bitx` link to it,
+/// one per test process: a symlink in the temp directory, on Windows a hard link next to it (same volume, no copy).
 pub fn bin() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let real = PathBuf::from(std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"));
+        if real.file_stem().is_some_and(|s| s == "bitx") {
+            return real;
+        }
+        let Ok(real) = fs::canonicalize(&real) else { return real };
+        #[cfg(windows)]
+        let dir = real.parent().unwrap_or(Path::new(".")).join(format!("as-bitx-{}", std::process::id()));
+        #[cfg(not(windows))]
+        let dir = std::env::temp_dir().join(format!("bitx-e2e-bin-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join(if cfg!(windows) { "bitx.exe" } else { "bitx" });
+        let _ = fs::remove_file(&link);
+        #[cfg(windows)]
+        fs::hard_link(&real, &link).or_else(|_| fs::copy(&real, &link).map(|_| ())).unwrap();
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        link
+    })
+    .clone()
+}
+
+/// The binary under test by its own path (named `bit` when cargo built it), not linked as `bitx`.
+#[allow(dead_code)]
+pub fn real_bin() -> PathBuf {
     PathBuf::from(std::env::var("BITX_E2E_BIN").expect("BITX_E2E_BIN: the bitx binary to test"))
 }
 
@@ -264,6 +293,16 @@ impl Helper {
         h
     }
 
+    /// This workspace moved to `name` in the case directory (a renamed project folder): the workspace there, sharing
+    /// this case's HOME and remotes.
+    pub fn move_to(&self, name: &str) -> Helper {
+        self.settle();
+        let ws = self.root.join(name);
+        fs::rename(&self.ws, &ws).unwrap();
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        Helper { root: self.root.clone(), ws, owned: false, kept: Default::default() }
+    }
+
     /// Wait for bitx's background work in this workspace ([`wait_for_background`]).
     pub fn settle(&self) {
         wait_for_background(&self.ws);
@@ -307,7 +346,9 @@ impl Helper {
             .env("BITX_RUNTIME", "lazy")
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")
-            .env_remove("BITX_DEBUG");
+            .env_remove("BITX_DEBUG")
+            // run as bitx (`bin()`), whatever name a shim passed down to the suite
+            .env_remove("BITX_INVOKED_AS");
         // the machine's own bit.cloud token and CI identity never reach a case (one that needs them passes them)
         for k in ["BIT_CLOUD_TOKEN", "BIT_CLOUD_ID_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"] {
             c.env_remove(k);
@@ -415,6 +456,20 @@ impl Helper {
 
     pub fn path(&self, relative: &str) -> PathBuf {
         self.ws.join(relative)
+    }
+
+    /// `git <args>` in the workspace, as a fixed author; panics when it fails
+    pub fn git(&self, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&self.ws)
+            .env("GIT_AUTHOR_NAME", "dev")
+            .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+            .env("GIT_COMMITTER_NAME", "dev")
+            .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
     }
 
     /// `.bitmap` as JSON (comment header skipped).

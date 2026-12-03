@@ -1,0 +1,4 @@
+# Copy to terraform.tfvars (git-ignored) and fill in. This repository is public: real values never go in a committed file.
+project_id      = "<project id>"
+billing_account = "<billing account id, XXXXXX-XXXXXX-XXXXXX>"
+bucket_name     = "<bucket name, globally unique>"

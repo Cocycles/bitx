@@ -1,6 +1,7 @@
 //! `bitx app list`: the workspace's apps, read statically (no env or aspect loading).
 
 use std::time::Instant;
+use bit_core::program::BIT;
 
 use anyhow::Result;
 use bit_core::workspace::Workspace;
@@ -31,7 +32,7 @@ pub fn list(json_out: bool) -> Result<()> {
 
     let st = Style::detect();
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let left = format!(" {} {} {}", st.bold("bitx app list"), st.dim("·"), st.cyan(&name));
+    let left = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} app list")), st.dim("·"), st.cyan(&name));
     let n = list.apps.len();
     let right = st.dim(&format!("{n} app{} · {} app types · {} ms", if n == 1 { "" } else { "s" }, list.app_types.len(), elapsed.as_millis()));
     let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
@@ -63,6 +64,6 @@ pub fn list(json_out: bool) -> Result<()> {
         }
         println!("   {}  {}", " ".repeat(name_w), st.dim(&format!("└ {detail}")));
     }
-    println!("\n {}", st.dim(&format!("run one with  bitx run {}", list.apps[0].name)));
+    println!("\n {}", st.dim(&format!("run one with  {BIT} run {}", list.apps[0].name)));
     Ok(())
 }

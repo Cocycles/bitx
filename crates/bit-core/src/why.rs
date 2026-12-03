@@ -3,6 +3,7 @@
 //! Reads the graph `bitx install` saved (no planning, instant).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use crate::program::BIT;
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -34,7 +35,7 @@ pub struct Why {
 
 pub fn why(ws: &Workspace, name: &str) -> Result<Why> {
     let path = ws.root.join("node_modules").join(GRAPH_FILE);
-    let graph: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|_| anyhow!("no installed graph yet: run bitx install"))?)?;
+    let graph: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|_| anyhow!("no installed graph yet: run {BIT} install"))?)?;
     let nodes = graph["nodes"].as_object().cloned().unwrap_or_default();
     let base_name = |id: &str| parse_node_id(crate::install::peers::split_node_id(id).0).map(|(n, v)| (n, v));
     // reverse edges and component importers
