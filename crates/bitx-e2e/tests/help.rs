@@ -207,3 +207,18 @@ fn dash_v_alone_prints_the_version() {
     assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
     assert_eq!(String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&out("--version").stdout));
 }
+
+/// Legacy's `start` and `run` flags the platform passes (Bit Cloud's workspaces: `bit start -p 3000 --use-source`)
+/// are accepted, never an unknown-argument exit.
+#[test]
+fn legacy_start_and_run_flags_are_accepted() {
+    for args in [
+        vec!["start", "--use-source", "--help"],
+        vec!["start", "--use-root-modules", "--show-internal-urls", "--help"],
+        vec!["run", "app", "--skip-watch", "--help"],
+    ] {
+        let o = std::process::Command::new(common::bin()).args(&args).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+

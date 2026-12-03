@@ -68,8 +68,12 @@ async function main() {
   if (p && process.env.BITX_RUN_OPEN === '1') {
     const url = `http://localhost:${p}`;
     const [cmd, args] = process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : ['xdg-open', [url]];
+    // (no browser - a container without xdg-open: spawn reports it as an 'error' event, which crashed the app when
+    // nothing listened; legacy's `open` package turns it into a handled rejection)
     try {
-      require('child_process').spawn(cmd, args, { stdio: 'ignore', detached: true }).unref();
+      const child = require('child_process').spawn(cmd, args, { stdio: 'ignore', detached: true });
+      child.on('error', () => {});
+      child.unref();
     } catch {}
   }
 }

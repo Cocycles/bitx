@@ -18,6 +18,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `run` no longer crashes a second after the app starts where there's no browser to open (a container without
+  `xdg-open`): the failed open was an unhandled error event. The app keeps running, as with legacy.
+- `start --use-source`, `--use-root-modules` and `--show-internal-urls`, and `run --skip-watch`: legacy's flags are
+  accepted (Bit Cloud's workspaces run `bit start -p 3000 --use-source`); bitx's UI needs none of them.
 - `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
   unknown argument.
 - Ripple CI builds of manifest-mode workspaces no longer fail publishing to npm. A version recorded its package.json

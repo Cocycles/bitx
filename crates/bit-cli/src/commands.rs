@@ -429,6 +429,14 @@ enum Cmd {
         native: bool,
         #[arg(short, long, hide = true)]
         verbose: bool,
+        // (legacy's: load aspects from source / root node_modules, list the internal URLs; bitx's UI needs none -
+        // Bit Cloud's workspaces run `bit start -p 3000 --use-source`)
+        #[arg(long, hide = true)]
+        use_source: bool,
+        #[arg(long, hide = true)]
+        use_root_modules: bool,
+        #[arg(long, hide = true)]
+        show_internal_urls: bool,
     },
     /// The bit.cloud user this machine is logged in as
     Whoami,
@@ -1781,6 +1789,9 @@ enum Cmd {
         args: Option<String>,
         #[arg(short, long, hide = true)]
         verbose: bool,
+        /// (legacy's: don't watch; bitx watches only with --watch)
+        #[arg(long, hide = true)]
+        skip_watch: bool,
     },
     /// The components that depend on a component, directly or not
     ///
