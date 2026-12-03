@@ -15,6 +15,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx scope update <owner>.<name>` (`--display-name`, `--description`, `--visibility public|private`, `--json`):
   changes a bit.cloud scope's settings through the mutation its settings page uses, for scope admins; a non-admin is
   told who can. Settings the scope already has send nothing (exit 0).
+- `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
+  `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
+  repository builds). The component is written as the repository writes its others and where it keeps them,
+  registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
+- `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
+  `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
+- **Release pull request** (`ci run --release-mode pr`, manifest mode's default): a merge to the default branch tags
+  nothing and pushes nothing to it. CI keeps one pull request from `bitx/release` (`teambit.git/ci.releaseBranch`)
+  with the next versions - each component's bump from its API change since its last release, its dependents
+  patched - written in `bit.lock` and the manifests, and a table of them with their API changes; every merge
+  regenerates it. Merging it tags exactly those versions, builds with `--build` and exports. Nothing is left to
+  release: an open one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `--release-mode on-merge` (and
+  `teambit.git/ci.release`) keeps legacy's tag, export and commit-back on every merge - a `.bitmap` workspace's
+  default.
+- `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
+  request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
+  bitx in CI before it exports.
 
 ### Fixed
 
@@ -26,6 +43,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`) and writes them
+  into the manifests, so a release pull request shows its numbers. `tag` settles a soft tag whose version is already
+  released (the lock wasn't committed back after its release), instead of tagging it again.
+- `ci run --build` builds once: its verify step only checks the status, and the build pipeline before the export
+  builds and tests what the run exports. It built everything twice before.
+- `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
+  out from their versions) and build it once, with the repository's feature set and target directory: its compiled
+  dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
+  unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
+  bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
+- `test` and `ci verify` run the repository's own test command when its root manifest declares one
+  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml).
 - `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
   1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
   cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,

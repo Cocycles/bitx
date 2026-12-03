@@ -86,6 +86,12 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
         println!("     {} {}", label("package"), c.package);
     }
     println!();
+    // a core env's component (Python, Rust, Java): nothing to link or install for it - its own tool builds it
+    let core = r.created.iter().all(|c| c.env.as_deref().is_some_and(|e| e.starts_with(&format!("{}/", bit_core::env_policy::BITX_ENVS_SCOPE))));
+    if core {
+        println!(" {} {}", st.dim("next ›"), st.bold("bitx test   then   bitx snap"));
+        return Ok(());
+    }
     // the new components linked, their env installed (legacy onComponentCreate), and what the template asks for
     if !r.dependencies.is_empty() {
         crate::remote_cmds::add_packages(&r.dependencies, false, "^")?;

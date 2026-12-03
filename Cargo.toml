@@ -3,6 +3,10 @@ resolver = "2"
 members = ["crates/bit-core", "crates/bit-cli", "crates/bit-pnpm",
     "crates/bitx-e2e"]
 
+# bitx: how this repository runs its tests (bitx test, ci verify, ci run): its e2e crate drives a built binary, run by scripts/e2e.sh
+[workspace.metadata.bit]
+test = "cargo test --workspace --exclude bitx-e2e"
+
 [workspace.package]
 version = "0.1.0-alpha.16"
 edition = "2021"

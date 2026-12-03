@@ -21,8 +21,9 @@ bitx-runtime: ~/.bitx/runtime
 #   - a push to a branch, a pull request's pipeline: the branch's lane snapped and exported; for a pull request, its
 #     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and build
 #     status)
-#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci], the
-#     merged branch's lane archived
+#   - a push to {{default-branch}} (a merge): with a .bitmap, the components tagged and exported, .bitmap committed back
+#     [skip ci]; in manifest mode, the release pull request (bitx/release) updated with the next versions - merging it
+#     tags and exports; the merged branch's lane archived
 # Bitbucket runs no pipeline for a pull request closed without merging or a deleted branch: archive such a lane with
 # `bitx lane remove --remote <lane>`.
 #

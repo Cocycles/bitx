@@ -243,6 +243,33 @@ pub struct SnapReport {
     pub notes: Vec<String>,
 }
 
+/// Soft tags already released: a `nextVersion` whose exact version the component's scope has (a release PR merged
+/// and its CI tagged it, without committing the lock back). Each becomes the entry's version, its `nextVersion`
+/// dropped, and the lock written - so the next tag doesn't persist it again and the next release PR carries the
+/// settled lock. Returns the settled components and versions.
+pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, String)>> {
+    let mut bitmap = ws.bitmap()?;
+    let repo = Repository::open(&ws.scope_path)?;
+    let mut settled = Vec::new();
+    for e in bitmap.entries.iter_mut() {
+        let Some(next) = e.next_version().and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from) else { continue };
+        let id = e.id();
+        let released = ModelComponent::load(&repo, &id).ok().flatten().is_some_and(|m| m.tags().iter().any(|(t, _)| *t == next));
+        if !released {
+            continue;
+        }
+        e.value["version"] = next.clone().into();
+        if let Some(o) = e.value.as_object_mut() {
+            o.shift_remove("nextVersion");
+        }
+        settled.push((id, next));
+    }
+    if !settled.is_empty() {
+        ws.write_bitmap(&bitmap)?;
+    }
+    Ok(settled)
+}
+
 pub fn snap(ws: &Workspace, message: &str, only: &[String]) -> Result<SnapReport> {
     make_versions(ws, message, only, None, None, false)
 }
@@ -295,7 +322,35 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
             validate_version(v)?;
         }
     }
+    // a soft tag a release PR's CI already released (the lock isn't committed back): settled first, so it isn't
+    // tagged a second time
+    if let Ok(settled) = settle_soft_tags(ws, Some(&crate::remote::Remote::new())) {
+        for (id, v) in settled {
+            crate::progress::log(&format!("tag: {id}@{v} is already released: its soft tag is settled"));
+        }
+    }
     make_versions(ws, message, only, Some(opts), None, false)
+}
+
+/// [`settle_released_soft_tags`], after fetching the objects of each component whose soft tag's exact version
+/// the local scope doesn't have (with a remote; the fetch failing settles what's local).
+pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) -> Result<Vec<(ComponentId, String)>> {
+    let bitmap = ws.bitmap()?;
+    let repo = Repository::open(&ws.scope_path)?;
+    let pending: Vec<String> = bitmap
+        .entries
+        .iter()
+        .filter_map(|e| Some((e.id(), e.next_version()?["version"].as_str().filter(|v| Semver::parse(v).is_some())?.to_string())))
+        .filter(|(id, v)| !id.scope.is_empty() && !ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| m.tags().iter().any(|(t, _)| t == v)))
+        .map(|(id, _)| id.to_string())
+        .collect();
+    if let Some(remote) = remote.filter(|_| !pending.is_empty()) {
+        let opts = crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
+        if let Err(e) = crate::import::import(ws, remote, &pending, &opts) {
+            crate::progress::log(&format!("tag: looking up whether the soft tags of {} are released: {e:#}", pending.join(", ")));
+        }
+    }
+    settle_released_soft_tags(ws)
 }
 
 pub(crate) const WORKSPACE_ROOT_ASPECT: &str = "teambit.workspace/workspace-root";
@@ -525,6 +580,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             } else {
                 o.auto_release_of(&s.id, ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), bases.get(&s.id))
             };
+            // manifest mode: the exact version, as the tag would make it (a release PR shows the numbers, and the
+            // manifests carry them); bitmap mode records the release type, as legacy does
+            let version = if ws.is_manifest_mode() && Semver::parse(&version).is_none() {
+                version_to_add(ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), &s.id, &version, None, 1, o.pre_id.as_deref(), bases.get(&s.id))?
+            } else {
+                version
+            };
             let mut nv = json!({ "version": version, "message": message });
             if let Some(u) = &who.username {
                 nv["username"] = u.clone().into();
@@ -543,7 +605,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             soft.push(Snapped { id: s.id.clone(), hash: String::new(), tag: Some(version), previous: String::new(), previous_version, files_changed: s.file_changes.len(), auto: !explicit_one });
         }
         ws.write_bitmap(&bitmap)?;
-        return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests: vec![], notes: vec![] });
+        // manifest mode: the versions written where the packages declare theirs (and the pins on them), as the tag
+        // will - so the files already say what persisting releases
+        let mut manifests = Vec::new();
+        let mut notes = Vec::new();
+        if ws.is_manifest_mode() {
+            let planned: Vec<(ComponentId, String)> = soft.iter().filter_map(|x| Some((x.id.clone(), x.tag.clone()?))).filter(|(_, v)| Semver::parse(v).is_some()).collect();
+            let written = crate::workspace::manifest_version::write(&ws.root, &bitmap, &planned)?;
+            for (path, content) in &written.files {
+                std::fs::write(path, content)?;
+                manifests.push(path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+            }
+            notes = written.notes;
+        }
+        return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests, notes });
     }
 
     // each snapped component's .bitmap entry before the snap (staged-config keeps it for reset)

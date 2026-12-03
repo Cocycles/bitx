@@ -159,6 +159,13 @@ pub trait CoreEnv: Sync {
     fn is_test_file(&self, _rel: &str, _abs: &Path) -> bool {
         false
     }
+    /// Whether the component at `dir` turns its tests off for bitx (`test = false` in its manifest's Bit settings:
+    /// tests that need a setup only the repository's own CI makes - bitx's e2e crate needs a built binary): built and
+    /// versioned, its tests left to the repository.
+    fn tests_off(&self, _dir: &Path) -> bool {
+        false
+    }
+
     /// How `bitx test` names its run (`pytest`, `mvn test`).
     fn test_label(&self, ws: &Workspace) -> String;
     /// Whether its tests can run, and why not.
@@ -387,6 +394,9 @@ impl CoreEnv for Python {
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         Some(crate::python::TEST_PATTERNS)
     }
+    fn tests_off(&self, dir: &Path) -> bool {
+        crate::python::read_pyproject(dir).and_then(|v| v.get("tool")?.get("bit")?.get("test")?.as_bool()) == Some(false)
+    }
     fn test_label(&self, _ws: &Workspace) -> String {
         "pytest".into()
     }
@@ -394,6 +404,10 @@ impl CoreEnv for Python {
         crate::python::pytest(&ws.root).map(|_| ())
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+        // (the repository's own test command, when its root pyproject.toml declares one)
+        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python) {
+            return run_repo_command(&ws.root, &cmd);
+        }
         let python = crate::python::pytest(&ws.root)?;
         let specs: Vec<&String> = components.iter().flat_map(|(_, s)| s).collect();
         let status = crate::test_runner::exec(
@@ -552,6 +566,9 @@ impl CoreEnv for Java {
     }
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         Some(crate::java::TEST_PATTERNS)
+    }
+    fn tests_off(&self, dir: &Path) -> bool {
+        crate::java::bit_setting(dir, "test").as_deref() == Some("false")
     }
     fn test_label(&self, ws: &Workspace) -> String {
         if gradle(ws) { "gradle test" } else { "mvn test" }.into()
@@ -753,6 +770,9 @@ impl CoreEnv for Cargo {
         // integration tests; unit tests live in the sources (`is_test_file`)
         Some(&["tests/**/*.rs"])
     }
+    fn tests_off(&self, dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).and_then(|v| v.get("package")?.get("metadata")?.get("bit")?.get("test")?.as_bool()) == Some(false)
+    }
     fn is_test_file(&self, rel: &str, abs: &Path) -> bool {
         rel.starts_with("src/") && rel.ends_with(".rs") && std::fs::read_to_string(abs).is_ok_and(|s| s.contains("#[test]") || s.contains("::test]"))
     }
@@ -763,6 +783,10 @@ impl CoreEnv for Cargo {
         crate::platform::which("cargo").map(|_| ()).ok_or_else(|| anyhow::anyhow!("cargo isn't installed (is the Rust toolchain installed?)"))
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+        // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
+        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo) {
+            return run_repo_command(&ws.root, &cmd);
+        }
         // one `cargo test` of the crates, in the Cargo workspace
         let mut cmd = std::process::Command::new("cargo");
         cmd.arg("test").current_dir(&ws.root);
@@ -772,11 +796,43 @@ impl CoreEnv for Cargo {
         Ok(crate::test_runner::exec(&mut cmd)?.success())
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
-        // each crate as a standalone package (workspace inheritance resolved), built on its own
+        // the crates laid out together in one isolated workspace (as sign lays them out from their versions), each
+        // compiled once, into the repository's own target directory (what's compiled there already is reused); then
+        // each packaged - its `.crate` in `out` - unless no registry would take it (a git dependency with no version)
         let only_dirs: Vec<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
-        for c in crate::cargo::isolate(&ws.root, &only_dirs, out)? {
-            let (ok, secs) = timed(|| crate::cargo::run_isolated(&c.dir, &["build".to_string(), "--quiet".to_string()]))?;
-            done(Built { name: c.crate_name, ok, how: "cargo build", secs });
+        let laid = crate::cargo::lay_out_from_tree(&ws.root, &only_dirs, &out.join(".cargo-workspace"))?;
+        let target = crate::cargo::target_dir(&ws.root);
+        let cargo = |args: &[&str]| -> Result<bool> {
+            let status = std::process::Command::new("cargo").args(args).current_dir(&laid.dir).env("CARGO_TARGET_DIR", &target).stdout(std::process::Stdio::inherit()).status()?;
+            Ok(status.success())
+        };
+        // one build of the whole laid-out workspace (the repository's feature set: its compiled dependencies reused);
+        // only when it fails, each crate on its own, to say which
+        let started = std::time::Instant::now();
+        let all_ok = cargo(&["build", "--quiet", "--workspace"])?;
+        let all_secs = started.elapsed().as_secs_f64();
+        for (_, krate) in &laid.targets {
+            let (ok, secs) = if all_ok { (true, all_secs) } else { timed(|| cargo(&["build", "--quiet", "-p", krate.as_str()]))? };
+            let mut how = "cargo build";
+            let mut ok = ok;
+            if ok && laid.unpackable(krate).is_none() {
+                let packaged = cargo(&["package", "--quiet", "--no-verify", "--allow-dirty", "--exclude-lockfile", "-p", krate.as_str()])?;
+                if packaged {
+                    let dest = out.join(krate);
+                    std::fs::create_dir_all(&dest)?;
+                    for e in std::fs::read_dir(target.join("package")).into_iter().flatten().flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
+                            std::fs::copy(e.path(), dest.join(&n))?;
+                        }
+                    }
+                    how = "cargo build + package";
+                } else {
+                    ok = false;
+                    how = "cargo package";
+                }
+            }
+            done(Built { name: krate.clone(), ok, how, secs });
         }
         Ok(())
     }
@@ -817,6 +873,38 @@ fn recorded_component_pins(ws: &Workspace, e: &crate::workspace::BitMapEntry) ->
         }
     }
     out
+}
+
+/// The command the repository runs its `t` tests with, when its root manifest says (`[workspace.metadata.bit]
+/// test = "..."` in Cargo.toml, `[tool.bit] test = "..."` in pyproject.toml): bitx runs that, as the repository's CI
+/// does, instead of its own run per component.
+pub fn repo_test_command(root: &Path, t: crate::toolchain::Toolchain) -> Option<String> {
+    let read = |file: &str, path: &[&str]| -> Option<String> {
+        let mut v: toml::Value = toml::from_str(&std::fs::read_to_string(root.join(file)).ok()?).ok()?;
+        for k in path {
+            v = v.get(*k)?.clone();
+        }
+        v.as_str().map(String::from).filter(|s| !s.trim().is_empty())
+    };
+    match t {
+        crate::toolchain::Toolchain::Cargo => read("Cargo.toml", &["workspace", "metadata", "bit", "test"]),
+        crate::toolchain::Toolchain::Python => read(crate::python::PYPROJECT, &["tool", "bit", "test"]),
+        crate::toolchain::Toolchain::Java => None,
+    }
+}
+
+/// `cmd` run by the platform's shell in `root`, its output to the terminal.
+fn run_repo_command(root: &Path, cmd: &str) -> Result<bool> {
+    let mut c = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    Ok(crate::test_runner::exec(c.current_dir(root))?.success())
 }
 
 /// `a/./b/../c/` → `a/c` (`.` for the root)
@@ -865,4 +953,33 @@ fn source_files(dir: &Path, exts: &[&str], env: &'static dyn CoreEnv) -> Vec<(St
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `test = false` in a component's own manifest turns its tests off for bitx, in each language's place for Bit
+    /// settings; anything else leaves them on
+    #[test]
+    fn a_manifest_can_turn_its_tests_off() {
+        let d = std::env::temp_dir().join(format!("bitx-tests-off-{}", uuid::Uuid::new_v4().simple()));
+        let w = |rel: &str, src: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        w("e2e/Cargo.toml", "[package]\nname = \"e2e\"\nversion = \"0.1.0\"\n\n[package.metadata.bit]\ntest = false\n");
+        w("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n");
+        w("py/pyproject.toml", "[project]\nname = \"py\"\nversion = \"1.0.0\"\n\n[tool.bit]\ntest = false\n");
+        w("py2/pyproject.toml", "[project]\nname = \"py2\"\nversion = \"1.0.0\"\n");
+        w("jv/pom.xml", "<project><artifactId>jv</artifactId><properties><bit.test>false</bit.test></properties></project>");
+        let env = |rel: &str| for_dir(&d, &d.join(rel)).unwrap_or_else(|| panic!("no core env for {rel}"));
+        assert!(env("e2e").tests_off(&d.join("e2e")));
+        assert!(!env("core").tests_off(&d.join("core")));
+        assert!(env("py").tests_off(&d.join("py")));
+        assert!(!env("py2").tests_off(&d.join("py2")));
+        assert!(env("jv").tests_off(&d.join("jv")));
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

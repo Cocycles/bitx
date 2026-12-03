@@ -2339,12 +2339,14 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             continue;
         }
         header();
-        env.build(&ws, &dirs, &out, &mut |b| {
+        let mut report = |b: bit_core::core_envs::Built| {
             if !b.ok {
                 failed += 1;
             }
             println!("   {} {:<16} {}", if b.ok { st.green("✓") } else { st.red("✖") }, b.name, st.dim(&format!("{} · {:.1}s", b.how, b.secs)));
-        })?;
+        };
+        // (one isolated build: what CI and Ripple build, reusing what the repository compiled)
+        env.build(&ws, &dirs, &out, &mut report)?;
     }
     if !js.is_empty() {
         header();

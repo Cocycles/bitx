@@ -63,6 +63,7 @@ pub mod python;
 pub mod java;
 pub mod toolchain;
 pub mod core_envs;
+pub mod core_templates;
 pub mod run;
 pub mod progress;
 pub mod why;
