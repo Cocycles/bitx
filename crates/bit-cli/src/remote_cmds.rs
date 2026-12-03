@@ -1900,28 +1900,46 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         }
         true => (None, None),
     };
+    // the API couldn't be worked out: nothing found isn't "no API change" - a tag bumping by it stops (a release type
+    // given tags without it, said)
+    let api_error = types.as_ref().and_then(|t| t.api_error.clone());
+    if let (Some(why), true) = (&api_error, api_bump.from_api) {
+        prog.finish();
+        anyhow::bail!("API not checked: {why}\n  bitx tag bumps each component by its API change and couldn't work it out. fix the cause, or give the release type (--patch, --minor or --major) to tag without it");
+    }
+    // the dependents a tag takes along: their API compared through their changed dependencies (against those
+    // dependencies' versions), so a dependent whose API narrowed through one is bumped (or warned about) like one
+    // that changed itself
+    // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
+    let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = api.iter().flatten().filter(|(_, c)| bit_core::api::bump(c) != "patch").map(|(id, _)| id.clone()).collect();
+    let (dependents, dependents_pass) = match (opts.persist || opts.skip_auto_tag || api_error.is_some() || api_changed.is_empty(), api.as_ref()) {
+        (false, Some(_)) => {
+            let (d, p) = bit_core::api::dependent_changes(&ws, Some(&api_changed));
+            (d, Some(p))
+        }
+        _ => (Default::default(), None),
+    };
     // manifest mode: a package's first tag continues its manifest's version, and its API is compared with that
     // release (its git tag: `@acme/pkg@1.4.2`, `v1.4.2`…); without one there's nothing to compare
-    let no_release: Vec<(String, String)> = match (api_bump.from_api, api.as_mut()) {
-        (true, Some(api)) => bit_core::impact::add_first_tags(&ws, api),
+    let no_release: Vec<(String, String, Option<String>)> = match (api_bump.from_api, api.as_mut()) {
+        (true, Some(api)) => bit_core::impact::add_first_tags(&ws, api)?,
         _ => Vec::new(),
     };
     let mut opts = opts.clone();
     let mut reviewed: Vec<String> = Vec::new();
     if let (true, Some(api)) = (api_bump.from_api, &api) {
         let mut m = std::collections::HashMap::new();
-        for (id, c) in api {
-            let release = match bit_core::api::bump(c) {
-                "major" => "major",
-                // a type change syntax couldn't judge: a feature until someone says it breaks
-                "review" => {
-                    reviewed.push(id.to_string());
-                    "minor"
-                }
-                "minor" => "minor",
-                _ => "patch",
-            };
-            m.insert(id.to_string(), release.to_string());
+        // (an auto-tagged dependent's own entry: what its API change through its dependencies asks for, unless
+        // `--auto-tag-increment` says otherwise)
+        // (a dependent's type TypeScript couldn't compare across the two versions - "review": nothing changed in it
+        // that can be shown, so it isn't bumped as a feature; said below)
+        for (id, c) in api.iter().chain(dependents.iter().filter(|(_, c)| bit_core::api::bump(c) != "review")) {
+            let bump = bit_core::api::bump(c);
+            // a type change syntax couldn't judge: a feature until someone says it breaks
+            if bump == "review" {
+                reviewed.push(id.to_string());
+            }
+            m.insert(id.to_string(), bit_core::snap::api_release(bump).to_string());
         }
         opts.releases = Some(m);
     }
@@ -1955,11 +1973,12 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         let from = if s.previous_version.is_empty() { "new".to_string() } else { short_version(&s.previous_version).to_string() };
         let auto = if s.auto { st.dim("  (dependency bumped)") } else { String::new() };
         // what the API change says about the bump
-        let changes = api.as_ref().and_then(|a| a.get(&s.id)).filter(|c| !c.is_empty() && !s.auto);
+        // (an auto-tagged dependent: its API change through its changed dependencies)
+        let changes = if s.auto { dependents.get(&s.id) } else { api.as_ref().and_then(|a| a.get(&s.id)) }.filter(|c| !c.is_empty());
         let note = changes.and_then(|c| bit_core::api::summary_line(c)).map(|n| {
             let breaking = changes.is_some_and(|c| bit_core::api::bump(c) == "major");
             let major = bit_core::semver::Semver::parse(&version).zip(bit_core::semver::Semver::parse(&from)).is_some_and(|(v, f)| v.major > f.major || (f.major == 0 && v.minor > f.minor));
-            if breaking && !major && !api_bump.from_api {
+            if breaking && !major && (!api_bump.from_api || (s.auto && opts.auto_release.is_some())) {
                 under_bumped.push(s.id.to_string());
                 format!("  {}", st.red(&format!("⚠ {n}")))
             } else {
@@ -1981,10 +2000,38 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
     if let Some(n) = types.as_ref().filter(|_| api_bump.from_api).and_then(|t| crate::component_cmds::uncompared_note(&st, t)) {
         println!("   {n}");
     }
+    // the API wasn't checked (a release type was given): said, not read as "no API change"
+    if let Some(why) = &api_error {
+        println!("   {} API not checked: {why}", st.yellow("⚠"));
+    }
+    // components whose API was read only in part
+    for (id, why) in types.iter().chain(dependents_pass.iter()).flat_map(|t| t.partial.iter()) {
+        if r.snapped.iter().any(|s| s.id.to_string() == *id) {
+            println!("   {} {id}: API {} ({why})", st.yellow("⚠"), bit_core::api::NOT_FULLY_ANALYSED);
+        }
+    }
+    // the dependents whose API changed through their dependencies, and why: said once, with what it did to them
+    let through: Vec<&bit_core::snap::Snapped> = r.snapped.iter().filter(|s| s.auto && dependents.get(&s.id).is_some_and(|c| !c.is_empty() && bit_core::api::bump(c) != "review")).collect();
+    let uncompared: Vec<String> = r.snapped.iter().filter(|s| s.auto && dependents.get(&s.id).is_some_and(|c| bit_core::api::bump(c) == "review")).map(|s| s.id.to_string()).collect();
+    if !uncompared.is_empty() {
+        let more = if uncompared.len() > 5 { format!(" +{} more", uncompared.len() - 5) } else { String::new() };
+        println!("   {}", st.dim(&format!("{}{more}: types naming their dependencies' couldn't be compared across the versions - bumped as patches (bitx api --diff <id> shows them)", uncompared.iter().take(5).cloned().collect::<Vec<_>>().join(", "))));
+    }
+    if !through.is_empty() {
+        let list: Vec<String> = through.iter().take(5).map(|s| format!("{} ({})", s.id, dependents.get(&s.id).map(|c| bit_core::api::bump(c)).unwrap_or_default())).collect();
+        let more = if through.len() > 5 { format!(" +{} more", through.len() - 5) } else { String::new() };
+        println!("   {} {}{more}: API changed through the dependencies tagged with them{}", st.cyan("◆"), list.join(", "), if api_bump.from_api && opts.auto_release.is_none() { " - bumped by it" } else { "" });
+    }
+    // dependents taken along whose API couldn't be compared through their dependencies: bumped as patches
+    if let Some(p) = dependents_pass.as_ref().filter(|p| !p.ran && r.snapped.iter().any(|s| s.auto)) {
+        if let Some(why) = p.api_error.as_deref().or(p.skipped.as_deref()) {
+            println!("   {} dependents' API not compared through their dependencies ({}): bumped as patches", st.yellow("⚠"), crate::component_cmds::typescript_why(why));
+        }
+    }
     // first tags with no release to compare the API with: bumped as a patch, which may be too little
-    let unjudged: Vec<&(String, String)> = no_release.iter().filter(|(id, _)| !api_bump.release_given && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto)).collect();
+    let unjudged: Vec<&(String, String, Option<String>)> = no_release.iter().filter(|(id, _, _)| !api_bump.release_given && r.snapped.iter().any(|s| s.id.to_string() == *id && !s.auto)).collect();
     if !unjudged.is_empty() {
-        let list: Vec<String> = unjudged.iter().take(3).map(|(id, v)| format!("{id} ({v})")).collect();
+        let list: Vec<String> = unjudged.iter().take(3).map(|(id, v, why)| format!("{id} ({v}{})", why.as_deref().map(|w| format!(": comparing with its release failed - {w}")).unwrap_or_default())).collect();
         let more = if unjudged.len() > 3 { format!(" +{} more", unjudged.len() - 3) } else { String::new() };
         println!("   {} first tag, no release to compare the API with: {}{more} - bumped as a patch", st.yellow("⚠"), list.join(", "));
         println!("     {}", st.dim("a git tag <package>@<version> or v<version>, or the version in the package's scope, marks the release; or bitx reset, then bitx tag --minor / --major"));

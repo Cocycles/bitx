@@ -263,7 +263,8 @@ fn sources_differ(dir: &Path, old: &BTreeMap<String, String>) -> bool {
         return true;
     }
     let mut files = Vec::new();
-    collect(dir, &mut files, false);
+    // (a directory that can't be read adds no files: what's known differs or it doesn't)
+    collect(dir, &mut files, false, &mut Vec::new());
     files.iter().any(|f| !old.contains_key(&rel(dir, f)))
 }
 
@@ -428,8 +429,11 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         return report;
     }
     let mut files = Vec::new();
-    collect(dir, &mut files, whole);
+    let mut unreadable_dirs = Vec::new();
+    collect(dir, &mut files, whole, &mut unreadable_dirs);
     files.sort();
+    // (a directory that couldn't be read: "safe" would rest on part of the tree - listed as unreadable)
+    report.unreadable.extend(unreadable_dirs.iter().map(|d| format!("{}/", rel(dir, d))));
     // each file importing a changed package, with syntax's uses (and whether each is a changed value's: TypeScript
     // can't see that one)
     let mut per_file: BTreeMap<String, Vec<(Use, bool)>> = BTreeMap::new();
@@ -581,16 +585,26 @@ fn rel(root: &Path, f: &Path) -> String {
     f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/")
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, whole: bool) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+fn collect(dir: &Path, out: &mut Vec<PathBuf>, whole: bool, unreadable: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        unreadable.push(dir.to_path_buf());
+        return;
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            unreadable.push(dir.to_path_buf());
+            continue;
+        };
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
-        let Ok(ft) = e.file_type() else { continue };
+        let Ok(ft) = e.file_type() else {
+            unreadable.push(p);
+            continue;
+        };
         if ft.is_dir() {
             let skip = if whole { name == "node_modules" } else { SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') };
             if !skip {
-                collect(&p, out, whole);
+                collect(&p, out, whole, unreadable);
             }
         } else if ft.is_file() && CODE.iter().any(|x| name.ends_with(x)) {
             out.push(p);

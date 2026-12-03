@@ -362,7 +362,10 @@ pub fn changed_since(ws: &Workspace, commit: &str) -> Result<BTreeSet<ComponentI
     };
     // the repo's root may be above the workspace's: paths from git are made relative to the workspace
     let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
-    let prefix = std::path::Path::new(&ws.root).canonical().ok().and_then(|w| std::path::Path::new(&top).canonical().ok().and_then(|t| w.strip_prefix(&t).ok().map(|p| p.to_string_lossy().replace('\\', "/")))).unwrap_or_default();
+    // (a path that can't be resolved is an error: an empty prefix would match no changed file - "nothing changed")
+    let ws_dir = std::path::Path::new(&ws.root).canonical().map_err(|e| anyhow!("{}: {e}", ws.root.display()))?;
+    let top_dir = std::path::Path::new(&top).canonical().map_err(|e| anyhow!("the git repository's root {top:?}: {e}"))?;
+    let prefix = ws_dir.strip_prefix(&top_dir).map(|p| p.to_string_lossy().replace('\\', "/")).map_err(|_| anyhow!("the workspace {} isn't inside its git repository {}", ws_dir.display(), top_dir.display()))?;
     let mut changed: BTreeSet<String> = BTreeSet::new();
     for args in [vec!["diff", "--name-only", "--no-renames", commit, "--"], vec!["ls-files", "--others", "--exclude-standard", "--full-name"]] {
         let o = git(&args)?;
@@ -421,7 +424,10 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
     // the repo's root may be above the workspace's: the base's tree is read from the workspace's directory in it
     let top = String::from_utf8_lossy(&git(&["rev-parse", "--show-toplevel"])?.stdout).trim().to_string();
-    let prefix = std::path::Path::new(&ws.root).canonical().ok().and_then(|w| std::path::Path::new(&top).canonical().ok().and_then(|t| w.strip_prefix(&t).ok().map(|p| p.to_string_lossy().replace('\\', "/")))).unwrap_or_default();
+    // (a path that can't be resolved is an error: an empty prefix would match no changed file - "nothing changed")
+    let ws_dir = std::path::Path::new(&ws.root).canonical().map_err(|e| anyhow!("{}: {e}", ws.root.display()))?;
+    let top_dir = std::path::Path::new(&top).canonical().map_err(|e| anyhow!("the git repository's root {top:?}: {e}"))?;
+    let prefix = ws_dir.strip_prefix(&top_dir).map(|p| p.to_string_lossy().replace('\\', "/")).map_err(|_| anyhow!("the workspace {} isn't inside its git repository {}", ws_dir.display(), top_dir.display()))?;
     let mut seed_set = changed_since(ws, &commit)?;
     let bitmap = ws.bitmap()?;
     if let Some(p) = pattern {
@@ -676,9 +682,9 @@ pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
 
 /// A package's first tag in manifest mode: its API changes since the release its manifest version names (the
 /// release's git tag), for `bitx tag` to bump from. Each id → (the tag compared with, its changes); the ids
-/// without a release tag aren't in it.
-pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> BTreeMap<ComponentId, (String, Vec<crate::api::ApiChange>)> {
-    let Ok(bitmap) = ws.bitmap() else { return BTreeMap::new() };
+/// without a release tag aren't in it; those whose comparison failed have the error.
+pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> Result<BTreeMap<ComponentId, std::result::Result<(String, Vec<crate::api::ApiChange>), String>>> {
+    let bitmap = ws.bitmap()?;
     let mut by_tag: BTreeMap<String, Vec<ComponentId>> = BTreeMap::new();
     for (id, version) in firsts {
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
@@ -693,13 +699,19 @@ pub fn first_tag_changes(ws: &Workspace, firsts: &[(ComponentId, String)]) -> BT
             Ok(i) => {
                 for id in ids {
                     let changes = i.api_changes.get(&id.to_string()).cloned().unwrap_or_default();
-                    out.insert(id, (tag.clone(), changes));
+                    out.insert(id, Ok((tag.clone(), changes)));
                 }
             }
-            Err(e) => crate::progress::log(&format!("tag: comparing with {tag}: {e:#}")),
+            // (carried to the tag's output: "no release to compare with" would be the wrong reason)
+            Err(e) => {
+                crate::progress::log(&format!("tag: comparing with {tag}: {e:#}"));
+                for id in ids {
+                    out.insert(id, Err(format!("comparing with {tag}: {e:#}")));
+                }
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Manifest mode: the new packages whose manifest version names a release no git tag marks, imported (objects only)
@@ -714,11 +726,24 @@ pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) 
         return Vec::new();
     }
     let zero = crate::semver::Semver { major: 0, minor: 0, patch: 0, pre: vec![] };
-    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    // (unreadable: said - the tag that follows reads them again and fails with the reason)
+    let bitmap = match ws.bitmap() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(" ⚠ looking up released versions: .bitmap couldn't be read: {e:#}");
+            return Vec::new();
+        }
+    };
     if bitmap.lane_id().is_some() {
         return Vec::new();
     }
-    let Ok(repo) = crate::repo::Repository::open(&ws.scope_path) else { return Vec::new() };
+    let repo = match crate::repo::Repository::open(&ws.scope_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!(" ⚠ looking up released versions: the local scope couldn't be opened: {e:#}");
+            return Vec::new();
+        }
+    };
     let wanted: Vec<ComponentId> = bitmap
         .entries
         .iter()
@@ -738,6 +763,7 @@ pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) 
         Ok(imported) => imported.into_iter().map(|i| i.id).collect(),
         Err(e) => {
             crate::progress::log(&format!("tag: looking up the released versions of {}: {e:#}", ids.join(", ")));
+            eprintln!(" ⚠ couldn't look up the released versions of {} ({e:#}): their tags compare with their manifests' release tags, or are first tags", ids.join(", "));
             Vec::new()
         }
     }
@@ -745,13 +771,14 @@ pub fn import_untagged_releases(ws: &Workspace, remote: &crate::remote::Remote) 
 
 /// `api` (the changed components' API changes, what a tag bumps by) with the first tags of a manifest-mode
 /// workspace added: each new package with a manifest version, compared with that release's git tag. Returns
-/// the ones with no release tag to compare with (id, version): their first tag can't be judged by its API.
-pub fn add_first_tags(ws: &Workspace, api: &mut BTreeMap<ComponentId, Vec<crate::api::ApiChange>>) -> Vec<(String, String)> {
+/// the ones with no release tag to compare with (id, version, why the comparison failed when it did): their first
+/// tag can't be judged by its API.
+pub fn add_first_tags(ws: &Workspace, api: &mut BTreeMap<ComponentId, Vec<crate::api::ApiChange>>) -> Result<Vec<(String, String, Option<String>)>> {
     if !ws.is_manifest_mode() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let zero = crate::semver::Semver { major: 0, minor: 0, patch: 0, pre: vec![] };
-    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    let bitmap = ws.bitmap()?;
     let firsts: Vec<(ComponentId, String)> = bitmap
         .entries
         .iter()
@@ -759,18 +786,19 @@ pub fn add_first_tags(ws: &Workspace, api: &mut BTreeMap<ComponentId, Vec<crate:
         .filter_map(|e| Some((e.id(), crate::workspace::manifest_version::read(&ws.root, e.root_dir())?)))
         .filter(|(_, v)| crate::semver::Semver::parse(v).is_some_and(|v| v != zero))
         .collect();
-    let found = first_tag_changes(ws, &firsts);
+    let found = first_tag_changes(ws, &firsts)?;
     let mut no_release = Vec::new();
     for (id, v) in firsts {
         match found.get(&id) {
-            Some((_, changes)) if !changes.is_empty() => {
+            Some(Ok((_, changes))) if !changes.is_empty() => {
                 api.insert(id, changes.clone());
             }
-            Some(_) => {}
-            None => no_release.push((id.to_string(), v)),
+            Some(Ok(_)) => {}
+            Some(Err(why)) => no_release.push((id.to_string(), v, Some(why.clone()))),
+            None => no_release.push((id.to_string(), v, None)),
         }
     }
-    no_release
+    Ok(no_release)
 }
 
 /// `from` copied to `to`, its node_modules, dist and .git left out.

@@ -149,7 +149,9 @@ function judge(ts, item, program) {
     for (const sym of [t.aliasSymbol, t.symbol]) {
       if (sym && sym.flags & NAMED && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
     }
-    const parts = [...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : [])];
+    // (`keyof D`, `D[K]`: the type parameter inside an index or indexed-access type counts too - two declarations'
+    // `keyof D` never match, `keyof D no longer accepted (now keyof D)`)
+    const parts = [...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []), ...[t.type, t.objectType, t.indexType].filter((x) => x && typeof x === 'object' && 'flags' in x)];
     // an object type's properties: a class inside an interface is still compared by identity
     // (only for types declared in the two trees: a lib type's - Promise's - own members aren't the change)
     const declaredInTrees = [t.aliasSymbol, t.symbol].some((sym) => sym && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName)));

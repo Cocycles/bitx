@@ -4611,18 +4611,21 @@ fn lock_integrity(ws: &Workspace) -> BTreeMap<String, String> {
 
 /// The peers an env makes its components' (env.jsonc `policy.peers`, a core env's built-in policy): (name, version).
 /// A snap records them in a component's dependencies graph, as legacy's env root has them.
-pub(crate) fn env_peers(ws: &Workspace, env: &str, ver: &str) -> Vec<(String, String)> {
+/// None when the env's policy can't be found (not installed, not in the store): no peers known, not "no peers".
+pub(crate) fn env_peers(ws: &Workspace, env: &str, ver: &str) -> Option<Vec<(String, String)>> {
     let integrity: BTreeMap<String, String> = crate::workspace::manifest::read_packages(&ws.root)
         .ok()
         .map(|p| p["integrity"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
         .unwrap_or_default();
-    let Some(policy) = env_peer_policy(ws, &ws.root.join("node_modules"), env, ver, &integrity) else { return Vec::new() };
-    policy["peers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str().or(p["supportedRange"].as_str()).unwrap_or("*").to_string())))
-        .collect()
+    let policy = env_peer_policy(ws, &ws.root.join("node_modules"), env, ver, &integrity)?;
+    Some(
+        policy["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str().or(p["supportedRange"].as_str()).unwrap_or("*").to_string())))
+            .collect(),
+    )
 }
 
 /// The installed graph (`bitx why` reads it).

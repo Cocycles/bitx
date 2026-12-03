@@ -84,13 +84,81 @@ impl TagOpts {
     /// feature the patch (1.0.0 is a decision, not a side effect; `--major` makes it).
     fn release_of(&self, id: &ComponentId, model: Option<&ModelComponent>, base: Option<&Semver>) -> String {
         let Some(own) = self.releases.as_ref().and_then(|m| m.get(&id.to_string())) else { return self.release.clone() };
-        let below_one = start_version(model, base).map_or(true, |v| v.major == 0);
-        match (below_one, own.as_str()) {
-            (true, "major") => "minor".into(),
-            (true, "minor") => "patch".into(),
-            _ => own.clone(),
+        effective_release(own, start_version(model, base).as_ref()).into()
+    }
+
+    /// The release type an auto-tagged dependent gets: `auto_release` when given; else its own (`releases`: the API
+    /// change it has through its changed dependencies), with the same reading below 1.0; else a patch (the
+    /// pre-release type when tagging one).
+    fn auto_release_of(&self, id: &ComponentId, model: Option<&ModelComponent>, base: Option<&Semver>) -> String {
+        if let Some(r) = &self.auto_release {
+            return r.clone();
+        }
+        if self.release.starts_with("pre") {
+            return self.release.clone();
+        }
+        match self.releases.as_ref().and_then(|m| m.get(&id.to_string())) {
+            Some(own) => effective_release(own, start_version(model, base).as_ref()).into(),
+            None => "patch".into(),
         }
     }
+}
+
+/// The release type an API verdict (`api::bump`: major, minor, review or patch) asks for: breaking → major, new API
+/// → minor, a type change syntax couldn't judge → minor (a feature until someone says it breaks), else patch. What
+/// `bitx tag` and `ci merge` bump by when no release type is given.
+pub fn api_release(bump: &str) -> &'static str {
+    match bump {
+        "major" => "major",
+        "minor" | "review" => "minor",
+        _ => "patch",
+    }
+}
+
+/// The release type a tag applies for `asked` from the version `from`: below 1.0 (or with no version yet) npm's and
+/// Cargo's reading of 0.x - the minor is the major: a breaking change bumps the minor, a feature the patch (1.0.0 is
+/// a decision, not a side effect; `--major` makes it).
+pub fn effective_release<'a>(asked: &'a str, from: Option<&Semver>) -> &'a str {
+    let below_one = from.map_or(true, |v| v.major == 0);
+    match (below_one, asked) {
+        (true, "major") => "minor",
+        (true, "minor") => "patch",
+        _ => asked,
+    }
+}
+
+/// What a tag bumping by the API gives a component: the release type the verdict asks for, the one applied (below
+/// 1.0 they differ), and the versions from and to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagPreview {
+    pub asked: String,
+    pub release: String,
+    /// the version bumped from (None: never tagged)
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// For each component (id → `api::bump` verdict), what `bitx tag` / `ci merge` with no release type would tag it:
+/// the same release types, versions and below-1.0 reading the tag applies (`TagOpts::release_of`). What the pull
+/// request's comment shows as the bump, so it says what the merge does.
+pub fn api_tag_preview(ws: &Workspace, bumps: &std::collections::BTreeMap<String, &str>) -> std::collections::BTreeMap<String, TagPreview> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(repo) = Repository::open(&ws.scope_path) else { return out };
+    let bases: HashMap<ComponentId, Semver> = match ws.bitmap() {
+        Ok(b) if ws.is_manifest_mode() => crate::workspace::manifest_version::bases(&ws.root, &b),
+        _ => HashMap::new(),
+    };
+    for (id, bump) in bumps {
+        let cid = ComponentId::parse(id).0;
+        let model = ModelComponent::load(&repo, &cid).ok().flatten();
+        let base = bases.get(&cid);
+        let from = start_version(model.as_ref(), base);
+        let asked = api_release(bump);
+        let release = effective_release(asked, from.as_ref()).to_string();
+        let to = version_to_add(model.as_ref(), &cid, &release, None, 1, None, base).ok();
+        out.insert(id.clone(), TagPreview { asked: asked.into(), release, from: from.map(|v| v.to_string()), to });
+    }
+    out
 }
 
 const RELEASE_TYPES: &[&str] = &["major", "premajor", "minor", "preminor", "patch", "prepatch", "prerelease"];
@@ -454,7 +522,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let on_id = only.iter().filter(|x| crate::models::matches_pattern(&s.id, x)).find_map(|x| x.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(_, v)| v.to_string()));
                 on_id.or_else(|| o.exact.clone()).unwrap_or_else(|| o.release_of(&s.id, ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), bases.get(&s.id)))
             } else {
-                o.auto_release.clone().unwrap_or_else(|| if o.release.starts_with("pre") { o.release.clone() } else { "patch".into() })
+                o.auto_release_of(&s.id, ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), bases.get(&s.id))
             };
             let mut nv = json!({ "version": version, "message": message });
             if let Some(u) = &who.username {
@@ -570,8 +638,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let on_id = only.iter().filter(|x| crate::models::matches_pattern(&s.id, x)).find_map(|x| x.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(_, v)| v.to_string()));
                 version_to_add(model.as_ref(), &s.id, &o.release_of(&s.id, model.as_ref(), bases.get(&s.id)), on_id.as_deref().or(o.exact.as_deref()), o.increment_by, o.pre_id.as_deref(), bases.get(&s.id))?
             } else {
-                // auto-tagged dependents: patch, unless told otherwise or tagging a pre-release
-                let release = o.auto_release.clone().unwrap_or_else(|| if o.release.starts_with("pre") { o.release.clone() } else { "patch".into() });
+                // auto-tagged dependents: patch, unless told otherwise, tagging a pre-release, or their API changed
+                // through their dependencies (`releases`)
+                let release = o.auto_release_of(&s.id, model.as_ref(), bases.get(&s.id));
                 version_to_add(model.as_ref(), &s.id, &release, None, o.increment_by, o.pre_id.as_deref(), bases.get(&s.id))?
             }),
         };
@@ -750,7 +819,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             // (a core env has no version: its built-in policy)
             if let Some((env, ver)) = crate::install::env_with_version(&as_version).or_else(|| as_version.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))) {
                 let root = env_roots.entry((env.clone(), ver.clone())).or_insert_with(|| {
-                    let mut root = crate::install::env_peers(ws, &env, &ver);
+                    // (an env whose policy can't be found: its root recorded without peers - said)
+                    let mut root = crate::install::env_peers(ws, &env, &ver).unwrap_or_else(|| {
+                        eprintln!(" ⚠ {env}{}'s env.jsonc couldn't be found (not installed?): the dependency graph recorded with this version has its env root without the env's peers", if ver.is_empty() { String::new() } else { format!("@{ver}") });
+                        Vec::new()
+                    });
                     let env_id = ComponentId::parse_scoped(&env).0;
                     if !crate::env_policy::is_core_env(&env) && !ctx.components.contains_key(&env_id) {
                         root.insert(0, (crate::deps::detect::component_package_name(&env_id), ver.clone()));
@@ -1074,8 +1147,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             if version.is_empty() {
                 continue;
             }
-            // (a version neither local nor fetched - offline - adds nothing: what the previous graphs have stays)
-            let Ok(g) = stored_flattened(&repo, &fetched, &id, &version, &mut nodes) else { continue };
+            // (a version neither local nor fetched - offline - adds nothing: what the previous graphs have stays -
+            // said, since the recorded graph misses its edges)
+            let g = match stored_flattened(&repo, &fetched, &id, &version, &mut nodes) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!(" ⚠ the dependency graph recorded with this version misses {id}@{version}'s own dependencies: {e:#}");
+                    continue;
+                }
+            };
             if g.edges.is_empty() && !g.flat.is_empty() {
                 without_edges.push((*n, g.flat.clone()));
             }

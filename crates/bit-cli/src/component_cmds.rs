@@ -1293,9 +1293,14 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     if markdown {
         let links = crate::impact_markdown::cloud_links(&ws);
         let top = if details { usize::MAX } else { 5 };
-        let o = crate::impact_markdown::Options { component_url: Some(&links), top, rows: if details { usize::MAX } else { 10 }, ..Default::default() };
+        let next = crate::impact_markdown::tag_previews(&ws, &r);
+        let o = crate::impact_markdown::Options { component_url: Some(&links), top, rows: if details { usize::MAX } else { 10 }, next: Some(&next), ..Default::default() };
         print!("{}", crate::impact_markdown::document(&r, &o));
         return Ok(());
+    }
+    // the API couldn't be worked out: said before anything that reads as "no API change"
+    if let Some(why) = crate::impact_markdown::api_error(&r) {
+        println!(" {} API not checked: {why}", st.yellow("⚠"));
     }
     if r.seeds.is_empty() {
         // (a workspace with no components at all isn't one where nothing changed: say what bitx found)

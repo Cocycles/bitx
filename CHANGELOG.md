@@ -32,6 +32,50 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact` on an exported lane: the API changes are computed there too (it reported none, so every `--repo` was
   safe), and bit.cloud's lane impact failing is said (`remoteError`) with the workspace's dependents instead. An API
   reading that fails is an error, no longer "no API changes".
+- `tag` and `ci merge`: an auto-tagged dependent whose own API narrowed through a dependency it imports (its text
+  the same: `tooltip?: Omit<TooltipProps, …>` when `TooltipProps` narrowed) is bumped by that change - against the
+  dependency's old version, with the same rules as a component's own change (a major, or below 1.0 a minor: 0.0.71
+  → 0.1.0). It always got a patch. The tag says which dependents' APIs changed and through what, and
+  `--auto-tag-increment` still decides when given (warned about when it's less than the change).
+- The same, through a chain of workspace components (theme → stack → card): the old versions of the components in
+  between are compared too, reading the old versions of what they import.
+- `api --diff` and the bumps by it: a generic function's parameter typed with its own type parameter (`keyof D`,
+  `(keyof T)[]`) read as breaking on every comparison through a dependency ("keyof D no longer accepted (now keyof
+  D)"); two declarations' type parameters are compared by identity now, as `D` alone already was. A dependent whose
+  types TypeScript can't compare across the versions is bumped as a patch, and the tag lists it.
+- The pull request comment's Bump column says what the merge tags: the release type applied and the versions
+  (`minor · 0.1.26 → 0.2.0 (0.x: a breaking change bumps the minor)`, `minor · 2.0.88 → 2.1.0 (to review: bumped
+  as a feature)`). Below 1.0 it said "major" or "minor" while the merge bumped the minor or patch. `ci merge` prints
+  the note `tag` prints for type changes bumped as features.
+- `ci merge` after a pull request's merge compares the API with the components' last versions, which it bumps
+  from. It compared with the pull request base's merge-base - the merged commit itself - so nothing read as changed
+  and every component was tagged as a patch. The comment says its changes are since the base, the Bump from each
+  unit's last version.
+- An API that couldn't be worked out (status failed, a version or one of its files missing from the local scope)
+  was read as no API change: `tag` and `ci merge` tagged everything as a patch, the comment said "No public API
+  changes", `--fail-on` passed. A tag or merge bumping by the API now stops with "API not checked: <reason>" (a
+  release type given tags without it, said), and the report and `impact` say "API not checked".
+- A version whose files can't all be read is an error, not an old API without those exports (minor instead of
+  major); a component the TypeScript pass failed on is said ("not fully analysed") and its verdict isn't cached.
+- `status`: a remote that couldn't be asked (offline, auth) no longer rewrites `.bitmap` to the local head; a
+  component object that can't be read isn't treated as missing (the entry reset to new); a scope whose interrupted
+  commit can't be recovered is an error, not every component pending import; a new component's dependency
+  detection error is the status's, as a snapped component's is. `status --quick` stops on a scope or an object it
+  can't read too, instead of listing those components as unmodified.
+- An interrupted commit's journal that can't be parsed stops with an error instead of being deleted (the commit was
+  left half done); journals are written whole, then renamed into place.
+- `export` of a lane: a scope that couldn't be asked whether it has a new component's name stops the export
+  instead of skipping the check (the lane could never be merged).
+- `impact --repo`: directories that can't be read are listed as unreadable; `impact --base` errors when the
+  workspace's path can't be resolved instead of finding nothing changed; a manifest-mode first tag whose release
+  couldn't be compared says why instead of "no release to compare with".
+- `build`, `compile`: a workspace inside a dot-directory (a `.claude/worktrees` checkout, a clone under `~/.cache`)
+  builds its `*.docs.mdx` files as any other. A compiler judges a file by its path, and its glob patterns never
+  match through a dot-directory: the MDX compiler's docs patterns missed, so the docs file was neither compiled nor
+  copied to dist, and the preview failed with "Can't resolve …/dist/<name>.docs.mdx". The directories above the
+  component are judged without their dots now; the component's own paths as they are.
+- `ci merge` says why a merged pull request's lane wasn't archived (the git host's error, the branch's lane not
+  found); a failed `ci run` whose pull request host can't be reached says the comment wasn't posted.
 
 ## [0.1.0-alpha.15] - 2026-12-03
 

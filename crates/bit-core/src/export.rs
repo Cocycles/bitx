@@ -412,7 +412,19 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             by_default_scope.entry(p.id.scope.clone()).or_default().push(&p.id);
         }
         for (scope, ids) in by_default_scope {
-            let Ok(listed) = remote.list(&scope, None) else { continue };
+            // (a scope that's missing or denied has nothing to conflict with; one that couldn't be asked - the network,
+            // a server error - can't be said not to: the export stops rather than send a lane that can never merge)
+            let listed = match remote.list(&scope, None) {
+                Ok(l) => l,
+                Err(e) => {
+                    let msg = format!("{e:#}").to_lowercase();
+                    let missing_or_denied = ["not found", "permission denied", "access denied", "don't have access", "has no index.json", "is not a bit scope", "no such file"].iter().any(|m| msg.contains(m));
+                    if missing_or_denied && !crate::remote::is_unreachable(&e) {
+                        continue;
+                    }
+                    bail!("unable to export the lane: couldn't check whether the scope \"{scope}\" already has a component named like the lane's new {} ({e:#}). try again", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+                }
+            };
             if let Some(id) = ids.iter().find(|id| listed.iter().any(|(x, _)| x == **id)) {
                 bail!(
                     "unable to export a lane with a new component \"{id}\", which has the default-scope \"{scope}\".\n  this scope already has a component with the same name. as such, it'll be impossible to merge the lane later because these two components are different"

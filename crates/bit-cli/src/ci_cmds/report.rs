@@ -359,9 +359,13 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     let gh = pr_host();
     if let Err(e) = &r {
         // the run failed: no build to wait for, the pull request gets the failure
-        if let Ok(gh) = &gh {
-            let mut b = Build { build: Job::none(BuildState::NoJob, "the run failed"), simulation: None, comment: None, check: None };
-            post(st, gh.as_ref(), sum, &target, &mut b, &mut Posted::default(), Some(&format!("{e:#}")));
+        match &gh {
+            Ok(gh) => {
+                let mut b = Build { build: Job::none(BuildState::NoJob, "the run failed"), simulation: None, comment: None, check: None };
+                post(st, gh.as_ref(), sum, &target, &mut b, &mut Posted::default(), Some(&format!("{e:#}")));
+            }
+            // said: the pull request gets nothing, and the job's log is where the failure shows
+            Err(why) => note(st, &format!("the run failed and the pull request's comment and check aren't posted: {why}")),
         }
         return r;
     }
@@ -642,6 +646,10 @@ fn conclusion(sum: &Summary, b: &Build, run_error: Option<&str>) -> Option<&'sta
     if sum.fail_on.fails(level) {
         return Some("failure");
     }
+    // the API wasn't checked: no verdict isn't a pass - a policy on API changes can't be said to hold
+    if sum.fail_on != FailOn::Never && sum.impact.as_ref().is_some_and(|i| imd::api_error(i).is_some()) {
+        return Some("failure");
+    }
     let build = build?;
     if level == Level::Review {
         return Some("neutral");
@@ -766,9 +774,16 @@ fn impact_section(sum: &Summary) -> String {
     let Some(i) = &sum.impact else {
         return sum.impact_note.as_ref().map(|n| format!("> ⚠️ Impact unavailable: {}\n\n", imd::text(n))).unwrap_or_default();
     };
-    let links = ws().ok().map(|w| imd::cloud_links(&w));
-    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, ..Default::default() };
+    let w = ws().ok();
+    let links = w.as_ref().map(imd::cloud_links);
+    // the Bump column: what merging tags (the same release types, versions and 0.x reading as `ci merge`)
+    let next = w.as_ref().map(|w| imd::tag_previews(w, i));
+    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), ..Default::default() };
     let mut md = imd::body(i, &o);
+    // the changes are since the pull request's base; the merge bumps each unit from its last version
+    if let (Some(base), Some(_)) = (i.base.as_deref(), next.as_ref().filter(|n| !n.is_empty())) {
+        md.push_str(&format!("<sub>API changes since {}; Bump: what merging tags, from each unit's last version.</sub>\n\n", imd::code(base)));
+    }
     if let Some(n) = &sum.impact_note {
         md.push_str(&format!("<sub>⚠️ API changes compared with the components' last versions: {}.</sub>\n\n", imd::text(n)));
     }

@@ -410,6 +410,39 @@ function hideSourceTypes(capsules, envs) {
 const COMPILER = 'teambit.compilation/compiler';
 
 /**
+ * A component file's path as a compiler judges it (`isFileSupported`): the directories above the component without
+ * dot-directories. A compiler's glob patterns (MDXCompiler's `ignoredPatterns`, the docs' `**\/*.docs.*`) match no
+ * path through one - minimatch's `**` skips them - so in a workspace inside a dot-directory (a `.claude/worktrees`
+ * checkout, a `~/.cache` clone) a `*.docs.mdx` read as one the MDX compiler compiles: not copied to dist, while the
+ * compiler's own build (matching the relative path) skipped it, and the preview couldn't find it. Legacy, judging
+ * the absolute path, does the same there; anywhere else the answer is unchanged.
+ */
+function judgedPath(file) {
+  const p = file && file.path;
+  const rel = file && file.relative;
+  if (!p || !rel || !p.endsWith(rel)) return p;
+  const above = p.slice(0, p.length - rel.length);
+  return above.split(/([\\/])/).map((s) => (s.length > 1 && s.startsWith('.') && s !== '..' ? `_${s.slice(1)}` : s)).join('') + rel;
+}
+
+/**
+ * legacy CompilerTask.copyNonSupportedFiles (its pre-build: what the env's compiler doesn't compile goes to dist as
+ * it is), each file judged by `judgedPath`.
+ */
+function copyNonSupportedFiles(task) {
+  if (!task || task.aspectId !== COMPILER || typeof task.copyNonSupportedFiles !== 'function') return;
+  task.copyNonSupportedFiles = async function (capsule, compiler) {
+    if (!compiler || !compiler.shouldCopyNonSupportedFiles) return;
+    await Promise.all(capsule.component.filesystem.files.map(async (file) => {
+      if (compiler.isFileSupported(judgedPath(file))) return;
+      const to = path.join(capsule.path, compiler.distDir, file.relative);
+      await fs.promises.mkdir(path.dirname(to), { recursive: true });
+      await fs.promises.writeFile(to, file.contents);
+    }));
+  };
+}
+
+/**
  * The waves a run of consecutive compile tasks of the queue (each env's compile on all its components, one env
  * after another) runs in so that every component compiles after the components it depends on, whatever their envs:
  * envs depend on each other both ways when components do (an app aspect on one env importing components of the
@@ -1019,7 +1052,7 @@ async function run(job) {
     this.tasksQueue.forEach(({ task, env }, i) => {
       const native = answer.native && answer.native[i];
       planned.set(task, !!native);
-      if (!native) return;
+      if (!native) return copyNonSupportedFiles(task);
       // bitx's implementation replaces the task's own (its pre-build/post-build preparation included)
       task.preBuild = undefined;
       task.postBuild = undefined;

@@ -341,7 +341,11 @@ impl Transaction {
             .collect();
         // held until the journal is gone: another process opening the scope meanwhile doesn't "recover" it
         let _committing = repo.journal_lock(true);
-        fs::write(&journal, serde_json::to_vec(&entries)?)?;
+        // (written whole, then renamed into place: a journal is complete or absent - one that can't be parsed is
+        // corrupt, not a commit interrupted before its commit point)
+        let partial = journal.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&partial, serde_json::to_vec(&entries)?)?;
+        fs::rename(&partial, &journal)?;
         for (from, to) in &renames {
             fs::rename(from, to)?;
         }
@@ -362,8 +366,12 @@ impl Repository {
         }
         // a live commit (another process) holds the lock: its journal isn't an interrupted one
         let Some(_lock) = self.journal_lock(false) else { return Ok(false) };
-        let Ok(bytes) = fs::read(&journal) else { return Ok(false) };
-        let entries: Vec<Value> = serde_json::from_slice(&bytes).unwrap_or_default();
+        // (written whole before its commit point - see `commit` - so one that can't be read or parsed isn't a commit
+        // that never started: deleting it would leave the interrupted commit half done, never rolled forward)
+        let bytes = fs::read(&journal).map_err(|e| anyhow::anyhow!("{} (an interrupted commit's journal) couldn't be read: {e}", journal.display()))?;
+        let entries: Vec<Value> = serde_json::from_slice(&bytes).map_err(|e| {
+            anyhow::anyhow!("{} (an interrupted commit's journal) is corrupt ({e}): the commit can't be finished. restore the scope from a backup or a fresh clone, or remove the file to keep the scope as it is", journal.display())
+        })?;
         for e in entries {
             if let Some(p) = e["remove"].as_str() {
                 let _ = fs::remove_file(p);
