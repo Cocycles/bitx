@@ -32,6 +32,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
   source, and it joins that workspace's Cargo or uv members.
 - Core envs `cocycles.envs/python`, `cocycles.envs/java` and `cocycles.envs/rust`; `export` refuses components on
   them until the `cocycles` scopes exist on bit.cloud (crates keep their current env for now, and export as before).
+- `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
+  `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
+  repository builds). The component is written as the repository writes its others and where it keeps them,
+  registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
+- `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
+  `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
+
+### Changed
+
+- `ci verify` compiles crates, Python projects and Java modules in the workspace, where their tests reuse the build,
+  and checks that each builds on its own without compiling it again (a crate's standalone copy resolved by cargo).
+  `bitx build` still builds each in isolation. On bitx's own repository: 7m20s to 2m40s.
 
 ## [0.1.0-alpha.15] - 2026-12-03
 
