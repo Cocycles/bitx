@@ -265,7 +265,7 @@ pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Im
 
 /// Who uses `seed_ids`: the workspace's dependents and (unless offline) bit.cloud's, partitioned like bit.cloud's
 /// lane impact panel.
-fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[ComponentId], lane: Option<&crate::heads::LaneId>, offline: bool) -> Result<Impact> {
+pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[ComponentId], lane: Option<&crate::heads::LaneId>, offline: bool) -> Result<Impact> {
     // "your scope": the lane's; on main the changed components' own scope (the one most of them are in) - the
     // workspace's default scope is only where new components go, and can be another organization's entirely
     let lane_scope = match lane {

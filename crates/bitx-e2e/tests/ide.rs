@@ -114,7 +114,8 @@ fn api_impact_locates_the_changes_and_the_uses_they_break() {
     h.bit("add pay");
     h.bit("add checkout");
     h.bit("tag -m first");
-    assert_eq!(h.ide_ok("ide/getApiImpact", json!([])), json!({ "components": [] }));
+    // (measured from each component's last version: no git base)
+    assert_eq!(h.ide_ok("ide/getApiImpact", json!([])), json!({ "components": [], "base": null }));
 
     h.write("pay/index.ts", "// v2\nexport function retry(id: string, attempts: number): boolean { return id.length > attempts; }\nexport class Box {\n  size: string = '1';\n}\n");
     let r = h.ide_ok("ide/getApiImpact", json!([]));
@@ -135,6 +136,75 @@ fn api_impact_locates_the_changes_and_the_uses_they_break() {
     assert_eq!(call["dependent"], "my-scope/checkout", "{r}");
     assert_names(&h, &call["file"], "checkout/index.ts");
     assert_eq!(call["line"], 2, "{r}");
+}
+
+fn git(h: &Helper, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(&h.ws)
+        .env("GIT_AUTHOR_NAME", "dev")
+        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+        .env("GIT_COMMITTER_NAME", "dev")
+        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+}
+
+/// An npm workspace on git's `main`: `lib`, and `app` calling it. Then on a branch, `lib`'s `retry` gets a required
+/// parameter (uncommitted).
+fn packages_on_a_branch(h: &Helper) {
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/lib/package.json", &json!({ "name": "lib", "version": "1.0.0", "main": "index.ts" }).to_string());
+    h.write("packages/lib/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
+    h.write("packages/app/package.json", &json!({ "name": "app", "version": "1.0.0", "main": "index.ts", "dependencies": { "lib": "*" } }).to_string());
+    h.write("packages/app/index.ts", "import { retry } from 'lib';\nexport const go = () => retry('a');\n");
+    git(h, &["init", "-q"]);
+    git(h, &["checkout", "-qb", "main"]);
+    git(h, &["add", "-A"]);
+    git(h, &["commit", "-qm", "init"]);
+    git(h, &["checkout", "-qb", "feature"]);
+    h.write("packages/lib/index.ts", "export function retry(id: string, attempts: number): boolean { return id.length > attempts; }\n");
+}
+
+#[track_caller]
+fn assert_breaks_app(h: &Helper, r: &Value) {
+    let lib = r["components"].as_array().unwrap().iter().find(|c| c["changes"][0]["name"] == "retry").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(lib["bump"], "major", "{r}");
+    assert_names(h, &lib["changes"][0]["file"], "packages/lib/index.ts");
+    assert_eq!(lib["changes"][0]["line"], 1, "{r}");
+    let call = &lib["uses"][0];
+    assert_eq!(call["verdict"], "breaks", "{r}");
+    assert_names(h, &call["file"], "packages/app/index.ts");
+    assert_eq!(call["line"], 2, "{r}");
+}
+
+/// packages never versioned have no last version to compare with: measured from where the branch left the default
+/// branch, as `bitx impact`
+#[test]
+fn api_impact_of_unversioned_packages_is_measured_from_the_default_branch() {
+    let h = Helper::new();
+    packages_on_a_branch(&h);
+    let r = h.ide_ok("ide/getApiImpact", json!([]));
+    assert_eq!(r["base"], "main", "{r}");
+    assert_breaks_app(&h, &r);
+}
+
+/// a repository where bitx was never initialized: read as `bitx init` would see it, against a git revision, with
+/// nothing written to it
+#[test]
+fn api_impact_without_bitx_init_compares_with_a_git_revision() {
+    let h = Helper::new();
+    packages_on_a_branch(&h);
+    h.remove("workspace.jsonc");
+    for scope in [".bit", ".git/bit"] {
+        let _ = fs::remove_dir_all(h.path(scope));
+    }
+    let r = h.ide_ok("ide/getApiImpact", json!([{ "base": "main" }]));
+    assert_eq!(r["base"], "main", "{r}");
+    assert_breaks_app(&h, &r);
+    assert!(!h.path("workspace.jsonc").exists() && !h.path(".bitmap").exists(), "nothing is written");
 }
 
 /// `bitx blame <file>` (legacy BlameCmd, not git's): the IDE's blame as legacy's table - each line with the version
