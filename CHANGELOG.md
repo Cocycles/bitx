@@ -12,6 +12,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   installers and SHA256SUMS uploaded to a Google Cloud Storage bucket at GitHub's layout (write-once, keyless through
   Workload Identity Federation), with `latest`, `install.sh` and `install.ps1` at its root. The installers read a
   mirror's `latest` file when there's no GitHub redirect. Until the mirror is configured, releases are unchanged.
+- `bitx scope update <owner>.<name>` (`--display-name`, `--description`, `--visibility public|private`, `--json`):
+  changes a bit.cloud scope's settings through the mutation its settings page uses, for scope admins; a non-admin is
+  told who can. Settings the scope already has send nothing (exit 0).
 
 ### Fixed
 

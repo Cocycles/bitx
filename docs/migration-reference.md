@@ -102,7 +102,7 @@ The legacy aliases work: `s`, `a`, `e`, `t`, `at`, `d`, `E`, `U`, `i`, `c`. Ever
 The other everyday commands (import, snap, checkout, merge, reset, lane, log, diff, show, deps, env, compile, lint,
 check-types, validate, login, doctor and more) keep their names and main flags.
 
-New in bitx: `impact`, `api --diff`, `audit`, `store prune`, `ci init`, `ci run` and `scope serve`.
+New in bitx: `impact`, `api --diff`, `audit`, `store prune`, `ci init`, `ci run`, `scope serve` and `scope update`.
 
 Bit Cloud's workspace commands are native too, with the JSON their callers parse: `apply --file <f> --json`
 (the cloud image's `teambit.dot-cli/apply`: files and config into components, imports, new components, forks; `--snap`,

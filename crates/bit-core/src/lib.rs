@@ -113,6 +113,7 @@ pub mod cat;
 pub mod scope_set;
 pub mod package_naming;
 pub mod scope_create;
+pub mod scope_update;
 pub mod ripple;
 pub mod ci_event;
 pub mod change_request;

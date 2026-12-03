@@ -558,6 +558,39 @@ impl Remote {
         Ok(())
     }
 
+    /// A scope's display name, description and visibility: the scope service's `getScope` on the central GraphQL.
+    pub fn scope_settings(&self, scope: &str) -> Result<crate::scope_update::Settings> {
+        let data = self.cloud_graphql("query scopeSettings($id: String!) { getScope(id: $id) { displayName description visibility } }", json!({ "id": scope }))?;
+        let s = &data["getScope"];
+        if s.is_null() {
+            bail!("scope {scope} not found");
+        }
+        Ok(scope_settings_of(s))
+    }
+
+    /// Sets a scope's display name, description and visibility: the scope service's `editScope`, the mutation the
+    /// website's scope settings page runs (scope admins only), with every one of them given, as that page gives them.
+    pub fn edit_scope(&self, scope: &str, to: &crate::scope_update::Settings) -> Result<crate::scope_update::Settings> {
+        if self.token.is_none() {
+            bail!("not logged in: run `{BIT} login`");
+        }
+        let mut input = json!({ "id": scope });
+        if let Some(n) = &to.display_name {
+            input["displayName"] = json!(n);
+        }
+        if let Some(d) = &to.description {
+            input["description"] = json!(d);
+        }
+        if let Some(p) = to.public {
+            input["visibility"] = json!(p);
+        }
+        let data = self.cloud_graphql("mutation editScope($input: EditScope) { editScope(input: $input) { displayName description visibility } }", json!({ "input": input }))?;
+        if data["editScope"].is_null() {
+            bail!("bit.cloud didn't return the scope");
+        }
+        Ok(scope_settings_of(&data["editScope"]))
+    }
+
     /// (`url`: the POST's, for the request signature that binds the token to this machine - device.rs)
     fn with_common_headers<T>(&self, mut req: ureq::RequestBuilder<T>, url: &str, verb: &str) -> ureq::RequestBuilder<T> {
         // the bit.cloud token goes to bit.cloud, never to a scope server the workspace names
@@ -1477,6 +1510,15 @@ fn shadow_compare(scope: &str, ids: &[String], options: &Value, importer: &Resul
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         use std::io::Write;
         let _ = f.write_all(format!("{} {line}\n", now_secs()).as_bytes());
+    }
+}
+
+/// A `ScopeDescriptor`'s `{ displayName description visibility }`
+fn scope_settings_of(s: &Value) -> crate::scope_update::Settings {
+    crate::scope_update::Settings {
+        display_name: s["displayName"].as_str().map(str::to_string),
+        description: s["description"].as_str().map(str::to_string),
+        public: s["visibility"].as_bool(),
     }
 }
 

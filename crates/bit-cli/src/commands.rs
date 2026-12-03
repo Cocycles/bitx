@@ -2139,6 +2139,23 @@ enum ScopeCmd {
         #[arg(short = 'j', long)]
         json: bool,
     },
+    /// change a bit.cloud scope's settings (<owner>.<name>): its display name, description and visibility, as its
+    /// settings page on bit.cloud does; scope admins only. Settings it already has change nothing (exit 0)
+    Update {
+        /// the scope: <owner>.<name>
+        scope: String,
+        /// the scope's display name on bit.cloud
+        #[arg(long)]
+        display_name: Option<String>,
+        /// the scope's description on bit.cloud ("" clears it)
+        #[arg(long)]
+        description: Option<String>,
+        /// who sees the scope: public (everyone) or private (the owner's members)
+        #[arg(long, value_name = "VISIBILITY", value_parser = ["public", "private"])]
+        visibility: Option<String>,
+        #[arg(short = 'j', long)]
+        json: bool,
+    },
     /// fork every component of <original-scope> (or those [pattern] names) into [new-scope] (default: the
     /// workspace's default scope), the forks' code pointed at each other's new packages
     Fork {
@@ -2767,6 +2784,7 @@ impl Cli {
             }
             Cmd::Scope(ScopeCmd::RenameOwner { current_owner_name, new_owner_name, refactor, ast: _ }) => crate::component_cmds::scope_rename_owner(&current_owner_name, &new_owner_name, refactor),
             Cmd::Scope(ScopeCmd::Create { scope, description, display_name, public, private: _, json }) => scope_create(&scope, description, display_name, public, json),
+            Cmd::Scope(ScopeCmd::Update { scope, display_name, description, visibility, json }) => scope_update(&scope, display_name, description, visibility.map(|v| v == "public"), json),
             Cmd::Scope(ScopeCmd::Fork { original_scope, new_scope, pattern, ast: _, skip_dependency_installation }) => {
                 crate::component_cmds::scope_fork(&original_scope, new_scope.as_deref(), pattern.as_deref(), skip_dependency_installation)
             }
@@ -3524,6 +3542,42 @@ fn scope_create(scope: &str, description: Option<String>, display_name: Option<S
         println!(" {} created scope {}  {}", st.green("✓"), st.bold(scope), st.dim(&format!("https://bit.cloud/{owner}/{name} · {}", if public { "public" } else { "private" })));
     } else {
         println!(" {} scope {scope} already exists", st.dim("·"));
+    }
+    Ok(())
+}
+
+/// `bitx scope update`: bitx-only (legacy changes a bit.cloud scope's settings in the web UI only)
+fn scope_update(scope: &str, display_name: Option<String>, description: Option<String>, public: Option<bool>, json: bool) -> Result<()> {
+    use bit_core::scope_update::{update_one, Changes};
+    let remote = bit_core::remote::Remote::new();
+    if !remote.cloud_api_allowed() {
+        bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not updating scope {scope}");
+    }
+    if !remote.is_logged_in() {
+        bail!("not logged in: run `{BIT} login`");
+    }
+    let out = update_one(&remote, scope, &Changes { display_name, description, public })?;
+    if json {
+        println!("{}", serde_json::json!({ "scope": scope, "changed": out.changed, "before": out.before.to_json(), "after": out.after.to_json() }));
+        return Ok(());
+    }
+    let st = crate::pretty::Style::detect();
+    if !out.changed {
+        println!(" {} scope {scope} already has those settings", st.dim("·"));
+        return Ok(());
+    }
+    let (owner, name) = scope.split_once('.').unwrap_or((scope, scope));
+    println!(" {} updated scope {}  {}", st.green("✓"), st.bold(scope), st.dim(&format!("https://bit.cloud/{owner}/{name}")));
+    let show = |v: &Option<String>| v.as_deref().map_or("(none)".to_string(), |s| if s.is_empty() { "(none)".to_string() } else { format!("\"{s}\"") });
+    let vis = |p: Option<bool>| p.map_or("(unknown)", |p| if p { "public" } else { "private" }).to_string();
+    for (label, before, after) in [
+        ("display name", show(&out.before.display_name), show(&out.after.display_name)),
+        ("description", show(&out.before.description), show(&out.after.description)),
+        ("visibility", vis(out.before.public), vis(out.after.public)),
+    ] {
+        if before != after {
+            println!("   {label}: {} → {after}", st.dim(&before));
+        }
     }
     Ok(())
 }
