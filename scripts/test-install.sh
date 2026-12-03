@@ -149,9 +149,9 @@ ok "npm install left alone, which one wins is said"
 if command -v wget >/dev/null; then
   W=$T/wget-only
   mkdir -p "$W"
-  for t in sh uname awk sed tar gzip mkdir mktemp rm cp mv chmod grep dd basename dirname tr cat sysctl sha256sum shasum perl wget ls; do
+  for t in sh "${INSTALL_SH_SHELL:-sh}" uname awk sed tar gzip mkdir mktemp rm cp mv chmod grep dd basename dirname tr cat sysctl sha256sum shasum perl wget ls; do
     p=$(PATH=$BASE_PATH:/opt/homebrew/bin:/usr/local/bin command -v "$t" || true)
-    [ -n "$p" ] && ln -s "$p" "$W/$t"
+    [ -n "$p" ] && ln -sf "$p" "$W/$t"
   done
   [ ! -e "$W/curl" ] || fail "curl in the wget-only PATH"
   RUN_PATH=$W run --dir "$T/wget/bin" || fail "install with wget"
