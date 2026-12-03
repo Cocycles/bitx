@@ -44,8 +44,8 @@ it, `--check` only says whether a newer release exists).
 
 **With cargo.** `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` installs the
 release's prebuilt binary, and `cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli`
-builds it from source. Both name the command `bit` (the crate's binary name), so keep `~/.cargo/bin` after the
-classic CLI on `PATH` if you use both.
+builds it from source. Both name the command `bitx`, as the other installs do (before 0.1.0-alpha.17 they named it
+`bit`: delete an old `~/.cargo/bin/bit` after upgrading).
 
 To type `bit` for bitx too (your scripts and habits say `bit`), link it next to npm's `bitx`:
 

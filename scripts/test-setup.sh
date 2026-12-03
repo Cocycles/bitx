@@ -9,7 +9,7 @@
 #
 #   home-dir       where to make it (default: <target>/e2e-home). Not under /tmp: a cleaned /tmp means
 #                  downloading the runtime again.
-#   BITX_E2E_BIN   the bitx binary to install with, and to test (default: <target>/release/bit, built if missing)
+#   BITX_E2E_BIN   the bitx binary to install with, and to test (default: <target>/release/bitx, built if missing)
 #   CARGO_TARGET_DIR  cargo's target directory (default: target)
 #
 # Needs Node.js on PATH and network access (npm's registry and bit.cloud's): the first run downloads about 1 GB.
@@ -31,7 +31,7 @@ esac
 
 command -v node >/dev/null 2>&1 || { echo "test-setup: Node.js is needed on PATH (22 recommended)" >&2; exit 1; }
 
-BIN=${BITX_E2E_BIN:-$TARGET/release/bit$EXE}
+BIN=${BITX_E2E_BIN:-$TARGET/release/bitx$EXE}
 if [ ! -x "$BIN" ]; then
   if [ -n "${BITX_E2E_BIN:-}" ]; then echo "test-setup: BITX_E2E_BIN=$BIN isn't an executable" >&2; exit 1; fi
   echo "test-setup: building bitx (cargo build --release -p bit-cli)"

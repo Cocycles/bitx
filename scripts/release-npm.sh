@@ -146,7 +146,7 @@ else
     if ! (cd "$SRC" && CARGO_TARGET_DIR="$ROOT/target/npm-build" "${cmd[@]}" --release --locked -p bit-cli --target "$triple"); then
       skipped+=("$p (build failed)"); continue
     fi
-    src=$ROOT/target/npm-build/$triple/release/bit; [ "$p" = win32-x64 ] && src=$src.exe
+    src=$ROOT/target/npm-build/$triple/release/bitx; [ "$p" = win32-x64 ] && src=$src.exe
     mkdir -p "$STAGE/bins/$p" && cp "$src" "$STAGE/bins/$p/$(exe_name "$p")"
     built+=("$p")
   done

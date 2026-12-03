@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn a_plain_binary_links_where_the_path_entry_is_not_where_it_points() {
         let d = tmp("plain");
-        let exe = d.join("build/release/bit");
+        let exe = d.join("build/release/bitx");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "").unwrap();
         std::fs::create_dir_all(d.join("bin")).unwrap();
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!((p.dir, p.target), (d.join("bin"), Target::Sibling("bitx".into())));
         // not on PATH under its name: the executable's own directory
         let p = locate_from(&exe, Some(Path::new("other")), &[], &d).unwrap();
-        assert_eq!((p.dir, p.target), (d.join("build/release"), Target::Sibling("bit".into())));
+        assert_eq!((p.dir, p.target), (d.join("build/release"), Target::Sibling("bitx".into())));
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -41,7 +41,7 @@ built=()
 skipped=()
 for p in $TARGETS; do
   t=$(triple "$p")
-  exe=bit; [ "$p" = win32-x64 ] && exe=bit.exe
+  exe=bitx; [ "$p" = win32-x64 ] && exe=bitx.exe
   case $p in
     darwin-*)
       [ "$(uname)" = Darwin ] || { skipped+=("$p (needs macOS)"); continue; }
@@ -59,7 +59,7 @@ for p in $TARGETS; do
   src=$ROOT/target/dist-build/$t/release/$exe
   [ -f "$src" ] || { skipped+=("$p (no binary)"); continue; }
   bin_name=bitx; [ "$p" = win32-x64 ] && bin_name=bitx.exe
-  cp "$src" "$OUT/bin/bitx-$VERSION-$p${exe#bit}"
+  cp "$src" "$OUT/bin/bitx-$VERSION-$p${exe#bitx}"
   # the platform package: just the binary, for its os/cpu
   pdir=$OUT/npm/$p
   mkdir -p "$pdir/bin"
