@@ -75,7 +75,14 @@ ok() { pass=$((pass + 1)); echo "ok - $*"; }
 fail() { echo "FAIL - $*" >&2; [ -f "$T/out" ] && sed 's/^/    /' "$T/out" >&2; exit 1; }
 # the shell that runs install.sh, found once: a case's restricted PATH (the wget-only one) doesn't have every shell
 SH_BIN=$(command -v "${INSTALL_SH_SHELL:-sh}") || { echo "FAIL - no ${INSTALL_SH_SHELL:-sh} on PATH" >&2; exit 1; }
-run() { PATH=${RUN_PATH:-$BASE_PATH} SHELL=${RUN_SHELL:-/bin/zsh} "$SH_BIN" "$INSTALL_SH" "$@" >"$T/out" 2>&1; }
+# (`RUN_PATH=x run` keeps RUN_PATH set after the call in some shells - bash's POSIX mode, macOS's sh - so run clears
+# both, and each case's setting stays its own)
+run() {
+  PATH=${RUN_PATH:-$BASE_PATH} SHELL=${RUN_SHELL:-/bin/zsh} "$SH_BIN" "$INSTALL_SH" "$@" >"$T/out" 2>&1
+  status=$?
+  unset RUN_PATH RUN_SHELL
+  return $status
+}
 DIR=$HOME/.bitx/bin
 
 # 1. install a given version into the default dir; not on PATH: one line says how to add it
