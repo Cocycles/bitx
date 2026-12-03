@@ -883,6 +883,8 @@ pub fn move_component(from: &str, to: &str) -> Result<()> {
 pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = crate::pretty::Style::detect();
+    // the preview servers the last start warmed load their envs while this compiles and loads the workspace
+    bit_core::ui::preview::prewarm(&ws.root);
     // previews load the components' compiled output: whatever changed since the last compile first. Crates and
     // Python projects aside - no preview reads their build, and a `cargo build` of the workspace could take minutes
     // (all of them - no filter - in a workspace without crates: a long id list makes compile's selection slow)

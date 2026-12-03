@@ -19,6 +19,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
   (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.
 
+### Changed
+
+- `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
+  1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
+  cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,
+  rules, aliases, plugins), the bundler version and bitx's preview host, so a config that builds differently starts a
+  fresh cache. Changed files invalidate their modules as before. Versions left unused for a day are removed. The
+  servers the last start warmed now load their env while `start` compiles and loads the workspace (a process that
+  loaded code `start` then recompiled, such as a workspace env, is replaced by a new one). The preview host script
+  lives in `node_modules/.cache/bitx/preview` instead of a new file per run in the system's temp dir, and the env
+  host's script no longer stays in the temp dir when a signal ends `start`. `BITX_PREVIEW_PREWARM=0` turns the early
+  start off; `BITX_PREVIEW_CACHE=0` still turns the cache off.
+
 ## [0.1.0-alpha.16] - 2026-12-03
 
 ### Added

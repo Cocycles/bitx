@@ -410,6 +410,7 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
     let snap = ui.model.snapshot();
     let previews = preview::Previews::plan(&ui.model.ws.root, &snap);
     let warm = previews.to_warm(&snap);
+    previews.claim_prewarmed(&warm);
     let n = snap.comps.len();
     ready();
     console.line(&format!(

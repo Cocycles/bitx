@@ -354,3 +354,138 @@ fn the_default_preview_is_installed_by_start() {
         default_previews().iter().any(|d| runtime.join(d).join("node_modules/@teambit/rspack.dev-services.preview.react-preview/package.json").exists())
     });
 }
+
+/// A stand-in rspack (`@rspack/core` at `version`: returns the config it is given, after bitx's dev adjustments) and an
+/// env `@acme/envs.rs` whose dev server builds with it, a loader option `flag` in its config. The server answers with
+/// the cache options the bundler got and the pid of the process that loaded the env; every load of the env's code
+/// appends its pid and the process's first argument (a preview host's mode: probe, serve) to `loads.txt` in the
+/// workspace.
+fn rspack_env(h: &Helper, version: &str, flag: &str) {
+    h.write("node_modules/@rspack/core/package.json", &json!({ "name": "@rspack/core", "version": version, "main": "index.js" }).to_string());
+    h.write(
+        "node_modules/@rspack/core/index.js",
+        &format!("function rspack(options) {{ return {{ options, hooks: {{ done: {{ tap() {{}} }} }} }}; }}\nrspack.rspackVersion = {version:?};\nmodule.exports = rspack;\n"),
+    );
+    let dir = "node_modules/@acme/envs.rs";
+    h.write(&format!("{dir}/package.json"), &json!({ "name": "@acme/envs.rs", "version": "1.0.0", "main": "dist/index.js" }).to_string());
+    h.write(&format!("{dir}/dist/index.js"), "module.exports = require('./env.bit-env.js');\n");
+    h.write(&format!("{dir}/dist/mounter.js"), "module.exports = {};\n");
+    h.write(&format!("{dir}/dist/docs.js"), "module.exports = {};\n");
+    h.write(
+        &format!("{dir}/dist/env.bit-env.js"),
+        &format!(
+            r#"const http = require('http');
+const fs = require('fs');
+const path = require('path');
+fs.appendFileSync(path.join(process.cwd(), 'loads.txt'), process.pid + ' ' + process.argv[2] + '\n');
+const show = (k, v) => (v instanceof RegExp ? String(v) : v);
+module.exports = {{
+  preview: () => () => ({{
+    getDevEnvId: () => 'acme.dev/rs',
+    getMounter: () => path.join(__dirname, 'mounter.js'),
+    getDocsTemplate: () => path.join(__dirname, 'docs.js'),
+    getHostDependencies: () => [],
+    getDevServer: () => () => {{
+      const compiler = require('@rspack/core')({{ module: {{ rules: [{{ test: /\.x$/, loader: 'x-loader', options: {{ flag: {flag:?} }} }}] }} }});
+      const body = JSON.stringify({{ pid: process.pid, cache: compiler.options.cache, experiments: compiler.options.experiments || null }}, show);
+      return {{
+        listen: (port) => new Promise((resolve) => {{
+          const server = http.createServer((req, res) => res.end(body));
+          server.listen(port, () => resolve(server));
+        }}),
+      }};
+    }},
+  }}),
+}};
+"#
+        ),
+    );
+}
+
+/// What the stand-in rspack env's dev server answers (`rspack_env`), from a start that's running
+fn rspack_answer(h: &Helper) -> (Start, Value) {
+    let s = start(h);
+    let url = s.server_of("my-scope/comp-rs").expect("comp-rs has a preview server");
+    s.wait_for(60, "the env's preview server", |s| preview_status(s, &url) == "ready");
+    let body = s.request("GET", &url, "").expect("the dev server answers");
+    let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    (s, v)
+}
+
+/// The processes that loaded the stand-in env as a dev server (`rspack_env`), in the order they loaded it
+fn server_loads(h: &Helper) -> Vec<u64> {
+    std::fs::read_to_string(h.ws.join("loads.txt")).unwrap_or_default().lines().filter_map(|l| l.strip_suffix(" serve")).filter_map(|p| p.parse().ok()).collect()
+}
+
+/// rspack 1.x keeps its persistent cache under `experiments.cache` (its top-level `cache` is a boolean: an object there
+/// was a memory cache, and every start built everything again). A warm start reuses the cache only while the config
+/// builds the same way: its version follows the config, so a changed loader option starts a fresh one.
+#[test]
+fn a_dev_servers_rspack_gets_a_persistent_cache_keyed_on_its_config() {
+    if node_missing() {
+        return;
+    }
+    let h = Helper::new();
+    ui_packages(&h);
+    rspack_env(&h, "1.7.0", "one");
+    add_on_env(&h, "comp-rs", "acme.envs/rs");
+    let (s, first) = rspack_answer(&h);
+    drop(s);
+    assert_eq!(first["cache"], true, "{first}");
+    let cache = &first["experiments"]["cache"];
+    assert_eq!(cache["type"], "persistent", "{first}");
+    let dir = cache["storage"]["directory"].as_str().unwrap_or_default().replace('\\', "/");
+    assert!(dir.contains("node_modules/.cache/bitx/rspack/acme.envs_rs") && dir.ends_with("-0"), "{dir}");
+    // the workspace's component packages aren't managed (their dist changes without a version change): pnpm's store is
+    let managed = cache["snapshot"]["managedPaths"][0].as_str().unwrap_or_default();
+    assert!(managed.contains(".pnpm"), "{managed}");
+    let version = cache["version"].as_str().unwrap_or_default().to_string();
+    assert!(version.starts_with("acme.envs/rs"), "{version}");
+
+    // the same config: the same cache
+    let (s, again) = rspack_answer(&h);
+    drop(s);
+    assert_eq!(again["experiments"]["cache"]["version"], version.as_str(), "{again}");
+
+    // a loader option changed: another version - nothing built the old way is reused
+    rspack_env(&h, "1.7.0", "two");
+    let (s, changed) = rspack_answer(&h);
+    drop(s);
+    let other = changed["experiments"]["cache"]["version"].as_str().unwrap_or_default();
+    assert!(other.starts_with("acme.envs/rs") && other != version, "{version} → {other}");
+
+    // rspack 2 takes it at the top level; rspack before 1.2 has none, and keeps its config
+    rspack_env(&h, "2.0.0", "two");
+    let (s, v2) = rspack_answer(&h);
+    drop(s);
+    assert_eq!(v2["cache"]["type"], "persistent", "{v2}");
+    assert!(v2["experiments"].is_null() || v2["experiments"]["cache"].is_null(), "{v2}");
+    rspack_env(&h, "1.1.0", "two");
+    let (_s, old) = rspack_answer(&h);
+    assert!(old["cache"].is_null() && old["experiments"].is_null(), "{old}");
+}
+
+/// The servers a start warmed are started by the next one as soon as it begins - loading their env while it compiles
+/// and loads the workspace - and the server takes that process: the env's code loads once.
+#[test]
+fn a_warm_server_starts_with_the_next_start_and_its_env_loads_once() {
+    if node_missing() {
+        return;
+    }
+    let h = Helper::new();
+    ui_packages(&h);
+    rspack_env(&h, "1.7.0", "one");
+    add_on_env(&h, "comp-rs", "acme.envs/rs");
+    let (s, _) = rspack_answer(&h);
+    drop(s);
+    let warm = h.ws.join("node_modules/.cache/bitx/preview/warm.json");
+    let listed: Value = serde_json::from_slice(&std::fs::read(&warm).expect("the warm servers are kept")).unwrap();
+    assert_eq!(listed[0]["id"].as_str().map(|i| i.starts_with("acme.envs/rs")), Some(true), "{listed}");
+    let before = server_loads(&h).len();
+    let (s, v) = rspack_answer(&h);
+    let after = server_loads(&h);
+    // one dev server process: the one started with bitx start, which serves - not a second one after the workspace loaded
+    assert_eq!(after.len(), before + 1, "{after:?}");
+    assert_eq!(v["pid"].as_u64(), after.last().copied(), "{v}");
+    drop(s);
+}

@@ -94,12 +94,16 @@ fn finish(mut p: Proc) {
         }
     }
     let _ = std::fs::remove_file(&p.script);
+    crate::children::unregister_temp_file(&p.script);
 }
 
 fn spawn() -> Result<Proc> {
     let node = node_binary().ok_or_else(|| anyhow!("Node.js is needed to run this env's own compiler (none found on PATH)"))?;
     let script = std::env::temp_dir().join(format!("bitx-env-host-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, SCRIPT).context("writing the env host script")?;
+    // (removed when the host ends - and when a signal ends bitx, as one always ends `start` and `watch`: each left
+    // its script in the temp dir)
+    crate::children::register_temp_file(&script);
     // stdout carries the protocol; whatever the env's code prints goes to stderr
     let mut cmd = node_command(&node);
     // linters loading TypeScript programs need more than Node's default heap (an explicit NODE_OPTIONS one wins)

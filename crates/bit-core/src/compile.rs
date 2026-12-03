@@ -93,7 +93,7 @@ struct Target {
     env: Option<(String, String)>,
 }
 
-const CACHE: &str = ".bitx-compile.json";
+pub(crate) const CACHE: &str = ".bitx-compile.json";
 /// bump when transpile output changes, to invalidate cached dists
 const COMPILER_REV: u32 = 10;
 
