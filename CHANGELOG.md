@@ -6,6 +6,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- A download mirror for the release assets, served at https://get.bit.dev once it's set up: each release's archives,
+  installers and SHA256SUMS uploaded to a Google Cloud Storage bucket at GitHub's layout (write-once, keyless through
+  Workload Identity Federation), with `latest`, `install.sh` and `install.ps1` at its root. The installers read a
+  mirror's `latest` file when there's no GitHub redirect. Until the mirror is configured, releases are unchanged.
+
 ### Fixed
 
 - `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
