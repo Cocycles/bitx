@@ -83,6 +83,10 @@ pub struct PackageApi {
     /// a package its package.json marks `private`: never published, so no consumers outside the repository
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// the declarations its exports name that it doesn't export itself (`type Base = {…}` in `export type Props =
+    /// Base & {…}`), through each other: a change in one is a change in the exports naming it (`local_changes`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "localTypes")]
+    pub locals: Vec<ApiItem>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -150,7 +154,7 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
         let mut problems = Vec::new();
         let mut items = crate::api_rust::crate_api(dir, main_file, &mut problems);
         items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
-        return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false };
+        return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false, locals: Vec::new() };
     }
     // (on a stack of its own: reading follows the module graph recursively)
     let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
@@ -193,11 +197,12 @@ fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std:
         }
     }
     mark_consumer_implemented(&mut items, &mut entries);
+    let locals = x.reachable_locals(items.iter().chain(entries.iter().flat_map(|e| e.items.iter())));
     if let Some(why) = &x.exhausted {
         crate::progress::log(&format!("api: {id}: {NOT_FULLY_ANALYSED} - {why}"));
         x.problems.push((main.clone(), format!("{NOT_FULLY_ANALYSED}: {why}")));
     }
-    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: !crate::workspace::manifest::publishes(&pj) }
+    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: !crate::workspace::manifest::publishes(&pj), locals }
 }
 
 /// The problem a package's API carries when reading it went over the extractor's budget: what it inherits from bases
@@ -589,6 +594,51 @@ impl Extractor {
             return false;
         }
         true
+    }
+
+    /// The declarations `items` name (in the files declaring them) that the package doesn't export, and those they name
+    /// in turn:
+    /// `type BaseProps = {…}` behind `export type Props = BaseProps & {…}`. Their members and text, compared like an
+    /// export's, are changes to the exports naming them (`local_changes`).
+    fn reachable_locals<'i>(&mut self, items: impl Iterator<Item = &'i ApiItem>) -> Vec<ApiItem> {
+        let words = |i: &ApiItem| -> HashSet<String> {
+            let mut t = i.signature.clone();
+            for m in &i.members {
+                t.push('\n');
+                t.push_str(&m.signature);
+            }
+            t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
+        };
+        let items: Vec<&ApiItem> = items.filter(|i| i.kind != "module" && i.kind != "namespace").collect();
+        // (what the package exports is its API already: a declaration its own module exports but the package doesn't is
+        // reached here)
+        let api: HashSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        let mut queue: Vec<(String, HashSet<String>)> = items.iter().map(|i| (i.file.clone(), words(i))).collect();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out: Vec<ApiItem> = Vec::new();
+        while let Some((file, names)) = queue.pop() {
+            // (a bound: a package of generated models names thousands)
+            if out.len() >= 2000 {
+                break;
+            }
+            let path = normalized(self.dir.join(&file));
+            if !path.starts_with(&self.dir) || !path.is_file() || !is_code(&path) {
+                continue;
+            }
+            let Some((module, tags)) = self.parse(&path) else { continue };
+            let locals = self.locals(&path, &module, &file, &tags);
+            for (name, b) in locals.0.iter() {
+                let Binding::Item(item) = b else { continue };
+                if !names.contains(name) || api.contains(name.as_str()) || !seen.insert((file.clone(), name.clone())) {
+                    continue;
+                }
+                queue.push((file.clone(), words(item)));
+                out.push(item.clone());
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.file.cmp(&b.file)));
+        out.dedup_by(|a, b| a.name == b.name);
+        out
     }
 
     /// A module's exports as `bitx api` lists them: summaries filled, sorted by kind then name.
@@ -2253,7 +2303,7 @@ mod tests {
     #[test]
     fn types_left_to_inference_are_recognized() {
         let items = api(&[("index.ts", "function helper() { return 42; }\nexport const total = () => helper();\nexport function sum(a: number) { return helper() + a; }\nexport const LIMIT = helper();\nexport const typed = (): number => 1;\nexport function ann(a: number): number { return a; }\nexport interface Shape { a: number }\nexport class Box { get v() { return helper(); } size(): number { return 1; } }\n")]);
-        let pkg = PackageApi { id: "x".into(), main_file: "index.ts".into(), items, entries: vec![], problems: vec![], private: false };
+        let pkg = PackageApi { id: "x".into(), main_file: "index.ts".into(), items, ..Default::default() };
         let mut names = inferred_names(&pkg);
         names.sort();
         // `typed`, `ann` and `Shape` are written out; `Box` has a getter whose type is inferred
@@ -2775,7 +2825,7 @@ mod tests {
         assert!(breaking(&d).is_empty(), "{d:#?}");
         assert!(d.iter().filter(|c| c.name.starts_with("StrategyContext.")).all(|c| c.verdict == REVIEW && c.reason.as_deref().unwrap().contains("no longer declared as an interface")), "{d:#?}");
         let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items };
-        let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), items: vec![], entries, problems: vec![], private: false };
+        let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), entries, ..Default::default() };
         let gone = api(&[("index.ts", "export const a = 1;\n")]);
         let d = package_diff(&pkg(vec![entry("./utilities/internal", gone.clone()), entry("./internal", gone.clone())]), &pkg(vec![entry("./utilities/internal", vec![])]));
         let names: Vec<&str> = d.iter().map(|c| c.name.as_str()).collect();
@@ -2982,6 +3032,27 @@ mod tests {
         let a = package_api("x", &dir, "index.ts");
         assert!(a.problems.is_empty(), "{:?}", a.problems);
         a.items
+    }
+
+    #[test]
+    fn a_member_removed_from_a_declaration_the_package_does_not_export_changes_the_export_naming_it() {
+        let read = |stack: &str| {
+            let dir = std::env::temp_dir().join(format!("bitx-api-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.ts"), "export { type StackProps, stack } from './stack';\n").unwrap();
+            std::fs::write(dir.join("stack.ts"), stack).unwrap();
+            let a = package_api("x", &dir, "index.ts");
+            let _ = std::fs::remove_dir_all(&dir);
+            a
+        };
+        let before = read("export type Base = { wrap?: string; gap?: number };\nexport type StackProps = Base & { spacing?: string };\nexport function stack(p: StackProps): string { return ''; }\n");
+        let now = read("export type Base = { gap?: number };\nexport type StackProps = Base & { spacing?: string };\nexport function stack(p: StackProps): string { return ''; }\n");
+        let changes = package_diff(&before, &now);
+        let wrap = changes.iter().find(|c| c.name == "StackProps.wrap").unwrap_or_else(|| panic!("{changes:?}"));
+        assert_eq!((wrap.change.as_str(), wrap.verdict.as_str()), ("removed", BREAKING), "{wrap:?}");
+        assert!(wrap.reason.as_deref().is_some_and(|r| r.contains("`Base`")), "{wrap:?}");
+        // the same package read twice: no change
+        assert!(package_diff(&before, &before).is_empty());
     }
 
     #[test]
@@ -4713,6 +4784,9 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     // alias or its target is the same signature
     let (before_items, now_items) = through_aliases(&before.items, &now.items);
     let mut out = diff(&before_items, &now_items);
+    // a declaration the exports name that isn't exported itself: its changes are theirs
+    let taken: HashSet<String> = out.iter().map(|c| c.name.clone()).collect();
+    out.extend(local_changes(before, now, "", &before.items, &now.items).into_iter().filter(|c| !taken.contains(&c.name)));
     // (Rust) what a macro call generates can't be read: its own line says so once - no line per member it had, no
     // line for each name a call is handed
     let mut generated: std::collections::HashSet<&str> = now.items.iter().filter(|i| i.kind == "generated").map(|i| i.name.as_str()).collect();
@@ -4744,7 +4818,12 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     };
     for n in &now.entries {
         match before.entries.iter().find(|b| b.subpath == n.subpath) {
-            Some(b) => out.extend(diff(&b.items, &n.items).into_iter().map(|c| mark(ApiChange { name: format!("{}:{}", n.subpath, c.name), ..c }, &n.subpath))),
+            Some(b) => {
+                let mut changes = diff(&b.items, &n.items);
+                let taken: HashSet<String> = changes.iter().map(|c| c.name.clone()).collect();
+                changes.extend(local_changes(before, now, "", &b.items, &n.items).into_iter().filter(|c| !taken.contains(&c.name)));
+                out.extend(changes.into_iter().map(|c| mark(ApiChange { name: format!("{}:{}", n.subpath, c.name), ..c }, &n.subpath)))
+            }
             // (a package that had a single entry gains its first subpaths: added, not a change to the main one)
             None => out.push(mark(entry(&n.subpath, "added"), &n.subpath)),
         }
@@ -4764,6 +4843,66 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
 }
 
 const PRIVATE_LABEL: &str = "private package (not published)";
+
+/// The changes of the declarations the exports name that aren't exported (`PackageApi::locals`), as changes of the
+/// exports that reach them and read the same (`StackProps.wrap` removed when `StackProps = BaseStackOwnProps & …`
+/// and `BaseStackOwnProps` lost `wrap`): a member's under the export's name when it's a shape, else the export changed.
+fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
+    if before.locals.is_empty() && now.locals.is_empty() {
+        return Vec::new();
+    }
+    // (a declaration added changes nothing until an export names it - and then that export's text changed)
+    let changes: Vec<ApiChange> = diff(&before.locals, &now.locals).into_iter().filter(|c| c.change != "added" || c.name.contains('.')).collect();
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    let words = |i: &ApiItem| -> HashSet<String> {
+        let mut t = i.signature.clone();
+        for m in &i.members {
+            t.push('\n');
+            t.push_str(&m.signature);
+        }
+        t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let local_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), words(l))).collect();
+    let mut out: Vec<ApiChange> = Vec::new();
+    for n in new {
+        let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
+        if o.signature != n.signature || n.kind == "module" || n.kind == "namespace" {
+            continue;
+        }
+        // the locals it reaches, through each other
+        let mut reached: HashSet<String> = HashSet::new();
+        let mut stack: Vec<HashSet<String>> = vec![words(n)];
+        while let Some(ws) = stack.pop() {
+            for (l, lw) in &local_words {
+                if ws.contains(*l) && reached.insert(l.to_string()) {
+                    stack.push(lw.clone());
+                }
+            }
+        }
+        for c in &changes {
+            let (local, member) = match c.name.split_once('.') {
+                Some((l, m)) => (l, Some(m)),
+                None => (c.name.as_str(), None),
+            };
+            if !reached.contains(local) {
+                continue;
+            }
+            let shape = n.kind == "interface" || n.kind == "type";
+            let why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            let reason = Some(format!("{why} (in `{local}`, which `{}` includes and isn't exported)", n.name));
+            let change = match member {
+                Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, ..c.clone() },
+                _ => ApiChange { name: format!("{prefix}{}", n.name), kind: n.kind.clone(), change: "changed".into(), before: c.before.clone(), after: c.after.clone(), verdict: c.verdict.clone(), reason, probe: false },
+            };
+            if !out.iter().any(|x| x.name == change.name) {
+                out.push(change);
+            }
+        }
+    }
+    out
+}
 
 /// An entry point named internal (`./internal`, `./utilities/internal`): not consumer API.
 fn internal_entry(sub: &str) -> bool {
@@ -5391,7 +5530,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v14";
+const API_CACHE_VERSION: &str = "v15";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

@@ -76,6 +76,10 @@ pub struct Impact {
     /// `--repo`: what the API changes do to each repository named
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<crate::consumers::ConsumerReport>,
+    /// `--base`: the revision the changed components' old sources are read at (for TypeScript to judge consumers'
+    /// code against them); else their current versions are
+    #[serde(skip)]
+    pub base_commit: Option<String>,
 }
 
 /// Per seed, the other seeds that depend on it: the dependents `compute` leaves out of the impact.
@@ -223,44 +227,59 @@ pub fn impact(ws: &Workspace, pattern: Option<&str>, offline: bool) -> Result<Im
     let st = crate::status::status(ws)?;
     let (seed_ids, lane) = seeds(ws, &st, pattern)?;
     // on an exported lane, the lane's impact as bit.cloud shows it, in one query
-    if let (false, None, Some(l)) = (offline, pattern, &lane) {
-        let exported = crate::repo::Repository::open(&ws.scope_path).ok().and_then(|r| crate::heads::Lane::load(&r, l).ok().flatten()).is_some_and(|x| !x.is_new);
-        if exported {
-            if let Ok(Some(v)) = remote_lane_impact(l) {
-                let strs = |x: &Value| x.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
-                let entities = |x: &Value| x.as_array().into_iter().flatten().map(|e| ImpactEntity { id: e["id"].as_str().unwrap_or_default().to_string(), count: e["count"].as_u64().unwrap_or(0) as usize, component_ids: strs(&e["componentIds"]) }).collect::<Vec<_>>();
-                return Ok(Impact {
-                    seeds: seed_ids.iter().map(|i| i.to_string()).collect(),
-                    lane_scope: l.scope.clone(),
-                    total: v["total"].as_u64().unwrap_or(0) as usize,
-                    components: v["components"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string())).collect(),
-                    scopes: entities(&v["scopes"]),
-                    accounts: entities(&v["accounts"]),
-                    changes: v["changes"].as_array().into_iter().flatten().map(|c| ChangeImpact { component_id: c["componentId"].as_str().unwrap_or_default().to_string(), count: c["count"].as_u64().unwrap_or(0) as usize, scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize, component_ids: strs(&c["componentIds"]) }).collect(),
-                    remote: true,
-                    remote_error: None,
-                    public_only: crate::remote::GlobalConfig::load().token().is_none(),
-                    paths: BTreeMap::new(),
-                    within: BTreeMap::new(),
-                    base: None,
-                    api_changes: BTreeMap::new(),
-                    types: None,
-                    consumers: Vec::new(),
-                });
-            }
-        }
-    }
+    let exported_lane = match (offline, pattern, &lane) {
+        (false, None, Some(l)) => crate::repo::Repository::open(&ws.scope_path).ok().and_then(|r| crate::heads::Lane::load(&r, l).ok().flatten()).is_some_and(|x| !x.is_new).then_some(l),
+        _ => None,
+    };
     // the API changes of the modified ones since their own last versions (no git revision needed), worked out
     // while the dependents are: the TypeScript pass over types left to inference takes seconds
-    let (impact, (changes, types)) = std::thread::scope(|s| {
+    let (impact, api) = std::thread::scope(|s| {
         let api = s.spawn(|| crate::api::changed_components_with_pass(ws, true));
-        let impact = impact_for(ws, &st, &seed_ids, lane.as_ref(), offline);
-        (impact, api.join().unwrap_or_default())
+        let impact = (|| -> Result<Impact> {
+            let mut lane_error = None;
+            if let Some(l) = exported_lane {
+                match remote_lane_impact(l) {
+                    Ok(Some(v)) => return Ok(lane_impact(&v, l, &seed_ids)),
+                    Ok(None) => {}
+                    // (the workspace's and each change's dependents instead, and the reason said)
+                    Err(e) => lane_error = Some(format!("lane impact: {e:#}")),
+                }
+            }
+            let mut impact = impact_for(ws, &st, &seed_ids, lane.as_ref(), offline)?;
+            if let Some(e) = lane_error {
+                impact.remote_error.get_or_insert(e);
+            }
+            Ok(impact)
+        })();
+        (impact, api.join())
     });
+    // (an API reading that failed is an error, never "no API changes")
+    let (changes, types) = api.map_err(|p| {
+        let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "it panicked".into());
+        anyhow!("the API changes couldn't be read: {why}")
+    })?;
     let mut impact = impact?;
     impact.api_changes = changes.into_iter().filter(|(id, _)| seed_ids.contains(id)).map(|(id, c)| (id.to_string(), c)).collect();
     impact.types = Some(types);
     Ok(impact)
+}
+
+/// bit.cloud's lane impact panel's answer (`laneImpact`) as an `Impact`
+fn lane_impact(v: &Value, l: &crate::heads::LaneId, seed_ids: &[ComponentId]) -> Impact {
+    let strs = |x: &Value| x.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
+    let entities = |x: &Value| x.as_array().into_iter().flatten().map(|e| ImpactEntity { id: e["id"].as_str().unwrap_or_default().to_string(), count: e["count"].as_u64().unwrap_or(0) as usize, component_ids: strs(&e["componentIds"]) }).collect::<Vec<_>>();
+    Impact {
+        seeds: seed_ids.iter().map(|i| i.to_string()).collect(),
+        lane_scope: l.scope.clone(),
+        total: v["total"].as_u64().unwrap_or(0) as usize,
+        components: v["components"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(|s| s.split('@').next().unwrap_or(s).to_string())).collect(),
+        scopes: entities(&v["scopes"]),
+        accounts: entities(&v["accounts"]),
+        changes: v["changes"].as_array().into_iter().flatten().map(|c| ChangeImpact { component_id: c["componentId"].as_str().unwrap_or_default().to_string(), count: c["count"].as_u64().unwrap_or(0) as usize, scope_count: c["scopeCount"].as_u64().unwrap_or(0) as usize, component_ids: strs(&c["componentIds"]) }).collect(),
+        remote: true,
+        public_only: crate::remote::GlobalConfig::load().token().is_none(),
+        ..Default::default()
+    }
 }
 
 /// Who uses `seed_ids`: the workspace's dependents and (unless offline) bit.cloud's, partitioned like bit.cloud's
@@ -318,7 +337,7 @@ fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[Comp
     let (total, components, scopes, accounts, changes) = compute(&dependents, &lane_scope, &seed_strs);
     let within = within(&dependents, &seed_strs);
     let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
-    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new() })
+    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None })
 }
 
 /// The merge-base of HEAD with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`,
@@ -539,6 +558,7 @@ pub fn impact_base(ws: &Workspace, base: &str, pattern: Option<&str>, offline: b
     let st = crate::status::status(ws)?;
     let mut impact = impact_for(ws, &st, &seed_ids, st.lane.as_ref(), offline)?;
     impact.base = Some(base.to_string());
+    impact.base_commit = Some(base.to_string());
     impact.api_changes = api_changes;
     impact.types = Some(types);
     Ok(impact)

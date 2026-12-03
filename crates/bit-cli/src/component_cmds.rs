@@ -1282,7 +1282,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // --repo: what the changes do to each repository named (read, not installed)
     // --package: the same on a published package's tarball
     if !repos.is_empty() || !packages.is_empty() {
-        let targets = bit_core::consumers::targets(&ws, &r.api_changes);
+        let targets = bit_core::consumers::targets_for(&ws, &r.api_changes, &r.seeds, r.base_commit.as_deref());
         r.consumers = repos.iter().map(|p| bit_core::consumers::check_repo(p, &targets)).collect();
         r.consumers.extend(packages.iter().map(|p| bit_core::consumers::check_package(&ws.root, p, &targets)));
     }
@@ -1412,8 +1412,8 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
     // --repo: each repository named, and where the changes reach its code
     for c in &r.consumers {
         let breaks: Vec<&bit_core::consumers::Use> = c.uses.iter().filter(|u| u.verdict == "breaks").collect();
-        let reviews = c.uses.iter().filter(|u| u.verdict == "review").count();
-        let files_of = |v: &str| c.uses.iter().filter(|u| u.verdict == v).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+        let reviews = c.uses.iter().filter(|u| u.verdict != "breaks").count();
+        let files_of = |v: &str| c.uses.iter().filter(|u| (u.verdict == "breaks") == (v == "breaks")).map(|u| u.file.as_str()).collect::<std::collections::BTreeSet<_>>().len();
         let to_review = if reviews > 0 { format!(" · {} to review", plural(reviews, "use")) } else { String::new() };
         let verdict = match c.verdict() {
             "breaks" => st.red(&format!("breaks · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
@@ -1427,6 +1427,11 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         println!("   {verdict}{safe}");
         if let Some(e) = &c.error {
             println!("   {} {e}", st.yellow("⚠"));
+        }
+        match &c.typescript {
+            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes", t.version, plural(t.checked, "file")))),
+            Some(t) => println!("   {}", st.dim(&format!("syntax only: {}", typescript_why(t.skipped.as_deref().unwrap_or_default())))),
+            None => {}
         }
         // one line per file and change, with every line it's on (`pay.ts:1,3`; a long list cut short)
         let mut grouped: Vec<(Vec<usize>, &bit_core::consumers::Use)> = Vec::new();
@@ -1445,7 +1450,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         let shown = if details { usize::MAX } else { 12 };
         let w = grouped.iter().take(shown).map(|(l, u)| at(l, &u.file).len()).max().unwrap_or(0);
         for (lines, u) in grouped.iter().take(shown) {
-            let mark = if u.verdict == "breaks" { st.red("✖") } else { st.yellow("?") };
+            let mark = if u.verdict == "breaks" { st.red("✖") } else if u.verdict == bit_core::consumers::REEXPORTS { st.dim("↪") } else { st.yellow("?") };
             println!("   {mark} {}  {}  {}", fit(&at(lines, &u.file), w), u.export, st.dim(&u.note));
         }
         if grouped.len() > shown {

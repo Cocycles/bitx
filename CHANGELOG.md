@@ -6,6 +6,33 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `impact --repo` (and the CI report's `--impact-repo`): a consumer's code is now type-checked with TypeScript when
+  node and TypeScript are there - with the consumer's own compiler options (its nearest tsconfig.json, else strict
+  defaults), against the workspace now and with the changed components' old sources - so each break is reported on
+  the line that no longer compiles, and what still compiles isn't flagged. Breaks that reach a consumer through
+  another component's API (a theme's `Spacing` losing a key used through `<Stack spacing>`, props derived from
+  another component's) are found; a narrowed parameter, a widened return or a type changed elsewhere no longer reads
+  as "safe"; a workspace compiled without `strictNullChecks` isn't told `string` → `string | undefined` breaks it.
+  Only the files whose imports reach a change are checked, and only those with errors against the old sources
+  too. `BITX_IMPACT_TYPESCRIPT=off` judges by syntax alone.
+- `impact --repo` by syntax (no TypeScript): a callable's change that isn't a required parameter added breaks its
+  calls (it was "safe" when they passed enough arguments); a member's change is felt only where the member is set
+  (a JSX attribute, an object key), read (`.member`, destructured) or - when it's now required - left out, not at
+  every use of its owner; a value narrowed out of a union is reported where it's written (`case "basil"`); a type
+  named only in an annotation that still compiles isn't flagged; an enum member's new value is to review; and a
+  re-export (`export * from`) is "re-exports", not "breaks".
+- `impact --repo`: "N files use the packages safely" no longer counts files with a use that breaks.
+- `impact --repo`: a `.bitmap` or a changed package's package.json that can't be read is the consumer's error
+  ("unknown"), not a guessed package name that made every repository read as safe.
+- `api --diff`, `status`, `impact`: a member removed or changed in a declaration that isn't exported but is part of
+  an exported type (`type Base = { wrap?: … }` in `export type StackProps = Base & …`) is a change of that type
+  (`StackProps.wrap` removed); it was "no API change".
+- `impact` on an exported lane: the API changes are computed there too (it reported none, so every `--repo` was
+  safe), and bit.cloud's lane impact failing is said (`remoteError`) with the workspace's dependents instead. An API
+  reading that fails is an error, no longer "no API changes".
+
 ## [0.1.0-alpha.15] - 2026-12-03
 
 ### Added
