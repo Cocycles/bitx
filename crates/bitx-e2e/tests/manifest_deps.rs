@@ -131,10 +131,12 @@ fn a_bit_field_exception_is_kept() {
 }
 
 #[test]
-fn a_bitmap_workspace_refuses() {
+fn a_bitmap_workspace_without_component_package_json_refuses() {
     let h = Helper::new();
+    let cfg = h.read("workspace.jsonc").replace("\"componentPackageJson\": true", "\"componentPackageJson\": false");
+    h.write("workspace.jsonc", &cfg);
     let out = h.fails("deps fix");
-    assert!(out.contains("manifest mode"), "{out}");
+    assert!(out.contains("manifest mode") && out.contains("componentPackageJson"), "{out}");
 }
 
 #[test]
@@ -193,18 +195,23 @@ fn a_single_package_repo_gains_a_second_component_under_packages() {
     assert!(!status.contains("MainFileRemoved") && !status.contains("index.ts"), "{status}");
 }
 
-/// A .bitmap workspace ignores a component's package.json, as legacy does - unless it sets `componentPackageJson`:
-/// then the package.json's dependency fields and `bit` field say the component's dependencies, as in manifest mode
+/// A .bitmap workspace without `componentPackageJson` (one bitx init didn't make, or that turned it off) ignores a
+/// component's package.json, as legacy does; with it, the package.json's dependency fields and `bit` field say the
+/// component's dependencies, as in manifest mode. A new workspace has it on.
 #[test]
 fn a_bitmap_workspace_reads_component_package_json_only_when_asked() {
     let h = Helper::new();
+    assert!(h.read("workspace.jsonc").contains("\"componentPackageJson\": true"), "a new workspace reads them");
+    // an existing workspace: no setting
+    let cfg = h.read("workspace.jsonc").replace("\"componentPackageJson\": true", "\"componentPackageJson\": false");
+    h.write("workspace.jsonc", &cfg);
     h.write("comps/button/index.ts", "import _ from 'lodash';\nexport const b = _.identity(1);\n");
     h.write("comps/button/package.json", &json!({ "name": "button", "dependencies": { "lodash": "^4.17.0" }, "bit": { "dependencies": { "core-js": "^3.40.0" } } }).to_string());
     h.bit("add comps/button");
     let off = h.bit("show button");
     assert!(!off.contains("^4.17.0") && !off.contains("core-js"), "{off}");
     assert!(h.fails("deps fix").contains("componentPackageJson"));
-    let cfg = h.read("workspace.jsonc").replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"componentPackageJson\": true,", 1);
+    let cfg = h.read("workspace.jsonc").replace("\"componentPackageJson\": false", "\"componentPackageJson\": true");
     h.write("workspace.jsonc", &cfg);
     let on = h.bit("show button");
     assert!(on.contains("lodash") && on.contains("^4.17.0") && on.contains("core-js"), "{on}");

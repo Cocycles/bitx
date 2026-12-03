@@ -262,6 +262,11 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     if manifest_mode && !super::manifest::discover(dir, None)?.is_empty() {
         ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace-config-files", "enableWorkspaceConfigWrite"], &json!(false))?;
     }
+    // a new .bitmap workspace reads its components' own package.json files (none of them predates bitx: nothing a
+    // legacy workspace ignored starts counting); an existing workspace, without the setting, doesn't
+    if !manifest_mode {
+        ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace", "componentPackageJson"], &json!(true))?;
+    }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
     if !manifest_mode {
         if !dir.join(BITMAP).exists() {
