@@ -1,0 +1,11 @@
+# state, plans and real values identify the private infrastructure - never commit them (this repository is public)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+terraform.tfvars
+*.auto.tfvars
+backend.hcl
+# the provider lock file is fine to commit
+!.terraform.lock.hcl

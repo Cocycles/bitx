@@ -14,7 +14,8 @@
 #   --dir DIR       where the binary goes (BITX_INSTALL_DIR; default: ~/.bitx/bin)
 #   --modify-path   add DIR to PATH in the shell's rc file (BITX_MODIFY_PATH=1)
 #   --quiet         print errors and warnings only (BITX_QUIET=1)
-# BITX_RELEASES_URL points at a mirror of https://github.com/Cocycles/bitx/releases (same layout).
+# BITX_RELEASES_URL points at a mirror of https://github.com/Cocycles/bitx/releases (same layout; without GitHub's
+# releases/latest redirect, the mirror's releases/latest is a file holding the version, as on https://get.bit.dev).
 set -eu
 
 RELEASES_URL=${BITX_RELEASES_URL:-https://github.com/Cocycles/bitx/releases}
@@ -87,9 +88,12 @@ if command -v curl >/dev/null 2>&1; then
   fetch() { curl -fsSL --proto '=https,http,file' --retry 3 -o "$2" "$1"; }
   # the URL a redirect lands on (GitHub's releases/latest → releases/tag/v<version>)
   final_url() { curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$1"; }
+  # a small text file, to stdout (a mirror's releases/latest: the version)
+  fetch_text() { curl -fsSL --proto '=https,http,file' --retry 3 "$1"; }
 elif command -v wget >/dev/null 2>&1; then
   fetch() { wget -q -O "$2" "$1"; }
   final_url() { wget -S --spider -q "$1" 2>&1 | tr -d '\r' | awk 'tolower($1) == "location:" { l = $2 } END { print l }'; }
+  fetch_text() { wget -q -O - "$1"; }
 else
   die "curl or wget is needed to download bitx"
 fi
@@ -107,6 +111,11 @@ if [ -z "$VERSION" ]; then
   landed=$(final_url "$RELEASES_URL/latest" || true)
   case $landed in
     */tag/*) VERSION=${landed##*/tag/}; VERSION=${VERSION#v} ;;
+    # no redirect: a mirror (get.bit.dev), whose releases/latest is a file holding the version
+    *) VERSION=$(fetch_text "$RELEASES_URL/latest" 2>/dev/null | head -n 1 | tr -d ' \t\r') || VERSION= ;;
+  esac
+  case $VERSION in
+    [0-9]*.[0-9]*) ;;
     *) die "couldn't find the latest bitx release at $RELEASES_URL/latest (pre-releases are never \"latest\"): pass --version; versions: $RELEASES_URL" ;;
   esac
 fi

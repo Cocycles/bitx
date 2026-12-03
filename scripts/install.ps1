@@ -13,7 +13,8 @@
 #   -Dir DIR       where bitx.exe goes (BITX_INSTALL_DIR; default: %LOCALAPPDATA%\bitx\bin)
 #   -ModifyPath    add DIR to the user PATH (BITX_MODIFY_PATH=1)
 #   -Quiet         print errors and warnings only (BITX_QUIET=1)
-# BITX_RELEASES_URL points at a mirror of https://github.com/Cocycles/bitx/releases (same layout).
+# BITX_RELEASES_URL points at a mirror of https://github.com/Cocycles/bitx/releases (same layout; without GitHub's
+# releases/latest redirect, the mirror's releases/latest is a file holding the version, as on https://get.bit.dev).
 param(
   [string]$Version = $env:BITX_VERSION,
   [string]$Dir = $env:BITX_INSTALL_DIR,
@@ -60,7 +61,13 @@ function Install-Bitx {
       elseif ($r.BaseResponse.PSObject.Properties['RequestMessage']) { $landed = $r.BaseResponse.RequestMessage.RequestUri.AbsoluteUri }
     } catch { $landed = $null }
     if ($landed -match '/tag/v?([^/]+)$') { $Version = $Matches[1] }
-    else { throw "couldn't find the latest bitx release at $releases/latest (pre-releases are never ""latest""): pass -Version; versions: $releases" }
+    else {
+      # no redirect: a mirror (get.bit.dev), whose releases/latest is a file holding the version
+      try { $Version = "$((Invoke-WebRequest -Uri "$releases/latest" -UseBasicParsing).Content)".Trim() } catch { $Version = '' }
+      if ($Version -notmatch '^[0-9]+\.[0-9]') {
+        throw "couldn't find the latest bitx release at $releases/latest (pre-releases are never ""latest""): pass -Version; versions: $releases"
+      }
+    }
   }
   if ($Version -notmatch '^[A-Za-z0-9.+-]+$') { throw "not a version: $Version" }
 
