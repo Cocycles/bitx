@@ -456,6 +456,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             } else {
                 o.auto_release.clone().unwrap_or_else(|| if o.release.starts_with("pre") { o.release.clone() } else { "patch".into() })
             };
+            // manifest mode: the exact version, as the tag would make it (a release PR shows the numbers, and the
+            // manifests carry them); bitmap mode records the release type, as legacy does
+            let version = if ws.is_manifest_mode() && Semver::parse(&version).is_none() {
+                version_to_add(ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), &s.id, &version, None, 1, o.pre_id.as_deref(), bases.get(&s.id))?
+            } else {
+                version
+            };
             let mut nv = json!({ "version": version, "message": message });
             if let Some(u) = &who.username {
                 nv["username"] = u.clone().into();
@@ -474,7 +481,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             soft.push(Snapped { id: s.id.clone(), hash: String::new(), tag: Some(version), previous: String::new(), previous_version, files_changed: s.file_changes.len(), auto: !explicit_one });
         }
         ws.write_bitmap(&bitmap)?;
-        return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests: vec![], notes: vec![] });
+        // manifest mode: the versions written where the packages declare theirs (and the pins on them), as the tag
+        // will - so the files already say what persisting releases
+        let mut manifests = Vec::new();
+        let mut notes = Vec::new();
+        if ws.is_manifest_mode() {
+            let planned: Vec<(ComponentId, String)> = soft.iter().filter_map(|x| Some((x.id.clone(), x.tag.clone()?))).filter(|(_, v)| Semver::parse(v).is_some()).collect();
+            let written = crate::workspace::manifest_version::write(&ws.root, &bitmap, &planned)?;
+            for (path, content) in &written.files {
+                std::fs::write(path, content)?;
+                manifests.push(path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+            }
+            notes = written.notes;
+        }
+        return Ok(SnapReport { snapped: soft, lane: lane_id, skipped, manifests, notes });
     }
 
     // each snapped component's .bitmap entry before the snap (staged-config keeps it for reset)
