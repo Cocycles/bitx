@@ -167,9 +167,9 @@ fn an_export_moved_into_a_reexported_sibling_package_is_still_exported() {
 }
 
 /// What TypeScript judges as not breaking: an inferred type whose union reads in another order (the same type), a
-/// constant list that only got wider (code reading it still compiles), an interface method's return widened and its
-/// options given a new field (implementers are fine), and a class turned function (its class members gone:
-/// review). A narrowed list fits where the old one was read: a feature.
+/// constant list that only got wider (code reading it still compiles), and a class turned function (its class
+/// members gone: review). A narrowed list fits where the old one was read: a feature. An interface method whose
+/// options gained a required field breaks code calling it (nothing says only consumers implement it).
 #[test]
 fn typescript_judges_reordered_unions_widened_constants_and_implemented_methods() {
     let Some(h) = workspace(
@@ -188,15 +188,17 @@ fn typescript_judges_reordered_unions_widened_constants_and_implemented_methods(
     assert_eq!(verdict("SIZES"), "review", "{text}");
     assert_eq!(verdict("LEVELS"), "feature", "{text}");
     assert!(verdict("Paths.set") != "breaking", "{text}");
-    assert!(verdict("Plugin.onInit") != "breaking", "{text}");
+    // (nothing says who implements `Plugin`: code calling `onInit` without `hooks` no longer compiles - each method
+    // parameter is compared on its own, TypeScript's method bivariance let it through)
+    assert_eq!(verdict("Plugin.onInit"), "breaking", "{text}");
     assert_eq!(verdict("Group.componentDidMount"), "review", "{text}");
     assert_eq!(verdict("Group.state"), "review", "{text}");
 }
 
 /// Who implements an interface, judged by TypeScript: for one consumers hand in (a plugin registered through an
 /// options type), what a hook receives changing is compatible and what it must return narrowing is breaking; an
-/// event payload (an output) that only got wider - a `void` alternative dropped, more values in a field - is review;
-/// and an `@internal` export's change is listed as internal, never breaking.
+/// event map's member that only got wider - a `void` alternative dropped, more values in a field - is a feature (code
+/// creating it still compiles); and an `@internal` export's change is listed as internal, never breaking.
 #[test]
 fn typescript_judges_implementers_widened_outputs_and_internal_api() {
     let Some(h) = workspace(
@@ -214,7 +216,8 @@ fn typescript_judges_implementers_widened_outputs_and_internal_api() {
     let text = v.to_string();
     assert_eq!(verdict("Plugin.describe"), "breaking", "{text}");
     assert!(text.contains("breaks code that implements `Plugin`"), "{text}");
-    assert_eq!(verdict("ViewEvents.zoom"), "review", "{text}");
+    // (a member of a shape consumers create got wider: what they pass still compiles - a feature)
+    assert_eq!(verdict("ViewEvents.zoom"), "feature", "{text}");
     assert_eq!(verdict("helper"), "internal", "{text}");
     assert!(changes.iter().all(|c| c["name"] != "Plugin.onInit" || c["verdict"] != "breaking"), "{text}");
 }

@@ -1,7 +1,9 @@
 # bitx's release: builds the binary on each platform's own runner, packs the six npm packages, and publishes
 # them only when dispatched by hand with publish=true, by npm trusted publishing (no token: each package's
 # settings on npmjs.com trust GitHub Actions, Cocycles/bitx, release-npm.yml). After npm, a GitHub release
-# v<version> gets the notes and each platform's binary (archives and SHA256SUMS).
+# v<version> gets the notes, each platform's archive (bitx-<version>-<target>.tar.gz / .zip, with build provenance
+# attestations), install.sh, install.ps1 and SHA256SUMS; then the Homebrew tap (Cocycles/homebrew-tap) gets the
+# formula, when the HOMEBREW_TAP_TOKEN secret is set.
 # Pushing a v* tag builds and packs, publishing nothing.
 name: release-npm
 
@@ -107,6 +109,27 @@ jobs:
           name: npm-tarballs
           path: dist/npm/
           if-no-files-found: error
+      # the GitHub release's assets, from the same binaries: made (and the installer run on them) on every run, so a
+      # tag push or a dry run checks them too
+      - name: release archives, installers and SHA256SUMS
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          scripts/release-archives.sh bins "$v" dist/release
+          test "$(ls dist/release/bitx-* | wc -l)" -eq 5
+      - name: install.sh installs the linux-x64 archive
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          mkdir -p "$RUNNER_TEMP/rel/download/v$v" "$RUNNER_TEMP/home"
+          cp dist/release/* "$RUNNER_TEMP/rel/download/v$v/"
+          HOME=$RUNNER_TEMP/home BITX_RELEASES_URL="file://$RUNNER_TEMP/rel" sh dist/release/install.sh --version "$v"
+          "$RUNNER_TEMP/home/.bitx/bin/bitx" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/release/
+          if-no-files-found: error
 
   # npm trusted publishing: no token - npm trusts this workflow of this repo (set on each package's settings on
   # npmjs.com: GitHub Actions, Cocycles/bitx, release-npm.yml) through the job's OIDC identity, and attaches
@@ -137,38 +160,33 @@ jobs:
           NPM_CONFIG_LOGLEVEL: verbose
         run: scripts/release-npm.sh --publish --version "${{ inputs.version }}"
 
-  # the GitHub release, once npm has the version: tag v<version> on the released commit, notes from CHANGELOG.md,
-  # each platform's binary as an archive, and SHA256SUMS. A re-run replaces the
-  # assets of an existing release. (The tag, pushed by GITHUB_TOKEN, doesn't trigger the v* build above.)
+  # the GitHub release, once npm has the version: tag v<version> on the released commit, notes from CHANGELOG.md, the
+  # pack job's assets (each platform's archive, install.sh, install.ps1, SHA256SUMS), and a build provenance
+  # attestation for each archive (`gh attestation verify <archive> -R Cocycles/bitx`). A re-run replaces the assets of
+  # an existing release. (The tag, pushed by GITHUB_TOKEN, doesn't trigger the v* build above.)
+  # A release on npm's `latest` tag is GitHub's latest release too, alpha or not - releases/latest/download/install.sh
+  # (the installers' URL) only finds a release marked latest; one on `next` is a pre-release.
   github-release:
     needs: publish
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: bin-*
-          path: bins
-          merge-multiple: true
-      - name: archives and checksums
+          name: release-assets
+          path: dist/release
+      - name: the assets are this version's
         run: |
           set -euo pipefail
-          v="${{ inputs.version }}"
-          mkdir -p dist/release
-          for d in bins/*/; do
-            platform=$(basename "$d")
-            name="bitx-$v-$platform"
-            if [ "${platform#win32}" != "$platform" ]; then
-              (cd "$d" && zip -q "$GITHUB_WORKSPACE/dist/release/$name.zip" bitx*)
-            else
-              chmod +x "$d"bitx*
-              tar -C "$d" -czf "dist/release/$name.tar.gz" .
-            fi
-          done
-          test "$(ls dist/release | wc -l)" -eq 5
-          (cd dist/release && sha256sum * > SHA256SUMS && cat SHA256SUMS)
+          test "$(ls dist/release/bitx-${{ inputs.version }}-* | wc -l)" -eq 5
+          (cd dist/release && sha256sum -c SHA256SUMS)
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/release/bitx-*
       - name: create the release (or replace its assets)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,7 +197,59 @@ jobs:
             gh release upload "v$v" dist/release/* --clobber
             exit 0
           fi
-          pre=$([ "${v#*-}" != "$v" ] && echo --prerelease || true)
           tag=$([ "${{ inputs.npm-tag }}" = auto ] && echo latest || echo "${{ inputs.npm-tag }}")
-          { scripts/changelog-section.sh "$v"; printf '\n---\n\nInstall: `npm i -g @cocycles/bitx@%s`. Binaries for each platform are below (SHA256SUMS to verify).\n\nnpm dist-tag: `%s`\n' "$v" "$tag"; } > notes.md
-          gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $pre --notes-file notes.md
+          if [ "$tag" = next ]; then mark=--prerelease; else mark=--latest; fi
+          url=https://github.com/Cocycles/bitx/releases/latest/download
+          [ "$tag" = next ] && url=https://github.com/Cocycles/bitx/releases/download/v$v
+          {
+            scripts/changelog-section.sh "$v"
+            printf '\n---\n\n## Install\n\n'
+            printf -- '- npm: `npm i -g @cocycles/bitx@%s` (npm dist-tag `%s`)\n' "$v" "$tag"
+            printf -- '- macOS and Linux: `curl -fsSL %s/install.sh | sh -s -- --version %s`\n' "$url" "$v"
+            printf -- '- Windows (PowerShell): `$env:BITX_VERSION=\x27%s\x27; irm %s/install.ps1 | iex`\n' "$v" "$url"
+            [ "$tag" = next ] || printf -- '- Homebrew: `brew install cocycles/tap/bitx`\n'
+            printf '\nEach archive below has the binary for one platform; SHA256SUMS verifies them, and `gh attestation verify <archive> -R Cocycles/bitx` checks one was built by this workflow.\n'
+          } > notes.md
+          gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $mark --notes-file notes.md
+
+  # the Homebrew tap: Formula/bitx.rb rendered from the release's SHA256SUMS, pushed to Cocycles/homebrew-tap. Needs
+  # the HOMEBREW_TAP_TOKEN secret (a token with contents: write on that repository); without it the job only says so,
+  # and a failure here never fails the release (it's published by then). Releases on npm's `next` tag aren't brewed.
+  homebrew-tap:
+    needs: github-release
+    if: inputs.npm-tag != 'next'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - name: no HOMEBREW_TAP_TOKEN, no tap update
+        if: env.HOMEBREW_TAP_TOKEN == ''
+        run: echo "::notice::HOMEBREW_TAP_TOKEN isn't set - Cocycles/homebrew-tap wasn't updated (brew users stay on the previous version)"
+      - uses: actions/checkout@v4
+        if: env.HOMEBREW_TAP_TOKEN != ''
+      - name: render Formula/bitx.rb from the release's SHA256SUMS
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v="${{ inputs.version }}"
+          gh release download "v$v" -p SHA256SUMS -D "$RUNNER_TEMP/rel"
+          scripts/homebrew-formula.sh "$v" "$RUNNER_TEMP/rel/SHA256SUMS" > "$RUNNER_TEMP/bitx.rb"
+          ruby -c "$RUNNER_TEMP/bitx.rb"
+      - name: push it to Cocycles/homebrew-tap
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        run: |
+          set -euo pipefail
+          v="${{ inputs.version }}"
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Cocycles/homebrew-tap.git" "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          mkdir -p Formula
+          cp "$RUNNER_TEMP/bitx.rb" Formula/bitx.rb
+          git add Formula/bitx.rb
+          if git diff --cached --quiet; then echo "Formula/bitx.rb is already $v"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "bitx $v"
+          git push origin HEAD

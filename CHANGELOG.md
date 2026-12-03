@@ -6,6 +6,109 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- **Python, Rust and Java/Kotlin components**, next to JavaScript ones, in manifest mode. A component is a package
+  folder: a `pyproject.toml` project (a uv workspace's members, a repository of independent projects, or the root's
+  own), a crate (a Cargo workspace's members and the crates its `[patch]` points at), a Maven module or a Gradle
+  project. Names come from package names (crate, PyPI project, Maven artifactId, Gradle project); `bitx init` takes
+  the default scope from the git remote. Python and Java are on where `workspace.jsonc` lists them in `languages`.
+- `status`, `impact` and the dependency graph read each language's manifests: the workspace components a project
+  depends on, imports of another component its manifest doesn't declare (only module-level Python imports; what only
+  tests import becomes a dev dependency), and API changes (Python, Rust, Java and Kotlin public APIs). A cycle of
+  Python projects (Python's packaging allows it) is shown, not an issue.
+- `tag` writes each component's new version where its build reads it: `[project] version`, a dynamic version's file
+  (hatch, pdm, setuptools, flit), `Cargo.toml`, a pom or a Gradle build, and the pins other components have on it. A
+  version computed from git tags (hatch-vcs, setuptools-scm, uv-dynamic-versioning) is recorded and handed to the
+  build; one that isn't semver (a release script's placeholder) isn't rewritten.
+- Each version records its dependency graph (`dependenciesGraphRef`, schema `bitx/1`, packages by purl with their
+  hashes), its package name and the registries its manifest publishes to - for a crate, also the `Cargo.toml` it
+  builds with outside the repository.
+- `sign` builds Python projects and crates from their versions alone, as Ripple runs it: exactly the packages the
+  graph recorded (markers evaluated for the build's interpreter, git dependencies at their locked commit), projects
+  resolved by different locks in separate environments, and a wheel or `.crate` artifact. `--tasks` runs only the
+  tasks named (not for JavaScript pipelines yet).
+- `import` of a crate or a Python project into another workspace: the workspace components it needs come along as
+  source, and it joins that workspace's Cargo or uv members.
+- Core envs `cocycles.envs/python`, `cocycles.envs/java` and `cocycles.envs/rust`; `export` refuses components on
+  them until the `cocycles` scopes exist on bit.cloud (crates keep their current env for now, and export as before).
+
+## [0.1.0-alpha.15] - 2026-12-03
+
+### Added
+
+- Install without npm: `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh` on
+  macOS and Linux (into `~/.bitx/bin`), `irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 |
+  iex` on Windows (into `%LOCALAPPDATA%\bitx\bin`), and `brew install cocycles/tap/bitx`. The installers check the
+  download against the release's `SHA256SUMS`, upgrade in place when run again, take `--version`, `--dir`,
+  `--modify-path` and `--quiet`, edit no shell profile or PATH unless asked, and leave an npm install alone.
+- Each GitHub release has `bitx-<version>-<target>.tar.gz` (`.zip` for Windows) archives with build provenance
+  attestations, `SHA256SUMS`, `install.sh` and `install.ps1`; a release on npm's `latest` tag is GitHub's latest
+  release, so the installer URLs always serve the newest.
+- `bitx version --verbose`: the binary's path, how it was installed (npm, Homebrew, the installer) and the command
+  that upgrades it.
+- `status --quick`, legacy's flag: the new components, and those whose files changed, from their files alone - no
+  dependency, config or API check (legacy's description). Its `--json` is legacy's `{ modified, newComponents }`,
+  and `--classic` prints legacy's text. On a 134-component workspace it takes about 0.1 s.
+
+### Changed
+
+- `status` in a terminal prints right away. A modified component whose API change the workspace's TypeScript still
+  has to judge shows "checking API…", and the status is redrawn with the verdict when it's ready. When the status
+  is taller than the terminal, the verdicts are added below it instead. The verdicts are the same as before.
+  Redirected output and `--json` still print once, with every verdict. `BITX_STATUS_LIVE=0` or `1` turns the live
+  output off or on.
+- `status`, `api --diff` and the other API checks start TypeScript faster on large workspaces: reading the
+  tsconfig no longer lists every file it would include. That listing took about 0.5 s on a 134-component
+  workspace.
+- `status` no longer reads the components a changed component imports when its verdict comes from the cache.
+- `status` keeps the imports it finds in each file, by the file's content, so unchanged files aren't parsed again.
+  It also reads the components' models in parallel when it checks `.bitmap` against the scope.
+- `BITX_NO_CACHE=1`: `status` and the API checks skip their caches and compute everything again.
+
+### Fixed
+
+- `compile` writes into an env compiler's own output directory (its `getDistDir()`, e.g. `out` for an esbuild
+  compiler whose package.json `main` is `out/extension.js`), as legacy does, instead of refusing anything but `dist`;
+  `status` reads that output when it checks for missing builds.
+- The IDE API (the VS Code extension): absolute paths in Windows form on Windows, local dates on Windows, and deleting
+  components on a lane (`--lane`, `--update-main`, `--range`, as legacy's `deleteComponents`).
+- `status` re-ran TypeScript after an install that rewrote the components' generated linter configs, such as
+  `.eslintrc.json` pointing at a new hash after a bitx upgrade. Cached API verdicts now depend on the content of the
+  files TypeScript reads (code, declarations, JSON), not on their modification times. A rewrite with the same
+  content, or a change to a style, doc or linter config, keeps them.
+- The file-hash cache also compares each file's change time (ctime), as git does, so a change that keeps the size
+  and modification time is still seen. The cached APIs, imports and verdicts are tied to the bitx build that
+  computed them.
+
+## [0.1.0-alpha.14] - 2026-12-02
+
+### Fixed
+
+- `api --diff`, `status`, `impact` and the CI report: a member removed from an exported object type is breaking,
+  even when the old and new types are assignable both ways (`{ a?: X; b?: Y }` and `{ a?: X }`) - code reading `b`,
+  and object literals or JSX props setting it, no longer compile. It was "compatible · equivalent type". TypeScript
+  now compares members by name and each member's type where it's used: a function's parameters as inputs (every
+  value they took still taken - a literal dropped from a union breaks), its return as an output, an exported type
+  alias or interface both ways (narrowed is breaking, not review).
+- The same: the exports whose types name a changed declaration (`type ButtonProps = WithIcons | WithoutIcon`, a
+  component taking `ButtonProps`) are compared too, their text unchanged - each listed with the declaration it leads
+  back to ("through `WithoutIcon`: …") when its type changed.
+- The same: a type that changed in another workspace component or package (`tooltip?: Omit<TooltipProps, …>` when
+  `TooltipProps` narrowed) reaches the exports that name it, and the old version is now compared against the old
+  versions of the components it imports - it read their edited files, so the two sides were always the same.
+- TypeScript's verdicts that read a breaking change as compatible or review: a property made required when its
+  type already holds `undefined` (`content?: ReactNode` → `content: ReactNode`) was "same type"; an enum member's
+  value change was "same type" (its literal prints by name); a method's narrowed parameter was "equivalent"
+  (methods are compared both ways by TypeScript, so each parameter is compared on its own now); a generic's
+  narrowed constraint was review; and any type intersecting React's HTML attributes, or naming one of an installed
+  package's classes, was "with `any` in it" or "compared by identity" review. A required prop made optional or a
+  prop's values widened on a props type consumers create is a feature, no longer compatible.
+- A package with its own node_modules (pnpm's isolated layout): its old version resolves its imports through them
+  - they were unresolved, so types holding them read as `any`.
+- `status`: a component whose API changed in a way that's safe for consumers says "· api compatible", and an API
+  that couldn't be worked out says "API not checked: <reason>" instead of showing no verdict.
+
 ## [0.1.0-alpha.13] - 2026-12-02
 
 ### Fixed
@@ -441,7 +544,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.13...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.15...HEAD
+[0.1.0-alpha.15]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.14...v0.1.0-alpha.15
+[0.1.0-alpha.14]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.13...v0.1.0-alpha.14
 [0.1.0-alpha.13]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
 [0.1.0-alpha.12]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.10...v0.1.0-alpha.11

@@ -177,6 +177,26 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let checkout: Vec<String> = versions.iter().map(|(id, v, _)| format!("{id}@{v}")).collect();
     let write = crate::import::ImportOptions { override_local: true, ..Default::default() };
     crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
+    // the workspace components a version's bitx graph builds with (a crate's path dependencies) that this run doesn't
+    // sign: their versions' objects, so the isolated build can lay them out
+    let mut graph_deps: Vec<String> = Vec::new();
+    for (_, _, hash) in &versions {
+        let Some(g) = Version::load(repo, hash)?.and_then(|v| v.value["dependenciesGraphRef"].as_str().map(String::from)).and_then(|r| repo.load(&r).ok().flatten()).and_then(|o| o.json_value().ok()) else { continue };
+        if g["schemaVersion"] != "bitx/1" {
+            continue;
+        }
+        for node in g["packages"].as_object().into_iter().flatten().map(|(_, n)| n) {
+            if let Some(c) = node["component"].as_str().filter(|c| c.contains('@')) {
+                if !checkout.iter().any(|x| x == c) && !graph_deps.iter().any(|x| x == c) {
+                    graph_deps.push(c.to_string());
+                }
+            }
+        }
+    }
+    if !graph_deps.is_empty() {
+        let fetch = crate::import::ImportOptions { objects_only: true, ..Default::default() };
+        crate::import::import(&ws, remote, &graph_deps, &fetch).context("importing the components the versions build with")?;
+    }
     phases.push(("import".into(), t_import.elapsed().as_millis(), format!("{} component{}", versions.len(), plural(versions.len()))));
     let t_install = std::time::Instant::now();
     // the envs' peers installed for their components, as legacy's sign installs its capsules (installPeersFromEnvs):
@@ -198,34 +218,53 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // the versions the snap recorded (its dependency graph): the build is the one the developer built and tested, and
     // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
     // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
-    let installed = crate::install::install(&ws, remote, false, false, false, false).context("installing the components' dependencies")?;
+    // (core env components aren't installed here: their build installs them from each version's graph)
+    crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let installed = crate::install::install(&ws, remote, false, false, false, false);
+    crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
+    let installed = installed.context("installing the components' dependencies")?;
     // an install that couldn't fetch a package laid nothing out: the build would run against an empty node_modules
     if installed.fetch_failed {
         bail!("installing the components' dependencies failed:\n  {}", installed.failures.join("\n  "));
     }
     let thousands = |n: usize| n.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or_default()).collect::<Vec<_>>().join(",");
     phases.push(("install".into(), t_install.elapsed().as_millis(), format!("{} packages · {} from the cache", thousands(installed.packages), thousands(installed.packages_cached))));
+    // crates, Python projects, Java modules: built by their core env (compile, tests, the isolated build), not the
+    // JavaScript pipeline
+    let bitmap = ws.bitmap()?;
+    let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let (core_versions, js_versions): (Vec<_>, Vec<_>) =
+        versions.iter().cloned().partition(|(id, _, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
     // the components' whole pipelines: a task bitx doesn't run fails the sign before anything is built (a build that
     // skipped one is never recorded as one)
-    let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &versions)?;
+    let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
     if !unsupported.is_empty() && !opts.partial {
         let lines: Vec<String> = unsupported.iter().map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
         bail!("bitx sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
     }
     // 4. the build, native: never Bit's runtime - each env's own compiler (its TypeScript and tsconfig) as a plain
     // process, then bitx's pack. A sign replaces the version's build data, as legacy's does.
-    if !opts.tasks.is_empty() {
-        bail!("bitx sign --tasks isn't supported yet");
+    // (`--tasks`: only those tasks, for components a core env builds - a crate, a Python project, a Java module;
+    // a JavaScript pipeline doesn't take it yet)
+    if !opts.tasks.is_empty() && !js_versions.is_empty() {
+        bail!("bitx sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
     }
     let originals: Vec<(String, Vec<u8>)> =
         versions.iter().map(|(_, _, h)| Ok((h.clone(), repo.read_compressed(h)?.ok_or_else(|| anyhow!("the Version {h} vanished"))?))).collect::<Result<_>>()?;
     for (_, _, hash) in &versions {
         clear_build_data(repo, hash)?;
     }
-    let pairs: Vec<(ComponentId, String)> = versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
+    let pairs: Vec<(ComponentId, String)> = js_versions.iter().map(|(id, _, h)| (id.clone(), h.clone())).collect();
     let t_build = std::time::Instant::now();
     let env_tasks: std::collections::HashMap<ComponentId, Vec<String>> = pipelines.into_iter().collect();
-    let build = crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })?;
+    let mut build = if pairs.is_empty() { crate::local_build::BuildReport::default() } else { crate::local_build::build(&ws, &pairs, &crate::local_build::BuildOptions { pipeline: None, env_compiler: true, env_tasks })? };
+    if !core_versions.is_empty() {
+        let items: Vec<(ComponentId, String, String)> = core_versions.iter().filter_map(|(id, _, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+        let core = crate::local_build::build_core(&ws, &items, &opts.tasks)?;
+        build.built.extend(core.built);
+        build.failed.extend(core.failed);
+        build.tasks.extend(core.tasks);
+    }
     report.build_ms = t_build.elapsed().as_millis();
     report.tasks = build.tasks.clone();
     report.phases = phases;
@@ -256,10 +295,11 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     report.build_status = status.to_string();
     // 6. --push: to the components' scopes (into this one with --original-scope: written above). A --partial build
     // (tasks skipped) never reaches bit.cloud: only a scope directory or a self-hosted scope server (tests)
-    if opts.push && opts.partial {
+    if opts.push && (opts.partial || !opts.tasks.is_empty()) {
+        let flag = if opts.partial { "--partial" } else { "--tasks" };
         for (id, _) in &report.objects {
             if matches!(crate::export::resolve_target_in(scope_dir, &id.scope)?, crate::export::Target::Hub) {
-                bail!("--partial skipped build tasks: its builds are never pushed to bit.cloud ({id})");
+                bail!("{flag} skipped build tasks: its builds are never pushed to bit.cloud ({id})");
             }
         }
     }
@@ -491,7 +531,8 @@ fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace> {
     crate::platform::link_dir_absolute(&scope_real, &dir.join(".bit"))?;
     // the scope's dependency-resolver config (Ripple writes its overrides and allowScripts into scope.jsonc)
     // (nothing new is created in it: its default scope is only there to make it a workspace)
-    let mut config = json!({ "teambit.workspace/workspace": { "name": "sign", "defaultScope": "bitx-sign" } });
+    // (it takes every core env's components: a Python project or a Java module checked out here builds as one)
+    let mut config = json!({ "teambit.workspace/workspace": { "name": "sign", "defaultScope": "bitx-sign", "languages": crate::toolchain::INIT_LANGUAGES } });
     if let Some(dr) = scope_jsonc(scope_dir).and_then(|c| c.get("teambit.dependencies/dependency-resolver").cloned()) {
         config["teambit.dependencies/dependency-resolver"] = dr;
     }

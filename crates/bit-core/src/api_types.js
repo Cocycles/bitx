@@ -66,7 +66,9 @@ function options(ts, project) {
   let opts = { strict: true };
   if (project) {
     const read = ts.readConfigFile(project, ts.sys.readFile);
-    if (!read.error) opts = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(project)).options;
+    // (its options only: the files it would include aren't listed - on a large workspace, walking every directory
+    // took longer than the judgement)
+    if (!read.error) opts = ts.parseJsonConfigFileContent(read.config, { ...ts.sys, readDirectory: () => [] }, path.dirname(project)).options;
   }
   // what the judgement needs, whatever the project says: function types compared strictly (a parameter's type
   // is contravariant), null and undefined as types, and no emit
@@ -89,12 +91,14 @@ function judge(ts, item, program) {
   const resolve = (s) => (s && s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s);
   const isValue = (s) => (s.flags & ts.SymbolFlags.Value) !== 0;
   // the type the change is about: an export's (its value's, else the type it declares), or a member's
-  const typeOf = (side, change) => {
+  const typeOf = (side, change) => memberOf(side, change).type;
+  // (and the member's own symbol: whether it's optional, an enum member's value)
+  const memberOf = (side, change) => {
     const [owner, member] = change.name.includes('.') && change.parentKind ? splitMember(change.name) : [change.name, null];
     const sym = resolve(side.map.get(owner));
-    if (!sym) return null;
-    if (member === null) return isValue(sym) && change.kind !== 'type' && change.kind !== 'interface' ? checker.getTypeOfSymbolAtLocation(sym, side.sf) : checker.getDeclaredTypeOfSymbol(sym);
-    if (member === 'constructor') return null;
+    if (!sym) return { type: null, prop: null };
+    if (member === null) return { type: isValue(sym) && change.kind !== 'type' && change.kind !== 'interface' ? checker.getTypeOfSymbolAtLocation(sym, side.sf) : checker.getDeclaredTypeOfSymbol(sym), prop: null };
+    if (member === 'constructor') return { type: null, prop: null };
     // an instance member, else a static one - own or inherited (the apparent type: a base class from another
     // module or package, a mixin's)
     const instance = checker.getDeclaredTypeOfSymbol(sym);
@@ -108,7 +112,7 @@ function judge(ts, item, program) {
         if (prop) break;
       }
     }
-    return prop ? checker.getTypeOfSymbolAtLocation(prop, side.sf) : null;
+    return { type: prop ? checker.getTypeOfSymbolAtLocation(prop, side.sf) : null, prop: prop || null };
   };
   // whether an export is a class, or a value that constructs instances (what has members `new` gives)
   const constructs = (side, name) => {
@@ -127,14 +131,21 @@ function judge(ts, item, program) {
   // a type naming a declaration of either tree that TypeScript compares by identity, not shape - an enum, a
   // class (private members), a unique symbol - or any named declaration made of them: the old one and the new one
   // never match, even unchanged. Only "it fits" can be trusted across the two copies.
-  const inTrees = (f) => roots.some((r) => f.startsWith(r)) && !f.includes('/node_modules/typescript/');
+  // (the old tree - under the workspace's node_modules - whole; the workspace without its installed packages: React's
+  // classes are one declaration, read by both versions)
+  const [oldRoot, newRoot] = [item.oldRoot, item.newRoot].map((r) => (r ? r.replace(/\\/g, '/') : null));
+  const inTrees = (f) => (oldRoot && f.startsWith(oldRoot) && !f.slice(oldRoot.length).includes('/node_modules/typescript/')) || (newRoot && f.startsWith(newRoot) && !f.slice(newRoot.length).includes('/node_modules/'));
   // (an alias or an interface is compared by shape - what's in it decides, so it's looked into, below)
-  const NAMED = ts.SymbolFlags.Enum | ts.SymbolFlags.EnumMember | ts.SymbolFlags.Class;
+  // (an enum is compared by its name and its members' values across declarations: not by identity)
+  const NAMED = ts.SymbolFlags.Class;
   const namesTreeTypes = (t, seen = new Set(), depth = 0) => {
     if (!t || depth > 5 || seen.has(t)) return false;
     seen.add(t);
     // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
-    if (t.flags & (ts.TypeFlags.UniqueESSymbol | ts.TypeFlags.TypeParameter)) return true;
+    if (t.flags & ts.TypeFlags.UniqueESSymbol) return true;
+    // (a type parameter declared in either tree: one of an installed package - a lib's generic, a polymorphic `this` -
+    // is the same declaration for both)
+    if (t.flags & ts.TypeFlags.TypeParameter) return !t.symbol || (t.symbol.declarations || []).some((d) => inTrees(d.getSourceFile().fileName));
     for (const sym of [t.aliasSymbol, t.symbol]) {
       if (sym && sym.flags & NAMED && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
     }
@@ -150,6 +161,139 @@ function judge(ts, item, program) {
       for (const p of sig.parameters) parts.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
     }
     return parts.some((x) => namesTreeTypes(x, seen, depth + 1));
+  };
+  // a type as its reasons show it: by the names it's written with, no paths
+  const shown = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation);
+  // What assignability can't see. `{ a?: X; b?: Y }` and `{ a?: X }` are assignable both ways, yet code reading `b`
+  // stops compiling, and an object literal (JSX props included) that sets `b` fails the excess-property check - so
+  // members are compared by name too, and each member's type in the position it's used in.
+  const typeOfProp = (p) => (checker.getTypeOfSymbol ? checker.getTypeOfSymbol(p) : checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
+  const nonNull = (t) => checker.getNonNullableType(t);
+  const membersOf = (t) => (t.flags & ts.TypeFlags.Union ? t.types : [t]);
+  // an object whose members are what it's about (not a function: its signatures are compared, not its `call`/`bind`)
+  const objectLike = (t) => {
+    if (t.flags & ts.TypeFlags.Union) return t.types.some(objectLike);
+    if (!(t.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))) return false;
+    return checker.getSignaturesOfType(t, ts.SignatureKind.Call).length === 0 && checker.getSignaturesOfType(t, ts.SignatureKind.Construct).length === 0;
+  };
+  // any name fits (`[key: string]: T`): no member is gone by name
+  const openEnded = (t) => membersOf(t).some((x) => !!checker.getIndexInfoOfType(x, ts.IndexKind.String));
+  const internalName = (name) => name.startsWith('__') || name.startsWith('#');
+  // (types written in both trees that TypeScript compares by identity can't be compared member by member)
+  const comparable = (a, b) => !namesTreeTypes(a) && !namesTreeTypes(b);
+  // Output: what code reading a value of the old type read that it can't on the new one - a member gone (a union's:
+  // one no longer on every member), at any depth. `null` when nothing is.
+  const readLoss = (o, n, path = '', depth = 0, seen = new Set()) => {
+    if (o === n || depth > 3) return null;
+    [o, n] = [nonNull(o), nonNull(n)];
+    if (o === n || !objectLike(o) || !objectLike(n) || openEnded(n) || seen.has(o)) return null;
+    seen.add(o);
+    for (const p of checker.getPropertiesOfType(o).slice(0, 400)) {
+      const name = String(p.escapedName);
+      if (internalName(name)) continue;
+      const q = checker.getPropertyOfType(n, name);
+      if (!q) return `\`${path}${name}\` removed: code reading it no longer compiles`;
+      const [pt, qt] = [typeOfProp(p), typeOfProp(q)];
+      if (pt === qt) continue;
+      const inner = readLoss(pt, qt, `${path}${name}.`, depth + 1, seen);
+      if (inner) return inner;
+    }
+    return null;
+  };
+  // Input: a value the old type accepted that the new one doesn't, judged as an object literal is (JSX props
+  // included): every member the old type knew of (on any member of a union) still known, and each value it took for
+  // it still taken. `null` when every one is.
+  const acceptLoss = (o, n, path = '', depth = 0, seen = new Set()) => {
+    if (o === n || depth > 3) return null;
+    [o, n] = [nonNull(o), nonNull(n)];
+    if (o === n || !objectLike(o) || !objectLike(n) || seen.has(o)) return null;
+    seen.add(o);
+    const known = (t) => {
+      const map = new Map();
+      for (const m of membersOf(t).filter(objectLike)) {
+        for (const p of checker.getPropertiesOfType(m).slice(0, 400)) {
+          const name = String(p.escapedName);
+          if (internalName(name)) continue;
+          if (!map.has(name)) map.set(name, []);
+          map.get(name).push(typeOfProp(p));
+        }
+      }
+      return map;
+    };
+    const [ok, nk] = [known(o), known(n)];
+    const open = openEnded(n);
+    // (a type naming classes of the two trees - compared by identity, even unchanged: only its members' names are)
+    const byName = !comparable(o, n);
+    for (const [name, oldTypes] of ok) {
+      const newTypes = nk.get(name);
+      if (!newTypes) {
+        if (open) continue;
+        return `\`${path}${name}\` removed: code that sets it no longer compiles`;
+      }
+      if (byName) continue;
+      for (const t of oldTypes) {
+        if (newTypes.includes(t)) continue;
+        if (!comparable(t, newTypes[0])) continue;
+        // each value the old member took (a union's members one by one: `'small' | 'xSmall'` may be spread over the new
+        // type's members) is taken by one of the new type's
+        for (const v of membersOf(t)) {
+          if (v.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never)) continue;
+          if (!newTypes.some((u) => u === v || checker.isTypeAssignableTo(v, u))) {
+            return `\`${path}${name}\`: ${short(shown(v))} no longer accepted`;
+          }
+        }
+        if (oldTypes.length === 1 && newTypes.length === 1) {
+          const inner = acceptLoss(t, newTypes[0], `${path}${name}.`, depth + 1, seen);
+          if (inner) return inner;
+        }
+      }
+    }
+    return null;
+  };
+  // What a change takes from consumers that assignability alone misses, by the position the type is used in: a
+  // shape consumers both create and read (an interface, a type alias, their members) both ways; a value consumers
+  // read (a constant, a class's property) as an output; a function's parameters as inputs, its return as an output.
+  const memberLoss = (o, n, change, shape, readOnly) => {
+    const calls = (t) => checker.getSignaturesOfType(nonNull(t), ts.SignatureKind.Call);
+    const [oc, nc] = [calls(o), calls(n)];
+    // a function, a method (an interface's too): its parameters and its return, signature by signature
+    const callable = oc.length > 0 && nc.length > 0 && !objectLike(nonNull(o)) && !objectLike(nonNull(n));
+    if (!callable && shape) return (readOnly ? null : acceptLoss(o, n)) || readLoss(o, n);
+    if (!callable) return objectLike(nonNull(o)) ? readLoss(o, n) : null;
+    // (overloads: compared signature by signature when they pair up one to one)
+    if (oc.length !== nc.length) return null;
+    for (let s = 0; s < oc.length; s++) {
+      const [os, ns] = [oc[s], nc[s]];
+      // a type parameter's constraint narrowed: a type argument (given or inferred) the old one took no longer
+      // satisfies it (`K extends keyof any` → `K extends string`)
+      const [otp, ntp] = [os.typeParameters || [], ns.typeParameters || []];
+      if (otp.length === ntp.length) {
+        for (let i = 0; i < otp.length; i++) {
+          const [oc0, nc0] = [checker.getBaseConstraintOfType(otp[i]), checker.getBaseConstraintOfType(ntp[i])];
+          if (!oc0 || !nc0 || namesTreeTypes(oc0) || namesTreeTypes(nc0)) continue;
+          if (!checker.isTypeAssignableTo(oc0, nc0)) return `type parameter \`${String(ntp[i].symbol ? ntp[i].symbol.escapedName : i + 1)}\`: its constraint narrowed: ${short(shown(oc0))} → ${short(shown(nc0))}`;
+        }
+      }
+      const count = Math.min(os.parameters.length, ns.parameters.length);
+      for (let i = 0; i < count; i++) {
+        const [op, np] = [os.parameters[i], ns.parameters[i]];
+        // (a destructured one has no name: `__0`)
+        const pname = String(np.escapedName);
+        const label = pname.startsWith('__') ? `parameter ${i + 1}` : `parameter \`${pname}\``;
+        const [opt, npt] = [typeOfProp(op), typeOfProp(np)];
+        // each parameter compared contravariantly here: TypeScript compares a method's parameters both ways (method
+        // bivariance), so `forHeat(heat: Heat)` → `forHeat(heat: Heat.Low)` passes its assignability
+        if (opt !== npt && !namesTreeTypes(opt) && !namesTreeTypes(npt) && !checker.isTypeAssignableTo(opt, npt)) {
+          return `${label}: ${short(shown(opt))} no longer accepted (now ${short(shown(npt))})`;
+        }
+        const loss = acceptLoss(opt, npt);
+        if (loss) return `${label}: ${loss}`;
+      }
+      const ret = [checker.getReturnTypeOfSignature(os), checker.getReturnTypeOfSignature(ns)];
+      const loss = readLoss(ret[0], ret[1]);
+      if (loss) return `return type: ${loss}`;
+    }
+    return null;
   };
   const out = [];
   for (const change of item.changes) {
@@ -172,19 +316,66 @@ function judge(ts, item, program) {
       continue;
     }
     if (!o || !n) continue;
+    const [om, nm] = [memberOf(before, change).prop, memberOf(after, change).prop];
+    // an enum member's value: its literal type prints by name (`TimeUnit.MINUTES`) in both versions, whatever its
+    // value - compared by value (values persisted, sent or compared against literals change meaning)
+    if (change.parentKind === 'enum' && om && nm && om.valueDeclaration && nm.valueDeclaration) {
+      const [ov, nv] = [checker.getConstantValue(om.valueDeclaration), checker.getConstantValue(nm.valueDeclaration)];
+      if (ov !== undefined || nv !== undefined) {
+        const show = (v) => (typeof v === 'string' ? JSON.stringify(v) : String(v));
+        out.push(ov === nv
+          ? { id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: 'same value (TypeScript)' }
+          : { id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `enum member's value changed (TypeScript): ${show(ov)} → ${show(nv)}`, before: show(ov), after: show(nv) });
+        continue;
+      }
+    }
+    // a property's `?`: compared on its own - `content?: ReactNode` and `content: ReactNode` have one type (it holds
+    // `undefined` already), yet code leaving it out stops compiling
+    const optional = (p) => !!(p && p.flags & ts.SymbolFlags.Optional);
+    if (om && nm && om.flags & ts.SymbolFlags.Property && nm.flags & ts.SymbolFlags.Property && optional(om) !== optional(nm)) {
+      const owner0 = change.name.includes('.') && change.parentKind ? splitMember(change.name)[0] : change.name;
+      // (read only - a class's property, an interface only the package implements - or created by consumers too)
+      const readOnly0 = change.parentKind === 'class' || change.implementedBy === 'package';
+      const [verdict, reason] = optional(om)
+        ? (readOnly0 ? ['feature', `now always set (TypeScript): only this package creates \`${owner0}\`, code outside reads it`] : ['breaking', 'now required (TypeScript): code creating it without it no longer compiles'])
+        : (readOnly0 ? ['breaking', 'now optional (TypeScript): code reading it may get `undefined`'] : ['feature', 'now optional (TypeScript): code creating it may leave it out; code reading it may get `undefined`']);
+      out.push({ id: item.id, name: change.orig || change.name, verdict, reason });
+      continue;
+    }
     const fits = checker.isTypeAssignableTo(n, o); // the new type where the old one was used
     const takes = checker.isTypeAssignableTo(o, n); // an old value where the new type is expected
     const [ot, nt] = [canon(norm(text(o))), canon(norm(text(n)))];
     // an unresolved type is `any`, which fits everything: nothing can be concluded from it
     // - but the two read differently, so the type did change: left to review with both types, not dropped (an
     // inferred type with `any` in it would otherwise never be compared at all)
-    const unknown = /\bany\b/.test(ot) || /\bany\b/.test(nt);
+    // (by its flags, not its text: `keyof any` and React's HTML attributes print `any` without being it)
+    const isAny = (t, depth = 0) => {
+      if (!t || depth > 2) return false;
+      if (t.flags & ts.TypeFlags.Any) return true;
+      if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) return t.types.some((x) => isAny(x, depth + 1));
+      return checker.getSignaturesOfType(t, ts.SignatureKind.Call).some((sig) => isAny(checker.getReturnTypeOfSignature(sig), depth + 1) || sig.parameters.some((p) => isAny(typeOfProp(p), depth + 1)));
+    };
+    const unknown = isAny(o) || isAny(n);
     if (unknown && ot !== nt) {
       out.push({ id: item.id, name: change.orig || change.name, verdict: 'review', reason: `type changed, with \`any\` in it: assignability can't judge it (TypeScript): ${short(ot)} → ${short(nt)}`, before: short(ot), after: short(nt) });
       continue;
     }
-    // the same type, written in both trees
-    if (ot === nt) {
+    // a member gone, or a member's type narrowed where it's set: breaking, whatever assignability says - and checked
+    // before the texts are compared (an alias's text names the aliases in it: `A | B` reads the same when `B` lost a
+    // member). Not for a method of an interface consumers implement: judged from their side, below.
+    const owner = change.name.includes('.') && change.parentKind ? splitMember(change.name) : null;
+    const isShape = change.kind === 'type' || change.kind === 'interface' || (['property', 'method', 'getter', 'setter'].includes(change.kind) && (change.parentKind === 'interface' || change.parentKind === 'type'));
+    const hasCalls = (t) => checker.getSignaturesOfType(checker.getNonNullableType(t), ts.SignatureKind.Call).length > 0;
+    if (!(owner && change.implementedBy === 'consumers' && hasCalls(o) && hasCalls(n))) {
+      const loss = memberLoss(o, n, change, isShape, owner && change.implementedBy === 'package');
+      if (loss) {
+        out.push({ id: item.id, name: change.orig || change.name, verdict: 'breaking', reason: `${loss} (TypeScript)`, before: short(ot), after: short(nt) });
+        continue;
+      }
+    }
+    // the same type, written in both trees - when assignability agrees, or can't judge it (types compared by
+    // identity): `(size: Size) => number` reads the same when `Size` lost a literal
+    if (ot === nt && ((fits && takes) || namesTreeTypes(o) || namesTreeTypes(n))) {
       out.push({ id: item.id, name: change.orig || change.name, verdict: 'compatible', reason: change.change === 'removed' ? 'still there, the same type: inherited or re-exported (TypeScript)' : 'same type (TypeScript)' });
       continue;
     }
@@ -197,9 +388,11 @@ function judge(ts, item, program) {
     // judged from their side - their implementations must still fit the member's type. What a method receives may
     // change (an implementation still compiles); what it returns must still fit.
     const member = change.name.includes('.') && change.parentKind ? splitMember(change.name) : null;
-    if (member && change.implementedBy === 'consumers') {
+    // (a data member - a prop's value - is read too: judged as the shape's member it is, below)
+    const consumerCalls = (t) => checker.getSignaturesOfType(checker.getNonNullableType(t), ts.SignatureKind.Call);
+    if (member && change.implementedBy === 'consumers' && consumerCalls(o).length && consumerCalls(n).length) {
       const owner = member[0];
-      const calls = (t) => checker.getSignaturesOfType(checker.getNonNullableType(t), ts.SignatureKind.Call);
+      const calls = consumerCalls;
       const [oc, nc] = [calls(o), calls(n)];
       if (oc.length && nc.length) {
         const [oRet, nRet] = [checker.getReturnTypeOfSignature(oc[0]), checker.getReturnTypeOfSignature(nc[0])];
@@ -245,8 +438,13 @@ function judge(ts, item, program) {
     } else if (shape) {
       // consumers both create values of a shape and read them
       if (fits && readOnly) [verdict, reason] = ['compatible', `narrower (TypeScript): only this package implements \`${member[0]}\`, code outside reads it`];
-      else if (fits) [verdict, reason] = ['review', 'narrower (TypeScript): code reading it is fine; code creating it may not fit'];
-      else if (widened) [verdict, reason] = ['review', 'wider (TypeScript): code creating it is fine; code reading it may get more than it handles'];
+      // (code outside only reads it: more values than it handles)
+      else if (widened && readOnly) [verdict, reason] = ['breaking', `wider (TypeScript): only this package implements \`${member[0]}\`, code outside reading it may get values it doesn't handle: ${short(ot)} → ${short(nt)}`];
+      // (a value code outside created - an object literal, JSX props, an argument - that the new type rejects: a
+      // literal dropped from a union, a member now required)
+      else if (fits) [verdict, reason] = ['breaking', `narrower (TypeScript): code reading it is fine, code creating it no longer fits: ${short(ot)} → ${short(nt)}`];
+      // (code creating it - object literals, JSX props, arguments - still compiles: new values to pass)
+      else if (widened) [verdict, reason] = ['feature', 'wider (TypeScript): code creating it is fine; code reading it may get more than it handles'];
       else [verdict, reason] = ['breaking', `type changed incompatibly (TypeScript): ${short(ot)} → ${short(nt)}`];
     } else if (fits) {
       [verdict, reason] = ['feature', 'the new type fits everywhere the old one was used (TypeScript)'];

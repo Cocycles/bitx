@@ -27,6 +27,20 @@ npm i -g @cocycles/bitx
 bitx --version
 ```
 
+**With the installer or Homebrew.** These also install a `bitx` command and never touch `bit`:
+
+```sh
+curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh | sh   # macOS, Linux: ~/.bitx/bin
+irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex        # Windows: %LOCALAPPDATA%\bitx\bin
+brew install cocycles/tap/bitx                                                          # Homebrew
+```
+
+The installer verifies the download against the release's `SHA256SUMS` and edits no shell profile: it prints the
+line that adds its directory to `PATH` (`--modify-path`, or `-ModifyPath` on Windows, adds it for you). Run it
+again to upgrade, and use `--version <version>` to pin a release in CI. If bitx is also installed from npm, it
+leaves that copy alone and tells you which one comes first on `PATH`. `bitx version --verbose` shows how the
+running copy was installed and the command that upgrades it.
+
 To type `bit` for bitx too (your scripts and habits say `bit`), link it next to npm's `bitx`:
 
 ```sh
@@ -136,6 +150,11 @@ refuse the name "bit" while bitx holds it ("the link name "bit" is used by bitx"
 
 **With npm:** `bitx link --as bit --remove` if you linked `bit` (it puts back a legacy `bit` it moved aside),
 then `npm uninstall -g @cocycles/bitx`.
+
+**With Homebrew:** `brew uninstall bitx`.
+
+**With the installer:** delete its directory, `rm -rf ~/.bitx/bin` (Windows: `%LOCALAPPDATA%\bitx\bin`, and its
+`PATH` entry if you used `-ModifyPath`). The `rm -rf ~/.bitx` below removes it too.
 
 Then reinstall each workspace with the legacy CLI, and optionally delete bitx's store, runtime and caches:
 

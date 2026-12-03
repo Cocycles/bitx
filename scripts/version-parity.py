@@ -18,8 +18,11 @@ Never publishes: both runs get `--skip-tasks PublishComponents`, and npm reads a
 tokens - a preflight `npm whoami` against bit.cloud and npmjs must fail, or nothing runs. (A PATH shim isn't enough:
 legacy puts node's own dir, where the real npm is, first on PATH before it installs capsules.) The copied scope's
 server-port.txt is removed so neither CLI dials the original workspace's bit server.
+
+Off macOS the clones are plain copies without node_modules, each installed with bitx; run it with `python -X utf8`
+on Windows (the files it reads are UTF-8, not the ANSI code page).
 """
-import argparse, hashlib, io, json, os, re, shutil, subprocess, tarfile, zlib
+import argparse, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, time, zlib
 
 ap = argparse.ArgumentParser()
 ap.add_argument('src')
@@ -58,17 +61,66 @@ MAIN = next((f'{DIR}/{f}' for f in ('index.ts', 'index.tsx', 'index.js') if os.p
 RESET = [SCOPE, '.bitmap', DIR]
 
 
+MAC = sys.platform == 'darwin'
+
+
+def is_link(p):
+    return os.path.islink(p) or (hasattr(os.path, 'isjunction') and os.path.isjunction(p))
+
+
+def long_path(p):
+    """Windows: the \\\\?\\ form, past MAX_PATH (Bit's cache has longer paths)"""
+    return '\\\\?\\' + os.path.abspath(p) if os.name == 'nt' and not p.startswith('\\\\?\\') else p
+
+
+def copy(src, dst):
+    """an APFS clone on macOS; elsewhere a plain copy without node_modules (its links point into the source's install:
+    each clone installs its own)"""
+    if MAC:
+        sh(f'cp -cR {src} {dst}', '/')
+        return
+    src, dst = long_path(src), long_path(dst)
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, symlinks=True, ignore=shutil.ignore_patterns('node_modules'), dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dst)
+
+
+def remove(p):
+    """p gone; off macOS a directory's node_modules stays (the clone's own install, which `copy` doesn't bring back),
+    and no link is followed"""
+    if MAC or not os.path.isdir(p) or is_link(p):
+        if os.path.isdir(p) and not is_link(p):
+            shutil.rmtree(long_path(p))
+        elif os.path.lexists(p) and not is_link(p):
+            os.remove(p)
+        return
+    for e in os.listdir(p):
+        q = os.path.join(p, e)
+        if e == 'node_modules' or is_link(q):
+            continue
+        if os.path.isdir(q):
+            shutil.rmtree(long_path(q))
+        else:
+            os.remove(q)
+
+
 def setup():
     os.makedirs(WORK, exist_ok=True)
     if not os.path.exists(PRISTINE):
         # only what a run changes; the workspaces themselves are full clones (copy-on-write on APFS)
         for r in RESET:
             os.makedirs(os.path.dirname(f'{PRISTINE}/{r}'), exist_ok=True)
-            sh(f'cp -cR {SRC}/{r} {PRISTINE}/{r}', '/')
+            copy(f'{SRC}/{r}', f'{PRISTINE}/{r}')
     for d in (L, B):
         if not os.path.exists(d):
             print(f'cloning {d} …', flush=True)
-            sh(f'cp -cR {SRC} {d}', '/')
+            copy(SRC, d)
+            if not MAC:
+                print(f'installing {d} …', flush=True)
+                r = sh(f'{A.bitx} install', d)
+                if r.returncode != 0:
+                    raise SystemExit(f'install failed in {d}:\n{(r.stdout + r.stderr)[-2000:]}')
 
 
 def safe_env():
@@ -89,7 +141,7 @@ def safe_env():
 def preflight(env):
     for reg in ('https://node-registry.bit.cloud', 'https://registry.npmjs.org'):
         for ws in (L, B):
-            r = subprocess.run(['npm', 'whoami', f'--registry={reg}'], cwd=ws, env=env, capture_output=True, text=True)
+            r = subprocess.run([shutil.which('npm') or 'npm', 'whoami', f'--registry={reg}'], cwd=ws, env=env, capture_output=True, text=True)
             if r.returncode == 0:
                 raise SystemExit(f'refusing to run: npm is still authenticated to {reg} in {ws} ({r.stdout.strip()})')
     for ws in (L, B):
@@ -108,12 +160,8 @@ def publish_guard(flags):
 
 def reset(ws):
     for r in RESET:
-        p = f'{ws}/{r}'
-        if os.path.isdir(p):
-            shutil.rmtree(p)
-        elif os.path.exists(p):
-            os.remove(p)
-        sh(f'cp -cR {PRISTINE}/{r} {ws}/{r}', '/')
+        remove(f'{ws}/{r}')
+        copy(f'{PRISTINE}/{r}', f'{ws}/{r}')
 
 
 def objects(ws):
@@ -222,6 +270,10 @@ def normalize(obj, self_hashes, ref_bodies, ws=None):
                     df[k] = sorted(df[k])
         if isinstance(v.get('log'), dict):
             v['log'].pop('date', None)
+        # bitx records the runtime version with its own as semver build metadata (`2.2.164+bitx.0.1.0`, snap.rs
+        # version_bit_version), on purpose: compare the runtime version
+        if isinstance(v.get('bitVersion'), str):
+            v['bitVersion'] = v['bitVersion'].split('+bitx.')[0]
         v.pop('batchId', None)
         for key in ('flattenedEdgesRef', 'dependenciesGraphRef', 'flattenedDependenciesRef'):
             if v.get(key) and v[key] in ref_bodies:
@@ -281,8 +333,43 @@ def self_hashes(ws, objs):
     return sorted(selfs)
 
 
-def compare(lw, bw, l_before, b_before):
-    lo, bo = written(lw, l_before), written(bw, b_before)
+def created_only(objs, since_ms):
+    """what the snap/tag made, not what it fetched: Versions dated from the run's start on, and the Component and
+    VersionHistory objects of their components. A fetched object is the remote's, byte for byte - each tool may fetch
+    more or less history (legacy fetches an env's older Versions too), which isn't what it writes. (kept, fetched)"""
+    made = set()
+    for h, (k, body) in objs.items():
+        if k == 'Version':
+            v = json.loads(body)
+            try:
+                date = int((v.get('log') or {}).get('date') or 0)
+            except ValueError:
+                date = 0
+            if date >= since_ms - 1000:
+                made.add(h)
+    ids = set()
+    for h in made:
+        o = json.loads(objs[h][1]).get('origin', {}).get('id', {})
+        ids.add(f"{o.get('scope')}/{o.get('name')}")
+    kept, fetched = {}, 0
+    for h, (k, body) in objs.items():
+        if k == 'Version' and h not in made:
+            fetched += 1
+            continue
+        if k in ('Component', 'VersionHistory'):
+            v = json.loads(body)
+            if f"{v.get('scope')}/{v.get('name')}" not in ids:
+                fetched += 1
+                continue
+        kept[h] = (k, body)
+    return kept, fetched
+
+
+def compare(lw, bw, l_before, b_before, l_since, b_since):
+    lo, l_fetched = created_only(written(lw, l_before), l_since)
+    bo, b_fetched = created_only(written(bw, b_before), b_since)
+    if l_fetched != b_fetched:
+        print(f'      (note: objects fetched, not written - legacy {l_fetched}, bitx {b_fetched}; not compared)', flush=True)
     l_self, b_self = self_hashes(lw, lo), self_hashes(bw, bo)
     refs_l = {h: body.decode('utf-8', 'replace') for h, (k, body) in lo.items() if k == 'Source'}
     refs_b = {h: body.decode('utf-8', 'replace') for h, (k, body) in bo.items() if k == 'Source'}
@@ -398,9 +485,22 @@ if COMP == 'acme.design/components/card':
     })
 
 
+# a command each tool runs itself before the snap (only snaps go on a lane): its objects are compared too
+PRE = {}
+if MAIN and A.cmd == 'snap':
+    SCENARIOS['on-lane'] = (append(MAIN, '\n// parity: on a lane\n'), '')
+    PRE['on-lane'] = 'lane create parity-lane'
+
+
 def run(bin_, ws, side, name, extra, env):
+    pre_out = ''
+    if name in PRE:
+        p = sh(f'{bin_} {PRE[name]}', ws, env)
+        pre_out = f'$ {PRE[name]}\n{p.stdout}{p.stderr}\n'
+        if p.returncode != 0:
+            return False, pre_out
     r = sh(f'{bin_} {A.cmd} {COMP} -m "parity {name}" {publish_guard(A.flags)} {extra}', ws, env)
-    out = r.stdout + r.stderr
+    out = pre_out + r.stdout + r.stderr
     with open(f'{WORK}/{name}-{side}.out', 'w') as f:
         f.write(out)
     return r.returncode == 0 and re.search(r'\b(snapped|tagged)\b', out) is not None, out
@@ -417,12 +517,14 @@ def main():
             fn(ws)
         preflight(env)
         lb, bb = objects(L), objects(B)
+        l_since = time.time() * 1000
         lok, lout = run(A.legacy, L, 'L', name, extra, env)
+        b_since = time.time() * 1000
         bok, bout = run(A.bitx, B, 'B', name, extra, env)
         if not lok or not bok:
             res = [f'{A.cmd} failed: legacy={"ok" if lok else lout[-400:]} bitx={"ok" if bok else bout[-400:]}']
         else:
-            res = compare(L, B, lb, bb)
+            res = compare(L, B, lb, bb, l_since, b_since)
         with open(f'{WORK}/{name}.report', 'w') as f:
             f.write('\n'.join(res) + '\n')
         print(f'{name:<20} {"MATCH" if not res else f"{len(res)} differences"}  (full: {WORK}/{name}.report)', flush=True)

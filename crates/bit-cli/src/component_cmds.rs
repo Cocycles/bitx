@@ -1384,6 +1384,8 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
                 let line = |s: &Option<String>| fit(&s.as_deref().unwrap_or_default().replace('\n', " "), (term / 2).max(30));
                 match c.change.as_str() {
                     "removed" => println!("     {} {}  {}  {}", st.red("−"), c.name, tag(c), st.dim(&line(&c.before))),
+                    // (the same text, another type - through a declaration it names: its declaration once)
+                    "changed" if c.before.is_some() && c.before == c.after => println!("     {} {}  {}\n         {}", st.yellow("~"), c.name, tag(c), st.dim(&line(&c.after))),
                     "changed" => println!("     {} {}  {}\n         {}\n         {}", st.yellow("~"), c.name, tag(c), st.dim(&line(&c.before)), line(&c.after)),
                     _ => println!("     {} {}  {}", st.green("+"), c.name, tag(c)),
                 }
@@ -1647,8 +1649,14 @@ fn print_api_diff(changes: Vec<(ComponentId, Option<Vec<bit_core::api::ApiChange
                                 }
                                 println!("   {} {}  {}", st.yellow("~"), st.bold(&ch.name), shown.join("  "));
                             } else {
-                                println!("   {} {}", st.yellow("~"), fit(after, 5));
-                                println!("     {}", st.dim(&format!("was {}", fit(before, 9))));
+                                // (a type TypeScript resolved doesn't hold the export's name: it's said first)
+                                let leaf = ch.name.rsplit([':', '.']).next().unwrap_or(&ch.name);
+                                let named = if after.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == leaf) { fit(after, 5) } else { format!("{}  {}", st.bold(&ch.name), fit(after, 7 + ch.name.chars().count())) };
+                                println!("   {} {}", st.yellow("~"), named);
+                                // (the same text, another type - through a declaration it names: its declaration once)
+                                if before != after {
+                                    println!("     {}", st.dim(&format!("was {}", fit(before, 9))));
+                                }
                             }
                         }
                     }

@@ -486,7 +486,9 @@ fn signatures(r: &Impact) -> String {
     for (id, changes) in ordered(r) {
         for c in changes.iter().filter(|c| c.before.is_some() || c.after.is_some()) {
             let mut diff = String::new();
-            for (sign, sig) in [("-", &c.before), ("+", &c.after)] {
+            // (the same text, another type - changed through a declaration it names: written once, unchanged)
+            let same = c.before.is_some() && c.before == c.after;
+            for (sign, sig) in if same { vec![(" ", &c.after)] } else { vec![("-", &c.before), ("+", &c.after)] } {
                 for l in sig.iter().flat_map(|s| s.lines()) {
                     diff.push_str(&format!("{sign} {l}\n"));
                 }

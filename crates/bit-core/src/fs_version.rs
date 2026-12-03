@@ -214,6 +214,8 @@ pub struct WorkspaceContext {
     /// components during a merge: their merged config (unmerged.json + the resolved merge-conflict file),
     /// or why it can't be used (conflict markers left)
     pub merge_configs: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>>,
+    /// the imports found in the files before, by content (`status` sets it): an unchanged file isn't parsed again
+    pub scan_cache: Option<crate::deps::ScanCache>,
 }
 
 impl WorkspaceContext {
@@ -331,6 +333,7 @@ impl WorkspaceContext {
             exclude_component_json: false,
             aspect_configs: workspace_config.and_then(|c| c.as_object().cloned()).unwrap_or_default(),
             merge_configs: load_merge_configs(root),
+            scan_cache: None,
         }
     }
 
@@ -1290,16 +1293,19 @@ pub fn from_filesystem(
     // files in the order legacy's dependency loader walks them (its async glob of the component dir): a
     // directory's own files before its subdirectories' (which legacy visits as their reads finish)
     // the workspace-root component's files aren't parsed for dependencies (legacy): it isn't a package (a package
-    // root - a single-package repo's own package - is, and is parsed like any component)
-    // Nor are a crate's (a Cargo.toml with a `[package]`, no package.json): its dependencies are its Cargo.toml's, and
-    // the JavaScript it carries - a bundled tool's sources, a test fixture - isn't an npm package's code
-    let is_crate = !comp_dir.join("package.json").is_file()
-        && std::fs::read_to_string(comp_dir.join("Cargo.toml")).is_ok_and(|s| s.lines().any(|l| l.trim_start().starts_with("[package]")));
-    let mut walk: Vec<_> = if entry.is_workspace_root() || is_crate { Vec::new() } else { files.iter().collect() };
+    // root - a single-package repo's own package - is, and is parsed like any component). Nor are a crate's, a Python
+    // project's or a Java module's: their manifests say what they depend on, and a script or web asset they carry
+    // (a bundled UI, a minified app.js) isn't an npm package's code
+    let core_env_component = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some();
+    let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
     for f in walk {
-        let Ok(src) = std::fs::read_to_string(&f.abs) else { continue };
-        let Some(specs) = scan_file(&f.relative_path, &src) else { continue };
+        let cached = ctx.scan_cache.as_ref().zip(file_hashes.get(&f.relative_path).filter(|h| !h.is_empty()));
+        let specs = match cached {
+            Some((cache, hash)) => cache.scan(&f.relative_path, &f.abs, hash),
+            None => std::fs::read_to_string(&f.abs).ok().and_then(|src| scan_file(&f.relative_path, &src)),
+        };
+        let Some(specs) = specs else { continue };
         let is_dev = dev.is_match(&f.relative_path);
         let is_ts = f.relative_path.ends_with(".ts") || f.relative_path.ends_with(".tsx");
         let file_dir = match f.relative_path.rsplit_once('/') {
@@ -1410,6 +1416,19 @@ pub fn from_filesystem(
         }
     }
 
+    // a Python project's, a Java module's component dependencies: what its manifest declares (optional ones - dev,
+    // test, extras - as dev dependencies). (Crates switch with their env, once `cocycles.envs` is on bit.cloud:
+    // recording them now would mark every existing crate modified.)
+    if core_env_component && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir) != Some(crate::toolchain::Toolchain::Cargo) {
+        for (cid, dev) in crate::toolchain::manifest_deps_of(&ctx.root, &ctx.components, &comp_dir) {
+            let ver = ctx.components.get(&cid).map(|(v, _)| v.clone()).unwrap_or_default();
+            if dev {
+                comp_dev.insert(cid, ver);
+            } else {
+                comp_runtime.insert(cid, ver);
+            }
+        }
+    }
     // component deps: runtime wins over dev; versions fall back to the model's
     for k in comp_runtime.keys() {
         comp_dev.remove(k);

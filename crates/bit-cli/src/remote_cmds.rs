@@ -19,6 +19,18 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
         bit_core::models::ensure_valid_scope_name(scope)?;
     }
     let created = !dir.join(bit_core::workspace::WORKSPACE_JSONC).exists();
+    // a new workspace without --default-scope: the scope its git remote implies (`github.com/apache/kafka` →
+    // `apache.kafka`), else the placeholder `my-scope` - said so either way
+    let mut scope_from: Option<&str> = None;
+    if created && opts.default_scope.is_none() {
+        match bit_core::workspace::init::scope_from_git_remote(&dir).filter(|s| bit_core::models::ensure_valid_scope_name(s).is_ok()) {
+            Some(s) => {
+                opts.default_scope = Some(s);
+                scope_from = Some("the git remote");
+            }
+            None => scope_from = Some("placeholder"),
+        }
+    }
     let mut agents = crate::agents_view::before_init(&dir, &mut opts, &agent_flags)?;
     let ws = do_init(&dir, &opts)?;
     // a manifest-mode workspace writes none of the user's files unasked (as --manifest): agent instructions and
@@ -28,6 +40,11 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
     }
     let st = Style::detect();
     println!(" {} {} {}", st.green("✓"), st.bold("initialized a bit workspace"), st.dim(&ws.root.display().to_string()));
+    match scope_from {
+        Some("the git remote") => println!("   {} default scope {} {}", st.dim("·"), st.bold(opts.default_scope.as_deref().unwrap_or_default()), st.dim("(from the git remote · bitx scope set <owner.scope> to change it)")),
+        Some(_) => println!("   {} default scope {} {}", st.yellow("⚠"), st.bold("my-scope"), st.dim("(a placeholder · bitx scope set <owner.scope> before you export)")),
+        None => {}
+    }
     // (--manifest: what it finds shows on the next status)
     if ws.is_manifest_mode() && !opts.manifest {
         let config = ws.config()?;
@@ -193,10 +210,19 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     if imported.len() > shown {
         println!("   {}", st.dim(&format!("+ {} more", imported.len() - shown)));
     }
+    // (crates and Python projects: what else the import changed for their own tools to build them)
+    for n in bit_core::import::take_notes() {
+        println!("   {} {n}", st.dim("·"));
+    }
     print_missing(&missing, &st);
     // the imported components' packages in node_modules at once (-x skips installing packages, not linking), in
     // place of the packages installed under their names: nothing (a running watcher) may compile into those
-    let written: Vec<String> = imported.iter().filter(|i| !i.root_dir.is_empty()).map(|i| i.id.to_string()).collect();
+    // (npm packages only: a crate or a Python project isn't linked into node_modules)
+    let written: Vec<String> = imported
+        .iter()
+        .filter(|i| !i.root_dir.is_empty() && bit_core::toolchain::Toolchain::of(&ws.root, &ws.root.join(&i.root_dir)).is_none())
+        .map(|i| i.id.to_string())
+        .collect();
     if !objects && !written.is_empty() {
         let linked = bit_core::install::link(&ws, &written, None);
         // (the install below links them too: only -x has nothing after it)
@@ -942,14 +968,21 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     let (asked, others): (Vec<String>, Vec<String>) = std::mem::take(&mut r.unresolved).into_iter().partition(|f| requested.iter().any(|t| names(f, t)));
     r.failures.extend(asked);
     r.unresolved = others;
-    if let Some((n, ok)) = r.cargo {
+    if !r.toolchains.is_empty() {
         let st = Style::detect();
-        println!(" {} {}", if ok { st.green("✓") } else { st.red("✖") }, st.bold(&format!("cargo fetch for {n} crate{}", if n == 1 { "" } else { "s" })));
+        for t in &r.toolchains {
+            let n = t.components;
+            let line = bit_core::core_envs::of(t.toolchain).install_line(n, t.up_to_date);
+            println!(" {} {}", if t.ok { st.green("✓") } else { st.red("✖") }, st.bold(&line));
+        }
         if r.components_linked == 0 && r.packages == 0 {
             for f in &r.failures {
                 println!("   {}", st.red(f));
             }
-            return if ok { Ok(()) } else { Err(anyhow::anyhow!("cargo fetch failed")) };
+            return match r.toolchains.iter().find(|t| !t.ok) {
+                None => Ok(()),
+                Some(t) => Err(anyhow::anyhow!("installing the {} {}s failed", t.toolchain.name(), t.toolchain.unit_noun())),
+            };
         }
     }
     if r.repaired_components > 0 {
@@ -1434,6 +1467,10 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) 
             }
             bit_core::test_runner::Runner::Script(script) => {
                 println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(script));
+            }
+            bit_core::test_runner::Runner::CoreEnv(t) => {
+                let noun = format!("{} {}", t.language(), t.unit_noun());
+                println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(&format!("{n} {noun}{} · {specs} test file{}", if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" })));
             }
             bit_core::test_runner::Runner::EnvTester { .. } => {
                 println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(&format!("the env's own tester · {n} component{} · {specs} spec file{}", if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" })));
@@ -2169,27 +2206,33 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
         .iter()
         .filter(|e| ids.is_empty() || ids.iter().any(|i| e.id().to_string() == *i || e.name() == i.as_str() || e.id().to_string().ends_with(&format!("/{i}"))))
         .collect();
-    let (crates, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = selected.iter().copied().partition(|e| ws.root.join(e.root_dir()).join("Cargo.toml").is_file());
+    // crates, Python projects, Java modules: each built on its own by its core env (wheel, jar, cargo build)
+    let core_env = |e: &bit_core::workspace::BitMapEntry| bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir()));
+    let (core, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = selected.iter().copied().partition(|e| core_env(e).is_some());
     let out = dir.unwrap_or_else(|| ws.root.join("build"));
     let started = Instant::now();
     let mut failed = 0;
-    if !crates.is_empty() {
-        let dirs: Vec<String> = crates.iter().map(|e| e.root_dir().to_string()).collect();
-        let isolated = bit_core::cargo::isolate(&ws.root, &dirs, &out)?;
-        println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{} component{}, each built on its own, as CI and Ripple build them · output in {}/", selected.len(), if selected.len() == 1 { "" } else { "s" }, out.strip_prefix(&ws.root).unwrap_or(&out).display())));
-        for c in &isolated {
-            let t = Instant::now();
-            let ok = bit_core::cargo::run(&c.dir, &["build".to_string(), "--quiet".to_string()])?;
-            if !ok {
-                failed += 1;
-            }
-            println!("   {} {:<16} {}", if ok { st.green("✓") } else { st.red("✖") }, c.crate_name, st.dim(&format!("cargo build · {:.1}s", t.elapsed().as_secs_f64())));
-        }
-    }
-    if !js.is_empty() {
-        if crates.is_empty() {
+    let mut header_printed = false;
+    let mut header = || {
+        if !std::mem::replace(&mut header_printed, true) {
             println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{} component{}, each built on its own, as CI and Ripple build them · output in {}/", selected.len(), if selected.len() == 1 { "" } else { "s" }, out.strip_prefix(&ws.root).unwrap_or(&out).display())));
         }
+    };
+    for env in bit_core::core_envs::all() {
+        let dirs: Vec<(String, String)> = core.iter().filter(|e| core_env(e).is_some_and(|c| c.toolchain() == env.toolchain())).map(|e| (e.root_dir().to_string(), e.name().to_string())).collect();
+        if dirs.is_empty() {
+            continue;
+        }
+        header();
+        env.build(&ws, &dirs, &out, &mut |b| {
+            if !b.ok {
+                failed += 1;
+            }
+            println!("   {} {:<16} {}", if b.ok { st.green("✓") } else { st.red("✖") }, b.name, st.dim(&format!("{} · {:.1}s", b.how, b.secs)));
+        })?;
+    }
+    if !js.is_empty() {
+        header();
         let ids: Vec<bit_core::models::ComponentId> = js.iter().map(|e| e.id()).collect();
         let opts = bit_core::build_pipeline::PipelineOptions { deploy: None, skip_tests, skip_tasks: split_tasks(skip_tasks), tasks: split_tasks(tasks), loose };
         // the live line (Bit's progress: loading the envs, building, testing …) until the tasks' results
@@ -2242,7 +2285,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
             anyhow::bail!("{}", bit_core::local_build::condense_for_terminal(&msg));
         }
-        if crates.is_empty() {
+        // (no core env components: the pipeline's summary is the build's)
+        if core.is_empty() {
             if !compact {
                 println!(" {} {}", st.green("✓"), summary);
             }

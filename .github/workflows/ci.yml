@@ -49,6 +49,25 @@ jobs:
       - name: build the developers' debug commands
         run: cargo check --release -p bit-cli --features dev-tools
 
+      # the installers and the Homebrew formula: shellcheck, install.sh against a fake release of this build (served on
+      # loopback), install.ps1 parsed, the formula rendered from a fake SHA256SUMS and checked by Ruby
+      - name: installers and Homebrew formula
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v shellcheck >/dev/null; then shellcheck scripts/install.sh scripts/test-install.sh scripts/homebrew-formula.sh scripts/release-archives.sh; fi
+          scripts/test-install.sh target/release/bit
+          if [ "$RUNNER_OS" = Linux ]; then INSTALL_SH_SHELL=dash scripts/test-install.sh target/release/bit; fi
+          if command -v pwsh >/dev/null; then
+            pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e); if ($e) { $e; exit 1 }'
+          fi
+          for t in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            printf '%064d  bitx-1.2.3-%s.tar.gz\n' 0 "$t"
+          done > "$RUNNER_TEMP/SHA256SUMS"
+          scripts/homebrew-formula.sh 1.2.3 "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/bitx.rb"
+          ruby -c "$RUNNER_TEMP/bitx.rb"
+
       # a small mixed workspace end to end: a Rust crate and a TS package, discovered from their manifests
       - name: end to end
         shell: bash

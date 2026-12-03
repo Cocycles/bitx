@@ -75,6 +75,12 @@ pub struct ComponentStatus {
     pub duplicate_package: Option<String>,
     /// non-blocking issues
     pub warnings: Vec<&'static str>,
+    /// imports of other workspace components its manifest doesn't declare (crates, Python projects, Java modules):
+    /// `file -> imported name (component)`
+    pub undeclared_imports: Vec<String>,
+    /// the workspace components its manifest depends on (crates, Python projects, Java modules), and whether only
+    /// optionally (dev, test, an extra)
+    pub manifest_deps: Vec<(ComponentId, bool)>,
     /// when the workspace version was created (epoch ms) and by whom
     pub version_date: Option<i64>,
     pub version_author: Option<String>,
@@ -168,6 +174,9 @@ impl ComponentStatus {
         if !self.removed_deps.is_empty() {
             out.push(("RemovedDependencies", self.removed_deps.clone()));
         }
+        if !self.undeclared_imports.is_empty() {
+            out.push(("UndeclaredDependencies", self.undeclared_imports.clone()));
+        }
         if let Some(env) = &self.removed_env {
             out.push(("RemovedEnv", vec![env.clone()]));
         }
@@ -193,6 +202,9 @@ pub struct StatusReport {
     pub lane_merge: bool,
     /// dependency cycles among workspace components
     pub circular: Vec<Vec<ComponentId>>,
+    /// dependency cycles Python allows (every member a Python project: pip and uv install them), shown, not blocking;
+    /// their members are tagged together
+    pub allowed_cycles: Vec<Vec<ComponentId>>,
     /// local versions not exported yet (workspace-tracked or on the lane)
     pub staged: Vec<Staged>,
     /// hidden lane updateDependents pending export
@@ -202,6 +214,8 @@ pub struct StatusReport {
     pub updates_from_main: Option<Vec<crate::lane_merge::PendingUpdate>>,
     /// the API changes of the components with changes of their own, by id (None: not asked)
     pub api: Option<std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>>,
+    /// why the API changes couldn't be worked out, when asked for and they couldn't (`api` stays None)
+    pub api_error: Option<String>,
 }
 
 impl StatusReport {
@@ -213,7 +227,14 @@ impl StatusReport {
             self.api = Some(Default::default());
             return self;
         }
-        self.api = crate::api::workspace_changes(ws, &ids).ok().map(|v| v.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
+        match crate::api::workspace_changes(ws, &ids) {
+            Ok(v) => self.api = Some(v.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect()),
+            // said, not swallowed: no verdict on a row isn't "no API change"
+            Err(e) => {
+                self.api = None;
+                self.api_error = Some(format!("{e:#}"));
+            }
+        }
         self
     }
 
@@ -221,10 +242,23 @@ impl StatusReport {
     /// judges them - so `bitx status` shows the verdict `api --diff` gives. Only the components with a change to
     /// review go to TypeScript, and an unchanged workspace's verdicts come from the cache.
     pub fn with_judged_api(self, ws: &Workspace) -> Self {
+        self.with_judged_api_live(ws, &mut |_, _| {})
+    }
+
+    /// `with_judged_api`, showing the report to `before_judging` once the verdicts that are ready are in (the cached
+    /// ones, and syntax's where it settles them) and before TypeScript judges the rest - with the components it's
+    /// about to judge, whose verdicts are syntax's until then. Not called when there's nothing to judge. The report
+    /// it returns is `with_judged_api`'s.
+    pub fn with_judged_api_live(self, ws: &Workspace, before_judging: &mut dyn FnMut(&StatusReport, &std::collections::BTreeSet<ComponentId>)) -> Self {
         let mut me = self.with_api(ws);
         if let Some(api) = me.api.take() {
             let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
-            crate::api::refine_reviews_with_typescript(ws, &mut list);
+            let mut standing = |api: &std::collections::BTreeMap<ComponentId, Vec<crate::api::ApiChange>>, judging: &std::collections::BTreeSet<ComponentId>| {
+                me.api = Some(api.clone());
+                before_judging(&me, judging);
+                me.api = None;
+            };
+            crate::api::refine_reviews_live(ws, &mut list, &mut standing);
             me.api = Some(list.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
         }
         me
@@ -269,9 +303,15 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
                 }
             }
         }
-        // a version the scope doesn't have (a reset dropped it, .bitmap kept): back to the scope's head (legacy)
-        for e in bitmap.entries.iter_mut().filter(|e| !e.is_new() && !e.version().is_empty()) {
-            let Some(model) = ModelComponent::load(r, &e.id()).ok().flatten() else {
+        // a version the scope doesn't have (a reset dropped it, .bitmap kept): back to the scope's head (legacy) - the
+        // models read in parallel, the entries checked in order
+        let models: Vec<Option<ModelComponent>> =
+            bitmap.entries.par_iter().map(|e| if !e.is_new() && !e.version().is_empty() { ModelComponent::load(r, &e.id()).ok().flatten() } else { None }).collect();
+        for (e, model) in bitmap.entries.iter_mut().zip(models) {
+            if e.is_new() || e.version().is_empty() {
+                continue;
+            }
+            let Some(model) = model else {
                 // tagged here, never exported, and the scope lost it (re-initialized): new again (legacy)
                 if e.scope().is_empty() {
                     if let Some(o) = e.value.as_object_mut() {
@@ -357,6 +397,9 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     let mut ctx = WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     ctx.lock_first = lock_first;
+    if ws.scope_path.is_dir() {
+        ctx.scan_cache = crate::deps::ScanCache::load(ws.scope_path.join("cache").join("nbit").join("scan-cache.json"));
+    }
     let unmerged: HashSet<ComponentId> = repo.as_ref().map(read_unmerged).transpose()?.unwrap_or_default();
     lap("setup");
 
@@ -370,6 +413,25 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
         .collect::<Result<_>>()?;
     components.sort_by(|a, b| a.id.cmp(&b.id));
     lap(&format!("{} components", components.len()));
+    // crates, Python projects and Java modules: the workspace components their manifests depend on (npm packages'
+    // come from their imports, above)
+    let dirs: Vec<(ComponentId, String)> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
+    // (and what they import of each other without declaring it)
+    let crate::toolchain::ManifestGraph { deps: manifest_deps, dev_only, mut undeclared, .. } = crate::toolchain::manifest_graph(&ws.root, &dirs);
+    for c in components.iter_mut() {
+        for d in manifest_deps.get(&c.id).into_iter().flatten() {
+            if !c.fs_component_deps.contains(d) {
+                c.fs_component_deps.push(d.clone());
+            }
+            c.manifest_deps.push((d.clone(), dev_only.contains(&(c.id.clone(), d.clone()))));
+        }
+        if let Some(u) = undeclared.remove(&c.id) {
+            c.undeclared_imports = u;
+        }
+    }
+    if !manifest_deps.is_empty() {
+        lap("manifest dependencies");
+    }
     // a tracked component whose package the workspace policy also lists (install.main.runtime's
     // addDuplicateComponentAndPackageIssue); removed components and the workspace root don't count
     let policy: std::collections::BTreeSet<String> = {
@@ -386,8 +448,11 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             }
         }
     }
-    // the cache is an optimization; failing to persist it must not fail status
+    // the caches are an optimization; failing to persist them must not fail status
     let _ = cache.save();
+    if let Some(scans) = &ctx.scan_cache {
+        scans.save();
+    }
     lap("stat cache saved");
 
     // auto-tag pending: components (not modified themselves) with a modified transitive dependency
@@ -416,7 +481,15 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             }
         }
     }
-    let circular = find_cycles(&graph);
+    // (a cycle through a dev-only edge - a test depending on its dependent, Cargo's dev-dependencies, Gradle's
+    // testImplementation - is one the build tools allow)
+    let circular = if dev_only.is_empty() {
+        find_cycles(&graph)
+    } else {
+        let runtime: HashMap<ComponentId, Vec<ComponentId>> =
+            graph.iter().map(|(c, ds)| (c.clone(), ds.iter().filter(|d| !dev_only.contains(&(c.clone(), (*d).clone()))).cloned().collect())).collect();
+        find_cycles(&runtime)
+    };
     // a dependency deleted in this workspace (bitx delete): its dependents have the RemovedDependencies issue
     let deleted: HashSet<ComponentId> = components.iter().filter(|c| c.locally_removed).map(|c| c.id.clone()).collect();
     if !deleted.is_empty() {
@@ -476,6 +549,11 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
             c.removed_deps.extend(removed);
         }
     }
+    // (a cycle of Python projects: Python's packaging allows it - airflow's apache-airflow, core and providers -
+    // shown, not an issue)
+    let dir_of: HashMap<ComponentId, String> = bitmap.entries.iter().map(|e| (e.id(), e.root_dir().to_string())).collect();
+    let python = |id: &ComponentId| dir_of.get(id).is_some_and(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)) == Some(crate::toolchain::Toolchain::Python));
+    let (allowed_cycles, circular): (Vec<Vec<ComponentId>>, Vec<Vec<ComponentId>>) = circular.into_iter().partition(|cy| cy.iter().all(python));
     // a component in a cycle has the CircularDependencies issue (legacy: a tag blocker, --ignore-issues lifts it)
     for cycle in &circular {
         for c in components.iter_mut().filter(|c| cycle.contains(&c.id)) {
@@ -554,7 +632,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     let mut during_merge: Vec<ComponentId> = unmerged.into_iter().collect();
     during_merge.sort();
     let lane_merge = ws.scope_path.join("last-merged").is_dir();
-    Ok(StatusReport { components, during_merge, lane_merge, circular, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None })
+    Ok(StatusReport { components, during_merge, lane_merge, circular, allowed_cycles, staged, pending_update_dependents, lane: lane_id, updates_from_main: None, api: None, api_error: None })
 }
 
 /// Whether `version` of a component is soft-removed in its scope, as legacy's ModelComponent.isRemoved decides it:
@@ -849,7 +927,7 @@ fn component_status(
         }
         // the same link/dist warnings as a snapped component (legacy reports them for new ones too); never for
         // the workspace root, it isn't linked or compiled
-        if !dir.join("Cargo.toml").is_file() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
+        if crate::toolchain::Toolchain::of(&ws.root, &dir).is_none() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
             // manifest mode: the repo's package manager links the workspace packages, and not into the root
             // node_modules - pnpm links each one only into the node_modules of the packages depending on it (an
             // app nothing depends on is linked nowhere, nor needs to be). A dependent that can't resolve one has
@@ -866,7 +944,7 @@ fn component_status(
                 if !linked_by_package_manager {
                     st.warnings.push("MissingLinksFromNodeModulesToSrc");
                 }
-            } else if compiled_before && !pkg_dir.join("dist").exists() {
+            } else if compiled_before && !has_compiled_output(&pkg_dir, &files) {
                 st.warnings.push("MissingDists");
             }
         }
@@ -899,11 +977,8 @@ fn component_status(
     st.deprecated = model.deprecated()
         || version.value["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/deprecation") && e["config"]["deprecate"] == true);
 
-    // files: relativePath → sha1(content) against the Version's file refs
-    let prefix = format!("{}/", entry.root_dir());
-    let nested: Vec<String> =
-        root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
-    let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
+    let (on_disk, hashes, file_changes) = compare_files(repo, ignore, cache, entry, root_dirs, &version)?;
+    st.file_changes = file_changes;
     if on_disk.is_empty() {
         st.ignored_dir = true;
         st.no_files = !dir_has_any_file(&ws.root.join(entry.root_dir()));
@@ -911,37 +986,6 @@ fn component_status(
     if !entry.main_file().is_empty() && !on_disk.iter().any(|f| f.relative_path == entry.main_file()) {
         st.main_file_missing = true;
     }
-    let mut hashes = std::collections::BTreeMap::new();
-    for f in &on_disk {
-        // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
-        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
-            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(std::fs::read(&f.abs)?))).hash
-        } else {
-            cache.hash(&format!("{prefix}{}", f.relative_path), &f.abs)?
-        };
-        hashes.insert(f.relative_path.clone(), h);
-    }
-    let mut stored: HashMap<String, String> =
-        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
-    // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
-    if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
-        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running bitx import --all-history to fix the corrupted objects", repo.object_path(h).display());
-    }
-    // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
-    // (a nested map makes a broken nested workspace), so its absence isn't a change
-    if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
-        stored.remove(".bitmap");
-    }
-    for (path, hash) in &hashes {
-        match stored.remove(path) {
-            None => st.file_changes.push(FileChange::Added(path.clone())),
-            Some(h) if &h != hash => st.file_changes.push(FileChange::Modified(path.clone())),
-            Some(_) => {}
-        }
-    }
-    let mut removed: Vec<String> = stored.into_keys().collect();
-    removed.sort();
-    st.file_changes.extend(removed.into_iter().map(FileChange::Removed));
 
     // everything else Version.id() hashes: deps, packages, env/extensions, main file (components that
     // exist only on a lane have no main head, and need it as much)
@@ -959,16 +1003,16 @@ fn component_status(
         st.env_not_loaded = st.issues.env.clone().and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
-    // a Cargo crate is never linked into node_modules)
+    // a crate or a Python project is never linked into node_modules)
     let pkg_dir = ws.root.join("node_modules").join(package_name_of(&version, &st.id));
-    let is_crate = dir.join("Cargo.toml").is_file();
-    if is_crate || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
+    let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
+    if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
     } else if !pkg_dir.exists() {
         // (manifest mode: see the new component's case)
         if !ws.is_manifest_mode() {
             st.warnings.push("MissingLinksFromNodeModulesToSrc");
         }
-    } else if !pkg_dir.join("dist").exists() && compiled_before(ws, &package_name_of(&version, &st.id)) {
+    } else if !has_compiled_output(&pkg_dir, &on_disk) && compiled_before(ws, &package_name_of(&version, &st.id)) {
         // (like a new component: a dist that went missing; never compiled - a clone or import -x - isn't an issue yet)
         st.warnings.push("MissingDists");
     }
@@ -1044,6 +1088,108 @@ fn component_status(
         }
     }
     Ok(st)
+}
+
+/// Whether a component's package has its compiled output: `dist`, or the directory of its package.json `main` when
+/// none of the component's own files are there - an env compiler with a dist dir of its own (a VS Code extension's
+/// esbuild compiler writes `out`, its `main` is `out/extension.js`).
+fn has_compiled_output(pkg_dir: &std::path::Path, files: &[crate::workspace::files::ComponentFile]) -> bool {
+    if pkg_dir.join("dist").exists() {
+        return true;
+    }
+    let Some(main) = std::fs::read_to_string(pkg_dir.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["main"].as_str().map(|m| m.trim_start_matches("./").to_string()))
+    else {
+        return false;
+    };
+    let Some((dir, _)) = main.split_once('/') else { return false };
+    let is_source_dir = files.iter().any(|f| f.relative_path.split_once('/').is_some_and(|(top, _)| top == dir));
+    !is_source_dir && pkg_dir.join(&main).is_file()
+}
+
+/// A component's files on disk against its version's: the files, each one's hash (relativePath → sha1 of its
+/// content, as versioned), and what was added, modified or removed since the version.
+type ComparedFiles = (Vec<crate::workspace::files::ComponentFile>, std::collections::BTreeMap<String, String>, Vec<FileChange>);
+fn compare_files(repo: &Repository, ignore: &WorkspaceIgnore, cache: &StatCache, entry: &BitMapEntry, root_dirs: &[String], version: &Version) -> Result<ComparedFiles> {
+    let prefix = format!("{}/", entry.root_dir());
+    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+    let on_disk = component_files(ignore, entry.root_dir(), &nested)?;
+    let mut hashes = std::collections::BTreeMap::new();
+    let mut changes = Vec::new();
+    for f in &on_disk {
+        // (the workspace-root component's .bitmap: compared as versioned, never from the stat cache)
+        let h = if entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR && f.relative_path == ".bitmap" {
+            crate::object::RawObject::source(crate::workspace::files::contents_for_versioning(".", ".bitmap", crate::workspace::files::normalize_eol(std::fs::read(&f.abs)?))).hash
+        } else {
+            cache.hash(&format!("{prefix}{}", f.relative_path), &f.abs)?
+        };
+        hashes.insert(f.relative_path.clone(), h);
+    }
+    let mut stored: HashMap<String, String> =
+        version.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+    // an emptied file object (a corrupted scope; one stat each - its content isn't read) fails like legacy's inflate
+    if let Some(h) = stored.values().find(|h| std::fs::metadata(repo.object_path(h)).is_ok_and(|m| m.len() == 0)) {
+        anyhow::bail!("fatal: zlib.inflate of \"{}\" has failed with an error: \"unexpected end of file\"\ntry running bitx import --all-history to fix the corrupted objects", repo.object_path(h).display());
+    }
+    // a workspace-root component written into a directory of its own: its versioned .bitmap is never written there
+    // (a nested map makes a broken nested workspace), so its absence isn't a change
+    if entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR && !hashes.contains_key(".bitmap") {
+        stored.remove(".bitmap");
+    }
+    for (path, hash) in &hashes {
+        match stored.remove(path) {
+            None => changes.push(FileChange::Added(path.clone())),
+            Some(h) if &h != hash => changes.push(FileChange::Modified(path.clone())),
+            Some(_) => {}
+        }
+    }
+    let mut removed: Vec<String> = stored.into_keys().collect();
+    removed.sort();
+    changes.extend(removed.into_iter().map(FileChange::Removed));
+    Ok((on_disk, hashes, changes))
+}
+
+/// `status --quick` (legacy's `statusMini`): the components whose files differ from their versions, and the new ones
+/// (not versioned yet), by file contents only - no dependency, config, scope or API check. A component's files are
+/// compared as `status` compares them, so one `status --quick` lists as modified is one `status` lists with file
+/// changes. Writes nothing but the file-hash cache.
+pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId>)> {
+    let bitmap = ws.bitmap()?;
+    let repo = Repository::open(&ws.scope_path).ok();
+    let ignore = WorkspaceIgnore::new(&ws.root, false)?;
+    let cache = if ws.scope_path.is_dir() { StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache")) } else { StatCache::disabled() };
+    let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    // (legacy's workspace.listIds: the entries available on the current lane)
+    let found: Vec<(ComponentId, bool, bool)> = bitmap
+        .entries
+        .par_iter()
+        .filter(|e| e.is_available_on_current_lane())
+        .map(|e| -> Result<(ComponentId, bool, bool)> {
+            let id = e.id();
+            if e.version().is_empty() {
+                return Ok((id, true, false));
+            }
+            // (legacy: no version in the scope - nothing to compare with - isn't modified)
+            let version = repo.as_ref().and_then(|r| {
+                ModelComponent::load(r, &id).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| Version::load(r, &h).ok().flatten()).map(|v| (r, v))
+            });
+            let Some((r, version)) = version else { return Ok((id, false, false)) };
+            if !ws.root.join(e.root_dir()).is_dir() {
+                return Ok((id, false, false));
+            }
+            let (_, _, changes) = compare_files(r, &ignore, &cache, e, &root_dirs, &version)?;
+            Ok((id, false, !changes.is_empty()))
+        })
+        .collect::<Result<_>>()?;
+    let _ = cache.save();
+    let mut modified: Vec<ComponentId> = found.iter().filter(|(_, _, m)| *m).map(|(id, _, _)| id.clone()).collect();
+    let mut new: Vec<ComponentId> = found.iter().filter(|(_, n, _)| *n).map(|(id, _, _)| id.clone()).collect();
+    let by_name = |a: &ComponentId, b: &ComponentId| crate::collate::locale_compare(&a.to_string(), &b.to_string());
+    modified.sort_by(by_name);
+    new.sort_by(by_name);
+    Ok((modified, new))
 }
 
 /// Whether bitx's compile record has the package: compiled before, so a missing dist went missing.

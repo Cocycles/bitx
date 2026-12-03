@@ -145,10 +145,12 @@ pub fn package_api(id: &str, dir: &Path, main_file: &str) -> PackageApi {
 
 /// `package_api`, following re-exports of the workspace's other packages (`packages`) into their exports.
 pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::sync::Arc<WorkspacePackages>) -> PackageApi {
-    // a Rust crate: its public items, parsed
-    if main_file.ends_with(".rs") {
+    // a Python project: read by Python's own parser; a Java module: its public types (Kotlin's not read yet)
+    // a crate, a Python project, a Java module: its core env's reader (by its entry file: a JavaScript package
+    // with a Cargo.toml, napi-rs's, is read as JavaScript)
+    if let Some(env) = crate::core_envs::all().into_iter().find(|e| e.reads_api_of(main_file)) {
         let mut problems = Vec::new();
-        let mut items = crate::api_rust::crate_api(dir, main_file, &mut problems);
+        let mut items = env.api(dir, main_file, &mut problems);
         items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
         return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false };
     }
@@ -2985,6 +2987,28 @@ mod tests {
     }
 
     #[test]
+    fn exports_naming_a_changed_declaration_are_probed_transitively() {
+        let before = "export type A = { x?: string; y?: string };\nexport type U = A | { z: number };\nexport function f(p: U): void {}\nexport function g(n: number): void {}\nexport interface H { take(u: U): void; other(): void }\n";
+        let now = before.replace("y?: string ", "");
+        let pkg = |src: &str| PackageApi { id: "x".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        let (b, n) = (pkg(before), pkg(&now));
+        let changes = package_diff(&b, &n);
+        assert!(changes.iter().any(|c| c.name == "A.y"), "{changes:?}");
+        let probes = dependent_probes(&b, &n, &changes);
+        let names: Vec<(&str, &str)> = probes.iter().map(|c| (c.name.as_str(), c.reason.as_deref().unwrap_or(""))).collect();
+        // U names A; f and H (its `take`) name U: each leads back to A, g names neither
+        assert!(names.contains(&("U", "references `A`")), "{names:?}");
+        assert!(names.contains(&("f", "references `A`")), "{names:?}");
+        assert!(names.contains(&("H", "references `A`")), "{names:?}");
+        assert!(!names.iter().any(|(n, _)| *n == "g" || *n == "A"), "{names:?}");
+        assert!(probes.iter().all(|c| c.probe && c.verdict == REVIEW));
+        // with the inferred ones, each export once
+        let all = typescript_probes(&b, &n, &changes, true);
+        let mut seen = HashSet::new();
+        assert!(all.iter().all(|c| seen.insert(c.name.clone())), "{all:?}");
+    }
+
+    #[test]
     fn follows_exports_and_strips_bodies() {
         let items = api(&[
             ("index.ts", "export * from './auth';\nexport * from './util';\nexport { Session as AuthSession } from './session';\nimport { helper } from './util';\nexport { helper };\nexport default function main(a: number): string { return '' }\nexport function opts(o: { a: number } = { a: 1 }, n = 2): void {}\n"),
@@ -4384,6 +4408,9 @@ fn inferred(kind: &str, sig: &str) -> bool {
 /// syntax can't see a change behind them, so each goes to TypeScript as a change to review (`probe`).
 pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     let mut out = Vec::new();
+    if !typescript_api(now) {
+        return out;
+    }
     let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
         for n in new {
             let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
@@ -4410,9 +4437,237 @@ pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> 
     out
 }
 
+/// The exports (and members) of `now` that read the same as in `before` but whose types name a declaration that
+/// changed - directly or through another such export (`type ButtonProps = WithIcons | WithoutIcon` and
+/// `Button(props: ButtonProps)` when `WithoutIcon` lost a member): their text didn't change, their type did. Each
+/// goes to TypeScript as a change to review (`probe`), which compares the resolved types in the position they're
+/// used in; one it finds unchanged goes (`settle_probes`).
+pub fn dependent_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiChange]) -> Vec<ApiChange> {
+    let mut out = Vec::new();
+    let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
+        // what changed in this entry, by export name (a member's change is its owner's)
+        let own = |name: &str| -> Option<String> {
+            let name = if prefix.is_empty() { (!name.starts_with("./")).then_some(name)? } else { name.strip_prefix(prefix)? };
+            Some(name.split_once('.').map(|(o, _)| o).unwrap_or(name).to_string())
+        };
+        let mut changed: Vec<String> = changes.iter().filter(|c| !c.probe && c.kind != "entry" && (c.change != "added" || c.name.contains('.'))).filter_map(|c| own(&c.name)).collect();
+        changed.sort();
+        changed.dedup();
+        if changed.is_empty() {
+            return;
+        }
+        let touched: HashSet<String> = changes.iter().filter_map(|c| if prefix.is_empty() { (!c.name.starts_with("./")).then(|| c.name.clone()) } else { c.name.strip_prefix(prefix).map(String::from) }).collect();
+        let mentions = |text: &str, names: &[(String, String)]| names.iter().find(|(n, _)| replace_word(text, n, "\u{0}") != text).map(|(n, via)| (n.clone(), via.clone()));
+        // (name, the changed declaration it leads back to), grown until no other export names one of them
+        let mut reached: Vec<(String, String)> = changed.iter().map(|n| (n.clone(), n.clone())).collect();
+        let mut probed: HashSet<String> = HashSet::new();
+        loop {
+            let mut grew = false;
+            for n in new {
+                let internal = n.release.as_deref() == Some("internal") || n.name.starts_with('_');
+                if internal || probed.contains(&n.name) || changed.contains(&n.name) || n.kind == "module" || n.kind == "namespace" {
+                    continue;
+                }
+                // (only an export that reads the same: one whose text changed is a change of its own)
+                let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
+                if o.signature != n.signature {
+                    continue;
+                }
+                let others: Vec<(String, String)> = reached.iter().filter(|(r, _)| *r != n.name).cloned().collect();
+                let own_text = format!("{}\n{}", n.signature, n.summary);
+                let hit = mentions(&own_text, &others);
+                let probe = |name: String, kind: &str, sig: &str, via: &str| ApiChange { name, kind: kind.to_string(), change: "changed".into(), before: Some(sig.to_string()), after: Some(sig.to_string()), verdict: REVIEW.into(), reason: Some(format!("{DEPENDENT_PROBE_PREFIX}{via}`")), probe: true };
+                if let Some((_, via)) = hit {
+                    if !touched.contains(&n.name) {
+                        out.push(probe(format!("{prefix}{}", n.name), &n.kind, &n.signature, &via));
+                    }
+                    probed.insert(n.name.clone());
+                    reached.push((n.name.clone(), via));
+                    grew = true;
+                    continue;
+                }
+                // a class's or interface's own members naming one (a method taking it): each member compared
+                for m in n.members.iter().filter(|m| !m.internal && m.kind != "constructor") {
+                    let full = format!("{}.{}", n.name, m.name);
+                    if touched.contains(&full) || !o.members.iter().any(|om| om.name == m.name && om.kind == m.kind && om.signature == m.signature) {
+                        continue;
+                    }
+                    if let Some((_, via)) = mentions(&m.signature, &others) {
+                        out.push(probe(format!("{prefix}{full}"), &m.kind, &m.signature, &via));
+                        if probed.insert(n.name.clone()) {
+                            reached.push((n.name.clone(), via));
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    };
+    entry("", &before.items, &now.items);
+    for n in &now.entries {
+        if let Some(b) = before.entries.iter().find(|b| b.subpath == n.subpath) {
+            entry(&format!("{}:", n.subpath), &b.items, &n.items);
+        }
+    }
+    out
+}
+
+/// The workspace components whose packages the code in `dir` imports and whose files differ from their current
+/// versions: (package name, that version). `memo` keeps each package's answer for the run.
+fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, dir: &Path, memo: &mut HashMap<String, Option<crate::models::Version>>) -> Vec<(String, crate::models::Version)> {
+    // the component's own source, once
+    let mut text = String::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !matches!(name.as_str(), "node_modules" | "dist" | ".git") {
+                    stack.push(p);
+                }
+            } else if is_code(&p) {
+                text.push_str(&std::fs::read_to_string(&p).unwrap_or_default());
+                text.push('\n');
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, pdir) in &packages.dirs {
+        if pdir == dir || ![format!("'{name}'"), format!("\"{name}\""), format!("'{name}/"), format!("\"{name}/")].iter().any(|q| text.contains(q.as_str())) {
+            continue;
+        }
+        let answer = memo.entry(name.clone()).or_insert_with(|| {
+            let e = bitmap.entries.iter().find(|e| packages.dirs.iter().any(|(n, d)| n == name && d.ends_with(e.root_dir())) && !e.version().is_empty())?;
+            let v = crate::models::ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(repo, &h).ok().flatten())?;
+            // a file of the version that reads otherwise (or is gone) now
+            let differs = v.value["files"].as_array().into_iter().flatten().any(|f| {
+                let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { return false };
+                let Ok(Some(obj)) = repo.load(hash) else { return false };
+                std::fs::read(pdir.join(rel)).map(|b| b != obj.body).unwrap_or(true)
+            });
+            differs.then_some(v)
+        });
+        if let Some(v) = answer {
+            out.push((name.clone(), crate::models::Version { hash: v.hash.clone(), value: v.value.clone() }));
+        }
+    }
+    out
+}
+
+/// `to` as a node_modules of links to what's in `from` (scoped packages one by one), `overrides` (package name →
+/// directory) linked instead of theirs.
+fn mirror_node_modules(from: &Path, to: &Path, overrides: &HashMap<String, PathBuf>) {
+    #[cfg(unix)]
+    fn link(target: &Path, at: &Path) {
+        let _ = std::os::unix::fs::symlink(target, at);
+    }
+    #[cfg(windows)]
+    fn link(target: &Path, at: &Path) {
+        let _ = std::os::windows::fs::symlink_dir(target, at);
+    }
+    if !from.is_dir() && overrides.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(to);
+    let mut done: HashSet<String> = HashSet::new();
+    for e in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name == ".cache" || name == ".bin" {
+            continue;
+        }
+        if name.starts_with('@') && e.path().is_dir() {
+            let _ = std::fs::create_dir_all(to.join(&name));
+            for s in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                let full = format!("{name}/{}", s.file_name().to_string_lossy());
+                link(overrides.get(&full).map(|p| p.as_path()).unwrap_or(&s.path()), &to.join(&full));
+                done.insert(full);
+            }
+        } else {
+            link(overrides.get(&name).map(|p| p.as_path()).unwrap_or(&e.path()), &to.join(&name));
+            done.insert(name);
+        }
+    }
+    for (name, dir) in overrides.iter().filter(|(n, _)| !done.contains(*n)) {
+        if let Some(parent) = to.join(name).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        link(dir, &to.join(name));
+    }
+}
+
+/// A component's old version written as a package (`<tree>/node_modules/<name>`) for the old tree to import: its
+/// package.json pointing at its source, and a version of its own - TypeScript reads two copies of one name@version
+/// as one package, the workspace's.
+pub fn before_package_json(dir: &Path, name: &str, main: &str) {
+    let file = dir.join("package.json");
+    let mut pj: Value = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}));
+    let Some(o) = pj.as_object_mut() else { return };
+    let version = o.get("version").and_then(|v| v.as_str()).unwrap_or("0.0.0").to_string();
+    o.insert("name".into(), name.into());
+    o.insert("version".into(), format!("{version}-bitx-before").into());
+    o.insert("types".into(), main.into());
+    o.insert("main".into(), main.into());
+    o.remove("exports");
+    o.remove("typings");
+    let _ = std::fs::write(&file, serde_json::to_vec_pretty(&pj).unwrap_or_default());
+}
+
+/// Every export of `now` that reads as it did in `before` (and isn't `taken`), as a change for TypeScript to
+/// compare: what a component it imports (`via`) changed may have changed its types.
+pub fn import_probes(before: &PackageApi, now: &PackageApi, taken: &HashSet<String>, via: &str) -> Vec<ApiChange> {
+    let mut out = Vec::new();
+    let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
+        for n in new {
+            let internal = n.release.as_deref() == Some("internal") || n.name.starts_with('_');
+            let name = format!("{prefix}{}", n.name);
+            if internal || taken.contains(&name) || n.kind == "module" || n.kind == "namespace" || !old.iter().any(|o| o.name == n.name && o.kind == n.kind && o.signature == n.signature) {
+                continue;
+            }
+            out.push(ApiChange { name, kind: n.kind.clone(), change: "changed".into(), before: Some(n.signature.clone()), after: Some(n.signature.clone()), verdict: REVIEW.into(), reason: Some(format!("{DEPENDENT_PROBE_PREFIX}{via}`")), probe: true });
+        }
+    };
+    entry("", &before.items, &now.items);
+    for n in &now.entries {
+        if let Some(b) = before.entries.iter().find(|b| b.subpath == n.subpath) {
+            entry(&format!("{}:", n.subpath), &b.items, &n.items);
+        }
+    }
+    out
+}
+
+/// The changes TypeScript is asked about besides `changes` (syntax's): the exports whose types name a changed
+/// declaration (`dependent_probes`), and with `inferred`, those left to inference (`inferred_probes`) - each once.
+pub fn typescript_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiChange], inferred: bool) -> Vec<ApiChange> {
+    let mut out = dependent_probes(before, now, changes);
+    if inferred {
+        let taken: HashSet<String> = changes.iter().chain(out.iter()).map(|c| c.name.clone()).collect();
+        out.extend(inferred_probes(before, now).into_iter().filter(|c| !taken.contains(&c.name)));
+    }
+    out
+}
+
+/// A dependent probe's reason: `references \`X\``, X the changed declaration its type leads back to
+const DEPENDENT_PROBE_PREFIX: &str = "references `";
+/// What a dependent probe TypeScript found changed says, before TypeScript's reason: `through \`X\`: …`
+const DEPENDENT_LABEL: &str = "through `";
+
 /// The names of `api`'s exports whose types are left to inference (what can't be compared without TypeScript)
 pub fn inferred_names(api: &PackageApi) -> Vec<String> {
+    if !typescript_api(api) {
+        return Vec::new();
+    }
     api.items.iter().filter(|i| inferred(&i.kind, &i.signature) || i.members.iter().any(|m| !m.internal && inferred(&m.kind, &m.signature))).map(|i| i.name.clone()).collect()
+}
+
+/// A JavaScript or TypeScript package's API (no core env reads it): only there does TypeScript compare what the
+/// source leaves to inference. A crate's, a Python project's or a Java/Kotlin module's missing return type is
+/// unit/void, or not comparable by anything.
+fn typescript_api(api: &PackageApi) -> bool {
+    !crate::core_envs::all().iter().any(|e| e.reads_api_of(&api.main_file))
 }
 
 const PROBE_REASON: &str = "type left to inference";
@@ -4440,6 +4695,13 @@ pub fn settle_probes(changes: &mut std::collections::BTreeMap<String, Vec<ApiCha
                 }
                 // (internal API left uncompared: not said - it isn't consumer API)
                 REVIEW if c.reason.as_deref() == Some(INTERNAL_PROBE_REASON) => false,
+                // an export naming a changed declaration that TypeScript didn't compare: the change itself is listed
+                REVIEW if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_PROBE_PREFIX)) => false,
+                // one it found changed through that declaration: a change of its own, its reason saying through what
+                _ if c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL) || r.strip_prefix(&format!("{INTERNAL_LABEL}: ")).is_some_and(|r| r.starts_with(DEPENDENT_LABEL))) => {
+                    c.probe = false;
+                    true
+                }
                 _ => {
                     c.probe = false;
                     // (the types are in before/after: the reason without them)
@@ -4626,14 +4888,25 @@ fn tsconfig_above(root: &Path, dir: &Path) -> Option<PathBuf> {
 /// exports left to inference compared through the types TypeScript infers for them. Needs node and the workspace
 /// installed; without them the syntax verdicts stand, and the pass says why. What `bitx api --diff` runs.
 pub fn refine_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    refine(ws, changes, true)
+    refine(ws, changes, true, &mut |_, _| {})
 }
 
 /// `refine_with_typescript` for `bitx status`: the same verdicts for the changes syntax left to review, but only for
 /// the components that have one (no inferred exports probed: a component whose syntax verdict is settled costs
 /// nothing), and from the cache when nothing that decides them changed since the last run.
 pub fn refine_reviews_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    refine(ws, changes, false)
+    refine(ws, changes, false, &mut |_, _| {})
+}
+
+/// The verdicts as they stand before TypeScript runs, and the components it's about to judge (`refine_reviews_live`).
+pub type BeforeJudging<'a> = dyn FnMut(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &std::collections::BTreeSet<crate::models::ComponentId>) + 'a;
+
+/// `refine_reviews_with_typescript`, telling `before_judging` - once the cached verdicts are in and before TypeScript
+/// starts on the rest - each component's changes as they stand (cached verdicts, else syntax's) and which components
+/// TypeScript is about to judge: what a terminal shows while it runs. Not called when there's nothing to judge. The
+/// verdicts it ends with are `refine_reviews_with_typescript`'s.
+pub fn refine_reviews_live(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], before_judging: &mut BeforeJudging) -> TypesPass {
+    refine(ws, changes, false, before_judging)
 }
 
 /// What a component's TypeScript verdicts were, cached under `<scope>/cache/api-types/`.
@@ -4645,53 +4918,88 @@ struct JudgedEntry {
     uncompared: Vec<String>,
 }
 
-/// Everything in the workspace a TypeScript verdict can depend on, fingerprinted: the components' files (size and
-/// modification time - an edit anywhere, a dependency's included, is a new fingerprint), `.bitmap` (the versions
-/// compared against), the lockfiles and configs that decide what's installed, and the TypeScript it runs.
+/// Everything in the workspace a TypeScript verdict can depend on, fingerprinted: the components' files TypeScript
+/// can read (code, declarations and JSON - not their styles, docs or linter configs), by content - an edit anywhere,
+/// a dependency's included, is a new fingerprint, a rewrite to the same content isn't (an install rewriting the
+/// components' generated configs) - `.bitmap` (the versions compared against), the lockfiles and configs that decide
+/// what's installed, and the TypeScript it runs. Contents come through the workspace's stat cache: a file whose stat
+/// didn't change isn't read again.
 fn types_fingerprint(ws: &crate::workspace::Workspace, bitmap: &crate::workspace::BitMap, probes: bool) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(TYPES_SCRIPT.as_bytes());
-    h.update(format!("{API_CACHE_VERSION}\0{probes}\0").as_bytes());
+    h.update(format!("{API_CACHE_VERSION}\0{}\0{probes}\0", crate::workspace::stat_cache::build_stamp()).as_bytes());
     for f in [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "package.json", "tsconfig.json", "workspace.jsonc", "node_modules/typescript/package.json"] {
         h.update(f.as_bytes());
         h.update(std::fs::read(ws.root.join(f)).unwrap_or_default());
     }
-    fn walk(dir: &Path, h: &mut Sha256) {
+    let cache = if ws.scope_path.is_dir() {
+        crate::workspace::stat_cache::StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache"))
+    } else {
+        crate::workspace::stat_cache::StatCache::disabled()
+    };
+    // what TypeScript reads: code and declarations, and JSON (package.json, tsconfig.json, an imported .json) - a
+    // dotfile (.eslintrc.json, .prettierrc.json) isn't imported
+    let read_by_typescript = |p: &Path| is_code(p) || (p.extension().is_some_and(|e| e == "json") && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, wanted: &(dyn Fn(&Path) -> bool + Sync)) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
+        for e in rd.flatten() {
             let name = e.file_name();
             if matches!(name.to_str(), Some("node_modules" | "dist" | ".git")) {
                 continue;
             }
-            let Ok(meta) = e.metadata() else { continue };
-            if meta.is_dir() {
-                walk(&e.path(), h);
-            } else {
-                let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
-                h.update(format!("{}\0{}\0{mtime}\0", e.path().display(), meta.len()).as_bytes());
+            let path = e.path();
+            // (a link followed, as reading its metadata does)
+            let is_dir = e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && path.is_dir()));
+            if is_dir {
+                walk(&path, out, wanted);
+            } else if wanted(&path) {
+                out.push(path);
             }
         }
     }
     let mut dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
     dirs.sort();
     dirs.dedup();
-    for d in dirs {
-        walk(&ws.root.join(d), &mut h);
+    // (the components walked in parallel: on a large workspace, listing their directories is most of the time)
+    use rayon::prelude::*;
+    let mut files: Vec<PathBuf> = dirs
+        .par_iter()
+        .flat_map_iter(|d| {
+            let mut out = Vec::new();
+            walk(&ws.root.join(d), &mut out, &read_by_typescript);
+            out
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    // each file's content hash, the unchanged ones from the stat cache (in parallel: a stat each)
+    let hashed: Vec<(String, String)> = files
+        .par_iter()
+        .map(|path| {
+            let rel = path.strip_prefix(&ws.root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+            let content = cache.hash(&rel, path).unwrap_or_default();
+            (rel, content)
+        })
+        .collect();
+    for (rel, content) in hashed {
+        h.update(format!("{rel}\0{content}\0").as_bytes());
     }
+    let _ = cache.save();
     format!("{:x}", h.finalize())
 }
 
-/// The cached verdicts in `dir`, by key
+/// The cached verdicts in `dir`, by key (none under `BITX_NO_CACHE=1`)
 fn read_judged(dir: &Path, key: &str) -> Option<JudgedEntry> {
+    if crate::workspace::stat_cache::no_cache() {
+        return None;
+    }
     serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()
 }
 
 /// Caches `entry` under `key` in `dir`, dropping entries not used for a week (every edit makes new keys)
 fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
-    if std::fs::create_dir_all(dir).is_err() {
+    if crate::workspace::stat_cache::no_cache() || std::fs::create_dir_all(dir).is_err() {
         return;
     }
     let file = dir.join(format!("{key}.json"));
@@ -4707,7 +5015,7 @@ fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
     }
 }
 
-fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool) -> TypesPass {
+fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, before_judging: &mut BeforeJudging) -> TypesPass {
     if changes.iter().all(|(_, c)| c.is_none()) {
         return TypesPass::default();
     }
@@ -4731,6 +5039,21 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     let mut by_id: std::collections::BTreeMap<String, Vec<ApiChange>> = std::collections::BTreeMap::new();
     // without the workspace installed: the exports left to inference can't be compared - said, not hidden
     let mut not_installed: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    // the workspace's component packages, and which of them differ from their versions (each checked once)
+    let packages = workspace_packages_at(&ws.root, &bitmap.entries);
+    let mut modified_memo: HashMap<String, Option<crate::models::Version>> = HashMap::new();
+    // first what decides each component's verdicts, and whether an earlier run judged them already (cheap); then, for
+    // the rest, their old versions written and read, and TypeScript run over them (what takes the time)
+    struct Todo<'a> {
+        id: &'a crate::models::ComponentId,
+        e: &'a crate::workspace::BitMapEntry,
+        list: &'a Vec<ApiChange>,
+        new_dir: PathBuf,
+        now: Option<PackageApi>,
+        deps: Option<Vec<(String, crate::models::Version)>>,
+        v: crate::models::Version,
+    }
+    let mut todo: Vec<Todo> = Vec::new();
     for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
         let has_review = list.iter().any(|x| x.verdict == REVIEW);
         if !probes && !has_review {
@@ -4740,7 +5063,11 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         let new_dir = ws.root.join(e.root_dir());
         let now = if probes { Some(package_api(&id.to_string(), &new_dir, e.main_file())) } else { None };
         let has_inferred = now.as_ref().is_some_and(|now| !inferred_names(now).is_empty());
-        if !has_review && !has_inferred {
+        // the workspace components it imports that changed since their versions: its own types may have changed
+        // through theirs, its text the same (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed) - here
+        // only when they're all there is to compare, else once it's judged (a cached verdict doesn't need them)
+        let deps = (!has_review && !has_inferred).then(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
+        if deps.as_ref().is_some_and(|d| d.is_empty()) {
             continue;
         }
         let Some(v) = crate::models::ModelComponent::load(&repo, id)
@@ -4767,16 +5094,59 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
             continue;
         }
         keys.push((id.to_string(), key, list.clone()));
+        todo.push(Todo { id, e, list, new_dir, now, deps, v });
+    }
+    if !todo.is_empty() {
+        let standing: std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>> = changes
+            .iter()
+            .filter_map(|(id, c)| {
+                let c = c.as_ref()?;
+                Some((id.clone(), hits.get(&id.to_string()).map(|h| h.changes.clone()).unwrap_or_else(|| c.iter().filter(|x| !x.probe).cloned().collect())))
+            })
+            .collect();
+        let judging: std::collections::BTreeSet<crate::models::ComponentId> = todo.iter().map(|t| t.id.clone()).collect();
+        before_judging(&standing, &judging);
+    }
+    for Todo { id, e, list, new_dir, now, deps, v } in todo {
         let now = now.unwrap_or_else(|| package_api(&id.to_string(), &new_dir, e.main_file()));
+        let deps = deps.unwrap_or_else(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
         let old_dir = cache.join(&v.hash[..v.hash.len().min(16)]).join(e.root_dir());
         let t = std::time::Instant::now();
         let Some(old_main) = write_version(&repo, &v, &old_dir) else { continue };
+        // the old version's imports of those components resolve to their versions too, not to the edited files: next
+        // to it, under its tree's node_modules (found before the workspace's)
+        let old_root = cache.join(&v.hash[..v.hash.len().min(16)]);
+        let mut written: HashMap<String, PathBuf> = HashMap::new();
+        for (name, dv) in &deps {
+            let dir = old_root.join("node_modules").join(name);
+            if let Some(main) = write_version(&repo, dv, &dir) {
+                before_package_json(&dir, name, &main);
+                // (its own imports resolve as the workspace's copy of it resolves them)
+                if let Some((_, pdir)) = packages.dirs.iter().find(|(n, _)| n == name) {
+                    mirror_node_modules(&pdir.join("node_modules"), &dir.join("node_modules"), &HashMap::new());
+                }
+                written.insert(name.clone(), dir);
+            }
+        }
+        // a package with node_modules of its own (pnpm's isolated layout): the old tree gets the same links, the old
+        // versions of the changed imports in their place
+        if new_dir.join("node_modules").is_dir() {
+            mirror_node_modules(&new_dir.join("node_modules"), &old_dir.join("node_modules"), &written);
+        }
+        if !deps.is_empty() {
+            crate::progress::log(&format!("api types: {id}'s old version imports the old versions of {}", deps.iter().map(|(n, d)| format!("{n} ({})", &d.hash[..d.hash.len().min(8)])).collect::<Vec<_>>().join(", ")));
+        }
         let before = package_api(&id.to_string(), &old_dir, &old_main);
         crate::progress::log(&format!("api types: old version of {id} written and read in {:?}", t.elapsed()));
         let mut list = list.clone();
-        if probes {
-            list.extend(inferred_probes(&before, &now));
+        let mut extra = typescript_probes(&before, &now, &list, probes);
+        // every export reading the same, when a component it imports changed: compared through the types it names
+        if !deps.is_empty() {
+            let via: Vec<&str> = deps.iter().map(|(n, _)| n.as_str()).collect();
+            let taken: HashSet<String> = list.iter().chain(extra.iter()).map(|c| c.name.clone()).collect();
+            extra.extend(import_probes(&before, &now, &taken, &via.join("`, `")));
         }
+        list.extend(extra);
         if list.iter().any(|x| x.verdict == REVIEW) {
             items.extend(typescript_items(&ws.root, &cache.join(&v.hash[..v.hash.len().min(16)]), &id.to_string(), &before, &old_dir, &now, &new_dir, &list));
             by_id.insert(id.to_string(), list);
@@ -4877,10 +5247,13 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
 pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Value>, changes: &mut std::collections::BTreeMap<String, Vec<ApiChange>>) -> TypesPass {
     let mut pass = TypesPass::default();
     if items.is_empty() {
-        // (only a JS/TS package's review is TypeScript's to settle: a crate's isn't helped by installing the workspace)
+        // (only a JS/TS package's review is TypeScript's to settle: a crate's, a Python project's or a Java module's
+        // isn't helped by installing the workspace)
         let dirs: std::collections::HashMap<String, String> = ws.bitmap().map(|b| b.entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect()).unwrap_or_default();
-        let is_crate = |d: &String| ws.root.join(d).join("Cargo.toml").is_file() && !ws.root.join(d).join("package.json").is_file();
-        let typescript_review = changes.iter().any(|(id, cs)| cs.iter().any(|c| c.verdict == REVIEW) && dirs.get(id).is_none_or(|d| !is_crate(d)));
+        let typescript_review = changes.iter().any(|(id, cs)| {
+            cs.iter().any(|c| c.verdict == REVIEW)
+                && dirs.get(id).is_none_or(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)).is_none())
+        });
         if typescript_review && !ws.root.join("node_modules").is_dir() {
             pass.skipped = Some("the workspace isn't installed (bitx install)".into());
         }
@@ -4955,12 +5328,18 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
         let Some(list) = changes.get_mut(id) else { continue };
         for c in list.iter_mut().filter(|c| c.name == name && c.verdict == REVIEW) {
             let internal_probe = c.probe && c.reason.as_deref() == Some(INTERNAL_PROBE_REASON);
+            // (an export judged for the changed declaration its type names: its reason says which)
+            let via = c.reason.as_deref().filter(|_| c.probe).and_then(|r| r.strip_prefix(DEPENDENT_PROBE_PREFIX)).map(|v| v.trim_end_matches('`').to_string());
             apply_typescript_verdict(c, verdict, r["reason"].as_str());
+            if let (Some(via), true) = (via, c.verdict != COMPATIBLE) {
+                c.reason = Some(format!("{DEPENDENT_LABEL}{via}`: {}", c.reason.clone().unwrap_or_default()));
+            }
             if internal_probe && c.verdict != COMPATIBLE {
                 label_internal(c);
             }
-            // a type left to inference reads the same in both: what TypeScript resolved is what changed
-            if c.probe {
+            // a type left to inference reads the same in both: what TypeScript resolved is what changed (an export
+            // changed through a declaration it names keeps its own declaration: the reason says through what)
+            if c.probe && !c.reason.as_deref().is_some_and(|r| r.starts_with(DEPENDENT_LABEL)) {
                 c.before = r["before"].as_str().map(String::from).or(c.before.take());
                 c.after = r["after"].as_str().map(String::from).or(c.after.take());
             }
@@ -4999,28 +5378,38 @@ fn apply_typescript_verdict(c: &mut ApiChange, verdict: &str, reason: Option<&st
 }
 
 /// A version's API, from the scope's cache when it's been extracted before: a version never changes, so its API
-/// is extracted once (`<scope>/cache/api/<hash>.json`, keyed by the extractor's own version too).
+/// is extracted once (`<scope>/cache/api/<hash>.json`, keyed by the extractor's own version too, and stamped with the
+/// bitx that extracted it - another build extracts it again). Not under `BITX_NO_CACHE=1`.
 fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v: &crate::models::Version) -> Option<PackageApi> {
+    #[derive(Serialize, Deserialize)]
+    struct Stamped {
+        stamp: String,
+        api: PackageApi,
+    }
+    let no_cache = crate::workspace::stat_cache::no_cache();
+    let stamp = crate::workspace::stat_cache::build_stamp();
     let file = scope.join("cache").join("api").join(format!("{}-{}.json", API_CACHE_VERSION, v.hash));
-    if let Some(api) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<PackageApi>(&b).ok()) {
-        return Some(api);
+    if let Some(cached) = std::fs::read(&file).ok().filter(|_| !no_cache).and_then(|b| serde_json::from_slice::<Stamped>(&b).ok()).filter(|c| c.stamp == stamp) {
+        return Some(cached.api);
     }
     let api = version_api(repo, id, v)?;
     // a version whose files couldn't all be read isn't cached: the next run tries again
-    if api.problems.is_empty() {
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-            let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
-            if std::fs::write(&tmp, serde_json::to_vec(&api).unwrap_or_default()).is_ok() {
-                let _ = std::fs::rename(&tmp, &file);
-            }
+    if !api.problems.is_empty() || no_cache {
+        return Some(api);
+    }
+    let stamped = Stamped { stamp: stamp.to_string(), api };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let tmp = file.with_extension(format!("tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, serde_json::to_vec(&stamped).unwrap_or_default()).is_ok() {
+            let _ = std::fs::rename(&tmp, &file);
         }
     }
-    Some(api)
+    Some(stamped.api)
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v14";
+const API_CACHE_VERSION: &str = "v16";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {

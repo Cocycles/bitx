@@ -82,8 +82,6 @@ pub struct CompileReport {
     pub host_files: usize,
     /// env → (profile label, components)
     pub envs: BTreeMap<String, (String, usize)>,
-    /// Cargo crates built with `cargo build` (names, whether it succeeded)
-    pub cargo: Option<(Vec<String>, bool)>,
     pub ms: u128,
 }
 
@@ -108,7 +106,8 @@ pub fn compile(ws: &Workspace, only: &[String], force: bool) -> Result<CompileRe
 pub fn warm_host(ws: &Workspace, host: &crate::env_host::EnvHost) {
     let (Ok(repo), Ok(bitmap)) = (Repository::open(&ws.scope_path), ws.bitmap()) else { return };
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, &[]);
     // (one job per compiler: envs of different versions often share one package)
     let mut sent = std::collections::HashSet::new();
@@ -149,35 +148,24 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let all_dirs: Vec<String> = entries.iter().map(|e| e.root_dir().to_string()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     report.components = targets.len();
-    // Cargo crates: built by cargo, once, not by the JS pipeline
-    let (crates, targets): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| ws.root.join(&t.root_dir).join("Cargo.toml").is_file());
-    if !crates.is_empty() {
-        let names: Vec<String> = crates.iter().filter_map(|t| crate::cargo::crate_name(&ws.root.join(&t.root_dir))).collect();
-        let mut args = vec!["build".to_string()];
-        for n in &names {
-            args.push("-p".into());
-            args.push(n.clone());
+    // crates, Python projects, Java modules: built by their core env's toolchain, once per env, not by the JS
+    // pipeline (a missing toolchain fails its components, not the rest of the workspace)
+    let mut targets = targets;
+    for env in crate::core_envs::all() {
+        let (mine, rest): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| crate::core_envs::for_dir(&ws.root, &ws.root.join(&t.root_dir)).is_some_and(|e| e.toolchain() == env.toolchain()));
+        targets = rest;
+        if mine.is_empty() {
+            continue;
         }
-        // a missing toolchain fails the crates, not the rest of the workspace
-        let ok = match crate::cargo::run(&ws.root, &args) {
-            Ok(ok) => {
-                if !ok {
-                    for t in &crates {
-                        report.errors.push((t.id.clone(), "cargo build failed (see its output above)".into()));
-                    }
-                }
-                ok
+        let dirs: Vec<String> = mine.iter().map(|t| t.root_dir.clone()).collect();
+        let failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+        for t in &mine {
+            if let Some((_, why)) = failed.iter().find(|(d, _)| *d == t.root_dir) {
+                report.errors.push((t.id.clone(), why.clone()));
             }
-            Err(e) => {
-                for t in &crates {
-                    report.errors.push((t.id.clone(), format!("{e:#}")));
-                }
-                false
-            }
-        };
-        report.compiled += if ok { crates.len() } else { 0 };
-        report.envs.insert("cargo".into(), ("cargo build".into(), crates.len()));
-        report.cargo = Some((names, ok));
+        }
+        report.compiled += mine.len() - failed.len();
+        report.envs.insert(env.toolchain().name().into(), (env.compile_label(ws).into(), mine.len()));
     }
 
     // workspace envs first: their components' compiler setup is read from the envs' compiled dist. And what the envs
@@ -209,14 +197,22 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
     let mut profiles = make_profiles(ws, &nm, &entries, &targets);
     // an env whose compiler() bitx found nowhere in its class chain (one it couldn't follow) is asked itself: a
     // component its env can compile is never skipped as having no compiler
+    // and the package directory an env's own compiler writes into (legacy's compiler.getDistDir(): a VS Code
+    // extension's esbuild compiler writes `out`), when it isn't `dist`
+    let mut dist_dirs: HashMap<(String, String), String> = HashMap::new();
     for ((env, version), p) in profiles.iter_mut() {
         // (and one whose compiler bitx can't read - a tsconfig it can't find: the env answers for itself)
         let unread = matches!(p.kind, CompilerKind::NoCompiler | CompilerKind::Unreadable(_));
-        let Some(main) = p.env_dir.as_deref().filter(|_| unread).and_then(env_main_file) else { continue };
+        let Some(main) = p.env_dir.as_deref().filter(|_| unread || p.kind == CompilerKind::Env).and_then(env_main_file) else { continue };
         if let Ok(r) = host.call(json!({ "type": "env-compiler-probe", "envId": env, "envVersion": version, "envMain": main, "rootDir": ws.root })) {
             if r["compiler"].as_bool() == Some(true) {
-                p.kind = CompilerKind::Env;
-                p.label = "the env's own compiler (env host)".into();
+                if unread {
+                    p.kind = CompilerKind::Env;
+                    p.label = "the env's own compiler (env host)".into();
+                }
+                if let Some(d) = r["distDir"].as_str().filter(|d| *d != "dist") {
+                    dist_dirs.insert((env.clone(), version.clone()), d.to_string());
+                }
             }
         }
     }
@@ -269,7 +265,8 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
                     t.id
                 ));
             }
-            let dist = pkg_dir.join("dist");
+            let dist_dir = t.env.as_ref().and_then(|k| dist_dirs.get(k)).map(String::as_str).unwrap_or("dist");
+            let dist = pkg_dir.join(dist_dir);
             // cache key: compiler profile + every file's path and content
             let mut h = format!("rev{COMPILER_REV}\n{:?}\n", profile.kind);
             if let CompilerKind::Babel { config } = &profile.kind {
@@ -314,7 +311,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
             still_linked()?;
             // the package's file links follow the component's files: a removed source file leaves no dangling link
             // (a dev server or tsc would trip over it), a new one is linked
-            prune_package_links(&pkg_dir, &src_root, &files);
+            prune_package_links(&pkg_dir, &src_root, &files, dist_dir);
             let tmp = pkg_dir.join(format!(".dist-{}", uuid::Uuid::new_v4().simple()));
             let swapped = (|| -> Result<(usize, usize)> {
                 let (n_files, n_copied) = if profile.kind == CompilerKind::Env {
@@ -473,7 +470,8 @@ fn select(ws: &Workspace, e: &crate::workspace::BitMapEntry, only: &[String]) ->
 pub(crate) fn component_envs(ws: &Workspace) -> Result<Vec<(ComponentId, String, Option<(String, String)>)>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     Ok(make_targets(ws, &repo, &entries, &[]).into_iter().map(|t| (t.id, t.root_dir, t.env)).collect())
 }
 
@@ -980,7 +978,8 @@ pub(crate) fn typescript_targets(ws: &Workspace, only: &[String]) -> Result<Vec<
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets
@@ -1001,7 +1000,8 @@ pub(crate) fn env_compilers(ws: &Workspace, only: &[String]) -> Result<Vec<EnvCo
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let nm = ws.root.join("node_modules");
-    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane()).collect();
+    // (a crate, a Python project, a Java module: its own toolchain's, never a JavaScript env's - no Node, no Bit runtime)
+    let entries: Vec<_> = bitmap.entries.iter().filter(|e| e.root_dir() != "." && e.is_available_on_current_lane() && crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_none()).collect();
     let targets = make_targets(ws, &repo, &entries, only);
     let profiles = make_profiles(ws, &nm, &entries, &targets);
     Ok(targets
@@ -1933,9 +1933,10 @@ fn sync_dir(from: &Path, to: &Path) -> Result<()> {
 }
 
 /// The links in a component's package directory (`node_modules/<pkg>/<file>` → its source file) made to match its
-/// files: links to files the component no longer has are removed, new files are linked. dist, node_modules and
-/// package.json are the package's own and stay.
-fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspace::files::ComponentFile]) {
+/// files: links to files the component no longer has are removed, new files are linked. dist (and the env compiler's
+/// own dist dir, `dist_dir`), node_modules and package.json are the package's own and stay.
+fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspace::files::ComponentFile], dist_dir: &str) {
+    let dist_top = dist_dir.split('/').next().unwrap_or("dist");
     let wanted: std::collections::HashSet<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
     let mut stack = vec![pkg_dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -1944,7 +1945,7 @@ fn prune_package_links(pkg_dir: &Path, src_root: &Path, files: &[crate::workspac
             let path = e.path();
             let Ok(rel) = path.strip_prefix(pkg_dir) else { continue };
             let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if d == pkg_dir && (rel_s == "dist" || rel_s == "node_modules" || rel_s == "package.json" || rel_s.starts_with(".dist-")) {
+            if d == pkg_dir && (rel_s == "dist" || rel_s == dist_top || rel_s == "node_modules" || rel_s == "package.json" || rel_s.starts_with(".dist-")) {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };

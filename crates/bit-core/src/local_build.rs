@@ -236,6 +236,31 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
     if versions.is_empty() {
         return Ok(report);
     }
+    // crates, Python projects, Java modules: built by their own toolchains (`build_core`), never through a JavaScript
+    // env's pipeline - the rest as before
+    let bitmap = ws.bitmap()?;
+    let dir_of = |id: &ComponentId| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
+    let (core, versions): (Vec<(ComponentId, String)>, Vec<(ComponentId, String)>) =
+        versions.into_iter().partition(|(id, _)| dir_of(id).is_some_and(|d| crate::core_envs::for_dir(&ws.root, &ws.root.join(&d)).is_some()));
+    if !core.is_empty() {
+        let items: Vec<(ComponentId, String, String)> = core.iter().filter_map(|(id, h)| Some((id.clone(), h.clone(), dir_of(id)?))).collect();
+        // (a pipeline skipping tests: every task but the tests)
+        let only: Vec<String> = match &opts.pipeline {
+            Some(p) if p.skip_tests => ["install", "fetch", "compile", "build", "wheel", "jar", "crate"].iter().map(|s| s.to_string()).collect(),
+            _ => Vec::new(),
+        };
+        let mut core_report = build_core(ws, &items, &only)?;
+        if versions.is_empty() {
+            core_report.ms = t0.elapsed().as_millis();
+            return Ok(core_report);
+        }
+        let mut rest = build(ws, &versions, opts)?;
+        rest.built.extend(core_report.built);
+        rest.failed.extend(core_report.failed);
+        rest.tasks.extend(core_report.tasks);
+        rest.ms = t0.elapsed().as_millis();
+        return Ok(rest);
+    }
     if let Some(p) = &opts.pipeline {
         let mut report = full_pipeline(ws, &repo, &versions, p)?;
         report.ms = t0.elapsed().as_millis();
@@ -1347,4 +1372,350 @@ mod tests {
         assert_eq!(r.tasks[1].label(), "[Tester: JestTest]");
         assert_eq!(TaskRun { aspect: "teambit.pkg/pkg".into(), ..r.tasks[1].clone() }.label(), "[Pkg: JestTest]");
     }
+}
+
+// ---- core envs -------------------------------------------------------------------------------------------------
+
+/// The builds of components a core env builds (crates, Python projects, Java modules: `items` are (component, its
+/// Version hash, its rootDir in the workspace)), by their env's own toolchain - compile, the tests of those that have
+/// test files, the isolated build - each Version recording its pipeline report and its artifact (a wheel, a jar) as
+/// the builder records them. Grouped by env: one compile and one test run per env.
+/// `only`: run just these tasks (sign's `--tasks`: `test`, `python:test`), the others recorded as skipped; empty: all.
+pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only: &[String]) -> Result<BuildReport> {
+    let t0 = Instant::now();
+    let mut report = BuildReport::default();
+    let repo = Repository::open(&ws.scope_path)?;
+    let out_root = ws.root.join(".bitx-core-build");
+    let mut groups: Vec<(&'static dyn crate::core_envs::CoreEnv, Vec<&(ComponentId, String, String)>)> = Vec::new();
+    for item in items {
+        let Some(env) = crate::core_envs::for_dir(&ws.root, &ws.root.join(&item.2)) else { continue };
+        match groups.iter_mut().find(|(e, _)| e.toolchain() == env.toolchain()) {
+            Some((_, list)) => list.push(item),
+            None => groups.push((env, vec![item])),
+        }
+    }
+    // (projects resolved by different locks - independent Python projects, each with its own uv.lock - pin packages at
+    // different versions: each set that agrees gets its own environment and run)
+    let graph_of = |hash: &str| -> Option<Value> {
+        let v = Version::load(&repo, hash).ok()??;
+        let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+        (g["schemaVersion"] == "bitx/1").then_some(g)
+    };
+    let run_dirs: std::collections::HashMap<String, String> = items.iter().map(|(id, _, d)| (id.to_string(), d.clone())).collect();
+    let mut split: Vec<(&'static dyn crate::core_envs::CoreEnv, Vec<&(ComponentId, String, String)>)> = Vec::new();
+    for (env, list) in groups {
+        let mut sets: Vec<(Vec<&(ComponentId, String, String)>, std::collections::HashSet<String>)> = Vec::new();
+        for item in list {
+            let needed = graph_of(&item.1).and_then(|g| env.needed_packages(std::slice::from_ref(&g), true));
+            let Some(needed) = needed else {
+                match sets.first_mut() {
+                    Some(s) => s.0.push(item),
+                    None => sets.push((vec![item], Default::default())),
+                }
+                continue;
+            };
+            match sets.iter_mut().find(|(_, have)| !crate::python::packages_conflict(have, &needed)) {
+                Some((items, have)) => {
+                    items.push(item);
+                    have.extend(needed);
+                }
+                None => sets.push((vec![item], needed)),
+            }
+        }
+        split.extend(sets.into_iter().map(|(items, _)| (env, items)));
+    }
+    for (env, list) in split {
+        let lang = env.toolchain().name();
+        let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
+        let mut errors: std::collections::HashMap<&str, Vec<(String, String)>> = std::collections::HashMap::new();
+        let task = |name: &str, start: u64, failed: &[(String, String)], skipped: Option<String>| TaskRun {
+            aspect: lang.to_string(),
+            name: name.to_string(),
+            description: format!("{} {name}", env.toolchain().language()),
+            env: None,
+            start,
+            end: now(),
+            components: list.iter().map(|(id, _, d)| (id.clone(), failed.iter().filter(|(fd, _)| fd == d).map(|(_, why)| why.clone()).collect())).collect(),
+            skipped,
+            native: true,
+        };
+        let out = out_root.join(lang);
+        let wants = |name: &str| only.is_empty() || only.iter().any(|t| t == name || *t == format!("{lang}:{name}"));
+        let not_asked = "not among --tasks".to_string();
+        let mut build_how: &str = "build";
+        if env.toolchain() == crate::toolchain::Toolchain::Cargo {
+            // crates: laid out from their versions (their recorded Cargo.toml, the workspace crates their graphs
+            // name, a Cargo.lock from the graphs) and built there with cargo - nothing of the repository needed
+            build_how = "crate";
+            let targets: Vec<(ComponentId, String)> = list.iter().map(|(id, h, _)| (id.clone(), h.clone())).collect();
+            let laid = crate::cargo::lay_out_from_versions(&repo, &targets, &out_root.join("cargo-workspace"));
+            let crate_of = |id: &ComponentId| laid.as_ref().ok().and_then(|l| l.targets.iter().find(|(c, _)| c == id).map(|(_, n)| n.clone()));
+            // each task, crate by crate (a failure is its own crate's): cargo's output to the terminal
+            let run = |name: &str, args: &dyn Fn(&str) -> Vec<String>, report: &mut BuildReport, errors: &mut std::collections::HashMap<&str, Vec<(String, String)>>| {
+                let start = now();
+                if !wants(name) {
+                    report.tasks.push(task(name, start, &[], Some(not_asked.clone())));
+                    return;
+                }
+                let failed: Vec<(String, String)> = match &laid {
+                    Err(e) => list.iter().map(|(_, _, d)| (d.clone(), format!("{e:#}"))).collect(),
+                    Ok(l) => list
+                        .iter()
+                        .filter_map(|(id, _, d)| {
+                            let krate = crate_of(id)?;
+                            // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
+                            let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
+                            (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
+                        })
+                        .collect(),
+                };
+                report.tasks.push(task(name, start, &failed, None));
+                errors.insert(match name { "fetch" => "install", "build" => "compile", "test" => "test", _ => "build" }, failed);
+            };
+            // (fetch prunes the lock to what these crates use - the graphs carry the whole workspace's feature
+            // edges - keeping every locked version; anything it needed beyond the graphs fails the build)
+            run("fetch", &|_| vec!["fetch".into()], &mut report, &mut errors);
+            if let Ok(l) = &laid {
+                let extra = l.unrecorded();
+                if !extra.is_empty() {
+                    let why = format!("the build needs packages its version's graph didn't record: {}", extra.join(", "));
+                    if let Some(e) = errors.get_mut("install") {
+                        e.extend(list.iter().map(|(_, _, d)| (d.clone(), why.clone())));
+                    }
+                }
+            }
+            run("build", &|k| vec!["build".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            run("test", &|k| vec!["test".into(), "--locked".into(), "-p".into(), k.into()], &mut report, &mut errors);
+            // (its package without a lockfile: packaging resolves one against crates.io, where a workspace crate it
+            // depends on isn't - its exact dependencies are its version's graph)
+            // (a crate depending on git crates with no version builds and tests, but isn't packaged: its step says why)
+            let unpackable: Vec<String> = laid.as_ref().ok().map(|l| l.targets.iter().filter_map(|(_, k)| l.unpackable(k)).collect()).unwrap_or_default();
+            if laid.is_ok() && !unpackable.is_empty() && unpackable.len() == list.len() {
+                let start = now();
+                report.tasks.push(task("crate", start, &[], Some(unpackable.join("; "))));
+                errors.insert("build", Vec::new());
+            } else {
+                run("crate", &|k| {
+                    if laid.as_ref().ok().and_then(|l| l.unpackable(k)).is_some() {
+                        // (one of several: packaging it would fail; `cargo --version` stands in, a no-op)
+                        return vec!["--version".into()];
+                    }
+                    vec!["package".into(), "--no-verify".into(), "--exclude-lockfile".into(), "--allow-dirty".into(), "-p".into(), k.into()]
+                }, &mut report, &mut errors);
+            }
+            // each crate's package as its artifact
+            if let Ok(l) = &laid {
+                for (id, krate) in &l.targets {
+                    let dest = out.join(id.name.replace('/', "-"));
+                    let _ = std::fs::create_dir_all(&dest);
+                    for e in std::fs::read_dir(l.dir.join("target/package")).into_iter().flatten().flatten() {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
+                            let _ = std::fs::copy(e.path(), dest.join(&n));
+                        }
+                    }
+                }
+            }
+        } else {
+            // (the repository's ignore rules a build backend read above each project, from its version's graph: in the
+            // project's own .gitignore, as they applied where it was built)
+            for (_, hash, dir) in &list {
+                let Some(rules) = graph_of(hash).and_then(|g| g["manifests"][".gitignore"].as_str().map(String::from)) else { continue };
+                let p = ws.root.join(dir).join(".gitignore");
+                let own = std::fs::read_to_string(&p).unwrap_or_default();
+                if !own.contains(rules.trim()) {
+                    let _ = std::fs::write(&p, if own.is_empty() { rules } else { format!("{}\n{rules}", own.trim_end()) });
+                }
+            }
+            // install: exactly what each version's graph recorded, where the env can (else its regular install)
+            let start = now();
+            if wants("install") {
+                let install_failed = install_core(ws, &repo, env, &list, &run_dirs, &out_root, wants("test"));
+                report.tasks.push(task("install", start, &install_failed, None));
+                errors.insert("install", install_failed);
+            } else {
+                report.tasks.push(task("install", start, &[], Some(not_asked.clone())));
+            }
+            // compile
+            let start = now();
+            if wants("compile") {
+                let compile_failed = env.compile(ws, &dirs).unwrap_or_else(|e| dirs.iter().map(|d| (d.clone(), format!("{e:#}"))).collect());
+                report.tasks.push(task("compile", start, &compile_failed, None));
+                errors.insert("compile", compile_failed);
+            } else {
+                report.tasks.push(task("compile", start, &[], Some(not_asked.clone())));
+            }
+            // tests: the components with test files, in one run
+            let start = now();
+            let with_tests: Vec<(String, Vec<String>)> = list.iter().filter_map(|(_, _, d)| {
+                let specs = test_files(env, &ws.root.join(d));
+                (!specs.is_empty()).then(|| (d.clone(), specs.into_iter().map(|s| format!("{d}/{s}")).collect()))
+            }).collect();
+            let test_failed: Vec<(String, String)> = if with_tests.is_empty() || !wants("test") {
+                Vec::new()
+            } else {
+                match env.test_ready(ws).and_then(|_| env.test(ws, &with_tests)) {
+                    Ok(true) => Vec::new(),
+                    Ok(false) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{} failed (see its output above)", env.test_label(ws)))).collect(),
+                    Err(e) => with_tests.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
+                }
+            };
+            let skipped = if !wants("test") { Some(not_asked.clone()) } else { with_tests.is_empty().then(|| "no test files".to_string()) };
+            report.tasks.push(task("test", start, &test_failed, skipped));
+            errors.insert("test", test_failed);
+            // the isolated build: each component's artifact
+            let start = now();
+            let named: Vec<(String, String)> = list.iter().map(|(id, _, d)| (d.clone(), id.name.replace('/', "-"))).collect();
+            let mut built: Vec<crate::core_envs::Built> = Vec::new();
+            // (the artifact step: `wheel`, `jar`, `build`)
+            let artifact_asked = ["build", "wheel", "jar"].iter().any(|n| wants(n));
+            if !artifact_asked {
+                report.tasks.push(task("build", start, &[], Some(not_asked.clone())));
+                errors.insert("build", Vec::new());
+            }
+            let build_failed: Vec<(String, String)> = if !artifact_asked { Vec::new() } else { match env.build(ws, &named, &out, &mut |b| built.push(b)) {
+                Ok(()) => named.iter().filter(|(_, n)| built.iter().any(|b| b.name == *n && !b.ok)).map(|(d, _)| (d.clone(), "its build failed (see its output above)".to_string())).collect(),
+                Err(e) => named.iter().map(|(d, _)| (d.clone(), format!("{e:#}"))).collect(),
+            } };
+            if artifact_asked {
+                let build_how_other: &str = built.first().map(|b| b.how).unwrap_or("build");
+                report.tasks.push(task(build_how_other, start, &build_failed, None));
+                errors.insert("build", build_failed);
+                build_how = build_how_other;
+            }
+        }
+        // each Version: its pipeline report and artifact
+        for (id, hash, dir) in &list {
+            let mut v = Version::load(&repo, hash)?.ok_or_else(|| anyhow!("version {hash} isn't in the local scope"))?;
+            let failed_why: Vec<String> = errors.values().flatten().filter(|(d, _)| d == dir).map(|(_, why)| why.clone()).collect();
+            let pipeline: Vec<Value> = report.tasks.iter().rev().take(4).rev().map(|t| {
+                let errs: Vec<String> = t.components.iter().find(|(c, _)| c == id).map(|(_, e)| e.clone()).unwrap_or_default();
+                json!({ "taskId": t.aspect, "taskName": t.name, "taskDescription": t.description, "startTime": t.start, "endTime": t.end, "errors": errs, "warnings": [] })
+            }).collect();
+            let mut artifacts = Vec::new();
+            let name = id.name.replace('/', "-");
+            let art_dir = out.join(&name);
+            let mut files = Vec::new();
+            for e in std::fs::read_dir(&art_dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()) {
+                let rel = e.file_name().to_string_lossy().to_string();
+                let obj = RawObject::source(std::fs::read(e.path())?);
+                files.push(json!({ "relativePath": format!("{build_how}/{rel}"), "file": obj.hash }));
+                repo.write(&obj)?;
+            }
+            // (a package file: a crate's isolated build is a check, not a package yet)
+            if !files.is_empty() && matches!(build_how, "wheel" | "jar" | "crate") {
+                artifacts.push(json!({ "name": build_how, "generatedBy": lang, "storage": "default", "task": { "id": lang, "name": build_how }, "files": files }));
+            }
+            set_build_data(&mut v, artifacts, pipeline, Vec::new());
+            if !failed_why.is_empty() {
+                v.value["buildStatus"] = json!("failed");
+                report.failed.push((id.clone(), failed_why.join("; ")));
+            } else {
+                report.built.push((id.clone(), format!("{}@{}", id, v.value["version"].as_str().unwrap_or(hash))));
+            }
+            repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v.value)?.compress()?)?;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&out_root);
+    report.ms = t0.elapsed().as_millis();
+    Ok(report)
+}
+
+/// A core env group's install for a build: from each version's recorded dependency graph (`dependenciesGraphRef`,
+/// bitx's schema) where every version has one and the env installs from graphs - workspace dependencies built in
+/// this run from their folders, earlier ones from their versions' built packages (a Python wheel artifact) - else
+/// the env's regular install. The components that failed, and why.
+/// `with_dev`: the components' dev dependencies too (their tests run).
+/// `run`: every component of this build (id → its dir): one another group builds is installed from its folder too.
+#[allow(clippy::too_many_arguments)]
+fn install_core(ws: &Workspace, repo: &Repository, env: &'static dyn crate::core_envs::CoreEnv, list: &[&(ComponentId, String, String)], run: &std::collections::HashMap<String, String>, out_root: &Path, with_dev: bool) -> Vec<(String, String)> {
+    let dirs: Vec<String> = list.iter().map(|(_, _, d)| d.clone()).collect();
+    let fail_all = |why: String| dirs.iter().map(|d| (d.clone(), why.clone())).collect::<Vec<_>>();
+    let graph_of = |hash: &str| -> Option<Value> {
+        let v = Version::load(repo, hash).ok()??;
+        let g = repo.load(v.value["dependenciesGraphRef"].as_str()?).ok()??.json_value().ok()?;
+        (g["schemaVersion"] == "bitx/1").then_some(g)
+    };
+    let graphs: Vec<Option<Value>> = list.iter().map(|(_, h, _)| graph_of(h)).collect();
+    let regular = || match env.install(ws, &dirs, true) {
+        Ok(crate::toolchain::Installed::Failed) => fail_all(format!("installing its dependencies failed ({})", env.install_command())),
+        Ok(_) => Vec::new(),
+        Err(e) => fail_all(format!("{e:#}")),
+    };
+    if graphs.iter().any(|g| g.is_none()) {
+        return regular();
+    }
+    let graphs: Vec<Value> = graphs.into_iter().flatten().collect();
+    // the workspace components the graphs depend on: this run's from their folders, the rest from their builds
+    let in_run: std::collections::HashMap<String, &String> = run.iter().map(|(id, d)| (id.clone(), d)).collect();
+    // (only those the build needs here: through edges whose markers hold, dev ones when tests run)
+    let needed = env.needed_packages(&graphs, with_dev);
+    let mut local: Vec<String> = dirs.clone();
+    let mut wheels: Vec<PathBuf> = Vec::new();
+    let wheel_dir = out_root.join("dependencies");
+    for g in &graphs {
+        for (pkg, node) in g["packages"].as_object().into_iter().flatten() {
+            let Some(component) = node["component"].as_str().filter(|_| pkg.contains('@')) else { continue };
+            if needed.as_ref().is_some_and(|n| !n.contains(pkg)) {
+                continue;
+            }
+            let (id, version) = component.rsplit_once('@').unwrap_or((component, ""));
+            if let Some(d) = in_run.get(id) {
+                if !local.contains(d) {
+                    local.push((*d).clone());
+                }
+                continue;
+            }
+            match built_package(repo, id, version, &wheel_dir) {
+                Some(files) => wheels.extend(files),
+                None => return fail_all(format!("its dependency {component} has no build to install (sign it first)")),
+            }
+        }
+    }
+    match env.install_from_graphs(ws, &graphs, &local, &wheels, with_dev) {
+        None => regular(),
+        Some(Ok(crate::toolchain::Installed::Failed)) => fail_all("installing the dependencies its version recorded failed (see the output above)".into()),
+        Some(Ok(_)) => Vec::new(),
+        Some(Err(e)) => fail_all(format!("{e:#}")),
+    }
+}
+
+/// A component version's built package (its `wheel` / `jar` artifact) written to `dir`: its files, None without one.
+fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Option<Vec<PathBuf>> {
+    let cid = ComponentId::parse(id).0;
+    let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
+    let v = Version::load(repo, &model.resolve(version)?).ok()??;
+    let artifact = v.value["extensions"]
+        .as_array()?
+        .iter()
+        .filter(|e| ext_id(e).as_deref() == Some(BUILDER))
+        .flat_map(|e| e["data"]["artifacts"].as_array().cloned().unwrap_or_default())
+        .find(|a| matches!(a["name"].as_str(), Some("wheel" | "jar")))?;
+    let mut out = Vec::new();
+    std::fs::create_dir_all(dir).ok()?;
+    for f in artifact["files"].as_array()? {
+        let name = f["relativePath"].as_str()?.rsplit('/').next()?.to_string();
+        let obj = repo.load(f["file"].as_str()?).ok()??;
+        let path = dir.join(name);
+        std::fs::write(&path, &obj.body).ok()?;
+        out.push(path);
+    }
+    Some(out)
+}
+
+/// A core env component's test files (relative to it): its env's patterns, and what it recognizes by content.
+fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
+    let Some(patterns) = env.test_patterns() else { return Vec::new() };
+    let set = crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+    let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let rel = e.path().strip_prefix(dir).ok()?.to_string_lossy().replace('\\', "/");
+            (set.is_match(&rel) || env.is_test_file(&rel, e.path())).then_some(rel)
+        })
+        .collect();
+    out.sort();
+    out
 }
