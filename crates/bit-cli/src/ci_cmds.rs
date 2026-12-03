@@ -18,6 +18,7 @@
 //! anyway, the failed components unbuilt). The pull request's comment and check report that build (`report.rs`).
 
 use anyhow::{anyhow, bail, Context, Result};
+use bit_core::program::BIT;
 use bit_core::git_context::{Event as GitEvent, GitContext};
 use bit_core::heads::LaneId;
 use bit_core::remote::Remote;
@@ -294,8 +295,10 @@ impl Summary {
     /// report shows. `tagging`: a manifest-mode package's first tag is compared with its release's git tag.
     /// A failure to measure the impact is never the run's: the report says it's unavailable.
     fn record_api(&mut self, ws: &bit_core::workspace::Workspace, tagging: bool) {
-        // a pull request: what it changes compared with where it branched from its base (what reviewers merge into)
-        if let Some(base) = self.git.as_ref().and_then(|g| g.base_branch.clone()) {
+        // a pull request: what it changes compared with where it branched from its base (what reviewers merge into).
+        // Not a tag (`ci merge`): it bumps each component from its last version, so that's what it compares with -
+        // after the merge, the base's merge-base is the merged commit itself, and nothing would read as changed
+        if let Some(base) = self.git.as_ref().and_then(|g| g.base_branch.clone()).filter(|_| !tagging) {
             match pull_request_base(&ws.root, &base) {
                 Some(commit) => {
                     // Bit Cloud's dependents when logged in (never with BITX_BIT_CLOUD=off), else the workspace's
@@ -327,17 +330,28 @@ impl Summary {
                 }
             }
         }
-        let mut api = bit_core::api::changed_components(ws, true);
+        let (mut api, types) = bit_core::api::changed_components_with_pass(ws, true);
+        // said, never read as "no API change": the report says the API wasn't checked
+        if let Some(why) = &types.api_error {
+            println!(" ⚠ API not checked: {why}");
+        }
         // manifest mode: first tags compared with their releases' git tags
-        if tagging {
-            bit_core::impact::add_first_tags(ws, &mut api);
+        if tagging && types.api_error.is_none() {
+            match bit_core::impact::add_first_tags(ws, &mut api) {
+                Ok(no_release) => {
+                    for (id, v, why) in no_release.iter().filter(|(_, _, w)| w.is_some()) {
+                        println!(" ⚠ {id} ({v}): first tag, comparing with its release failed - {} - bumped as a patch", why.as_deref().unwrap_or_default());
+                    }
+                }
+                Err(e) => println!(" ⚠ first tags not compared with their releases: {e:#}"),
+            }
         }
         self.api = api
             .iter()
             .filter_map(|(id, c)| bit_core::api::summary_line(c).map(|l| (id.to_string(), (bit_core::api::bump(c), l))))
             .collect();
         let api_changes: std::collections::BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.into_iter().filter(|(_, c)| !c.is_empty()).map(|(id, c)| (id.to_string(), c)).collect();
-        let mut impact = bit_core::impact::Impact { seeds: api_changes.keys().cloned().collect(), api_changes, ..Default::default() };
+        let mut impact = bit_core::impact::Impact { seeds: api_changes.keys().cloned().collect(), api_changes, types: Some(types), ..Default::default() };
         self.check_consumers(ws, &mut impact);
         self.api_sites = annotate::api_sites(ws, None, &impact.api_changes);
         self.impact = Some(impact);
@@ -417,6 +431,18 @@ impl Summary {
         self.ripple_jobs = r.ripple_jobs.clone();
     }
 
+    /// The lane is on bit.cloud already (a run with nothing new to export still links it): its page.
+    fn note_hub_lane(&mut self, lane: &LaneId) {
+        if self.lane_url.is_some() {
+            return;
+        }
+        let Ok(ws) = ws() else { return };
+        if let Ok(bit_core::export::Target::Hub) = bit_core::export::resolve_target(&ws, &lane.scope) {
+            let (org, name) = lane.scope.split_once('.').unwrap_or((&lane.scope, &lane.scope));
+            self.lane_url = Some(format!("https://bit.cloud/{org}/{name}/~lane/{}", lane.name));
+        }
+    }
+
     /// The snaps were rebased onto a concurrent run's lane: their versions are the lane's heads now.
     fn rebased(&mut self, lane: &LaneId) -> Result<()> {
         let repo = bit_core::repo::Repository::open(&ws()?.scope_path)?;
@@ -469,7 +495,7 @@ impl Summary {
     fn print(&self, st: &Style) {
         // (the summary is the run's verdict: never folded away)
         bit_core::ci_format::finish(&format!("ci {}", self.command));
-        println!("\n {}", st.bold(&format!("📋 bitx ci {} summary", self.command)));
+        println!("\n {}", st.bold(&format!("📋 {BIT} ci {} summary", self.command)));
         let row = |k: &str, v: &str| println!("   {} {v}", st.dim(&format!("{k:<11}")));
         let status = match self.status {
             "failed" => st.red("failed"),
@@ -1267,7 +1293,7 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
             skip.push(t.clone());
         }
     }
-    println!(" {} {}  {}", st.bold("bitx ci pr"), st.dim("·"), st.dim(&format!("lane {lane}")));
+    println!(" {} {}  {}", st.bold(bit_core::cmds!("{BIT} ci pr")), st.dim("·"), st.dim(&format!("lane {lane}")));
     if !msg_skip.is_empty() {
         note(st, &format!("Skipping tasks from commit message: {}", msg_skip.join(", ")));
     }
@@ -1431,7 +1457,7 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     if opts.dry_run {
         sum.status = "dry-run";
         println!(" {} dry-run: skipping export, lane deletion and rename", st.yellow("◌"));
-        note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: bitx lane remove {temp_id} --silent"));
+        note(st, &format!("temporary lane {temp_id} kept for debugging - remove it with: {BIT} lane remove {temp_id} --silent"));
         sum.phase("cleanup");
         restore(st, original, opts.skip_cleanup);
         return Ok(());
@@ -1553,6 +1579,7 @@ fn pr_mirroring_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
         sum.lane_sync = Some(sync(mode, text, None));
         return pr_resetting_lane(st, lane, target, message, opts, original, git, sum, guard, opts.recreate_hash.as_deref());
     };
+    sum.note_hub_lane(lane);
     let decision = bit_core::lane_mirror::decide(remote.mirrored.as_ref(), target, &git_is_ancestor, &bitmap_changed_between);
     let previous = remote.mirrored.as_ref().map(|m| m.commit.as_str());
     match decision {
@@ -1894,7 +1921,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
             bail!("--auto-merge-resolve must be one of the following: [ours, theirs, manual]");
         }
     }
-    println!(" {}", st.bold("bitx ci merge"));
+    println!(" {}", st.bold(bit_core::cmds!("{BIT} ci merge")));
     sum.lane = Some("main".into());
     // the merge exports to bit.cloud: without a token it fails now, before any work
     token::require(&ws()?, &[])?;
@@ -1973,8 +2000,8 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     }
     if r.workspace_deps.as_ref().is_some_and(|d| !d.conflicts.is_empty()) {
         println!(" {} workspace.jsonc conflicts detected during checkout", st.red("✖"));
-        note(&st, "to resolve them, run: bitx checkout head");
-        bail!("Cannot complete CI merge due to workspace.jsonc conflicts. Please run \"bitx checkout head\" and fix the conflicts manually.");
+        note(&st, bit_core::cmds!("to resolve them, run: {BIT} checkout head"));
+        bail!("Cannot complete CI merge due to workspace.jsonc conflicts. Please run \"{BIT} checkout head\" and fix the conflicts manually.");
     }
     let conflicted: Vec<String> = r.checked.iter().filter(|c| !c.conflicts.is_empty()).map(|c| c.id.to_string()).collect();
     if manual && !conflicted.is_empty() {
@@ -1982,7 +2009,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         for id in &conflicted {
             println!("   {}", st.yellow(&format!("- {id}")));
         }
-        note(&st, "to resolve them, run: bitx checkout head");
+        note(&st, bit_core::cmds!("to resolve them, run: {BIT} checkout head"));
         bail!("Cannot complete CI merge due to unresolved conflicts. Please resolve conflicts manually and try again.");
     }
 
@@ -2045,8 +2072,39 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     };
     let mut tag_opts = tag_opts;
     sum.record_api(&w, true);
+    // the API couldn't be worked out: a merge bumping by it stops (nothing found isn't "no API change") - a release
+    // type given (a flag, or the commit message) merges without it
+    let api_error = sum.impact.as_ref().and_then(|i| i.types.as_ref()).and_then(|t| t.api_error.clone());
+    if let (Some(why), true, None) = (&api_error, from_api, &opts.versions) {
+        bail!("API not checked: {why}\n  ci merge bumps each component by its API change and couldn't work it out. fix the cause, or give the release type (--patch, --minor or --major, or in the commit message) to merge without it");
+    }
+    let mut reviewed: Vec<String> = Vec::new();
     if from_api && opts.versions.is_none() {
-        tag_opts.releases = Some(sum.api.iter().map(|(id, (bump, _))| (id.clone(), if *bump == "major" { "major" } else if matches!(*bump, "minor" | "review") { "minor" } else { "patch" }.to_string())).collect());
+        let mut releases: std::collections::HashMap<String, String> = sum.api.iter().map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
+        reviewed.extend(sum.api.iter().filter(|(_, (b, _))| *b == "review").map(|(id, _)| id.clone()));
+        // the dependents it takes along: bumped by their API change through their changed dependencies, as `bitx tag`
+        // bumps them
+        // (from the components whose own API changed: a change that leaves it as it was can't change theirs)
+        let api_changed: std::collections::HashSet<bit_core::models::ComponentId> = sum.api.iter().filter(|(_, (b, _))| *b != "patch").map(|(id, _)| bit_core::models::ComponentId::parse_scoped(id).0).collect();
+        if opts.auto_release.is_none() && !soft_tagged && !api_changed.is_empty() {
+            let (dependents, pass) = bit_core::api::dependent_changes(&w, Some(&api_changed));
+            for (id, c) in &dependents {
+                let bump = bit_core::api::bump(c);
+                // (a type TypeScript couldn't compare across the versions: nothing to show changed - a patch, said)
+                if bump == "review" {
+                    note(&st, &format!("{id}: types naming its dependencies' couldn't be compared across the versions - bumped as a patch"));
+                    continue;
+                }
+                if let Some(line) = bit_core::api::summary_line(c) {
+                    note(&st, &format!("{id}: API changed through its dependencies ({line})"));
+                }
+                releases.insert(id.to_string(), bit_core::snap::api_release(bump).to_string());
+            }
+            if let Some(why) = pass.api_error.as_deref().or(pass.skipped.as_deref()).filter(|_| !pass.ran) {
+                note(&st, &format!("dependents' API not compared through their dependencies ({}): bumped as patches", crate::component_cmds::typescript_why(why)));
+            }
+        }
+        tag_opts.releases = Some(releases);
     }
     let t = Instant::now();
     let prog = crate::progress_view::Progress::start("tag");
@@ -2061,6 +2119,13 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {} component{}", tagged.snapped.len(), if tagged.snapped.len() == 1 { "" } else { "s" })), st.dim(&crate::progress_view::duration(t.elapsed())));
         for s in tagged.snapped.iter().filter(|s| !s.auto).take(12) {
             println!("   {} {}@{}", st.cyan("◆"), s.id, s.tag.as_deref().unwrap_or(&s.hash));
+        }
+        // what `bitx tag` says of them too: a type change syntax couldn't judge went in as a feature
+        if !reviewed.is_empty() {
+            println!("   {}", st.dim(&format!("{}: type changes bumped as features - {BIT} api --diff to check they don't break callers", reviewed.join(", "))));
+        }
+        if let Some(why) = &api_error {
+            println!("   {} API not checked: {why}", st.yellow("⚠"));
         }
     }
     // what this run released: the lane cleanup doesn't count it as unreleased
@@ -2229,14 +2294,22 @@ fn custom_commit_message(st: &Style, cfg: &Value) -> String {
 /// The merged pull request's branch: the git host's API for the commit (GitHub's with GITHUB_TOKEN; GitLab's,
 /// Azure DevOps' or Bitbucket's in their jobs), else the merge commit's message.
 fn source_branch(st: &Style, sha: &str) -> Option<String> {
-    if let Some(Ok(host)) = hosts::from_env() {
-        if let Some(b) = host.merged_pull(sha).and_then(|p| p["head"]["ref"].as_str().map(String::from)).filter(|b| !b.is_empty()) {
-            note(st, &format!("found source branch from {}: {b}", host.name()));
-            return Some(b);
+    match hosts::from_env() {
+        Some(Ok(host)) => {
+            if let Some(b) = host.merged_pull(sha).and_then(|p| p["head"]["ref"].as_str().map(String::from)).filter(|b| !b.is_empty()) {
+                note(st, &format!("found source branch from {}: {b}", host.name()));
+                return Some(b);
+            }
+            note(st, &format!("{} has no merged pull request for {}: reading the merge commit's message", host.name(), &sha[..sha.len().min(7)]));
         }
-    } else if let Some(b) = source_branch_from_github(sha) {
-        note(st, &format!("found source branch from GitHub: {b}"));
-        return Some(b);
+        // the job's git host couldn't be used: said, then the commit message is read
+        Some(Err(e)) => note(st, &format!("couldn't ask the git host for the merged pull request ({e:#}): reading the merge commit's message")),
+        None => {
+            if let Some(b) = source_branch_from_github(sha) {
+                note(st, &format!("found source branch from GitHub: {b}"));
+                return Some(b);
+            }
+        }
     }
     let message = commit_message(sha)?;
     let after = |s: &str, prefix: &str, end: char| s.split_once(prefix).map(|(_, r)| r.split(end).next().unwrap_or("").to_string());
@@ -2305,6 +2378,24 @@ fn git_context(st: &Style, event: GitEvent, verbose: bool) -> Option<GitContext>
     ctx
 }
 
+/// A branch's lane id (`lane_for_branch`); one that can't be worked out is said - the lane isn't archived.
+fn branch_lane(st: &Style, branch: &str) -> Option<LaneId> {
+    let found = ws().and_then(|w| lane_for_branch(&w, branch));
+    match found {
+        Ok(s) => {
+            let id = LaneId::parse(&s);
+            if id.is_none() {
+                note(st, &format!("branch {branch}'s lane \"{s}\" isn't a lane id: no lane archived"));
+            }
+            id
+        }
+        Err(e) => {
+            note(st, &format!("couldn't work out branch {branch}'s lane ({e:#}): no lane archived"));
+            None
+        }
+    }
+}
+
 /// The merged pull request's lane: the workspace's, else `--lane-name`, else the merged branch's.
 fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, initial_sha: &str) -> Option<LaneId> {
     section(st, "🧹 Lane Cleanup");
@@ -2315,12 +2406,12 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
         note(st, &format!("using explicitly provided lane name: {e}"));
         match LaneId::parse(e).filter(|l| !l.scope.is_empty()) {
             Some(l) => Some(l),
-            None => ws().ok().and_then(|w| lane_for_branch(&w, e).ok()).and_then(|s| LaneId::parse(&s)),
+            None => branch_lane(st, e),
         }
     } else {
         match source_branch(st, initial_sha) {
             Some(b) => {
-                let id = ws().ok().and_then(|w| lane_for_branch(&w, &b).ok()).and_then(|s| LaneId::parse(&s));
+                let id = branch_lane(st, &b);
                 if let Some(id) = &id {
                     note(st, &format!("attempting to archive the lane of source branch {b} → {id}"));
                 }

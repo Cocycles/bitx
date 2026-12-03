@@ -35,12 +35,18 @@ irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex
 
 # Homebrew (macOS, Linux)
 brew install cocycles/tap/bitx
+
+# cargo: the release's prebuilt binary with cargo-binstall, or a build from source
+# (both name the command `bit`, the crate's binary name, not `bitx`)
+cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli
+cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli
 ```
 
 npm suits JS teams (pin it as a devDependency, upgrade with the rest); the installers suit everyone else, CI
-included (`--version` pins one; each download is checked against the release's `SHA256SUMS`). Upgrade the way you
-installed: `npm i -g @cocycles/bitx@latest`, `brew upgrade bitx`, or run the installer again;
-`bitx version --verbose` says which one this copy came from.
+included (`--version` pins one; each download is checked against the release's `SHA256SUMS`). `bitx upgrade`
+upgrades the way you installed (`npm i -g @cocycles/bitx@latest`, `brew upgrade bitx`, the installer again, or
+cargo), printing the command it runs; `--check` only says whether there's a newer release, and
+`bitx version --verbose` says which way this copy came.
 
 Then see them, with each unit's kind, version, API and dependents:
 

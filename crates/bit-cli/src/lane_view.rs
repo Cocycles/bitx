@@ -1,6 +1,7 @@
 //! `bitx lane list | show | current | remove`: lanes at a glance. `--json` is legacy's output.
 
 use std::io::IsTerminal;
+use bit_core::program::BIT;
 use std::time::Instant;
 
 use anyhow::{bail, Result};
@@ -34,7 +35,7 @@ pub fn list(details: bool, json_out: bool, remote: Option<&str>, merged: bool, n
     }
     let st = Style::detect();
     let where_ = remote.map(String::from).unwrap_or_else(|| ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-    let left = format!(" {} {} {}", st.bold("bitx lane list"), st.dim("·"), st.cyan(&where_));
+    let left = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} lane list")), st.dim("·"), st.cyan(&where_));
     let n = lanes.iter().filter(|l| l.id.is_some()).count();
     let right = st.dim(&format!("{n} {} · {} ms", if n == 1 { "lane" } else { "lanes" }, started.elapsed().as_millis()));
     let pad = st.width.saturating_sub(vlen(&left) + vlen(&right) + 1).max(2);
@@ -70,7 +71,7 @@ pub fn list(details: bool, json_out: bool, remote: Option<&str>, merged: bool, n
             }
         }
     }
-    let hint = if remote.is_some() { "bitx lane import <lane>" } else { "bitx switch <lane> · bitx lane show <lane> · bitx lane create <name>" };
+    let hint = if remote.is_some() { bit_core::cmds!("{BIT} lane import <lane>") } else { bit_core::cmds!("{BIT} switch <lane> · {BIT} lane show <lane> · {BIT} lane create <name>") };
     println!("\n {} {}", st.dim("next ›"), st.dim(hint));
     Ok(())
 }
@@ -211,7 +212,7 @@ fn author_and_age(log: &serde_json::Value) -> Option<String> {
 
 /// `bitx lane merge <lane> [pattern]`
 #[allow(clippy::too_many_arguments)]
-pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: bool, workspace_only: bool, no_snap: bool, no_auto_snap: bool, message: Option<&str>, skip_fetch: bool, squash: Option<bool>, ignore_config_changes: bool, skip_install: bool, detach_head: bool, resolve_unrelated: Option<bit_core::merge::Strategy>, tag: bool, include_deps: bool, exclude_non_lane_comps: bool) -> Result<()> {
+pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: bool, workspace_only: bool, no_snap: bool, no_auto_snap: bool, message: Option<&str>, skip_fetch: bool, squash: Option<bool>, ignore_config_changes: bool, skip_install: bool, detach_head: bool, resolve_unrelated: Option<bit_core::merge::Strategy>, tag: bool, include_deps: bool, exclude_non_lane_comps: bool, build: bool) -> Result<()> {
     let st = Style::detect();
     let ws = workspace()?;
     let remote = bit_core::remote::Remote::new();
@@ -289,6 +290,13 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
         prog.finish();
         let s = s?;
         r.snapped = s.snapped.iter().map(|x| (x.id.clone(), x.hash.clone(), r.pending_snap.contains(&x.id.to_string()))).collect();
+        // --build (legacy's: the merge snaps get the build pipeline, as `snap --build`); a failed build resets them
+        if build {
+            let deploy = if tag { bit_core::build_pipeline::Deploy::Tag } else { bit_core::build_pipeline::Deploy::Snap };
+            crate::remote_cmds::build_new_versions(&ws, &st, &s.snapped, &crate::remote_cmds::LocalBuild { build: true, ..Default::default() }, deploy)?;
+        }
+    } else if build && r.snap_skipped.is_none() && !no_snap {
+        println!(" {} {}", st.dim("·"), st.dim("--build: no merge snaps to build"));
     }
     if !r.snapped.is_empty() {
         // the merge snaps are the components listed above; their dependents are snapped along (bitx status lists them)
@@ -299,14 +307,14 @@ pub fn merge(lane: &str, pattern: Option<&str>, strategy: Option<&str>, manual: 
             what.push(format!("{deps} {} (dependencies updated)", if deps == 1 { "dependent" } else { "dependents" }));
         }
         println!(" {} {} {}", st.green("◆"), st.bold(&format!("snapped {}", r.snapped.len())), st.dim(&format!("· {}", what.join(" · "))));
-        println!("\n {} {}", st.dim("next ›"), st.dim("bitx export · undo: bitx lane merge-abort"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} export · undo: {BIT} lane merge-abort")));
         return Ok(());
     }
     crate::component_cmds::print_merge(&st, &[], &r.snapped, r.snap_skipped.as_deref(), strategy);
     if r.snap_skipped.is_some() {
-        println!(" {} {}", st.dim("undo  ›"), st.dim("bitx lane merge-abort"));
+        println!(" {} {}", st.dim("undo  ›"), st.dim(bit_core::cmds!("{BIT} lane merge-abort")));
     } else if r.snapped.is_empty() {
-        println!("\n {} {}", st.dim("next ›"), st.dim("bitx export · undo: bitx lane merge-abort"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} export · undo: {BIT} lane merge-abort")));
     }
     Ok(())
 }
@@ -335,7 +343,7 @@ fn install_brief(ws: &Workspace, remote: &bit_core::remote::Remote, st: &Style) 
         println!("   {}", st.red(f));
     }
     if !r.vulnerable.is_empty() {
-        println!("   {}", st.yellow(&format!("{} new {} with known vulnerabilities · bitx audit", r.vulnerable.len(), if r.vulnerable.len() == 1 { "package" } else { "packages" })));
+        println!("   {}", st.yellow(&format!("{} new {} with known vulnerabilities · {BIT} audit", r.vulnerable.len(), if r.vulnerable.len() == 1 { "package" } else { "packages" })));
     }
     // the merged components compiled and the workspace's config files written, like after `bitx install`
     let prog = crate::progress_view::Progress::start("compile");
@@ -343,7 +351,7 @@ fn install_brief(ws: &Workspace, remote: &bit_core::remote::Remote, st: &Style) 
     prog.finish();
     let c = c?;
     if !c.errors.is_empty() {
-        println!("   {}", st.red(&format!("{} failed to compile (bitx compile)", c.errors.len())));
+        println!("   {}", st.red(&format!("{} failed to compile ({BIT} compile)", c.errors.len())));
     }
     if bit_core::ws_config::enabled(ws) {
         let _ = bit_core::ws_config::write(ws, &bit_core::ws_config::WsConfigOptions::default());
@@ -368,7 +376,7 @@ pub fn rename(new_name: &str, lane_name: Option<&str>) -> Result<()> {
     let st = Style::detect();
     let ws = workspace()?;
     let old = bit_core::lane::rename(&ws, new_name, lane_name)?;
-    println!(" {} {} {}", st.green("✓"), st.bold(&format!("lane {old} renamed to {new_name}")), st.dim("the remote lane is renamed by the next bitx export"));
+    println!(" {} {} {}", st.green("✓"), st.bold(&format!("lane {old} renamed to {new_name}")), st.dim(bit_core::cmds!("the remote lane is renamed by the next {BIT} export")));
     Ok(())
 }
 
@@ -474,7 +482,7 @@ pub fn history(lane: Option<&str>, id: Option<&str>, json_out: bool) -> Result<(
         println!("   {}  {}  {}  {}", st.dim(&i.id), if i.message.is_empty() { st.dim("(no message)") } else { i.message.clone() }, st.dim(&age), st.dim(&format!("{n} {}", if n == 1 { "component" } else { "components" })));
     }
     if let Some(last) = items.last() {
-        println!("\n {} {}", st.dim("next ›"), st.dim(&format!("bitx lane history --id {} · bitx lane checkout <history-id>", last.id)));
+        println!("\n {} {}", st.dim("next ›"), st.dim(&format!("{BIT} lane history --id {} · {BIT} lane checkout <history-id>", last.id)));
     }
     Ok(())
 }
@@ -504,7 +512,7 @@ pub fn checkout_history(history_id: &str, revert: bool, restore_deleted: bool, s
         println!("   {} {}  {}", st.dim("·"), id, st.dim(why));
     }
     if revert && n > 0 {
-        println!("\n {} {}", st.dim("next ›"), st.dim("the versions stay: the components show as modified - bitx snap to keep the reverted code"));
+        println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("the versions stay: the components show as modified - {BIT} snap to keep the reverted code")));
     }
     if n > 0 && !skip_install {
         println!();
@@ -569,7 +577,7 @@ pub fn updates(lane: Option<&str>, json_out: bool) -> Result<()> {
     if ids.is_empty() {
         println!(" {} {}", st.green("✓"), st.bold(&format!("no dependents were cascaded onto lane {id} by Ripple CI")));
     } else {
-        println!(" {} {}", st.bold(&format!("updates cascaded onto {id}")), st.dim(&format!("{} · bitx lane updates --undo to remove them", ids.len())));
+        println!(" {} {}", st.bold(&format!("updates cascaded onto {id}")), st.dim(&format!("{} · {BIT} lane updates --undo to remove them", ids.len())));
         for i in &ids {
             println!("   {} {i}", st.dim("↻"));
         }

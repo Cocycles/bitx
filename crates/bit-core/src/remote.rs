@@ -1,6 +1,7 @@
 //! Talking to bit.cloud (and any HTTP scope). See docs/research/protocol.md.
 
 use std::collections::HashMap;
+use crate::program::BIT;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -160,7 +161,7 @@ impl TokenSource {
             TokenSource::Flag => "the --token flag",
             TokenSource::BitCloudToken => "the BIT_CLOUD_TOKEN environment variable",
             TokenSource::BitConfigUserToken => "the BIT_CONFIG_USER_TOKEN environment variable",
-            TokenSource::Login => "this machine's login (bitx login)",
+            TokenSource::Login => crate::cmds!("this machine's login ({BIT} login)"),
         }
     }
 }
@@ -522,13 +523,16 @@ impl Remote {
     /// from `packages` - `[{ packageName, description?, keywords? }]` - and skipped for a given description), else,
     /// on a bit.cloud that doesn't have it yet, the scope service's plain createScope (a Harmony scope). Both refuse
     /// unless the user is an admin of `owner`.
-    pub fn create_scope(&self, owner: &str, name: &str, description: Option<&str>, public: bool, packages: &Value) -> Result<()> {
+    pub fn create_scope(&self, owner: &str, name: &str, description: Option<&str>, display_name: Option<&str>, public: bool, packages: &Value) -> Result<()> {
         if self.token.is_none() {
-            bail!("not logged in: run `bitx login`");
+            bail!("not logged in: run `{BIT} login`");
         }
         let mut input = json!({ "owner": owner, "name": name, "private": !public });
         if let Some(d) = description {
             input["description"] = json!(d);
+        }
+        if let Some(n) = display_name {
+            input["displayName"] = json!(n);
         }
         if packages.as_array().is_some_and(|p| !p.is_empty()) {
             input["packages"] = packages.clone();
@@ -540,6 +544,9 @@ impl Remote {
                 let mut input = json!({ "scope": name, "owner": owner, "visibility": public, "harmony": true });
                 if let Some(d) = description {
                     input["description"] = json!(d);
+                }
+                if let Some(n) = display_name {
+                    input["displayName"] = json!(n);
                 }
                 self.cloud_graphql("mutation createScope($input: CreateScope) { createScope(input: $input) { __typename } }", json!({ "input": input }))?;
             }
@@ -845,7 +852,13 @@ impl Remote {
 /// a CI export's git context as `git`. JSON with every non-ASCII character escaped (`\uXXXX`): a header value is
 /// ASCII, and a branch name needn't be.
 pub fn push_options_header(git: Option<&crate::git_context::GitContext>) -> String {
-    let mut options = json!({ "origin": "export" });
+    push_options_header_from("export", git)
+}
+
+/// `push_options_header` with legacy's export origin (`exportOrigin`: `export`, `update-dependencies`, `tag`), which
+/// bit.cloud reads to tell a user's export from Ripple's own.
+pub fn push_options_header_from(origin: &str, git: Option<&crate::git_context::GitContext>) -> String {
+    let mut options = json!({ "origin": origin });
     if let Some(g) = git {
         options["git"] = serde_json::to_value(g).expect("a GitContext serializes");
     }
@@ -921,14 +934,14 @@ impl Remote {
                     std::thread::sleep(Duration::from_secs(wait));
                     attempt += 1;
                 }
-                Err(e) => bail!("the upload to bit.cloud was cut off ({e}), {} times: nothing was exported (bit.cloud discards a partial upload), run bitx export again", RETRIES + 1),
+                Err(e) => bail!("the upload to bit.cloud was cut off ({e}), {} times: nothing was exported (bit.cloud discards a partial upload), run {BIT} export again", RETRIES + 1),
             }
         };
         let status = resp.status().as_u16();
         if status >= 400 {
             let text = resp.body_mut().read_to_string().unwrap_or_default();
             if status == 408 {
-                bail!("bit.cloud timed out receiving the upload ({mb:.1} MB, {} tries): nothing was exported, run bitx export again (a slow connection to bit.cloud)", RETRIES + 1);
+                bail!("bit.cloud timed out receiving the upload ({mb:.1} MB, {} tries): nothing was exported, run {BIT} export again (a slow connection to bit.cloud)", RETRIES + 1);
             }
             let err = remote_error("bit.cloud", status, &text);
             if status == 401 || status == 403 || is_auth_refusal(&text) {
@@ -973,8 +986,8 @@ impl Remote {
                 let scope = failed.first().cloned().or_else(|| all_text.split("scope \"").nth(1).and_then(|s| s.split('"').next()).map(String::from)).unwrap_or_else(|| "the scope".into());
                 bail!(
                     "bit.cloud queued this export: {scope} is busy with export {current}, and bit.cloud will complete yours after it, in a few minutes.\n  \
-                     Don't export again (it would only join the queue). In a few minutes: on a lane, `bitx lane fetch` brings bit.cloud's state here\n  \
-                     (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run bitx export again or contact support."
+                     Don't export again (it would only join the queue). In a few minutes: on a lane, `{BIT} lane fetch` brings bit.cloud's state here\n  \
+                     (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run {BIT} export again or contact support."
                 );
             }
             // refused for the token (bit.cloud's "please make sure that your logged in to bit.cloud"): which token
@@ -993,7 +1006,7 @@ impl Remote {
             } else if let Some(m) = end["message"].as_str().or(data["message"].as_str()) {
                 msg.push_str(&format!(": {m}"));
             }
-            msg.push_str(&format!("\n  ({stored} components stored; nothing is recorded locally, so bitx export can be run again)"));
+            msg.push_str(&format!("\n  ({stored} components stored; nothing is recorded locally, so {BIT} export can be run again)"));
             bail!("{msg}");
         }
         crate::progress::step("bit.cloud stored the export", Some(started.elapsed()));
@@ -1284,12 +1297,12 @@ pub fn export_auth_error(said: &str, scopes: &[String]) -> String {
             "{said}\n  token used: {}\n  likely fix: that token is invalid or expired, or it has no write access to {scopes}: create a bit.cloud access token with write access to {scopes} and set it as {}",
             source.describe(),
             match source {
-                TokenSource::Login => "your login (bitx login), or BIT_CLOUD_TOKEN in CI".to_string(),
+                TokenSource::Login => crate::cmds!("your login ({BIT} login), or BIT_CLOUD_TOKEN in CI").to_string(),
                 TokenSource::BitConfigUserToken => format!("{LEGACY_TOKEN_ENV} (or {TOKEN_ENV})"),
                 _ => TOKEN_ENV.to_string(),
             }
         ),
-        None => format!("{said}\n  token used: none (no BIT_CLOUD_TOKEN, no BIT_CONFIG_USER_TOKEN, not logged in)\n  likely fix: the token is missing: set BIT_CLOUD_TOKEN to a bit.cloud access token with write access to {scopes} (in CI, a repository secret), or run bitx login"),
+        None => format!("{said}\n  token used: none (no BIT_CLOUD_TOKEN, no BIT_CONFIG_USER_TOKEN, not logged in)\n  likely fix: the token is missing: set BIT_CLOUD_TOKEN to a bit.cloud access token with write access to {scopes} (in CI, a repository secret), or run {BIT} login"),
     }
 }
 
@@ -1513,6 +1526,17 @@ fn save_scope_url(scope: &str, url: Option<&str>) {
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod push_options_tests {
+    /// legacy's exportOrigin: Ripple's update-dependencies and tag-from-scope exports say so to bit.cloud
+    #[test]
+    fn the_export_origin_is_sent() {
+        assert_eq!(super::push_options_header(None), r#"{"origin":"export"}"#);
+        assert_eq!(super::push_options_header_from("update-dependencies", None), r#"{"origin":"update-dependencies"}"#);
+        assert_eq!(super::push_options_header_from("tag", None), r#"{"origin":"tag"}"#);
     }
 }
 

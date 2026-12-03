@@ -102,6 +102,10 @@ function Install-Bitx {
     Get-ChildItem -Path $Dir -Filter 'bitx.exe.old-*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $previous = $null
     if (Test-Path $exe) { $previous = (& $exe --version 2>$null) }
+    # the release installed before (the marker this script writes), to tell a reinstall from an upgrade
+    $previousRelease = $null
+    $marker = Join-Path $Dir '.bitx-install'
+    if (Test-Path $marker) { $previousRelease = (Get-Content $marker | Where-Object { $_ -like 'version=*' } | Select-Object -First 1) -replace '^version=', '' }
     $staged = Join-Path $Dir "bitx.exe.tmp-$PID"
     Copy-Item -Path $new -Destination $staged -Force
     if (Test-Path $exe) {
@@ -113,7 +117,7 @@ function Install-Bitx {
     # the install method, for `bitx version --verbose` (how to upgrade this copy)
     Set-Content -Path (Join-Path $Dir '.bitx-install') -Encoding ascii -Value @("method=installer", "version=$Version", "target=$target", "source=$releases")
     $now = (& $exe --version 2>$null)
-    if ($previous) { Say "upgraded: $previous -> $now" } else { Say "installed: $now" }
+    if ($previous -and $previousRelease -eq $Version -and $previous -eq $now) { Say "already up to date: $now" } elseif ($previous) { Say "upgraded: $previous -> $now" } else { Say "installed: $now" }
   } finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
   }

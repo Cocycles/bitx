@@ -639,6 +639,19 @@ async function envCompilerProbe(job) {
  * transpileComponent, which writes into the component's package itself - what it wrote is taken into the output
  * too. Everything lands in job.out, which bitx then makes the package's dist dir (the compiler's getDistDir()).
  */
+/**
+ * A component file's path as the compiler judges it (`isFileSupported`): the directories above the component without
+ * dot-directories, whose segments a compiler's glob patterns (MDXCompiler's `**\/*.docs.*`) never match through - so
+ * a workspace inside one (a `.claude/worktrees` checkout) judges its files as any other does (build_pipeline.js too).
+ */
+function judgedPath(file) {
+  const p = file && file.path;
+  const rel = file && file.relative;
+  if (!p || !rel || !p.endsWith(rel)) return p;
+  const above = p.slice(0, p.length - rel.length);
+  return above.split(/([\\/])/).map((s) => (s.length > 1 && s.startsWith('.') && s !== '..' ? `_${s.slice(1)}` : s)).join('') + rel;
+}
+
 async function envCompile(job) {
   const compiler = await envCompiler(job);
   if (!compiler) throw new Error(`the env ${job.envId} has no compiler()`);
@@ -660,7 +673,7 @@ async function envCompile(job) {
   const initiator = job.initiator || 'cmd-report';
   if (byFile) {
     for (const file of files) {
-      const supported = compiler.isFileSupported(file.path);
+      const supported = compiler.isFileSupported(judgedPath(file));
       let results;
       if (supported) {
         try {
@@ -684,9 +697,9 @@ async function envCompile(job) {
     }
   }
   if (byComponent) {
-    const toCompile = files.filter((f) => compiler.isFileSupported(f.path));
+    const toCompile = files.filter((f) => compiler.isFileSupported(judgedPath(f)));
     if (!byFile && compiler.shouldCopyNonSupportedFiles) {
-      for (const f of files.filter((x) => !compiler.isFileSupported(x.path))) {
+      for (const f of files.filter((x) => !compiler.isFileSupported(judgedPath(x)))) {
         write(f.relative, f.contents);
         written.add(path.normalize(f.relative));
         copied += 1;

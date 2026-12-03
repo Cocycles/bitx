@@ -1,0 +1,158 @@
+//! The Versions `update-dependencies` and `_tag` record, against legacy's on the same fixture. Legacy's commands left
+//! the public Bit repo (#9654, #9658), so `fixtures/legacy_from_scope.js` runs their removed code on the APIs a
+//! released legacy Bit still ships (`BITX_LEGACY_BIT`: its install directory, e.g.
+//! `~/.bvm/versions/2.2.164/bit-2.2.164`; skipped without it), without the build. Compared: every field, in order,
+//! but the build's (`buildStatus`, the builder's data), the date, `bitVersion` (bitx's marker), the batch id (random)
+//! and the new version's own hash in its edges.
+
+mod common;
+
+use common::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const R: &str = "remote-scope";
+
+fn legacy_bit() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("BITX_LEGACY_BIT")?);
+    dir.join("node_modules/@teambit/bit").is_dir().then_some(dir)
+}
+
+fn bitx(h: &Helper, dir: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new(bin()).current_dir(dir).args(args).env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local")).env("CI", "1").envs(toolchain_env()).output().unwrap();
+    (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
+}
+
+fn legacy(h: &Helper, legacy: &Path, dir: &Path, args: &[&str]) -> Value {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_from_scope.js");
+    let out = Command::new("node").arg(script).args(args).current_dir(dir).env("BITX_LEGACY_BIT", legacy).env("HOME", h.root.join("home")).env("CI", "1").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "legacy: {text}{}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("LEGACY-RESULT ")).unwrap()).unwrap()
+}
+
+fn json_of(h: &Helper, dir: &Path, args: &[&str]) -> Value {
+    let (ok, out) = bitx(h, dir, args);
+    assert!(ok, "bitx {args:?}: {out}");
+    serde_json::from_str(&out[out.find(['[', '{']).unwrap()..]).unwrap()
+}
+
+fn bare(h: &Helper, name: &str) -> PathBuf {
+    let dir = h.root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    assert!(bitx(h, &dir, &["init", "--bare", name]).0);
+    let p = dir.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    v["remotes"][R] = Value::String(format!("file://{}", h.root.join(R).display()));
+    fs::write(&p, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    dir
+}
+
+/// The Version of `id` at `version` (a tag, a hash, or `head`) in the scope `dir`, with its edges, normalized.
+fn version(h: &Helper, dir: &Path, id: &str, version: &str) -> (Value, Value) {
+    let d = dir.display().to_string();
+    let comp = json_of(h, dir, &["cat-component", id, "--scope", &d]);
+    let hash = if version == "head" { comp["head"].as_str().unwrap().to_string() } else { comp["versions"][version].as_str().map(String::from).unwrap_or_else(|| version.to_string()) };
+    let mut v = json_of(h, dir, &["cat-object", &hash, "--scope", &d]);
+    let mut edges = json_of(h, dir, &["cat-object", v["flattenedEdgesRef"].as_str().unwrap(), "--scope", &d]);
+    for e in edges.as_array_mut().unwrap() {
+        for end in ["source", "target"] {
+            if e[end]["version"] == hash.as_str() {
+                e[end]["version"] = json!("<self>");
+            }
+        }
+    }
+    let o = v.as_object_mut().unwrap();
+    for k in ["flattenedEdgesRef", "buildStatus", "bitVersion"] {
+        o.insert(k.into(), json!("<normalized>"));
+    }
+    if o.contains_key("batchId") {
+        o.insert("batchId".into(), json!("<random>"));
+    }
+    v["log"]["date"] = json!("<now>");
+    for e in v["extensions"].as_array_mut().unwrap() {
+        if e["name"] == "teambit.pipelines/builder" {
+            e["data"] = json!("<build>");
+        }
+    }
+    (v, edges)
+}
+
+fn assert_same(ours: (Value, Value), theirs: (Value, Value)) {
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&ours.0), keys(&theirs.0), "the fields, in order");
+    for k in keys(&ours.0) {
+        assert_eq!(ours.0[&k], theirs.0[&k], "{k}");
+    }
+    assert_eq!(ours.1, theirs.1, "the flattened edges");
+}
+
+fn dependent_behind() -> Helper {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("tag --skip-build -m first");
+    h.bit("export");
+    h.write("comp1/index.ts", "export const one: number = 10;\n");
+    h.bit("tag comp1 --skip-build --skip-auto-tag -m second");
+    h.bit("export");
+    h
+}
+
+#[test]
+fn update_dependencies_tag_records_legacys_version() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = dependent_behind();
+    let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
+    let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
+    let (ok, out) = bitx(&h, &ours, &["update-dependencies", data, "--tag", "--partial"]);
+    assert!(ok, "{out}");
+    legacy(&h, &lb, &theirs, &["update-dependencies", &theirs.display().to_string(), data, "--tag"]);
+    assert_same(version(&h, &ours, "remote-scope/comp2", "0.0.2"), version(&h, &theirs, "remote-scope/comp2", "0.0.2"));
+}
+
+#[test]
+fn update_dependencies_on_a_lane_records_legacys_version() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = dependent_behind();
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const one: number = 100;\n");
+    h.bit("snap comp1 --skip-build --skip-auto-snap -m on-the-lane");
+    h.bit("export");
+    let data = r#"[{"componentId":"remote-scope/comp2","dependencies":["remote-scope/comp1@^0.0.2"]}]"#;
+    let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
+    let (ok, out) = bitx(&h, &ours, &["update-dependencies", data, "--lane", "remote-scope/dev", "--partial"]);
+    assert!(ok, "{out}");
+    legacy(&h, &lb, &theirs, &["update-dependencies", &theirs.display().to_string(), data, "--lane", "remote-scope/dev"]);
+    let head = |dir: &Path| {
+        let lane = json_of(&h, dir, &["cat-lane", "remote-scope/dev", "--scope", &dir.display().to_string()]);
+        lane["components"].as_array().unwrap().iter().find(|c| c["id"]["name"] == "comp2").unwrap()["head"].as_str().unwrap().to_string()
+    };
+    let (hb, hl) = (head(&ours), head(&theirs));
+    assert_same(version(&h, &ours, "remote-scope/comp2", &hb), version(&h, &theirs, "remote-scope/comp2", &hl));
+}
+
+#[test]
+fn tag_from_scope_records_legacys_versions() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.write("comp2/index.ts", "import { one } from '@remote-scope/comp1';\nexport const two: number = one + 1;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("snap -m first-snap");
+    h.bit("export");
+    let ws = h.ws.clone();
+    let head = |name: &str| json_of(&h, &ws, &["cat-component", &format!("{R}/{name}")])["head"].as_str().unwrap().to_string();
+    let data = format!(r#"[{{"componentId":"remote-scope/comp1@{}","versionToTag":"2.0.0","message":"release one"}},{{"componentId":"remote-scope/comp2@{}","dependencies":["remote-scope/comp1@^1.0.0"]}}]"#, head("comp1"), head("comp2"));
+    let (ours, theirs) = (bare(&h, "bitx-scope"), bare(&h, "legacy-scope"));
+    let (ok, out) = bitx(&h, &ours, &["_tag", &data, "--increment", "minor"]);
+    assert!(ok, "{out}");
+    legacy(&h, &lb, &theirs, &["tag", &theirs.display().to_string(), &data, "minor"]);
+    for (id, v) in [("remote-scope/comp1", "2.0.0"), ("remote-scope/comp2", "0.1.0")] {
+        assert_same(version(&h, &ours, id, v), version(&h, &theirs, id, v));
+    }
+}

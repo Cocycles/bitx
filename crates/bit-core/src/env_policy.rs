@@ -203,6 +203,16 @@ pub fn resolved_env_jsonc(dir: &Path) -> Option<Value> {
 /// [`resolved_env_jsonc`] of an env package that isn't installed (in the package store, before an install): a parent it
 /// `extends` found by `resolve` (the env package's directory, the parent's package name), where node_modules has none.
 pub fn resolved_env_jsonc_with(dir: &Path, resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>) -> Option<Value> {
+    resolved_env_jsonc_full(dir, resolve).map(|(v, _)| v)
+}
+
+/// [`resolved_env_jsonc`] of a workspace env's own directory, and whether every env it `extends` was found (false: a
+/// parent env not installed yet - its peers come once it is).
+pub fn workspace_env_jsonc(dir: &Path) -> Option<(Value, bool)> {
+    resolved_env_jsonc_full(dir, &|from: &Path, pkg: &str| package_dir_from(from, pkg))
+}
+
+fn resolved_env_jsonc_full(dir: &Path, resolve: &dyn Fn(&Path, &str) -> Option<std::path::PathBuf>) -> Option<(Value, bool)> {
     let src = std::fs::read_to_string(dir.join("env.jsonc")).ok()?;
     let mut v = parse_env_jsonc(&src)?;
     let mut from = dir.canonical().unwrap_or_else(|_| dir.to_path_buf());
@@ -221,11 +231,11 @@ pub fn resolved_env_jsonc_with(dir: &Path, resolve: &dyn Fn(&Path, &str) -> Opti
                 Some((parse_env_jsonc(&src)?, d))
             })
         };
-        let Some((parent, parent_dir)) = parent else { break };
+        let Some((parent, parent_dir)) = parent else { return Some((v, false)) };
         v = merge_env_jsonc(&parent, &v);
         from = parent_dir;
     }
-    Some(v)
+    Some((v, true))
 }
 
 /// mergeEnvManifestPolicy + mergeEnvManifestPatterns: per `peers`/`dev`/`runtime`, the parent's entries the

@@ -139,6 +139,7 @@ grep -qF "export PATH=\"$D2:\$PATH\"" "$rc" || fail "rc file has the PATH line"
 [ ! -s "$T/out" ] || fail "--quiet printed: $(cat "$T/out")"
 RUN_SHELL=/bin/bash run --version 1.0.0 --dir "$D2" --modify-path || fail "rerun --modify-path"
 [ "$(grep -cF "$D2" "$rc")" = 1 ] || fail "PATH line added twice"
+grep -q '^already up to date: ' "$T/out" || fail "a rerun of the same version says already up to date"
 ok "--dir, --modify-path (once), --quiet"
 
 # 7. an npm install of bitx first on PATH: left alone, and warned about

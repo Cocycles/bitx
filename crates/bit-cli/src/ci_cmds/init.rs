@@ -23,6 +23,7 @@
 //! with the repository's default branch and the workspace's directory filled in.
 
 use std::path::{Path, PathBuf};
+use bit_core::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 
@@ -199,7 +200,7 @@ fn choose(st: &Style, explicit: Option<Provider>, detection: Detection, interact
             Ok(p)
         }
         Detection::Unsure(why) if interactive => ask(input, &why),
-        Detection::Unsure(why) => bail!("bitx ci init can't tell the CI provider: {why}.\npass one of {}", flags()),
+        Detection::Unsure(why) => bail!("{BIT} ci init can't tell the CI provider: {why}.\npass one of {}", flags()),
     }
 }
 
@@ -270,7 +271,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
     let git = bit_core::ci_sync::git::Git::new(&ws.root);
     let repo_root = git.run(&["rev-parse", "--show-toplevel"]).ok().filter(|o| o.ok).map(|o| PathBuf::from(o.stdout.trim())).filter(|p| !p.as_os_str().is_empty());
     let Some(repo_root) = repo_root else {
-        bail!("bitx ci init writes the CI file at the git repository's root, and {} isn't in a git repository: run `git init` first", ws.root.display());
+        bail!("{BIT} ci init writes the CI file at the git repository's root, and {} isn't in a git repository: run `git init` first", ws.root.display());
     };
     let origin = git.run(&["remote", "get-url", "origin"]).ok().filter(|o| o.ok).map(|o| o.stdout.trim().to_string());
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin()) && !ci_mode() && !opts.dry_run && !opts.check;
@@ -300,7 +301,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
     let rel = provider.rel();
     let path = repo_root.join(rel);
     let existing = std::fs::read_to_string(&path).ok();
-    let label = if opts.check { "bitx ci init --check" } else { "bitx ci init" };
+    let label = if opts.check { bit_core::cmds!("{BIT} ci init --check") } else { bit_core::cmds!("{BIT} ci init") };
     println!(" {} {}  {}", st.bold(label), st.dim("·"), st.dim(&format!("{} · default branch {}{}", rel, ctx.default_branch, ctx.ws_dir.as_deref().map(|d| format!(" · workspace {d}")).unwrap_or_default())));
     if ctx.guessed {
         println!(" {} no remote names the default branch: the file says \"{}\" - edit it if that's wrong", st.yellow("⚠"), ctx.default_branch);
@@ -318,7 +319,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
     };
     let unmanaged_bit_yml = provider == Provider::GitHub && base.is_some_and(|t| !t.trim().is_empty() && !t.lines().any(managed::is_start));
     if unmanaged_bit_yml && !opts.force && !opts.dry_run {
-        bail!("{rel} already exists and differs from what bitx ci init writes: see the changes with --dry-run, overwrite it with --force");
+        bail!("{rel} already exists and differs from what {BIT} ci init writes: see the changes with --dry-run, overwrite it with --force");
     }
     let composed = compose(provider, base, &ctx, opts.force || opts.dry_run)?;
     for (r, e) in edits.iter().filter(|(r, _)| r != rel) {
@@ -474,7 +475,7 @@ fn parts(provider: Provider, ctx: &Context) -> insert::Parts {
 
 /// A file bitx is about to write must still be YAML: the edits are text-level, so this is their safety net.
 fn valid_yaml(rel: &str, text: &str) -> Result<()> {
-    yaml_rust2::YamlLoader::load_from_str(text).map(|_| ()).map_err(|e| anyhow!("bitx ci init would leave {rel} invalid YAML ({e}): nothing was written - please report it, with the file"))
+    yaml_rust2::YamlLoader::load_from_str(text).map(|_| ()).map_err(|e| anyhow!("{BIT} ci init would leave {rel} invalid YAML ({e}): nothing was written - please report it, with the file"))
 }
 
 fn print_findings(st: &Style, found: &[Finding]) {
@@ -515,7 +516,7 @@ fn second_exporters(st: &Style, opts: &InitOptions, files: &[scan::CiFile], foun
         bail!("aborted: nothing written (--keep-existing adds bitx ci alongside the existing Bit CI)");
     }
     bail!(
-        "bitx ci init found existing Bit CI that would export alongside bitx ci (see above): two pipelines exporting the same components race each other.\n\
+        "{BIT} ci init found existing Bit CI that would export alongside bitx ci (see above): two pipelines exporting the same components race each other.\n\
          pass one of\n  --migrate        replace it: --migrate would{}\n  --keep-existing  add bitx ci anyway (duplicate exports)\nsee the changes first with --dry-run --migrate",
         plan.replace("\n  - ", "\n                     - ")
     )
@@ -536,22 +537,22 @@ fn confirm(input: &mut dyn std::io::BufRead, question: &str) -> Result<bool> {
 fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found: &[Finding]) -> Result<()> {
     let mut problems = Vec::new();
     match target {
-        None => problems.push("missing: no CI file has a bitx ci block - run `bitx ci init`".to_string()),
+        None => problems.push(bit_core::cmds!("missing: no CI file has a bitx ci block - run `{BIT} ci init`").to_string()),
         Some((rel, existing, expected)) => {
             let blocks = existing.map(managed::blocks).transpose()?.unwrap_or_default();
             match blocks.iter().map(|b| b.version).min() {
-                None => problems.push(format!("missing: {rel} has no bitx ci block - run `bitx ci init`")),
+                None => problems.push(format!("missing: {rel} has no bitx ci block - run `{BIT} ci init`")),
                 Some(v) => {
                     // an older template keeps working (its token secret, its steps): reported, not a failure - a CI
                     // that runs --check doesn't fail for a bitx upgrade
                     if v < TEMPLATE_VERSION {
-                        println!(" {} outdated: {rel}'s block is template v{v}, bitx writes v{TEMPLATE_VERSION} - it keeps working; `bitx ci init` upgrades it", st.yellow("⚠"));
+                        println!(" {} outdated: {rel}'s block is template v{v}, bitx writes v{TEMPLATE_VERSION} - it keeps working; `{BIT} ci init` upgrades it", st.yellow("⚠"));
                     }
                     if blocks.iter().any(|b| b.edited) {
-                        println!(" {} {rel}'s block was edited by hand since bitx wrote it: `bitx ci init` keeps it (--force replaces it)", st.cyan("ℹ"));
+                        println!(" {} {rel}'s block was edited by hand since bitx wrote it: `{BIT} ci init` keeps it (--force replaces it)", st.cyan("ℹ"));
                     } else if v == TEMPLATE_VERSION {
                         match expected {
-                            Ok(text) if Some(text.as_str()) != existing => problems.push(format!("outdated: {rel} differs from what bitx ci init writes now (the default branch or the workspace's directory changed?) - run `bitx ci init`")),
+                            Ok(text) if Some(text.as_str()) != existing => problems.push(format!("outdated: {rel} differs from what {BIT} ci init writes now (the default branch or the workspace's directory changed?) - run `{BIT} ci init`")),
                             Ok(_) => {}
                             Err(e) => problems.push(e.to_string()),
                         }
@@ -561,7 +562,7 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
         }
     }
     if !found.is_empty() {
-        problems.push("duplicated: another Bit CI exports too - `bitx ci init --migrate` replaces it:".into());
+        problems.push(bit_core::cmds!("duplicated: another Bit CI exports too - `{BIT} ci init --migrate` replaces it:").into());
     }
     for p in &problems {
         println!(" {} {p}", st.red("✗"));
@@ -571,7 +572,7 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
         println!(" {} the Bit CI is up to date", st.green("✓"));
         return Ok(());
     }
-    bail!("bitx ci init --check: {} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" })
+    bail!("{BIT} ci init --check: {} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" })
 }
 
 /// The workspace's directory relative to the repository root, `/`-separated; None at the root.
@@ -608,7 +609,7 @@ fn yaml_quoted(v: &str) -> String {
 
 fn print_diff(st: &Style, rel: &str, old: &str, new: &str) {
     println!("   {}", st.dim(&format!("--- {rel} (existing)")));
-    println!("   {}", st.dim(&format!("+++ {rel} (bitx ci init)")));
+    println!("   {}", st.dim(&format!("+++ {rel} ({BIT} ci init)")));
     for (kind, line) in bit_core::diff::line_diff(old, new) {
         match kind {
             '-' => println!("   {}", st.red(&format!("-{line}"))),

@@ -144,7 +144,7 @@ fn load(ws: &Workspace) -> Result<Context> {
         let dir = crate::compile::find_package_version(&nm, &pkg, ver).or_else(|| crate::compile::find_package_version(&nm, &pkg, ""));
         let Some(main) = dir.as_deref().and_then(crate::compile::env_main_file) else {
             // installed but without its build: a workspace env not compiled yet
-            let why = if dir.is_some() { "not built yet (run bitx compile)" } else { "not installed (run bitx install)" };
+            let why = if dir.is_some() { crate::cmds!("not built yet (run {BIT} compile)") } else { crate::cmds!("not installed (run {BIT} install)") };
             envs_failed.push((env_id.clone(), why.into()));
             continue;
         };

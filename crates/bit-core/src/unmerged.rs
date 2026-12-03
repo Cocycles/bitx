@@ -4,6 +4,7 @@
 //! form) and, without a message, `merge <lane>`.
 
 use anyhow::{bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Map, Value};
 
 use crate::models::ComponentId;
@@ -40,7 +41,7 @@ impl Unmerged {
     pub fn add(&mut self, entry: Value) -> Result<()> {
         let id = ComponentId::new(entry["id"]["scope"].as_str().unwrap_or_default(), entry["id"]["name"].as_str().unwrap_or_default());
         if self.entry(&id).is_some() {
-            bail!("{id} is already during a merge (bitx merge --resolve or --abort it first)");
+            bail!("{id} is already during a merge ({BIT} merge --resolve or --abort it first)");
         }
         self.entries.push(entry);
         self.changed = true;

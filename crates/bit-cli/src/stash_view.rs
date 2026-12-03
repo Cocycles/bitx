@@ -69,7 +69,7 @@ pub fn save(pattern: Option<&str>, message: Option<&str>, include_new: bool) -> 
     for id in &ids {
         println!("   {} {id}", st.dim("·"));
     }
-    println!("   {}", st.dim("bitx stash load brings them back"));
+    println!("   {}", st.dim(bit_core::cmds!("{BIT} stash load brings them back")));
     Ok(())
 }
 

@@ -10,6 +10,7 @@
 //! such changes are refused with a clear message.
 
 use std::collections::{BTreeMap, HashMap};
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -84,13 +85,81 @@ impl TagOpts {
     /// feature the patch (1.0.0 is a decision, not a side effect; `--major` makes it).
     fn release_of(&self, id: &ComponentId, model: Option<&ModelComponent>, base: Option<&Semver>) -> String {
         let Some(own) = self.releases.as_ref().and_then(|m| m.get(&id.to_string())) else { return self.release.clone() };
-        let below_one = start_version(model, base).map_or(true, |v| v.major == 0);
-        match (below_one, own.as_str()) {
-            (true, "major") => "minor".into(),
-            (true, "minor") => "patch".into(),
-            _ => own.clone(),
+        effective_release(own, start_version(model, base).as_ref()).into()
+    }
+
+    /// The release type an auto-tagged dependent gets: `auto_release` when given; else its own (`releases`: the API
+    /// change it has through its changed dependencies), with the same reading below 1.0; else a patch (the
+    /// pre-release type when tagging one).
+    fn auto_release_of(&self, id: &ComponentId, model: Option<&ModelComponent>, base: Option<&Semver>) -> String {
+        if let Some(r) = &self.auto_release {
+            return r.clone();
+        }
+        if self.release.starts_with("pre") {
+            return self.release.clone();
+        }
+        match self.releases.as_ref().and_then(|m| m.get(&id.to_string())) {
+            Some(own) => effective_release(own, start_version(model, base).as_ref()).into(),
+            None => "patch".into(),
         }
     }
+}
+
+/// The release type an API verdict (`api::bump`: major, minor, review or patch) asks for: breaking → major, new API
+/// → minor, a type change syntax couldn't judge → minor (a feature until someone says it breaks), else patch. What
+/// `bitx tag` and `ci merge` bump by when no release type is given.
+pub fn api_release(bump: &str) -> &'static str {
+    match bump {
+        "major" => "major",
+        "minor" | "review" => "minor",
+        _ => "patch",
+    }
+}
+
+/// The release type a tag applies for `asked` from the version `from`: below 1.0 (or with no version yet) npm's and
+/// Cargo's reading of 0.x - the minor is the major: a breaking change bumps the minor, a feature the patch (1.0.0 is
+/// a decision, not a side effect; `--major` makes it).
+pub fn effective_release<'a>(asked: &'a str, from: Option<&Semver>) -> &'a str {
+    let below_one = from.map_or(true, |v| v.major == 0);
+    match (below_one, asked) {
+        (true, "major") => "minor",
+        (true, "minor") => "patch",
+        _ => asked,
+    }
+}
+
+/// What a tag bumping by the API gives a component: the release type the verdict asks for, the one applied (below
+/// 1.0 they differ), and the versions from and to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagPreview {
+    pub asked: String,
+    pub release: String,
+    /// the version bumped from (None: never tagged)
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+/// For each component (id → `api::bump` verdict), what `bitx tag` / `ci merge` with no release type would tag it:
+/// the same release types, versions and below-1.0 reading the tag applies (`TagOpts::release_of`). What the pull
+/// request's comment shows as the bump, so it says what the merge does.
+pub fn api_tag_preview(ws: &Workspace, bumps: &std::collections::BTreeMap<String, &str>) -> std::collections::BTreeMap<String, TagPreview> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(repo) = Repository::open(&ws.scope_path) else { return out };
+    let bases: HashMap<ComponentId, Semver> = match ws.bitmap() {
+        Ok(b) if ws.is_manifest_mode() => crate::workspace::manifest_version::bases(&ws.root, &b),
+        _ => HashMap::new(),
+    };
+    for (id, bump) in bumps {
+        let cid = ComponentId::parse(id).0;
+        let model = ModelComponent::load(&repo, &cid).ok().flatten();
+        let base = bases.get(&cid);
+        let from = start_version(model.as_ref(), base);
+        let asked = api_release(bump);
+        let release = effective_release(asked, from.as_ref()).to_string();
+        let to = version_to_add(model.as_ref(), &cid, &release, None, 1, None, base).ok();
+        out.insert(id.clone(), TagPreview { asked: asked.into(), release, from: from.map(|v| v.to_string()), to });
+    }
+    out
 }
 
 const RELEASE_TYPES: &[&str] = &["major", "premajor", "minor", "preminor", "patch", "prepatch", "prerelease"];
@@ -109,7 +178,7 @@ fn start_version(model: Option<&ModelComponent>, base: Option<&Semver>) -> Optio
 /// The version legacy's ModelComponent.getVersionToAdd gives: `exact`, else the latest tag bumped
 /// `increment_by` times (a component without tags from 0.0.0). `base`: the manifest's version (manifest mode),
 /// bumped from when it's past the latest tag.
-fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, release: &str, exact: Option<&str>, increment_by: u32, pre_id: Option<&str>, base: Option<&Semver>) -> Result<String> {
+pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, release: &str, exact: Option<&str>, increment_by: u32, pre_id: Option<&str>, base: Option<&Semver>) -> Result<String> {
     let exists = |v: &str| model.is_some_and(|m| m.tags().iter().any(|(t, _)| t == v));
     if let Some(v) = exact {
         if exists(v) {
@@ -322,7 +391,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // an invalid component (no files left, its main file gone) can't be versioned (legacy refuses)
     let invalid: Vec<String> = candidates.iter().filter(|c| c.is_invalid() && !c.pending_delete).map(|c| c.id.to_string()).collect();
     if !invalid.is_empty() {
-        bail!("unable to {} invalid components (see \"bitx status\"): {}", if tagging.is_some() { "tag" } else { "snap" }, invalid.join(", "));
+        bail!("unable to {} invalid components (see \"{BIT} status\"): {}", if tagging.is_some() { "tag" } else { "snap" }, invalid.join(", "));
     }
     // components a merge left (unmerged.json) are snapped too, modified or not: their merge snap (only the ones
     // asked for, when components are named)
@@ -436,7 +505,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         })
         .collect();
     if !blocked.is_empty() {
-        bail!("issues found, fix them before snapping (see \"bitx status\"):\n{}", blocked.join("\n"));
+        bail!("issues found, fix them before snapping (see \"{BIT} status\"):\n{}", blocked.join("\n"));
     }
 
     // --soft: what would be tagged, recorded in .bitmap (`nextVersion`, like legacy's
@@ -454,7 +523,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let on_id = only.iter().filter(|x| crate::models::matches_pattern(&s.id, x)).find_map(|x| x.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(_, v)| v.to_string()));
                 on_id.or_else(|| o.exact.clone()).unwrap_or_else(|| o.release_of(&s.id, ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), bases.get(&s.id)))
             } else {
-                o.auto_release.clone().unwrap_or_else(|| if o.release.starts_with("pre") { o.release.clone() } else { "patch".into() })
+                o.auto_release_of(&s.id, ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), bases.get(&s.id))
             };
             let mut nv = json!({ "version": version, "message": message });
             if let Some(u) = &who.username {
@@ -536,7 +605,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let resolving_unrelated = unmerged.entry(&s.id).is_some_and(|e| e.get("unrelated").is_some_and(|u| !u.is_null()));
             if let Some(head) = head.filter(|h| *h != parent && !resolving_unrelated && !tagging.is_some_and(|o| o.ignore_newest || o.detach_head) && !DETACH.with(|d| d.get())) {
                 bail!(
-                    "unable to snap {}: the workspace has {} but the head is {}.\nrun \"bitx checkout head\" (or \"bit checkout head\") to be up to date, then snap your changes",
+                    "unable to snap {}: the workspace has {} but the head is {}.\nrun \"{BIT} checkout head\" (or \"bit checkout head\") to be up to date, then snap your changes",
                     s.id,
                     model.display_version(&parent),
                     model.display_version(&head)
@@ -570,8 +639,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let on_id = only.iter().filter(|x| crate::models::matches_pattern(&s.id, x)).find_map(|x| x.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(_, v)| v.to_string()));
                 version_to_add(model.as_ref(), &s.id, &o.release_of(&s.id, model.as_ref(), bases.get(&s.id)), on_id.as_deref().or(o.exact.as_deref()), o.increment_by, o.pre_id.as_deref(), bases.get(&s.id))?
             } else {
-                // auto-tagged dependents: patch, unless told otherwise or tagging a pre-release
-                let release = o.auto_release.clone().unwrap_or_else(|| if o.release.starts_with("pre") { o.release.clone() } else { "patch".into() });
+                // auto-tagged dependents: patch, unless told otherwise, tagging a pre-release, or their API changed
+                // through their dependencies (`releases`)
+                let release = o.auto_release_of(&s.id, model.as_ref(), bases.get(&s.id));
                 version_to_add(model.as_ref(), &s.id, &release, None, o.increment_by, o.pre_id.as_deref(), bases.get(&s.id))?
             }),
         };
@@ -750,7 +820,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             // (a core env has no version: its built-in policy)
             if let Some((env, ver)) = crate::install::env_with_version(&as_version).or_else(|| as_version.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))) {
                 let root = env_roots.entry((env.clone(), ver.clone())).or_insert_with(|| {
-                    let mut root = crate::install::env_peers(ws, &env, &ver);
+                    // (an env whose policy can't be found: its root recorded without peers - said)
+                    let mut root = crate::install::env_peers(ws, &env, &ver).unwrap_or_else(|| {
+                        eprintln!(" ⚠ {env}{}'s env.jsonc couldn't be found (not installed?): the dependency graph recorded with this version has its env root without the env's peers", if ver.is_empty() { String::new() } else { format!("@{ver}") });
+                        Vec::new()
+                    });
                     let env_id = ComponentId::parse_scoped(&env).0;
                     if !crate::env_policy::is_core_env(&env) && !ctx.components.contains_key(&env_id) {
                         root.insert(0, (crate::deps::detect::component_package_name(&env_id), ver.clone()));
@@ -1165,8 +1239,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             if version.is_empty() {
                 continue;
             }
-            // (a version neither local nor fetched - offline - adds nothing: what the previous graphs have stays)
-            let Ok(g) = stored_flattened(&repo, &fetched, &id, &version, &mut nodes) else { continue };
+            // (a version neither local nor fetched - offline - adds nothing: what the previous graphs have stays -
+            // said, since the recorded graph misses its edges)
+            let g = match stored_flattened(&repo, &fetched, &id, &version, &mut nodes) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!(" ⚠ the dependency graph recorded with this version misses {id}@{version}'s own dependencies: {e:#}");
+                    continue;
+                }
+            };
             if g.edges.is_empty() && !g.flat.is_empty() {
                 without_edges.push((*n, g.flat.clone()));
             }
@@ -1390,7 +1471,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let has_pkg = v["extensions"].as_array().is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PKG_ASPECT) && e["data"]["packageJsonModification"].is_object()));
             if !has_pkg && unrecorded_pkg_envs.insert(env.to_string()) {
                 crate::ui::console::get().line(&format!(
-                    " ⚠ {env}'s package.json props aren't known here (see ~/.bitx/logs/bitx.log): its components' new versions don't record them, and a build from them fails until they do (bitx install, then snap again)"
+                    " ⚠ {env}'s package.json props aren't known here (see ~/.bitx/logs/bitx.log): its components' new versions don't record them, and a build from them fails until they do ({BIT} install, then snap again)"
                 ));
             }
         }
@@ -2012,7 +2093,7 @@ fn throw_for_deps_from_another_lane(repo: &Repository, bitmap: &crate::workspace
             }
             if !is_part_of_lane_or_main(repo, lane, dep, version)? {
                 bail!(
-                    "unable to tag/snap {}, it has a dependency {dep}@{version} which is not part of current lane \"{}\" history.\none option to resolve this is installing {dep} via \"bitx install\", which installs the version from main.\nanother option, in case this dependency is not in main yet is to remove all references of this dependency in the code and then tag/snap.",
+                    "unable to tag/snap {}, it has a dependency {dep}@{version} which is not part of current lane \"{}\" history.\none option to resolve this is installing {dep} via \"{BIT} install\", which installs the version from main.\nanother option, in case this dependency is not in main yet is to remove all references of this dependency in the code and then tag/snap.",
                     c.id,
                     lane.id.name
                 );
@@ -2705,15 +2786,172 @@ pub(crate) fn component_order(v: Value) -> Value {
 /// snap made by bitx is told from a classic CLI's, while legacy's semver checks of it (version-validator's lt/gt)
 /// ignore build metadata and still compare the runtime version.
 /// The Version schema legacy 2.2.x writes (CURRENT_SCHEMA, SchemaName.Harmony2).
+/// A new Version made from a scope's Version (no workspace: `update-dependencies`, `_tag`), for its flattened data.
+pub(crate) struct ScopeVersion<'a> {
+    pub id: &'a ComponentId,
+    /// the version's name (its tag, else its hash)
+    pub name: &'a str,
+    /// the new Version, its direct dependencies already at their new versions
+    pub value: &'a mut Value,
+    /// the Version it was made from (its flattened edges are the previous graph)
+    pub parent: Option<&'a Version>,
+}
+
+/// Each new Version's `flattenedDependencies` and `flattenedEdgesRef` as legacy's FlattenedDependenciesGetter /
+/// FlattenedEdgesGetter compute them for versions made from a scope (snapping's `_addFlattenedDependenciesToComponents`,
+/// what update-dependencies and tag-from-scope call): the same merged graph `bitx snap` builds - the components' own
+/// dependencies first, then their previous versions' flattened edges, then the stored edges of the dependencies
+/// neither covers (local, else fetched from their scopes). Returns the edge objects to write.
+pub(crate) fn flatten_scope_versions(repo: &Repository, items: &mut [ScopeVersion<'_>]) -> Result<Vec<RawObject>> {
+    let mut nodes = Nodes::default();
+    let mut remote: Option<crate::remote::Remote> = None;
+    let mut fetched: HashMap<String, RawObject> = HashMap::new();
+    let mut present_versions: std::collections::HashSet<(ComponentId, String)> = std::collections::HashSet::new();
+    let mut fetch_memo = FetchMemo::default();
+    let no_fetched: HashMap<String, RawObject> = HashMap::new();
+    let mut parent_graphs: Vec<Option<ParentGraph>> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        match it.parent {
+            Some(p) => {
+                let mut local = Nodes::default();
+                let g = flattened_of(repo, &no_fetched, p, &mut local)?;
+                parent_graphs.push(Some(ParentGraph::new(nodes.import(&local, g))));
+            }
+            None => parent_graphs.push(None),
+        }
+    }
+    let mut dependent_scopes: Vec<String> = items.iter().map(|i| i.id.scope.clone()).filter(|s| !s.is_empty()).collect();
+    dependent_scopes.sort();
+    dependent_scopes.dedup();
+    let in_batch: std::collections::HashSet<(ComponentId, String)> = items.iter().map(|i| (i.id.clone(), i.name.to_string())).collect();
+    {
+        let mut all: Vec<(ComponentId, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for it in items.iter() {
+            let ids = ["dependencies", "devDependencies"].into_iter().flat_map(|k| it.value[k].as_array().into_iter().flatten().map(|d| d["id"].clone()));
+            let exts = it.value["extensions"].as_array().into_iter().flatten().filter_map(|e| e.get("extensionId").filter(|x| x.is_object() && x["version"].is_string()).cloned());
+            for d in ids.chain(exts) {
+                let key = (ComponentId::new(d["scope"].as_str().unwrap_or(""), d["name"].as_str().unwrap_or("")), d["version"].as_str().unwrap_or("").to_string());
+                if !key.1.is_empty() && !in_batch.contains(&key) && seen.insert(key.clone()) {
+                    all.push(key);
+                }
+            }
+        }
+        prefetch_versions(repo, &mut remote, &mut fetched, &all, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+    }
+    let mut self_nodes: Vec<u32> = Vec::with_capacity(items.len());
+    let mut first_level: Vec<Vec<(u32, u32, u16)>> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        let self_node = nodes.id(&json!({ "scope": it.id.scope, "name": it.id.name, "version": it.name }));
+        let mut direct: Vec<(u32, u16)> = Vec::new();
+        for (key, kind) in [("dependencies", "prod"), ("devDependencies", "dev")] {
+            for d in it.value[key].as_array().into_iter().flatten() {
+                let id = nodes.id(&d["id"]);
+                direct.push((id, nodes.kind(kind)));
+            }
+        }
+        for e in it.value["extensions"].as_array().into_iter().flatten() {
+            if let Some(eid) = e.get("extensionId").filter(|x| x.is_object() && x["version"].is_string()) {
+                let id = nodes.id(eid);
+                direct.push((id, nodes.kind("ext")));
+            }
+        }
+        let mut edges: Vec<(u32, u32, u16)> = Vec::new();
+        let mut edge_at: IdMap<u32, usize> = IdMap::default();
+        for (id, kind) in direct {
+            match edge_at.get(&id) {
+                Some(&i) => edges[i].2 = kind,
+                None => {
+                    edge_at.insert(id, edges.len());
+                    edges.push((self_node, id, kind));
+                }
+            }
+        }
+        first_level.push(edges);
+        self_nodes.push(self_node);
+    }
+    let mut merged = MergedGraph::default();
+    for (root, edges) in self_nodes.iter().zip(&first_level) {
+        merged.node(*root);
+        for e in edges {
+            merged.edge(*e);
+        }
+    }
+    let batch_nodes: IdSet<u32> = self_nodes.iter().copied().collect();
+    let mut missing: Vec<u32> = merged.order.iter().copied().filter(|n| !batch_nodes.contains(n)).collect();
+    let mut covered: IdSet<u32> = IdSet::default();
+    for pg in parent_graphs.iter().flatten() {
+        for e in &pg.edges {
+            merged.edge(*e);
+        }
+        if !pg.edges.is_empty() {
+            covered.extend(pg.nodes.iter().copied());
+        }
+    }
+    missing.retain(|n| !covered.contains(n));
+    let key_of = |nodes: &Nodes, n: u32| -> (ComponentId, String) {
+        let j = &nodes.json[n as usize];
+        (ComponentId::new(j["scope"].as_str().unwrap_or(""), j["name"].as_str().unwrap_or("")), j["version"].as_str().unwrap_or("").to_string())
+    };
+    let keys: Vec<(ComponentId, String)> = missing.iter().map(|n| key_of(&nodes, *n)).filter(|k| !k.1.is_empty()).collect();
+    prefetch_versions(repo, &mut remote, &mut fetched, &keys, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+    let mut without_edges: Vec<(u32, Vec<u32>)> = Vec::new();
+    for n in &missing {
+        let (id, version) = key_of(&nodes, *n);
+        if version.is_empty() {
+            continue;
+        }
+        let Ok(g) = stored_flattened(repo, &fetched, &id, &version, &mut nodes) else { continue };
+        if g.edges.is_empty() && !g.flat.is_empty() {
+            without_edges.push((*n, g.flat.clone()));
+        }
+        for e in &g.edges {
+            merged.edge(*e);
+        }
+    }
+    if !without_edges.is_empty() {
+        let mut ids: Vec<u32> = Vec::new();
+        let mut seen: IdSet<u32> = IdSet::default();
+        for (n, flat) in &without_edges {
+            for m in flat.iter().chain(std::iter::once(n)) {
+                if seen.insert(*m) {
+                    ids.push(*m);
+                }
+            }
+        }
+        let keys: Vec<(ComponentId, String)> = ids.iter().map(|n| key_of(&nodes, *n)).filter(|k| !k.1.is_empty()).collect();
+        prefetch_versions(repo, &mut remote, &mut fetched, &keys, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+        for n in ids {
+            let (id, version) = key_of(&nodes, n);
+            merged.node(n);
+            for e in direct_edges(repo, &fetched, &id, &version, n, &mut nodes) {
+                merged.edge(e);
+            }
+        }
+    }
+    let mut sources = Vec::with_capacity(items.len());
+    for (it, root) in items.iter_mut().zip(&self_nodes) {
+        let g = merged.successors_subgraph(*root);
+        it.value["flattenedDependencies"] = Value::Array(g.flat.iter().map(|n| nodes.json[*n as usize].clone()).collect());
+        let src = RawObject::source(nodes.edges_json(&g.edges).into_bytes());
+        it.value["flattenedEdgesRef"] = src.hash.clone().into();
+        if let Some(o) = it.value.as_object_mut() {
+            o.shift_remove("flattenedEdges");
+        }
+        sources.push(src);
+    }
+    Ok(sources)
+}
+
 pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
 
-fn version_bit_version() -> String {
+pub(crate) fn version_bit_version() -> String {
     format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::remote::CLIENT_VERSION.replace('+', "."))
 }
 
 /// A Version as legacy's toObject writes it: its keys, in its order, falsy values dropped like pickBy, and what a
 /// parent copy carries that this Version replaced (inline edges, a flattened-deps object) left out.
-fn reorder_version(v: Value) -> Value {
+pub(crate) fn reorder_version(v: Value) -> Value {
     const ORDER: &[&str] = &[
         "files", "mainFile", "bindingPrefix", "schema", "log", "docs", "dependencies", "devDependencies",
         "flattenedDependencies", "flattenedDependenciesRef", "flattenedEdges", "flattenedEdgesRef", "dependenciesGraphRef",

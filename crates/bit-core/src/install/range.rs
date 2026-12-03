@@ -201,6 +201,23 @@ impl Range {
         })
     }
 
+    /// `satisfies` with node-semver's `includePrerelease`: a prerelease is compared like any version (legacy's
+    /// getExactVersionBySemverRange resolves a component dependency's range this way).
+    pub fn satisfies_including_prerelease(&self, v: &Semver) -> bool {
+        self.sets.iter().any(|set| {
+            set.iter().all(|c| {
+                let ord = v.cmp(&c.v);
+                match c.op {
+                    Op::Gte => ord.is_ge(),
+                    Op::Gt => ord.is_gt(),
+                    Op::Lte => ord.is_le(),
+                    Op::Lt => ord.is_lt(),
+                    Op::Eq => ord.is_eq(),
+                }
+            })
+        })
+    }
+
     /// The lowest version the range allows (semver's minVersion): per alternative, the highest lower bound
     /// (`>x` as the next patch), when the alternative allows it.
     pub fn min_version(&self) -> Option<Semver> {

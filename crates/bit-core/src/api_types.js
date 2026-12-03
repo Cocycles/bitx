@@ -35,6 +35,8 @@ process.stdin.on('end', () => {
   }
   const results = [];
   const errors = [];
+  // (how long creating the programs and judging in them took, for the log)
+  const timings = { program: 0, judge: 0 };
   // one program for every item sharing a tsconfig: TypeScript, the lib and the dependencies' types (React's…) are
   // loaded once, not once per component
   const groups = new Map();
@@ -45,12 +47,16 @@ process.stdin.on('end', () => {
   }
   for (const [project, group] of groups) {
     let program;
+    const started = Date.now();
     try {
-      program = ts.createProgram(group.flatMap((i) => [i.oldMain, i.newMain]), options(ts, project || null));
+      const opts = options(ts, project || null);
+      program = ts.createProgram(group.flatMap((i) => [i.oldMain, i.newMain]), opts, cachingHost(ts, opts));
     } catch (e) {
       for (const item of group) errors.push({ id: item.id, error: String((e && e.stack) || e) });
       continue;
     }
+    const judging = Date.now();
+    timings.program += judging - started;
     for (const item of group) {
       try {
         results.push(...judge(ts, item, program));
@@ -58,9 +64,35 @@ process.stdin.on('end', () => {
         errors.push({ id: item.id, error: String((e && e.stack) || e) });
       }
     }
+    timings.judge += Date.now() - judging;
   }
-  process.stdout.write(JSON.stringify({ version: ts.version, results, errors }));
+  process.stdout.write(JSON.stringify({ version: ts.version, results, errors, timings }));
 });
+
+// TypeScript's own compiler host, its lookups of what's on disk answered once each: resolving every file's imports
+// asks about the same files and directories many times over (nothing changes on disk while the worker runs)
+function cachingHost(ts, opts) {
+  const host = ts.createCompilerHost(opts);
+  const once = (f) => {
+    const answers = new Map();
+    return (x) => {
+      if (!answers.has(x)) answers.set(x, f(x));
+      return answers.get(x);
+    };
+  };
+  host.fileExists = once(host.fileExists.bind(host));
+  host.directoryExists = host.directoryExists && once(host.directoryExists.bind(host));
+  host.realpath = host.realpath && once(host.realpath.bind(host));
+  return host;
+}
+
+// whether a type names a declaration of the two trees compared by identity (`namesTreeTypes`), by the trees: a type is
+// one program's, so the answers of every program's items sharing their trees are kept together
+const treeTypesMemos = new Map();
+function treeTypesMemo(trees) {
+  if (!treeTypesMemos.has(trees)) treeTypesMemos.set(trees, new WeakMap());
+  return treeTypesMemos.get(trees);
+}
 
 function options(ts, project) {
   let opts = { strict: true };
@@ -138,7 +170,19 @@ function judge(ts, item, program) {
   // (an alias or an interface is compared by shape - what's in it decides, so it's looked into, below)
   // (an enum is compared by its name and its members' values across declarations: not by identity)
   const NAMED = ts.SymbolFlags.Class;
-  const namesTreeTypes = (t, seen = new Set(), depth = 0) => {
+  // (asked of the same types over and over - each member of each export: answered once per type, for every item with
+  // these two trees - the answer is the type's alone)
+  const answered = treeTypesMemo(`${oldRoot}\0${newRoot}`);
+  const namesTreeTypes = (t) => {
+    if (!t) return false;
+    let r = answered.get(t);
+    if (r === undefined) {
+      r = walkTreeTypes(t, new Set(), 0);
+      answered.set(t, r);
+    }
+    return r;
+  };
+  const walkTreeTypes = (t, seen, depth) => {
     if (!t || depth > 5 || seen.has(t)) return false;
     seen.add(t);
     // a unique symbol, or a type parameter (`V` and a renamed `Value` are two declarations' parameters: never equal)
@@ -149,7 +193,9 @@ function judge(ts, item, program) {
     for (const sym of [t.aliasSymbol, t.symbol]) {
       if (sym && sym.flags & NAMED && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName))) return true;
     }
-    const parts = [...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : [])];
+    // (`keyof D`, `D[K]`: the type parameter inside an index or indexed-access type counts too - two declarations'
+    // `keyof D` never match, `keyof D no longer accepted (now keyof D)`)
+    const parts = [...(t.types || []), ...(t.aliasTypeArguments || []), ...((t.target && checker.getTypeArguments) ? checker.getTypeArguments(t) : []), ...[t.type, t.objectType, t.indexType].filter((x) => x && typeof x === 'object' && 'flags' in x)];
     // an object type's properties: a class inside an interface is still compared by identity
     // (only for types declared in the two trees: a lib type's - Promise's - own members aren't the change)
     const declaredInTrees = [t.aliasSymbol, t.symbol].some((sym) => sym && (sym.declarations || []).some((d) => inTrees(d.getSourceFile().fileName)));
@@ -160,7 +206,7 @@ function judge(ts, item, program) {
       parts.push(checker.getReturnTypeOfSignature(sig));
       for (const p of sig.parameters) parts.push(checker.getTypeOfSymbolAtLocation(p, p.valueDeclaration || before.sf));
     }
-    return parts.some((x) => namesTreeTypes(x, seen, depth + 1));
+    return parts.some((x) => walkTreeTypes(x, seen, depth + 1));
   };
   // a type as its reasons show it: by the names it's written with, no paths
   const shown = (t) => checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation);

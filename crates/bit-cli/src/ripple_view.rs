@@ -5,6 +5,7 @@
 //! API failure, or bad flags, is an error.
 
 use anyhow::{bail, Result};
+use bit_core::program::BIT;
 use bit_core::ripple::{self, Client, CiGraphNode, JobFilters, JobLookup, JobSource, LastExport, RippleJob, SimulateFlags, WorkspaceContext};
 use serde_json::{json, Map, Value};
 
@@ -390,7 +391,7 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
             if !u.last_step.is_empty() {
                 lines.push(gray(&st, &format!("    last logged: {}", u.last_step)));
             }
-            lines.push(gray(&st, "    (--full-log for the whole log; re-run with `bitx ripple retry` if it was transient)"));
+            lines.push(gray(&st, bit_core::cmds!("    (--full-log for the whole log; re-run with `{BIT} ripple retry` if it was transient)")));
             continue;
         }
         // (legacy's "No error details found" can't happen: a log's error section is never empty)
@@ -483,8 +484,8 @@ pub fn simulate(flags: SimulateFlags, json_out: bool) -> Result<()> {
     lines.push(item(format!("network: {}{note}", plan.network.describe())));
     lines.push(item(format!("url:     {url}")));
     let hint = match job.id.as_deref().filter(|i| !i.is_empty()) {
-        Some(id) => format!("follow the job with \"bitx ripple log {id}\". once it finishes, run \"bitx ripple errors {id}\" to see what broke."),
-        None => format!("run \"bitx ripple list --lane {}\" to get the job id, then \"bitx ripple log <job-id>\" to follow it.", plan.lane_id),
+        Some(id) => format!("follow the job with \"{BIT} ripple log {id}\". once it finishes, run \"{BIT} ripple errors {id}\" to see what broke."),
+        None => format!("run \"{BIT} ripple list --lane {}\" to get the job id, then \"{BIT} ripple log <job-id>\" to follow it.", plan.lane_id),
     };
     println!("{}\n\n{}", lines.join("\n"), st.dim(&hint));
     Ok(())

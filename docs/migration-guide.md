@@ -39,7 +39,13 @@ The installer verifies the download against the release's `SHA256SUMS` and edits
 line that adds its directory to `PATH` (`--modify-path`, or `-ModifyPath` on Windows, adds it for you). Run it
 again to upgrade, and use `--version <version>` to pin a release in CI. If bitx is also installed from npm, it
 leaves that copy alone and tells you which one comes first on `PATH`. `bitx version --verbose` shows how the
-running copy was installed and the command that upgrades it.
+running copy was installed and the command that upgrades it; `bitx upgrade` runs that command (`--dry-run` prints
+it, `--check` only says whether a newer release exists).
+
+**With cargo.** `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` installs the
+release's prebuilt binary, and `cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli`
+builds it from source. Both name the command `bit` (the crate's binary name), so keep `~/.cargo/bin` after the
+classic CLI on `PATH` if you use both.
 
 To type `bit` for bitx too (your scripts and habits say `bit`), link it next to npm's `bitx`:
 
@@ -54,8 +60,13 @@ and puts back what `--force` moved aside. A plain bitx binary gets `bit` in the 
 `PATH`; `--dir <dir>` puts it somewhere else. A legacy `bit` that comes earlier on `PATH` (bvm's, for example)
 still runs first, and bitx tells you when that's the case.
 
-The commands below are written `bitx`, as the CI files bitx generates use it. If you installed with bvm, type
-`bit` instead.
+Run as `bit`, bitx spells the commands it shows with `bit`: `Usage: bit status`, `next › bit tag`, "run `bit
+import`". That's the only difference: it behaves the same, and `--json` output, the CI files `bitx ci init` writes
+and the pull request comments it posts are byte for byte the same (they say `bitx`, which CI installs). Any `bit`
+works this way: the link above, a binary installed as `bit`, or a copy named `bit`.
+
+The commands below are written `bitx`, as the CI files bitx generates use it. If you run bitx as `bit`, type `bit`
+instead.
 
 You need Node.js on `PATH`, because envs run their own compilers, testers and linters. Node.js 22 is
 recommended.

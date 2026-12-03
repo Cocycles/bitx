@@ -21,6 +21,7 @@ pub mod scope_registry;
 pub mod semver_intersect;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::program::BIT;
 use crate::platform::Canonical;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -450,7 +451,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
         // bump when the plan or layout logic changes: installs made before it are planned again
-        let mut h = String::from("fp25\n");
+        let mut h = String::from("fp26\n");
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -471,6 +472,19 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // component dependencies too: a merge can change only those (linked per component when changed)
             for d in &st.issues.ordered.components {
                 h.push_str(&format!("{} comp {}@{}\n", st.id, d.package_name, d.version));
+            }
+            // its env: another env (or version) brings other peers
+            if let Some(env) = &st.issues.env {
+                h.push_str(&format!("{} env {env}\n", st.id));
+            }
+        }
+        // a workspace env's env.jsonc: its peers go to the root (a workspace env is read from the workspace)
+        let envs: BTreeSet<&str> = status_report.components.iter().filter(|st| ids.contains(&st.id)).filter_map(|st| st.issues.env.as_deref()).map(|e| e.split('@').next().unwrap_or(e)).collect();
+        for env in envs {
+            let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(env).0);
+            if let Some(c) = ws_packages.get(&pkg) {
+                let text = fs::read(ws.root.join(&c.root_dir).join("env.jsonc")).unwrap_or_default();
+                h.push_str(&format!("env.jsonc {env} {}\n", crate::hash::sha1_hex(&text)));
             }
         }
         h.push_str(&format!("runtime {} {} legacy-roots {legacy_roots}\n", bit_runtime_version(), if full_runtime() { "full" } else { "linked" }));
@@ -513,7 +527,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // envs loaded from their roots: a missing env root (a switch brought another env version) is laid out even when
     // nothing else changed
     let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps);
-    if !force.replan() && !prune_due && !env_roots_missing && state["fingerprint"] == fingerprint.as_str() && state["plan"].is_string() && links_intact(&nm_dir, &state) {
+    if !force.replan() && !prune_due && !env_roots_missing && state["fingerprint"] == fingerprint.as_str() && state["plan"].is_string() && links_intact(&ws.root, &nm_dir, &state) && components_linked_here(&ws.root, &nm_dir, &comps) {
         // core aspects an earlier install left waiting for Bit's runtime: linked now when it's here (never installed)
         if nm_dir.join(crate::ui::runtime::CORE_ASPECTS_PENDING).exists() {
             crate::ui::runtime::bit_core_if_installed();
@@ -858,12 +872,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // ...and a published version of a workspace aspect a component declares itself (a Harmony app's own pin, aspects.rs):
     // the lock keeps it, so the next install needn't resolve it again
+    // (whether a workspace component is an aspect, read once per component: many components depend on each)
+    let mut is_aspect: HashMap<&str, bool> = HashMap::new();
     for st in status_report.components.iter().filter(|st| comps.iter().any(|c| c.id == st.id)) {
         let declared = st.issues.ordered.packages.iter().filter(|p| p.lifecycle != "peer").map(|p| (&p.name, &p.version)).chain(st.issues.ordered.components.iter().map(|d| (&d.package_name, &d.version)));
         for (name, spec) in declared {
             let Some(c) = ws_packages.get(name) else { continue };
             let Some(r) = range::Range::parse(spec) else { continue };
-            if workspace_provides(c, spec) || !aspects::workspace_component_is_aspect(&ws.root.join(&c.root_dir), None) {
+            if workspace_provides(c, spec) || !*is_aspect.entry(c.root_dir.as_str()).or_insert_with(|| aspects::workspace_component_is_aspect(&ws.root.join(&c.root_dir), None)) {
                 continue;
             }
             let fits = |id: &str| parse_node_id(id).and_then(|(n, v)| (n == *name).then_some(v)).and_then(|v| crate::semver::Semver::parse(&v)).filter(|v| r.satisfies(v));
@@ -1209,7 +1225,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     if frozen && !wanted.is_empty() {
         let list: Vec<String> = wanted.iter().take(8).map(|(n, r)| format!("{n}@{r}")).collect();
-        bail!("bit.lock is out of date: {} package(s) would be resolved ({}{}). run bitx install and commit bit.lock", wanted.len(), list.join(", "), if wanted.len() > 8 { ", …" } else { "" });
+        bail!("bit.lock is out of date: {} package(s) would be resolved ({}{}). run {BIT} install and commit bit.lock", wanted.len(), list.join(", "), if wanted.len() > 8 { ", …" } else { "" });
     }
     if !wanted.is_empty() {
         let t_res = Instant::now();
@@ -1406,7 +1422,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         if !to_resolve.is_empty() {
             if frozen {
-                bail!("bit.lock is out of date: overrides need versions it doesn't have ({}). run bitx install and commit bit.lock", to_resolve.iter().map(|(k, _, s)| format!("{k} → {s}")).collect::<Vec<_>>().join(", "));
+                bail!("bit.lock is out of date: overrides need versions it doesn't have ({}). run {BIT} install and commit bit.lock", to_resolve.iter().map(|(k, _, s)| format!("{k} → {s}")).collect::<Vec<_>>().join(", "));
             }
             let wanted: Vec<(String, String)> = to_resolve.iter().map(|(_, n, s)| (n.clone(), s.clone())).collect();
             let mut existing: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -1612,11 +1628,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // install fetches them anyway; one that can't be fetched here is the fetch step's to report
     if !plan_only && !lockfile_only {
         if let Some(store) = detector_store.as_ref() {
-            let wanted: BTreeSet<(String, String, String)> = edges
-                .iter()
-                .flat_map(|(n, deps)| std::iter::once(n).chain(deps.iter()))
-                .map(|n| peers::split_node_id(n).0)
-                .filter(|base| !foreign.contains(*base))
+            // (each package once, looked up in the store in parallel)
+            let bases: BTreeSet<&str> = edges.iter().flat_map(|(n, deps)| std::iter::once(n).chain(deps.iter())).map(|n| peers::split_node_id(n).0).filter(|base| !foreign.contains(*base)).collect();
+            let wanted: BTreeSet<(String, String, String)> = bases
+                .into_par_iter()
                 .filter_map(|base| {
                     let (name, version) = parse_node_id(base)?;
                     let i = integrity.get(base)?;
@@ -2450,7 +2465,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     report.plan_ms = t0.elapsed().as_millis();
     // record what resolution added (or migrate the old per-machine file) even when node_modules is current: now when
     // nothing is fetched (lockfile only, the same layout below), else once every package is fetched
-    let same_layout = !force.replan() && !prune_due && !env_roots_missing && state["plan"] == plan_hash.as_str() && links_intact(&nm, &state);
+    let same_layout = !force.replan()
+        && !prune_due
+        && !env_roots_missing
+        && state["plan"] == plan_hash.as_str()
+        && links_intact(&ws.root, &nm, &state)
+        && components_linked_here(&ws.root, &nm, &comps)
+        && (pnpm_mode || hoisted::enabled(ws.config()?.as_ref()) || nodes_laid_out(&nm, &nodes, &integrity, &foreign, &ws_packages));
     if !frozen && lock_changed && !pnpm_mode && (lockfile_only || same_layout) {
         report.lock_written |= write_lock_if_changed(&ws.root, json!({ "roots": cache_roots, "resolved": cache_pkgs, "overrides": cache_overrides, "integrity": cached["integrity"] }))?;
         let _ = fs::remove_file(&old_cache);
@@ -2498,7 +2519,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let components_roots: Option<BTreeSet<&str>> = (!pnpm_mode).then(|| planned_roots.iter().copied().filter(|n| !undeclared_types(n)).collect());
     if same_layout && !pnpm_lock_stale && !pnpm_lock_due {
         // same layout: record the fingerprint so the next run takes the fast path
-        fs::write(&state_path, serde_json::to_string_pretty(&json!({ "plan": plan_hash, "packages": nodes.len(), "fingerprint": fingerprint_now(&report, false)?, "roots": components_roots }))?)?;
+        fs::write(&state_path, serde_json::to_string_pretty(&install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots))?)?;
         report.up_to_date = true;
         report.components_linked = comps.len();
         return Ok(report);
@@ -2545,7 +2566,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     });
     if !unknown.is_empty() {
         if frozen {
-            bail!("bit.lock is out of date: {} package(s) have no recorded integrity. run bitx install and commit bit.lock", unknown.len());
+            bail!("bit.lock is out of date: {} package(s) have no recorded integrity. run {BIT} install and commit bit.lock", unknown.len());
         }
         crate::progress::phase("looking up package integrity", unknown.len());
     }
@@ -2634,7 +2655,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         report.fetch_ms = t1.elapsed().as_millis();
         t2 = Instant::now();
     } else {
-        let to_fetch: Vec<((String, String), String)> = versions.iter().filter(|(_, i)| !store.has_and_mark(i)).map(|(k, i)| (k.clone(), i.clone())).collect();
+        let to_fetch: Vec<((String, String), String)> = versions.par_iter().filter(|(_, i)| !store.has_and_mark(i)).map(|(k, i)| (k.clone(), i.clone())).collect();
         crate::progress::phase("downloading packages", to_fetch.len());
         report.packages_cached = versions.len() - to_fetch.len();
         let bytes = AtomicUsize::new(0);
@@ -3413,7 +3434,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if frozen {
             // (an edited one was installed from: its versions are what bit.lock adopts next)
             if !kept && pnpm_lock::intact(&ws.root) && fs::read_to_string(ws.root.join(pnpm_lock::PNPM_LOCK))? != pnpm_lock::render(&lock) {
-                bail!("pnpm-lock.yaml is out of date: run bitx install and commit it");
+                bail!("pnpm-lock.yaml is out of date: run {BIT} install and commit it");
             }
         } else if kept {
             pnpm_lock::mark(&ws.root)?;
@@ -3423,7 +3444,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // (nor after packages that didn't resolve: the next install plans again, and resolves them again)
     if report.failures.is_empty() && report.unresolved.is_empty() {
-        fs::write(&state_path, serde_json::to_string_pretty(&json!({ "plan": plan_hash, "packages": nodes.len(), "fingerprint": fingerprint_now(&report, dirs_relinked)?, "roots": components_roots }))?)?;
+        fs::write(&state_path, serde_json::to_string_pretty(&install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots))?)?;
     }
     Ok(report)
 }
@@ -3863,6 +3884,7 @@ fn manifest_aliases(
 ) {
     let recorded_bases: HashSet<&str> = recorded.keys().map(|k| peers::split_node_id(k).0).collect();
     let mut seen: HashSet<&str> = HashSet::new();
+    let mut candidates: Vec<(&str, &BTreeSet<String>, &String)> = Vec::new();
     for n in nodes {
         let base = peers::split_node_id(n).0;
         if !seen.insert(base) || recorded_bases.contains(base) {
@@ -3870,12 +3892,24 @@ fn manifest_aliases(
         }
         let Some(deps) = edges.get(n).filter(|d| !d.is_empty()) else { continue };
         let Some((name, ver)) = parse_node_id(base) else { continue };
-        let Some(i) = versions.get(&(name, ver)).filter(|i| store.has(i)) else { continue };
-        let Ok(text) = store.path_for(i).and_then(|d| Ok(fs::read_to_string(d.join("package.json"))?)) else { continue };
-        if !text.contains("npm:") {
-            continue;
-        }
-        let Ok(manifest) = serde_json::from_str::<Value>(&text) else { continue };
+        let Some(i) = versions.get(&(name, ver)) else { continue };
+        candidates.push((base, deps, i));
+    }
+    // (the manifests read in parallel: thousands of them on a workspace's first plan after an edit)
+    let manifests: Vec<(&str, &BTreeSet<String>, Value)> = candidates
+        .into_par_iter()
+        .filter_map(|(base, deps, i)| {
+            if !store.has(i) {
+                return None;
+            }
+            let text = store.path_for(i).ok().and_then(|d| fs::read_to_string(d.join("package.json")).ok())?;
+            if !text.contains("npm:") {
+                return None;
+            }
+            Some((base, deps, serde_json::from_str::<Value>(&text).ok()?))
+        })
+        .collect();
+    for (base, deps, manifest) in manifests {
         aliases_from_manifest(base, deps, &manifest, aliases);
     }
 }
@@ -4222,11 +4256,11 @@ impl InstallLock {
                         continue;
                     }
                     if !said {
-                        eprintln!("bitx: waiting for another bitx install in this workspace (pid {})…", owner.unwrap_or(0));
+                        eprintln!("bitx: waiting for another {BIT} install in this workspace (pid {})…", owner.unwrap_or(0));
                         said = true;
                     }
                     if started.elapsed().as_secs() > 15 * 60 {
-                        return Err(anyhow::anyhow!("another bitx install (pid {}) has held this workspace for 15 minutes", owner.unwrap_or(0)));
+                        return Err(anyhow::anyhow!("another {BIT} install (pid {}) has held this workspace for 15 minutes", owner.unwrap_or(0)));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -4641,18 +4675,21 @@ fn lock_integrity(ws: &Workspace) -> BTreeMap<String, String> {
 
 /// The peers an env makes its components' (env.jsonc `policy.peers`, a core env's built-in policy): (name, version).
 /// A snap records them in a component's dependencies graph, as legacy's env root has them.
-pub(crate) fn env_peers(ws: &Workspace, env: &str, ver: &str) -> Vec<(String, String)> {
+/// None when the env's policy can't be found (not installed, not in the store): no peers known, not "no peers".
+pub(crate) fn env_peers(ws: &Workspace, env: &str, ver: &str) -> Option<Vec<(String, String)>> {
     let integrity: BTreeMap<String, String> = crate::workspace::manifest::read_packages(&ws.root)
         .ok()
         .map(|p| p["integrity"].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
         .unwrap_or_default();
-    let Some(policy) = env_peer_policy(ws, &ws.root.join("node_modules"), env, ver, &integrity) else { return Vec::new() };
-    policy["peers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str().or(p["supportedRange"].as_str()).unwrap_or("*").to_string())))
-        .collect()
+    let policy = env_peer_policy(ws, &ws.root.join("node_modules"), env, ver, &integrity)?;
+    Some(
+        policy["peers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str().or(p["supportedRange"].as_str()).unwrap_or("*").to_string())))
+            .collect(),
+    )
 }
 
 /// The installed graph (`bitx why` reads it).
@@ -4679,12 +4716,77 @@ pub(crate) fn age_policy(ws: &Workspace) -> Result<resolve::AgePolicy> {
     Ok(resolve::AgePolicy { minutes, exempt_scopes: exempt_scopes.into_iter().collect(), exclude })
 }
 
+/// What an install records in `node_modules/.bitx-install.json` for the next one: the plan and the fingerprint of its
+/// inputs, the roots it linked, where the workspace was (`root`) and every package directory it laid out in `.pnpm`
+/// (`nodes`, relative to node_modules) - see [`links_intact`].
+fn install_state(root: &Path, nm: &Path, plan: &str, nodes: &BTreeSet<String>, fingerprint: String, roots: &Option<BTreeSet<&str>>) -> Value {
+    json!({ "plan": plan, "packages": nodes.len(), "fingerprint": fingerprint, "roots": roots, "root": state_root(root), "nodes": laid_out_nodes(nm, nodes) })
+}
+
+/// The workspace's directory as an install records it: its real path (a workspace reached through a link isn't moved).
+fn state_root(root: &Path) -> String {
+    root.canonicalize().unwrap_or_else(|_| root.to_path_buf()).to_string_lossy().to_string()
+}
+
+/// The package directories the plan's nodes have in `.pnpm` (`.pnpm/<node>/node_modules/<name>`) that are laid out
+/// now. Not a hoisted layout's (no `.pnpm`), nor pnpm's own names (pnpm mode): those aren't recorded, nor checked.
+fn laid_out_nodes(nm: &Path, nodes: &BTreeSet<String>) -> Vec<String> {
+    nodes
+        .par_iter()
+        .filter_map(|n| {
+            let (name, _) = parse_node_id(n)?;
+            let rel = format!(".pnpm/{}/node_modules/{name}", node_dir(n));
+            nm.join(&rel).join("package.json").is_file().then_some(rel)
+        })
+        .collect()
+}
+
+/// Every component's package in node_modules links its files in this workspace: a workspace moved or copied elsewhere
+/// (an install before it recorded where it was, see [`links_intact`]) links the files where it was - dangling, or
+/// another copy's. One file link per component is looked at.
+fn components_linked_here(root: &Path, nm: &Path, comps: &[WsComponent]) -> bool {
+    let Ok(here) = root.canonicalize() else { return true };
+    comps.par_iter().all(|c| {
+        let Ok(rd) = fs::read_dir(nm.join(&c.package_name)) else { return true };
+        let Some(link) = rd.flatten().find(|e| e.file_type().is_ok_and(|t| t.is_symlink())) else { return true };
+        // (a link of its own, inside the package - not one an installed package brought - points into the workspace)
+        match fs::read_link(link.path()) {
+            Ok(t) if t.is_absolute() => t.starts_with(root) || t.starts_with(&here) || link.path().canonicalize().is_ok_and(|real| real.starts_with(&here)),
+            _ => true,
+        }
+    })
+}
+
+/// Every package the plan lays out in `.pnpm` (one with a recorded integrity, for this platform, not a workspace
+/// component) has its directory there: one deleted before the last install recorded what it laid out is laid out again
+/// too, not only one deleted since (see [`links_intact`]).
+fn nodes_laid_out(nm: &Path, nodes: &BTreeSet<String>, integrity: &BTreeMap<String, String>, foreign: &HashSet<String>, ws_packages: &HashMap<String, &WsComponent>) -> bool {
+    nodes.par_iter().all(|n| {
+        let base = peers::split_node_id(n).0;
+        let Some((name, _)) = parse_node_id(base) else { return true };
+        if foreign.contains(base) || !integrity.contains_key(base) || ws_packages.contains_key(&name) {
+            return true;
+        }
+        nm.join(".pnpm").join(node_dir(n)).join("node_modules").join(&name).join("package.json").is_file()
+    })
+}
+
 /// Every top-level link in node_modules still resolves (nothing deleted the packages under it, like
-/// another tool's install or a removed store entry), and every root the last install recorded (`state`'s `roots`) is
-/// still there (nothing removed the link itself): otherwise "up to date" would be a lie.
-fn links_intact(nm: &Path, state: &Value) -> bool {
+/// another tool's install or a removed store entry), every root the last install recorded (`state`'s `roots`) is
+/// still there (nothing removed the link itself), every package directory it laid out in `.pnpm` (`nodes`) still has
+/// its package.json (nothing deleted a dependency's package), and the workspace is where it was installed (`root`: a
+/// moved or copied workspace's component links point into the old directory): otherwise "up to date" would be a lie.
+fn links_intact(root: &Path, nm: &Path, state: &Value) -> bool {
+    if state["root"].as_str().is_some_and(|r| r != state_root(root)) {
+        return false;
+    }
     if state["roots"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|name| fs::metadata(nm.join(name)).is_err()) {
         return false;
+    }
+    if let Some(nodes) = state["nodes"].as_array() {
+        if !nodes.par_iter().all(|rel| rel.as_str().is_some_and(|rel| nm.join(rel).join("package.json").is_file())) {
+            return false;
+        }
     }
     let Ok(rd) = fs::read_dir(nm) else { return false };
     for e in rd.flatten() {
@@ -4826,7 +4928,15 @@ fn env_peers_to_root(
             Some(c) => ws.root.join(&c.root_dir),
             None => ws.root.join("node_modules").join(&pkg),
         };
-        let policy = if dir.join("package.json").exists() {
+        // (a workspace component's env is linked, never installed: its env.jsonc is the workspace's - its directory has
+        // no package.json, and its published version, fetched from a registry, isn't what the workspace has)
+        let policy = if ws_packages.contains_key(&pkg) && !dir.join("package.json").exists() {
+            // (one it extends that isn't installed yet: planned again once it is)
+            crate::env_policy::workspace_env_jsonc(&dir).map(|(v, complete)| {
+                unplanned |= !complete;
+                v["policy"].clone()
+            })
+        } else if dir.join("package.json").exists() {
             crate::env_policy::env_jsonc_policy(&dir)
         } else {
             // not installed yet: the store's copy, else planned once the install laid it out
@@ -5374,7 +5484,7 @@ fn pnpm_layout(ws: &Workspace, nm: &Path, regs: &Registries, plan: &pnpm_lock::P
     let written = if frozen {
         let want = bit_pnpm::lockfile_yaml(lock).map_err(|e| anyhow::anyhow!("{e}"))?;
         if fs::read_to_string(ws.root.join(pnpm_lock::PNPM_LOCK)).ok().as_deref() != Some(want.as_str()) {
-            bail!("pnpm-lock.yaml is out of date: run bitx install and commit it");
+            bail!("pnpm-lock.yaml is out of date: run {BIT} install and commit it");
         }
         false
     } else {
@@ -5503,7 +5613,7 @@ pub fn global_virtual_store_root() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     flag?;
-    let store = std::env::var_os("BITX_STORE").map(PathBuf::from).unwrap_or_else(|| crate::platform::bitx_dir().join("store"));
+    let store = crate::platform::store_dir();
     Some(store.join("virtual"))
 }
 

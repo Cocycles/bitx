@@ -2,6 +2,7 @@
 //! .bitmap's rootDirs and the components' node_modules links follow. Component ids don't change.
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 use crate::platform::Canonical;
 
 use anyhow::{anyhow, bail, Result};
@@ -54,7 +55,7 @@ pub fn move_component(ws: &Workspace, cwd: &Path, from: &str, to: &str) -> Resul
         e.value["rootDir"] = new_rd.into();
     }
     if moved.is_empty() {
-        bail!("no component is in \"{from_rel}\" (bitx move moves component directories)");
+        bail!("no component is in \"{from_rel}\" ({BIT} move moves component directories)");
     }
     if let Some(inside) = bitmap.entries.iter().find(|e| moved.iter().all(|m| m.id != e.id().to_string()) && to_rel.starts_with(&format!("{}/", e.root_dir()))) {
         bail!("\"{to_rel}\" is inside component {}: components can't be nested", inside.id());

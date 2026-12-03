@@ -2,6 +2,7 @@
 //! scope has (or a remote scope's), one lane's details, and removing local lanes.
 
 use anyhow::{anyhow, bail, Result};
+use crate::program::BIT;
 use serde_json::{json, Value};
 
 use crate::heads::{Lane, LaneId, VersionGraph};
@@ -84,7 +85,7 @@ pub fn get(ws: &Workspace, name: Option<&str>) -> Result<LaneInfo> {
     };
     match id {
         None => main_lane(ws, &repo),
-        Some(id) => load(&repo, &id)?.ok_or_else(|| anyhow!("lane {id} isn't in the local scope (bitx lane show {id} --remote, or bitx lane import {id})")),
+        Some(id) => load(&repo, &id)?.ok_or_else(|| anyhow!("lane {id} isn't in the local scope ({BIT} lane show {id} --remote, or {BIT} lane import {id})")),
     }
 }
 
@@ -124,7 +125,7 @@ pub fn remove(ws: &Workspace, names: &[String], force: bool) -> Result<RemoveRep
     for n in names {
         let id = resolve(&repo, n)?.ok_or_else(|| anyhow!("main can't be removed"))?;
         if current.as_ref() == Some(&id) {
-            bail!("lane {id} is checked out: switch to another lane first (bitx switch main)");
+            bail!("lane {id} is checked out: switch to another lane first ({BIT} switch main)");
         }
         let lane = Lane::load(&repo, &id)?.ok_or_else(|| anyhow!("lane {id} isn't in the local scope"))?;
         if !force {

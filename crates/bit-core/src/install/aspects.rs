@@ -135,7 +135,33 @@ fn app_type_name(src: &str) -> Option<String> {
 
 /// The top-level files of a component's directory.
 fn top_files(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().to_string()).collect()
+    // (read once per directory and its modification time: an install asks for each component's several times, and
+    // adding, removing or renaming a file changes the directory's time)
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime, Vec<String>)>>> = std::sync::Mutex::new(None);
+    let mtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    if let Some(t) = mtime {
+        if let Some((at, files)) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(dir)) {
+            if *at == t {
+                return files.clone();
+            }
+        }
+    }
+    let files = read_top_files(dir);
+    if let Some(t) = mtime {
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(dir.to_path_buf(), (t, files.clone()));
+    }
+    files
+}
+
+fn read_top_files(dir: &Path) -> Vec<String> {
+    // (the entry's own type, without a stat each; a link is followed)
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && e.path().is_file())))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
 }
 
 fn has_suffix_kind(files: &[String], kind: &str) -> bool {

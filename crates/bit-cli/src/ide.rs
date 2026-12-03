@@ -4,6 +4,7 @@
 //! the server would have responded with. What the method prints along the way goes to stderr (the IDE's log).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use bit_core::program::BIT;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -49,7 +50,7 @@ fn dispatch(endpoint: &str, args: &[Value], options: &Map<String, Value>) -> Res
 
 /// While it lives, what's written to stdout goes to stderr (the method's own output, and its child processes'):
 /// stdout is the response only.
-struct StdoutToStderr {
+pub(crate) struct StdoutToStderr {
     #[cfg(unix)]
     saved: libc::c_int,
     #[cfg(windows)]
@@ -67,7 +68,7 @@ const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 
 impl StdoutToStderr {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let _ = std::io::stdout().flush();
         #[cfg(unix)]
         unsafe {
@@ -170,7 +171,7 @@ fn version_of(ws: &Workspace, repo: &Repository, id: &str) -> Result<(ComponentI
     Ok((cid, v))
 }
 
-fn source(repo: &Repository, hash: &str) -> String {
+pub(crate) fn source(repo: &Repository, hash: &str) -> String {
     repo.load(hash).ok().flatten().map(|o| String::from_utf8_lossy(&o.body).to_string()).unwrap_or_default()
 }
 
@@ -180,19 +181,19 @@ fn versions(ws: &Workspace) -> BTreeMap<String, String> {
 }
 
 /// Runs a bitx command in this process, as the CLI would (its output goes to stderr).
-fn run_cli(args: &[&str]) -> Result<()> {
+pub(crate) fn run_cli(args: &[&str]) -> Result<()> {
     let cli = crate::commands::Cli::try_parse_from(std::iter::once("bitx").chain(args.iter().copied())).map_err(|e| anyhow!("{e}"))?;
     cli.run()
 }
 
 /// Runs a bitx command with `--json` in a child process: its stdout parsed (its stderr goes through).
-fn run_json(args: &[&str]) -> Result<Value> {
+pub(crate) fn run_json(args: &[&str]) -> Result<Value> {
     let exe = std::env::current_exe()?;
     let out = std::process::Command::new(exe).args(args).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
     if !out.status.success() {
-        bail!("bitx {} failed", args.join(" "));
+        bail!("{BIT} {} failed", args.join(" "));
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("bitx {} didn't print JSON", args.join(" ")))
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
 /// legacy's adjustCheckoutResultsToIde, from the .bitmap before and after: the components whose version changed
@@ -288,25 +289,9 @@ fn string_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// legacy's `mini-status [pattern]`: new and modified components and their issues, from `status`.
+/// legacy's `mini-status [pattern]`: new and modified components and their issues (`bitx mini-status --json`).
 fn mini_status(pattern: Option<&str>) -> Result<Value> {
-    let status = run_json(&["status", "--json"])?;
-    let ws = workspace()?;
-    let bitmap = ws.bitmap()?;
-    let only: Option<String> = pattern.map(|p| entry(&ws, &bitmap, p).map(|e| e.id().to_string())).transpose()?;
-    let keep = |id: &str| only.as_deref().is_none_or(|o| o == id);
-    let ids = |key: &str| -> Vec<Value> { status[key].as_array().into_iter().flatten().filter(|v| v.as_str().is_some_and(keep)).cloned().collect() };
-    let issues: Vec<Value> = status["componentsWithIssues"].as_array().into_iter().flatten().filter(|c| c["id"].as_str().is_some_and(keep)).cloned().collect();
-    // the modified components' public API changes (status's `modifiedDetails[].api`): the IDE marks breaking ones
-    // as they're saved, without a full status
-    let api_changes: Vec<Value> = status["modifiedDetails"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["id"].as_str().is_some_and(keep) && d.get("api").is_some())
-        .map(|d| json!({ "id": d["id"], "api": d["api"] }))
-        .collect();
-    Ok(json!({ "modified": ids("modifiedComponents"), "newComps": ids("newComponents"), "compWithIssues": issues, "apiChanges": api_changes }))
+    crate::cloud_cmds::mini_status_json(&workspace()?, pattern, true)
 }
 
 /// `import` (legacy ImportCmd.json): the components asked for (none: the .bitmap's) imported; which came, which
@@ -733,24 +718,31 @@ fn api_impact(options: &Value) -> Result<Value> {
             direct.entry(d.clone()).or_default().push(c.id.clone());
         }
     }
-    // the uses of what changed, each direct dependent scanned once for all the changes: by the specifier that brings
-    // a change in (`lib`, `lib/sub`), the changed component it belongs to
-    let mut targets = bit_core::consumers::Targets::new();
-    let mut owner: HashMap<String, ComponentId> = HashMap::new();
-    for (id, changes) in &api {
-        for (spec, list) in bit_core::consumers::targets(&ws, &BTreeMap::from([(id.to_string(), changes.clone())])) {
-            owner.insert(spec.clone(), id.clone());
-            targets.entry(spec).or_default().extend(list);
-        }
-    }
+    // the uses of what changed, each direct dependent scanned once for all the changes (TypeScript given the changed
+    // components' old sources, as `bitx impact`); a use's specifier (`lib`, `lib/sub`) names the component it's of:
+    // its package name, as `consumers` names it (package.json's `name`, else Bit's package name)
+    let all_changes: BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.iter().map(|(id, c)| (id.to_string(), c.clone())).collect();
+    let seed_strs: Vec<String> = all_changes.keys().cloned().collect();
+    let targets = bit_core::consumers::targets_for(&ws, &all_changes, &seed_strs, base.as_ref().map(|(commit, _)| commit.as_str()));
+    let mut owners: Vec<(String, &ComponentId)> = api
+        .keys()
+        .filter_map(|id| {
+            let e = by_id.get(id)?;
+            let name = bit_core::impact::read_package_json(&comp_dir(&ws, e))["name"].as_str().map(String::from);
+            Some((name.unwrap_or_else(|| bit_core::deps::detect::component_package_name(id)), id))
+        })
+        .collect();
+    // the longest name first: `@acme/ui` doesn't take `@acme/ui-kit`'s uses, nor `@acme/ui/sub`'s owner a shorter one
+    owners.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    let owner_of = |spec: &str| owners.iter().find(|(name, _)| spec == name || spec.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'))).map(|(_, id)| (*id).clone());
     let mut uses: BTreeMap<ComponentId, Vec<Value>> = BTreeMap::new();
     let scanned: BTreeSet<&ComponentId> = direct.values().flatten().collect();
     for dependent in scanned {
         let Some(de) = by_id.get(dependent) else { continue };
         let ddir = comp_dir(&ws, de);
         for u in bit_core::consumers::check_dir(&ddir, &dependent.to_string(), &targets).uses {
-            let Some(id) = owner.get(&u.package) else { continue };
-            uses.entry(id.clone()).or_default().push(json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note }));
+            let Some(id) = owner_of(&u.package) else { continue };
+            uses.entry(id).or_default().push(json!({ "dependent": dependent.to_string(), "file": path_str(&ddir.join(&u.file)), "line": u.line, "export": u.export, "verdict": u.verdict, "note": u.note }));
         }
     }
     // bit.cloud's dependents of the changed components, broken down as `bitx impact` does
@@ -873,7 +865,7 @@ fn config_for_diff(version: &Value, modified: &[String]) -> Value {
 }
 
 /// The workspace's Version of each entry (as snap would build it), with the model it came from.
-fn built(ws: &Workspace, bitmap: &BitMap, entries: &[&BitMapEntry]) -> Result<Vec<(ComponentId, bit_core::show::Built)>> {
+pub(crate) fn built(ws: &Workspace, bitmap: &BitMap, entries: &[&BitMapEntry]) -> Result<Vec<(ComponentId, bit_core::show::Built)>> {
     let ctx = bit_core::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref());
     let ignore = WorkspaceIgnore::new(&ws.root, false)?;
     let root_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
@@ -1086,10 +1078,10 @@ fn lane_diff_for_ide(ws: &Workspace, r: &bit_core::lane_diff::LaneDiffReport) ->
 
 // ---- file history ----
 
-struct FileLog {
-    file_hash: String,
-    parent_file_hash: Option<String>,
-    json: Value,
+pub(crate) struct FileLog {
+    pub(crate) file_hash: String,
+    pub(crate) parent_file_hash: Option<String>,
+    pub(crate) json: Value,
 }
 
 /// The component and the component-relative path of a workspace file.
@@ -1113,7 +1105,7 @@ fn file_in_component(ws: &Workspace, bitmap: &BitMap, file: &str) -> Option<(Str
 
 /// legacy's getFileHistoryHashes: the versions that changed the file, oldest first, with the file's hash and its
 /// hash in the parent.
-fn file_history(file: &str) -> Result<Vec<FileLog>> {
+pub(crate) fn file_history(file: &str) -> Result<Vec<FileLog>> {
     let ws = workspace()?;
     let bitmap = ws.bitmap()?;
     let Some((id, rel)) = file_in_component(&ws, &bitmap, file) else { return Ok(vec![]) };

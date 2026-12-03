@@ -187,12 +187,12 @@ fn scope_create(h: &Helper, cloud: &Cloud, args: &str) -> Run {
 fn scope_create_creates_it_for_an_admin_then_finds_it_there() {
     let h = Helper::new();
     let cloud = Cloud::start(true);
-    let r = scope_create(&h, &cloud, "acme.billing --description Invoices");
+    let r = scope_create(&h, &cloud, "acme.billing --description Invoices --display-name Billing");
     assert!(r.ok && r.out.contains("created scope acme.billing"), "{}", r.out);
     assert!(r.out.contains("private"), "{}", r.out);
     let created = cloud.ops("createScope");
     assert_eq!(created.len(), 1, "{created:?}");
-    assert_eq!(created[0]["input"], json!({ "scope": "billing", "owner": "acme", "visibility": false, "harmony": true, "description": "Invoices" }));
+    assert_eq!(created[0]["input"], json!({ "scope": "billing", "owner": "acme", "visibility": false, "harmony": true, "description": "Invoices", "displayName": "Billing" }));
     // again: there already - exit 0, nothing created (CI can run it every time)
     let r = scope_create(&h, &cloud, "acme.billing");
     assert!(r.ok && r.out.contains("scope acme.billing already exists"), "{}", r.out);
@@ -235,10 +235,10 @@ fn scope_create_provisions_with_the_workspaces_packages_on_that_scope() {
     h.write("guide/package.json", &json!({ "name": "@acme/docs.guide", "description": "Guides", "keywords": ["docs", "how-to"] }).to_string());
     h.bit("add guide");
     let cloud = Cloud::start_with(true, true);
-    let r = scope_create(&h, &cloud, "acme.docs --description Handbooks");
+    let r = scope_create(&h, &cloud, "acme.docs --description Handbooks --display-name Docs");
     assert!(r.ok && r.out.contains("created scope acme.docs"), "{}", r.out);
     let p = cloud.ops("provisionScope");
-    assert_eq!(p[0]["input"], json!({ "owner": "acme", "name": "docs", "private": true, "description": "Handbooks", "packages": [{ "packageName": "@acme/docs.guide", "description": "Guides", "keywords": ["docs", "how-to"] }] }));
+    assert_eq!(p[0]["input"], json!({ "owner": "acme", "name": "docs", "private": true, "description": "Handbooks", "displayName": "Docs", "packages": [{ "packageName": "@acme/docs.guide", "description": "Guides", "keywords": ["docs", "how-to"] }] }));
     // another scope: none of the workspace's packages; --public
     assert!(scope_create(&h, &cloud, "acme.other --public").ok);
     assert_eq!(cloud.ops("provisionScope")[1]["input"], json!({ "owner": "acme", "name": "other", "private": false }));

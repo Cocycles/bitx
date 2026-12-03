@@ -9,6 +9,7 @@
 //! server (put → ExportValidate → ExportPersist), or bit.cloud's central hub.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use crate::program::BIT;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -215,6 +216,11 @@ pub struct ExportOptions {
     pub create_scopes: bool,
     /// an interactive terminal's yes/no question, for an admin whose export needs a missing scope
     pub ask_create_scope: Option<fn(&str) -> bool>,
+    /// Versions the remote has that changed here, sent along with their component's export (legacy pushToScopes
+    /// `includeParents`: the snaps a tag-from-scope marked hidden)
+    pub resend: Vec<(ComponentId, String)>,
+    /// legacy's `exportOrigin` sent to bit.cloud (none: `export`; update-dependencies and `_tag` send theirs)
+    pub origin: Option<&'static str>,
 }
 
 /// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
@@ -235,7 +241,7 @@ fn bitx_env_guard(repo: &Repository, plans: &[Plan]) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "these components can't be exported yet - their env is built into bitx and not on bit.cloud yet:\n  {}\n  their versions stay in this workspace; everything else exports as usual once they're left out (bitx export <other components>)",
+        "these components can't be exported yet - their env is built into bitx and not on bit.cloud yet:\n  {}\n  their versions stay in this workspace; everything else exports as usual once they're left out ({BIT} export <other components>)",
         held.join("\n  ")
     )
 }
@@ -274,7 +280,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         bail!(
             "the current lane {} was forked from {f} and is about to export to a different scope ({}) than the original lane ({}).\n  \
              on large lanes with a long history, that exports lots of objects to the new scope, some of which may be missing locally.\n  \
-             to use the original scope: bitx lane change-scope {} {}; else run the export again with --fork-lane-new-scope",
+             to use the original scope: {BIT} lane change-scope {} {}; else run the export again with --fork-lane-new-scope",
             l.id, l.id.scope, f.scope, l.id.name, f.scope
         );
     }
@@ -294,7 +300,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                 crate::progress::log(&format!("export: {} isn't in .bitmap any more; its local versions are exported from the scope", st.id));
             }
             if st.diverged {
-                bail!("{}: the remote has versions this workspace doesn't (run \"bitx import\" / merge first)", st.id);
+                bail!("{}: the remote has versions this workspace doesn't (run \"{BIT} import\" / merge first)", st.id);
             }
             let new_component = new_ids.contains(&st.id);
             plans.push(Plan { id: st.id, model: st.model, head: st.head, versions: st.versions, new_component });
@@ -304,7 +310,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     // lane head), else it would reject a lane referencing components it doesn't have
     if cross_scope_fork && !opts.all_versions && !opts.head_only {
         if plans.is_empty() {
-            bail!("the forked lane has no changes: to export all its components, run bitx export --all");
+            bail!("the forked lane has no changes: to export all its components, run {BIT} export --all");
         }
         let have: BTreeSet<ComponentId> = plans.iter().map(|p| p.id.clone()).collect();
         let inherited: Vec<Plan> = all_versions_plans(&repo, &bitmap, lane.as_ref(), &new_ids)?
@@ -371,7 +377,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         // ids on a lane only re-send specific lane components (--all / --all-versions: their objects are missing or
         // corrupted on the remote); a regular lane export always sends every staged component (legacy)
         if !opts.all_versions {
-            bail!("on a lane, export sends the lane as a whole: run bitx export without component names (or with --all / --all-versions to re-send only these components)");
+            bail!("on a lane, export sends the lane as a whole: run {BIT} export without component names (or with --all / --all-versions to re-send only these components)");
         }
         let mut selected: BTreeSet<ComponentId> = BTreeSet::new();
         for p in &opts.patterns {
@@ -407,7 +413,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         for p in opts.patterns.iter().filter(|p| !p.contains(['*', '?', '[', '{'])) {
             let p_id = p.split('@').next().unwrap_or(p);
             if !bitmap.entries.iter().any(|e| e.id().to_string() == p_id || e.name() == p_id) {
-                bail!("error: component \"{p_id}\" was not found on your local workspace.\nplease specify a valid component ID or track the component using 'bitx create' (see 'bitx create --help' for more information)");
+                bail!("error: component \"{p_id}\" was not found on your local workspace.\nplease specify a valid component ID or track the component using '{BIT} create' (see '{BIT} create --help' for more information)");
             }
         }
         let hit = |id: &ComponentId| opts.patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p);
@@ -436,7 +442,21 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             by_default_scope.entry(p.id.scope.clone()).or_default().push(&p.id);
         }
         for (scope, ids) in by_default_scope {
-            let Ok(listed) = remote.list(&scope, None) else { continue };
+            // (a scope that's missing or denied has nothing to conflict with; one that couldn't be asked - the network,
+            // a server error - can't be said not to: the export stops rather than send a lane that can never merge)
+            let listed = match remote.list(&scope, None) {
+                Ok(l) => l,
+                Err(e) => {
+                    let msg = format!("{e:#}").to_lowercase();
+                    // ("scope ID x is invalid": resolving a scope bit.cloud doesn't know - a missing scope, as legacy reads it)
+                    let missing_or_denied = ["not found", "permission denied", "access denied", "don't have access", "has no index.json", "is not a bit scope", "no such file"].iter().any(|m| msg.contains(m))
+                        || (msg.contains(&format!("scope id {} is invalid", scope.to_lowercase())));
+                    if missing_or_denied && !crate::remote::is_unreachable(&e) {
+                        continue;
+                    }
+                    bail!("unable to export the lane: couldn't check whether the scope \"{scope}\" already has a component named like the lane's new {} ({e:#}). try again", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+                }
+            };
             if let Some(id) = ids.iter().find(|id| listed.iter().any(|(x, _)| x == **id)) {
                 bail!(
                     "unable to export a lane with a new component \"{id}\", which has the default-scope \"{scope}\".\n  this scope already has a component with the same name. as such, it'll be impossible to merge the lane later because these two components are different"
@@ -482,6 +502,9 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         };
         let mut objects: Vec<Outgoing> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        // existing Versions resent (`resend`): a scope directory replaces its copy when only `hidden` and the
+        // modification log differ
+        let mut resent: BTreeSet<String> = BTreeSet::new();
         // (component scope, object) a version sent references but the local scope doesn't have
         let mut missing: Vec<(String, String)> = Vec::new();
         // the home-scope heads sent along for a lane scope's closure (not versions being exported)
@@ -549,6 +572,12 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                     }
                 }
             }
+            for (_, v) in opts.resend.iter().filter(|(id, _)| *id == p.id) {
+                if let Some(raw) = repo.read_compressed(v)? {
+                    push(&mut objects, &mut seen, v.clone(), ObjectType::Version, raw);
+                    resent.insert(v.clone());
+                }
+            }
             for v in p.versions.iter().filter(|v| !remote_has.contains(*v)) {
                 let raw = repo.read_compressed(v)?.ok_or_else(|| anyhow!("{}: version {v} is missing locally", p.id))?;
                 push(&mut objects, &mut seen, v.clone(), ObjectType::Version, raw);
@@ -605,12 +634,16 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             match &target {
                 Target::File(_) if opts.resume.is_some() => bail!("--resume is for an export to a scope server, not a scope directory"),
                 Target::Direct(url) if opts.resume.is_some() => crate::remote::resume_direct(remote, url, opts.resume.as_deref().expect("resume"))?,
-                Target::File(dir) => persist_to_scope(dir, &repo, comps, &objects, lane.as_ref(), false)?,
+                Target::File(dir) => {
+                    persist_to_scope(dir, &repo, comps, &objects, lane.as_ref(), false)?;
+                    replace_resent(dir, &objects, &resent)?;
+                }
                 Target::Direct(url) => crate::remote::push_direct(remote, url, &objects.iter().map(|o| (o.hash.clone(), o.compressed.clone())).collect::<Vec<_>>())?,
                 Target::Hub => {
                     let entries: Vec<(String, Vec<u8>)> = objects.iter().map(|o| (format!("{scope}/{}", o.hash), o.compressed.clone())).collect();
                     IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let pushed = remote.push_hub(&entries, opts.git.as_ref());
+                    let push_options = crate::remote::push_options_header_from(opts.origin.unwrap_or("export"), opts.git.as_ref());
+                    let pushed = remote.push_hub_with(&entries, push_options.clone());
                     IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                     let data = match pushed {
                         Ok(d) => d,
@@ -619,7 +652,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                         Err(e) if e.downcast_ref::<crate::remote::AnswerLost>().is_some() => {
                             wait_for_remote_heads(remote, scope, lane_id.as_ref(), comps, &format!("{e:#}"), &|| {
                                 IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
-                                let r = remote.push_hub(&entries, opts.git.as_ref()).map(|_| ());
+                                let r = remote.push_hub_with(&entries, push_options.clone()).map(|_| ());
                                 IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                                 r
                             })?;
@@ -1189,7 +1222,7 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
     if let Some(l) = lane {
         let index = read_json_opt(&remote.path.join("index.json"))?.unwrap_or(Value::Null);
         if index["lanes"].as_array().into_iter().flatten().any(|i| i["id"]["name"] == l.id.name.as_str() && i["id"]["scope"] == l.id.scope.as_str() && i["hash"] != l.hash.as_str()) {
-            bail!("the remote {} already has a different lane named {}: rename this one (bitx lane rename) and export again", l.id.scope, l.id.name);
+            bail!("the remote {} already has a different lane named {}: rename this one ({BIT} lane rename) and export again", l.id.scope, l.id.name);
         }
     }
     // a lane the remote has: every head of ours builds on the remote's (another export moved it: refused, as legacy's
@@ -1211,7 +1244,7 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
                         Some(our_head) if our_head == their_head => {}
                         Some(our_head) => {
                             if !descends_from(local, &remote, objects, &id, our_head, their_head)? {
-                                bail!("merge conflict on remote: lane {}: {id} has a head ({their_head}) this export doesn't build on. run \"bitx import\" (or bitx lane merge) to merge the remote lane first", l.id);
+                                bail!("merge conflict on remote: lane {}: {id} has a head ({their_head}) this export doesn't build on. run \"{BIT} import\" (or {BIT} lane merge) to merge the remote lane first", l.id);
                             }
                         }
                     }
@@ -1289,7 +1322,7 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
                     v["extensions"].as_array().into_iter().flatten().any(|e| crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true)
                 });
                 if deleted {
-                    bail!("{} was deleted on the remote: this is a different component with its id. rename yours (bitx rename), or import the deleted one to restore it", plan.id);
+                    bail!("{} was deleted on the remote: this is a different component with its id. rename yours ({BIT} rename), or import the deleted one to restore it", plan.id);
                 }
                 conflicts.push(format!("{} (remote head {remote_head})", plan.id));
                 continue;
@@ -1306,7 +1339,7 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
         merged.push((o.hash.clone(), crate::snap::component_order(theirs)));
     }
     if !conflicts.is_empty() {
-        bail!("merge conflict on remote: the remote heads of these components aren't in the history being exported:\n  {}\nimport them (bitx import) and merge first", conflicts.join("\n  "));
+        bail!("merge conflict on remote: the remote heads of these components aren't in the history being exported:\n  {}\nimport them ({BIT} import) and merge first", conflicts.join("\n  "));
     }
     for o in objects.iter().filter(|o| !matches!(o.kind, ObjectType::Component | ObjectType::Lane | ObjectType::LaneHistory)) {
         if !remote.has(&o.hash) {
@@ -1515,6 +1548,31 @@ pub const SIGN_MARKER: &str = ".bitx-sign";
 /// The build data a sign records on a Version (legacy SignMain/enrichComp): its `buildStatus`, `modified` log,
 /// dependencies graph ref, and its extensions' `data`. Everything else of a Version is its content (files,
 /// dependencies, parents, log): a sign that differs there isn't a sign.
+/// The resent Versions (`ExportOptions::resend`) over a scope directory's copies: only when what differs is `hidden`
+/// and the modification log (legacy's receiving scope takes a re-exported Version's hidden flag the same way).
+fn replace_resent(dir: &Path, objects: &[Outgoing], resent: &BTreeSet<String>) -> Result<()> {
+    if resent.is_empty() {
+        return Ok(());
+    }
+    let remote = Repository::open(dir)?;
+    let strip = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("hidden");
+            o.remove("modified");
+        }
+        v
+    };
+    for o in objects.iter().filter(|o| resent.contains(&o.hash)) {
+        let Some(theirs) = remote.load(&o.hash)? else { continue };
+        let ours = RawObject::decompress(&o.compressed)?.json_value()?;
+        if strip(&theirs.json_value()?) == strip(&ours) {
+            remote.write_compressed(&o.hash, &o.compressed)?;
+        }
+    }
+    Ok(())
+}
+
 fn only_build_data_differs(theirs: &Value, ours: &Value) -> bool {
     let strip = |v: &Value| -> Value {
         let mut v = v.clone();

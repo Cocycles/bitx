@@ -21,7 +21,8 @@ pub struct Use {
     /// the package it comes from, and the export (`retryPayment`, or `Box.size` for a member)
     pub package: String,
     pub export: String,
-    /// breaks, or review (a changed type used: whether it breaks depends on how)
+    /// breaks, review (a changed type used: whether it breaks depends on how), or re-exports (passes a change on to
+    /// what imports it from this file, which itself compiles)
     pub verdict: String,
     /// why, in this use's terms: "`PaymentError` was removed", "passes 1 argument, `attempts` is now required"
     pub note: String,
@@ -52,6 +53,23 @@ pub struct ConsumerReport {
     /// the repository's web page (`https://github.com/org/repo`), when its host has one bitx knows how to link into
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web: Option<String>,
+    /// what TypeScript made of the consumer's code: the version, the files it checked - or why it didn't run (the uses
+    /// are then syntax's)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typescript: Option<ConsumerTypes>,
+}
+
+/// The TypeScript pass over a consumer's code
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ConsumerTypes {
+    pub ran: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// files whose imports reach a change, type-checked (against the new code, and those with errors against the old)
+    pub checked: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+    pub ms: u64,
 }
 
 impl ConsumerReport {
@@ -75,7 +93,7 @@ impl ConsumerReport {
             "unknown"
         } else if self.uses.iter().any(|u| u.verdict == "breaks") {
             "breaks"
-        } else if self.uses.iter().any(|u| u.verdict == "review") {
+        } else if self.uses.iter().any(|u| u.verdict == "review" || u.verdict == REEXPORTS) {
             "review"
         } else {
             "safe"
@@ -84,32 +102,170 @@ impl ConsumerReport {
 }
 
 /// The changes a consumer could feel, by the module specifier that brings them in (`@acme/checkout-flow`, or
-/// `@acme/checkout-flow/sub` for an `exports` subpath's): the export (or `Owner.member`) and its change
-pub type Targets = HashMap<String, Vec<ApiChange>>;
+/// `@acme/checkout-flow/sub` for an `exports` subpath's): the export (or `Owner.member`) and its change - and what
+/// TypeScript needs to judge the consumer's code: the workspace's packages and the changed components' old sources.
+#[derive(Default)]
+pub struct Targets {
+    pub changes: HashMap<String, Vec<ApiChange>>,
+    judge: Option<Judge>,
+    /// why the changes couldn't be named for consumers (the workspace couldn't be read): every consumer is unknown
+    error: Option<String>,
+}
+
+impl From<HashMap<String, Vec<ApiChange>>> for Targets {
+    fn from(changes: HashMap<String, Vec<ApiChange>>) -> Self {
+        Targets { changes, ..Default::default() }
+    }
+}
+
+impl Targets {
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.judge.as_ref().is_none_or(|j| j.overlays.is_empty())
+    }
+}
+
+/// What TypeScript reads to judge a consumer: the workspace's packages (name, directory, main file) and, for each
+/// changed component, its old code files (relative path → text) - read in place of the new ones.
+struct Judge {
+    ws_root: PathBuf,
+    packages: Vec<(String, PathBuf, String)>,
+    overlays: Vec<(PathBuf, BTreeMap<String, String>)>,
+}
 
 /// `api_changes` (by component id) as `Targets`: each component's package name (its package.json `name` in a
-/// manifest workspace, Bit's package name otherwise), only the changes that can break a consumer
+/// manifest workspace, Bit's package name otherwise), only the changes that can break a consumer; each changed
+/// component's old sources from its current version.
 pub fn targets(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<String, Vec<ApiChange>>) -> Targets {
-    let bitmap = ws.bitmap().ok();
-    let mut out: Targets = HashMap::new();
+    targets_for(ws, api_changes, &[], None)
+}
+
+/// `targets`, TypeScript also given the old sources of `seeds` (the components the impact is computed for, whether
+/// or not syntax saw an API change in them) - read at the git revision `base` when there is one, else from each
+/// component's current version.
+pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<String, Vec<ApiChange>>, seeds: &[String], base: Option<&str>) -> Targets {
+    let bitmap = match ws.bitmap() {
+        Ok(b) => b,
+        Err(e) => return Targets { error: Some(format!("the workspace's .bitmap couldn't be read, so the changed packages' names aren't known: {e:#}")), ..Default::default() },
+    };
+    let mut out = Targets::default();
+    let mut packages: Vec<(String, PathBuf, String)> = Vec::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    for e in &bitmap.entries {
+        let id = e.id().to_string();
+        match package_name(&ws.root, e) {
+            Ok(n) => {
+                if !e.is_workspace_root() {
+                    packages.push((n.clone(), ws.root.join(e.root_dir()), e.main_file().to_string()));
+                }
+                names.insert(id, n);
+            }
+            // (a changed component's name unknown: no import of it would match, and every consumer would read as safe)
+            Err(err) if api_changes.contains_key(&id) => return Targets { error: Some(err), ..Default::default() },
+            Err(_) => {}
+        }
+    }
     for (id, changes) in api_changes {
-        let manifest_name = bitmap
-            .as_ref()
-            .and_then(|b| b.entries.iter().find(|e| e.id().to_string() == *id))
-            .and_then(|e| std::fs::read_to_string(ws.root.join(e.root_dir()).join("package.json")).ok())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim_start_matches('\u{feff}')).ok())
-            .and_then(|pj| pj["name"].as_str().map(String::from));
-        let pkg = manifest_name.unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
+        let pkg = names.get(id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
         for c in changes.iter().filter(|c| c.verdict == BREAKING || c.verdict == REVIEW) {
             // `./sub:Name`: the subpath's own specifier
             let (spec, name) = match c.name.split_once(':').filter(|(s, _)| s.starts_with("./")) {
                 Some((sub, n)) => (format!("{pkg}/{}", sub.trim_start_matches("./")), n.to_string()),
                 None => (pkg.clone(), c.name.clone()),
             };
-            out.entry(spec).or_default().push(ApiChange { name, ..c.clone() });
+            out.changes.entry(spec).or_default().push(ApiChange { name, ..c.clone() });
         }
     }
+    if typescript_off() {
+        return out;
+    }
+    // the old sources of what changed: what TypeScript reads in their place
+    let repo = crate::repo::Repository::open(&ws.scope_path).ok();
+    let mut overlays = Vec::new();
+    let wanted: BTreeSet<&str> = seeds.iter().map(String::as_str).chain(api_changes.keys().map(String::as_str)).collect();
+    for e in bitmap.entries.iter().filter(|e| !e.is_workspace_root() && wanted.contains(e.id().to_string().as_str())) {
+        let dir = ws.root.join(e.root_dir());
+        let old = match base {
+            Some(rev) => old_sources_at(&dir, rev),
+            None => repo.as_ref().and_then(|r| old_sources_of(r, e)),
+        };
+        if let Some(old) = old.filter(|o| sources_differ(&dir, o)) {
+            overlays.push((dir, old));
+        }
+    }
+    out.judge = Some(Judge { ws_root: ws.root.clone(), packages, overlays });
     out
+}
+
+/// `BITX_IMPACT_TYPESCRIPT=off`: consumers judged by syntax alone
+fn typescript_off() -> bool {
+    std::env::var("BITX_IMPACT_TYPESCRIPT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
+/// A component's package name: its package.json's `name`, else (no package.json - Bit generates it) Bit's. A
+/// package.json that's there but can't be read or parsed is an error, not a guess.
+fn package_name(root: &Path, e: &crate::workspace::BitMapEntry) -> Result<String, String> {
+    let generated = || crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(&e.id().to_string()).0);
+    let file = root.join(e.root_dir()).join("package.json");
+    match std::fs::read_to_string(&file) {
+        Ok(s) => {
+            let pj: serde_json::Value = serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|err| format!("{} couldn't be parsed, so its package's name isn't known: {err}", file.display()))?;
+            Ok(pj["name"].as_str().map(String::from).unwrap_or_else(generated))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(generated()),
+        Err(err) => Err(format!("{} couldn't be read, so its package's name isn't known: {err}", file.display())),
+    }
+}
+
+fn is_code_file(rel: &str) -> bool {
+    CODE.iter().any(|x| rel.ends_with(x))
+}
+
+/// A component's code files at its current version (from the scope's objects); None when it has none, or one of them
+/// can't be read (old sources in part would be judged as files removed).
+fn old_sources_of(repo: &crate::repo::Repository, e: &crate::workspace::BitMapEntry) -> Option<BTreeMap<String, String>> {
+    if e.version().is_empty() {
+        return None;
+    }
+    let v = crate::models::ModelComponent::load(repo, &e.id()).ok().flatten()?.resolve(e.version()).and_then(|h| crate::models::Version::load(repo, &h).ok().flatten())?;
+    let mut out = BTreeMap::new();
+    for f in v.value["files"].as_array().into_iter().flatten() {
+        let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { continue };
+        if !is_code_file(rel) {
+            continue;
+        }
+        let obj = repo.load(hash).ok().flatten()?;
+        out.insert(rel.replace('\\', "/"), String::from_utf8_lossy(&obj.body).into_owned());
+    }
+    Some(out)
+}
+
+/// The code files under `dir` at the git revision `rev`; None outside git or when `rev` doesn't have the directory.
+fn old_sources_at(dir: &Path, rev: &str) -> Option<BTreeMap<String, String>> {
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).stderr(std::process::Stdio::null()).output().ok()?;
+        o.status.success().then_some(o.stdout)
+    };
+    let list = git(&["ls-tree", "-r", "-z", "--name-only", rev, "--", "."])?;
+    let mut out = BTreeMap::new();
+    for rel in list.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()) {
+        if !is_code_file(&rel) || rel.split('/').any(|s| s == "node_modules") {
+            continue;
+        }
+        let body = git(&["show", &format!("{rev}:./{rel}")])?;
+        out.insert(rel, String::from_utf8_lossy(&body).into_owned());
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether a component's code files now differ from `old` (one edited, added or removed).
+fn sources_differ(dir: &Path, old: &BTreeMap<String, String>) -> bool {
+    if old.iter().any(|(rel, text)| std::fs::read_to_string(dir.join(rel)).map_or(true, |now| now != *text)) {
+        return true;
+    }
+    let mut files = Vec::new();
+    // (a directory that can't be read adds no files: what's known differs or it doesn't)
+    collect(dir, &mut files, false, &mut Vec::new());
+    files.iter().any(|f| !old.contains_key(&rel(dir, f)))
 }
 
 const SKIP_DIRS: &[&str] = &["node_modules", ".git", "dist", "build", "out", "target", "coverage", ".next", ".turbo", ".cache", ".bit"];
@@ -217,7 +373,7 @@ pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerR
         Some((n, v)) => (n.to_string(), Some(v.to_string())),
         None => (spec.to_string(), None),
     };
-    let regs = crate::install::registry::Registries::load(ws_root, None);
+    let regs = crate::install::registry::Registries::load(ws_root, crate::remote::GlobalConfig::load().token());
     let dl = crate::install::registry::Downloader::new();
     let registry = regs.registry_for(&name);
     let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
@@ -255,8 +411,16 @@ pub fn check_package(ws_root: &Path, spec: &str, targets: &Targets) -> ConsumerR
     ConsumerReport { kind: "package".into(), ..check_tree(&dir, &format!("{name}@{version}"), targets, true) }
 }
 
+/// A use's verdict for a re-export: the file passes the change on (what imports it from there feels it) and itself
+/// compiles
+pub const REEXPORTS: &str = "re-exports";
+
 fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> ConsumerReport {
     let mut report = ConsumerReport { target: label.to_string(), kind: if whole { "package".into() } else { "repo".into() }, ..Default::default() };
+    if let Some(e) = &targets.error {
+        report.error = Some(e.clone());
+        return report;
+    }
     if !dir.is_dir() {
         report.error = Some(format!("{} isn't a directory", dir.display()));
         return report;
@@ -265,49 +429,182 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         return report;
     }
     let mut files = Vec::new();
-    collect(dir, &mut files, whole);
+    let mut unreadable_dirs = Vec::new();
+    collect(dir, &mut files, whole, &mut unreadable_dirs);
     files.sort();
-    for f in files {
-        let Ok(src) = std::fs::read_to_string(&f) else {
-            report.unreadable.push(rel(dir, &f));
+    // (a directory that couldn't be read: "safe" would rest on part of the tree - listed as unreadable)
+    report.unreadable.extend(unreadable_dirs.iter().map(|d| format!("{}/", rel(dir, d))));
+    // each file importing a changed package, with syntax's uses (and whether each is a changed value's: TypeScript
+    // can't see that one)
+    let mut per_file: BTreeMap<String, Vec<(Use, bool)>> = BTreeMap::new();
+    for f in &files {
+        let Ok(src) = std::fs::read_to_string(f) else {
+            report.unreadable.push(rel(dir, f));
             continue;
         };
         // (a file that doesn't name a changed package can't import it)
-        if !targets.keys().any(|spec| src.contains(spec.as_str())) {
+        if !targets.changes.keys().any(|spec| src.contains(spec.as_str())) {
             continue;
         }
-        match scan(&f, &src, targets) {
+        match scan(f, &src, &targets.changes) {
             Some((imports, uses)) => {
                 if imports == 0 {
                     continue;
                 }
-                report.files_using += 1;
-                if uses.is_empty() {
-                    report.files_safe += 1;
-                }
-                let file = rel(dir, &f);
-                report.uses.extend(uses.into_iter().map(|u| Use { file: file.clone(), ..u }));
+                let file = rel(dir, f);
+                per_file.insert(file.clone(), uses.into_iter().map(|(u, v)| (Use { file: file.clone(), ..u }, v)).collect());
             }
-            None => report.unreadable.push(rel(dir, &f)),
+            None => report.unreadable.push(rel(dir, f)),
         }
     }
+    // TypeScript: what of the code whose imports reach a change no longer compiles, use by use - the files it checked
+    // take its verdicts (a change's value still read where syntax saw it, a re-export still passing a change on)
+    if let Some(j) = targets.judge.as_ref().filter(|j| !whole && !j.overlays.is_empty()) {
+        let started = std::time::Instant::now();
+        match run_judge(j, dir, &files) {
+            Ok(out) => {
+                let checked: BTreeSet<String> = out.checked.iter().cloned().collect();
+                // (what syntax judged breaking is TypeScript's to say; a change syntax left to review stays one)
+                for (file, uses) in per_file.iter_mut() {
+                    if checked.contains(file) {
+                        uses.retain(|(u, value)| *value || u.verdict == REEXPORTS || u.verdict == "review");
+                    }
+                }
+                for d in &out.diags {
+                    let file = d.file.clone();
+                    let what = if d.export.is_empty() || d.export == "*" { String::new() } else { format!("`{}`: ", d.export) };
+                    let u = Use { file: file.clone(), line: d.line, package: d.spec.clone(), export: if d.export.is_empty() { d.spec.clone() } else { d.export.clone() }, verdict: "breaks".into(), note: format!("{what}{} (TS{})", d.msg, d.code) };
+                    let list = per_file.entry(file).or_default();
+                    if !list.iter().any(|(o, _)| o.line == u.line && o.note == u.note) {
+                        list.push((u, false));
+                    }
+                }
+                report.typescript = Some(ConsumerTypes { ran: true, version: out.version, checked: checked.len(), skipped: None, ms: started.elapsed().as_millis() as u64 });
+            }
+            Err(e) => {
+                crate::progress::log(&format!("impact --repo {label}: TypeScript didn't judge it: {e}"));
+                report.typescript = Some(ConsumerTypes { skipped: Some(e), ms: started.elapsed().as_millis() as u64, ..Default::default() });
+            }
+        }
+    }
+    report.files_using = per_file.len();
+    for (_, mut uses) in per_file {
+        if uses.is_empty() {
+            report.files_safe += 1;
+        }
+        uses.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.export.cmp(&b.0.export)));
+        report.uses.extend(uses.into_iter().map(|(u, _)| u));
+    }
     report
+}
+
+/// What the TypeScript worker found: the files it checked, and the errors the changes cause in them
+#[derive(serde::Deserialize, Default)]
+struct JudgeOut {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    checked: Vec<String>,
+    #[serde(default)]
+    diags: Vec<JudgeDiag>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    ms: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+struct JudgeDiag {
+    file: String,
+    line: usize,
+    code: u32,
+    msg: String,
+    #[serde(default)]
+    spec: String,
+    #[serde(default)]
+    export: String,
+}
+
+const CONSUMER_TYPES_SCRIPT: &str = include_str!("consumers_types.js");
+
+/// Type-checks the TypeScript among `files` (the consumer at `dir`) with the consumer's compiler options, against the
+/// workspace now and with the changed components' old sources (`consumers_types.js`).
+fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, String> {
+    use std::io::Write;
+    let ts_files: Vec<&PathBuf> = files.iter().filter(|f| [".ts", ".tsx", ".mts", ".cts"].iter().any(|x| f.to_string_lossy().ends_with(x))).collect();
+    if ts_files.is_empty() {
+        return Ok(JudgeOut::default());
+    }
+    let node = crate::env_host::node_binary().ok_or("node isn't installed")?;
+    let abs = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = abs(dir);
+    let ws_root = abs(&j.ws_root);
+    let input = serde_json::json!({
+        "root": root,
+        "wsRoot": ws_root,
+        "outside": !root.starts_with(&ws_root),
+        "files": ts_files.iter().map(|f| abs(f)).collect::<Vec<_>>(),
+        "packages": j.packages.iter().map(|(n, d, m)| serde_json::json!([n, d, m])).collect::<Vec<_>>(),
+        "overlays": j.overlays.iter().map(|(d, files)| serde_json::json!({ "dir": abs(d), "files": files })).collect::<Vec<_>>(),
+    });
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let script = std::env::temp_dir().join(format!("bitx-consumer-types-{}-{nanos}.js", std::process::id()));
+    std::fs::write(&script, CONSUMER_TYPES_SCRIPT).map_err(|e| format!("{}: {e}", script.display()))?;
+    let mut cmd = crate::env_host::node_command(&node);
+    // (a large repository's program needs more than node's default heap)
+    if std::env::var_os("NODE_OPTIONS").is_none() {
+        cmd.arg("--max-old-space-size=8192");
+    }
+    let mut child = cmd.arg(&script).current_dir(&root).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("node: {e}"))?;
+    let feed = input.to_string();
+    let mut stdin = child.stdin.take().expect("stdin");
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(feed.as_bytes());
+    });
+    let out = child.wait_with_output().map_err(|e| format!("node: {e}"))?;
+    let _ = writer.join();
+    let _ = std::fs::remove_file(&script);
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("TypeScript failed").to_string());
+    }
+    let mut r: JudgeOut = serde_json::from_slice(&out.stdout).map_err(|e| format!("TypeScript's answer couldn't be read: {e}"))?;
+    if let Some(e) = &r.error {
+        return Err(e.lines().next().unwrap_or(e).to_string());
+    }
+    // (the worker's paths are the files' real ones: relative to the consumer's root here)
+    let local = |p: &str| rel(&root, Path::new(p));
+    r.checked = r.checked.iter().map(|p| local(p)).collect();
+    for d in &mut r.diags {
+        d.file = local(&d.file);
+    }
+    crate::progress::log(&format!("impact --repo: TypeScript {} checked {} of {} files ({} errors from the changes): {}", r.version, r.checked.len(), ts_files.len(), r.diags.len(), r.ms));
+    Ok(r)
 }
 
 fn rel(root: &Path, f: &Path) -> String {
     f.strip_prefix(root).unwrap_or(f).to_string_lossy().replace('\\', "/")
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, whole: bool) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+fn collect(dir: &Path, out: &mut Vec<PathBuf>, whole: bool, unreadable: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        unreadable.push(dir.to_path_buf());
+        return;
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            unreadable.push(dir.to_path_buf());
+            continue;
+        };
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
-        let Ok(ft) = e.file_type() else { continue };
+        let Ok(ft) = e.file_type() else {
+            unreadable.push(p);
+            continue;
+        };
         if ft.is_dir() {
             let skip = if whole { name == "node_modules" } else { SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') };
             if !skip {
-                collect(&p, out, whole);
+                collect(&p, out, whole, unreadable);
             }
         } else if ft.is_file() && CODE.iter().any(|x| name.ends_with(x)) {
             out.push(p);
@@ -322,17 +619,42 @@ struct Binding {
     export: Option<String>,
 }
 
+/// A JSX element whose tag is an imported binding: its attributes (name, line, a string literal's value)
+struct JsxUse {
+    tag: String,
+    line: usize,
+    attrs: Vec<(String, usize, Option<String>)>,
+    spread: bool,
+}
+
+/// An object literal made for an imported binding (annotated with its type, `satisfies`/`as` it, or passed to it):
+/// the bindings, its keys (name, line, a string literal's value)
+struct ObjUse {
+    ctx: Vec<String>,
+    line: usize,
+    keys: Vec<(String, usize, Option<String>)>,
+    spread: bool,
+}
+
 struct Scan<'a> {
-    targets: &'a Targets,
+    targets: &'a HashMap<String, Vec<ApiChange>>,
     cm: Lrc<SourceMap>,
     bindings: HashMap<String, Binding>,
     /// (binding's local name or `ns.Export`, line, Some(argument count) for a call)
     refs: Vec<(String, usize, Option<usize>)>,
-    /// (spec, export, line): imported (or re-exported) by name
-    imported: Vec<(String, String, usize)>,
+    /// (spec, export, line, a re-export): imported (or re-exported) by name
+    imported: Vec<(String, String, usize, bool)>,
     imports: usize,
     /// spans of the import specifiers: not references
     decl_spans: BTreeSet<(u32, u32)>,
+    jsx: Vec<JsxUse>,
+    objects: Vec<ObjUse>,
+    /// `Binding.member` (the binding's local name or `ns.Export`), line
+    members: Vec<(String, String, usize)>,
+    /// `.member` read on anything, and keys destructured: (member, line)
+    reads: Vec<(String, usize)>,
+    /// string literals: (value, line)
+    literals: Vec<(String, usize)>,
 }
 
 impl Scan<'_> {
@@ -346,9 +668,88 @@ impl Scan<'_> {
         self.decl_spans.insert((local.span.lo.0, local.span.hi.0));
         if let Some(e) = &export {
             let line = self.line(local.span);
-            self.imported.push((spec.to_string(), e.clone(), line));
+            self.imported.push((spec.to_string(), e.clone(), line, false));
         }
         self.bindings.insert(local.sym.to_string(), Binding { spec: spec.to_string(), export });
+    }
+    /// The bindings a type names (`Props`, `ns.Props`, inside generics and unions too)
+    fn type_bindings(&self, t: &TsType) -> Vec<String> {
+        struct Names<'b>(&'b HashMap<String, Binding>, Vec<String>);
+        impl Visit for Names<'_> {
+            fn visit_ts_type_ref(&mut self, t: &TsTypeRef) {
+                match &t.type_name {
+                    TsEntityName::Ident(i) if self.0.contains_key(&*i.sym) => self.1.push(i.sym.to_string()),
+                    TsEntityName::TsQualifiedName(q) => {
+                        if let TsEntityName::Ident(o) = &q.left {
+                            if self.0.get(&*o.sym).is_some_and(|b| b.export.is_none()) {
+                                self.1.push(format!("{}.{}", o.sym, q.right.sym));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                t.visit_children_with(self);
+            }
+        }
+        let mut n = Names(&self.bindings, Vec::new());
+        t.visit_with(&mut n);
+        n.1
+    }
+    /// The binding an expression names (`Button`, `ns.Button`), if it's one
+    fn binding_of(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Ident(i) if self.bindings.contains_key(&*i.sym) => Some(i.sym.to_string()),
+            Expr::Member(m) => match (&*m.obj, &m.prop) {
+                (Expr::Ident(o), MemberProp::Ident(p)) if self.bindings.get(&*o.sym).is_some_and(|b| b.export.is_none()) => Some(format!("{}.{}", o.sym, p.sym)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn object(&mut self, o: &ObjectLit, ctx: Vec<String>) {
+        if ctx.is_empty() {
+            return;
+        }
+        let mut keys = Vec::new();
+        let mut spread = false;
+        for p in &o.props {
+            match p {
+                PropOrSpread::Spread(_) => spread = true,
+                PropOrSpread::Prop(p) => {
+                    let (name, value) = match &**p {
+                        Prop::Shorthand(i) => (i.sym.to_string(), None),
+                        Prop::KeyValue(kv) => (prop_name(&kv.key), str_lit(&kv.value)),
+                        Prop::Method(m) => (prop_name(&m.key), None),
+                        Prop::Getter(g) => (prop_name(&g.key), None),
+                        Prop::Setter(s) => (prop_name(&s.key), None),
+                        _ => continue,
+                    };
+                    keys.push((name, self.line(p.span()), value));
+                }
+            }
+        }
+        let line = self.line(o.span);
+        self.objects.push(ObjUse { ctx, line, keys, spread });
+    }
+}
+
+fn prop_name(p: &PropName) -> String {
+    match p {
+        PropName::Ident(i) => i.sym.to_string(),
+        PropName::Str(s) => s.value.to_string_lossy().to_string(),
+        PropName::Num(n) => n.value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn str_lit(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Lit(Lit::Str(s)) => Some(s.value.to_string_lossy().to_string()),
+        Expr::Tpl(t) if t.exprs.is_empty() && t.quasis.len() == 1 => Some(t.quasis[0].raw.to_string()),
+        Expr::Paren(p) => str_lit(&p.expr),
+        Expr::TsAs(a) => str_lit(&a.expr),
+        Expr::TsConstAssertion(a) => str_lit(&a.expr),
+        _ => None,
     }
 }
 
@@ -402,7 +803,7 @@ impl Visit for Scan<'_> {
         let line = self.line(e.span);
         for s in &e.specifiers {
             if let ExportSpecifier::Named(n) = s {
-                self.imported.push((spec.clone(), module_export_name(&n.orig), line));
+                self.imported.push((spec.clone(), module_export_name(&n.orig), line, true));
             }
         }
     }
@@ -412,14 +813,14 @@ impl Visit for Scan<'_> {
         if self.wanted(&spec) {
             self.imports += 1;
             let line = self.line(e.span);
-            // everything passes on: each changed export is used here
+            // everything passes on: each changed export is re-exported here
             for c in self.targets.get(&spec).into_iter().flatten() {
-                self.imported.push((spec.clone(), c.name.split('.').next().unwrap_or(&c.name).to_string(), line));
+                self.imported.push((spec.clone(), c.name.split('.').next().unwrap_or(&c.name).to_string(), line, true));
             }
         }
     }
 
-    // `const { X: y } = require('pkg')`, `const m = require('pkg')`
+    // `const { X: y } = require('pkg')`, `const m = require('pkg')`; `const p: Props = { … }`
     fn visit_var_declarator(&mut self, d: &VarDeclarator) {
         if let Some(spec) = d.init.as_deref().and_then(require_spec).filter(|s| self.wanted(s)) {
             self.imports += 1;
@@ -442,47 +843,102 @@ impl Visit for Scan<'_> {
             }
             return;
         }
+        if let (Pat::Ident(b), Some(Expr::Object(o))) = (&d.name, d.init.as_deref()) {
+            if let Some(t) = &b.type_ann {
+                let ctx = self.type_bindings(&t.type_ann);
+                self.object(o, ctx);
+            }
+        }
         d.visit_children_with(self);
+    }
+
+    fn visit_ts_satisfies_expr(&mut self, e: &TsSatisfiesExpr) {
+        if let Expr::Object(o) = &*e.expr {
+            let ctx = self.type_bindings(&e.type_ann);
+            self.object(o, ctx);
+        }
+        e.visit_children_with(self);
+    }
+
+    fn visit_ts_as_expr(&mut self, e: &TsAsExpr) {
+        if let Expr::Object(o) = &*e.expr {
+            let ctx = self.type_bindings(&e.type_ann);
+            self.object(o, ctx);
+        }
+        e.visit_children_with(self);
     }
 
     fn visit_call_expr(&mut self, c: &CallExpr) {
         if let Callee::Expr(callee) = &c.callee {
             let n = c.args.len();
             let line = self.line(c.span);
-            match &**callee {
-                Expr::Ident(i) if self.bindings.contains_key(&*i.sym) => {
-                    self.refs.push((i.sym.to_string(), line, Some(n)));
-                    for a in &c.args {
-                        a.visit_with(self);
+            if let Some(b) = self.binding_of(callee) {
+                self.refs.push((b.clone(), line, Some(n)));
+                for a in &c.args {
+                    if let Expr::Object(o) = &*a.expr {
+                        self.object(o, vec![b.clone()]);
                     }
-                    return;
+                    a.visit_with(self);
                 }
-                Expr::Member(m) => {
-                    if let (Expr::Ident(o), MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
-                        if self.bindings.get(&*o.sym).is_some_and(|b| b.export.is_none()) {
-                            self.refs.push((format!("{}.{}", o.sym, p.sym), line, Some(n)));
-                            for a in &c.args {
-                                a.visit_with(self);
-                            }
-                            return;
-                        }
-                    }
-                }
-                _ => {}
+                return;
             }
         }
         c.visit_children_with(self);
     }
 
-    fn visit_member_expr(&mut self, m: &MemberExpr) {
-        if let (Expr::Ident(o), MemberProp::Ident(p)) = (&*m.obj, &m.prop) {
-            if self.bindings.get(&*o.sym).is_some_and(|b| b.export.is_none()) {
-                let line = self.line(m.span);
-                self.refs.push((format!("{}.{}", o.sym, p.sym), line, None));
-                return;
+    fn visit_new_expr(&mut self, c: &NewExpr) {
+        if let Some(b) = self.binding_of(&c.callee) {
+            let line = self.line(c.span);
+            self.refs.push((b.clone(), line, Some(c.args.as_ref().map_or(0, |a| a.len()))));
+            for a in c.args.iter().flatten() {
+                if let Expr::Object(o) = &*a.expr {
+                    self.object(o, vec![b.clone()]);
+                }
+                a.visit_with(self);
             }
+            return;
+        }
+        c.visit_children_with(self);
+    }
+
+    fn visit_member_expr(&mut self, m: &MemberExpr) {
+        let line = self.line(m.span);
+        if let MemberProp::Ident(p) = &m.prop {
+            if let Expr::Ident(o) = &*m.obj {
+                match self.bindings.get(&*o.sym) {
+                    Some(b) if b.export.is_none() => {
+                        self.refs.push((format!("{}.{}", o.sym, p.sym), line, None));
+                        return;
+                    }
+                    Some(_) => self.members.push((o.sym.to_string(), p.sym.to_string(), line)),
+                    None => {}
+                }
+            }
+            // `ns.Owner.member`
+            if let Some(owner) = self.binding_of(&m.obj).filter(|b| b.contains('.')) {
+                self.members.push((owner, p.sym.to_string(), line));
+            }
+            self.reads.push((p.sym.to_string(), line));
         }
         m.visit_children_with(self);
+    }
+
+    fn visit_object_pat(&mut self, o: &ObjectPat) {
+        for p in &o.props {
+            let (name, span) = match p {
+                ObjectPatProp::Assign(a) => (a.key.sym.to_string(), a.key.span),
+                ObjectPatProp::KeyValue(kv) => (prop_name(&kv.key), kv.key.span()),
+                ObjectPatProp::Rest(_) => continue,
+            };
+            let line = self.line(span);
+            self.reads.push((name, line));
+        }
+        o.visit_children_with(self);
+    }
+
+    fn visit_str(&mut self, s: &Str) {
+        let line = self.line(s.span);
+        self.literals.push((s.value.to_string_lossy().to_string(), line));
     }
 
     fn visit_ident(&mut self, i: &Ident) {
@@ -508,7 +964,46 @@ impl Visit for Scan<'_> {
         t.type_params.visit_with(self);
     }
 
-    // `<Button />`
+    // `<Button size="s" />`
+    fn visit_jsx_opening_element(&mut self, e: &JSXOpeningElement) {
+        let tag = match &e.name {
+            JSXElementName::Ident(i) if self.bindings.contains_key(&*i.sym) => Some(i.sym.to_string()),
+            JSXElementName::JSXMemberExpr(m) => match &m.obj {
+                JSXObject::Ident(o) if self.bindings.get(&*o.sym).is_some_and(|b| b.export.is_none()) => Some(format!("{}.{}", o.sym, m.prop.sym)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(tag) = tag {
+            let mut attrs = Vec::new();
+            let mut spread = false;
+            for a in &e.attrs {
+                match a {
+                    JSXAttrOrSpread::SpreadElement(_) => spread = true,
+                    JSXAttrOrSpread::JSXAttr(a) => {
+                        let JSXAttrName::Ident(n) = &a.name else { continue };
+                        let value = match &a.value {
+                            Some(JSXAttrValue::Str(s)) => Some(s.value.to_string_lossy().to_string()),
+                            Some(JSXAttrValue::JSXExprContainer(c)) => match &c.expr {
+                                JSXExpr::Expr(e) => str_lit(e),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        attrs.push((n.sym.to_string(), self.line(a.span), value));
+                    }
+                }
+            }
+            if let JSXElementName::JSXMemberExpr(_) = &e.name {
+                let line = self.line(e.span);
+                self.refs.push((tag.clone(), line, None));
+            }
+            let line = self.line(e.span);
+            self.jsx.push(JsxUse { tag, line, attrs, spread });
+        }
+        e.visit_children_with(self);
+    }
+
     fn visit_jsx_element_name(&mut self, n: &JSXElementName) {
         if let JSXElementName::Ident(i) = n {
             self.visit_ident(i);
@@ -516,8 +1011,9 @@ impl Visit for Scan<'_> {
     }
 }
 
-/// One file: how many imports of a changed package it has, and its uses of what changed. None when it doesn't parse.
-fn scan(path: &Path, src: &str, targets: &Targets) -> Option<(usize, Vec<Use>)> {
+/// One file: how many imports of a changed package it has, and its uses of what changed (each marked when it's a
+/// changed value's: compiling doesn't settle that one). None when it doesn't parse.
+fn scan(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Option<(usize, Vec<(Use, bool)>)> {
     let name = path.to_string_lossy().to_string();
     let syntax = if name.ends_with(".ts") || name.ends_with(".mts") || name.ends_with(".cts") {
         Syntax::Typescript(TsSyntax { decorators: true, dts: name.ends_with(".d.ts"), ..Default::default() })
@@ -529,82 +1025,276 @@ fn scan(path: &Path, src: &str, targets: &Targets) -> Option<(usize, Vec<Use>)> 
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(Lrc::new(FileName::Custom(name)), src.to_string());
     let module = Parser::new(syntax, StringInput::from(&*fm), None).parse_module().ok()?;
-    let mut s = Scan { targets, cm, bindings: HashMap::new(), refs: Vec::new(), imported: Vec::new(), imports: 0, decl_spans: BTreeSet::new() };
+    let mut s = Scan {
+        targets,
+        cm,
+        bindings: HashMap::new(),
+        refs: Vec::new(),
+        imported: Vec::new(),
+        imports: 0,
+        decl_spans: BTreeSet::new(),
+        jsx: Vec::new(),
+        objects: Vec::new(),
+        members: Vec::new(),
+        reads: Vec::new(),
+        literals: Vec::new(),
+    };
     module.visit_with(&mut s);
     Some((s.imports, judge(&s)))
 }
 
-/// Each use of a changed export, judged by its change
-fn judge(s: &Scan) -> Vec<Use> {
-    let mut out: Vec<Use> = Vec::new();
-    let mut push = |u: Use| {
-        if !out.iter().any(|o| o.line == u.line && o.export == u.export && o.verdict == u.verdict) {
-            out.push(u);
+/// The string literals a signature names (`'top' | 'left'`, `"basil"`)
+fn literals_in(sig: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut chars = sig.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' || c == '"' {
+            if let Some(end) = sig[i + 1..].find(c) {
+                out.insert(sig[i + 1..i + 1 + end].to_string());
+                while chars.peek().is_some_and(|(j, _)| *j <= i + 1 + end) {
+                    chars.next();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a change narrowed away, as string literals: those its old signature (or TypeScript's old type, in its
+/// reason) has and its new one doesn't, and those TypeScript says are no longer accepted
+fn removed_literals(c: &ApiChange) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = match (&c.before, &c.after) {
+        (Some(b), Some(a)) => literals_in(b).difference(&literals_in(a)).cloned().collect(),
+        _ => BTreeSet::new(),
+    };
+    if let Some(r) = &c.reason {
+        // `…: "a" | "b" → "b"` (TypeScript's types, old → new)
+        if let Some((old, new)) = r.rsplit_once(" → ") {
+            let old = old.rsplit_once(": ").map(|(_, o)| o).unwrap_or(old);
+            out.extend(literals_in(old).difference(&literals_in(new)).cloned());
+        }
+        // `` `variant`: "headingH2Light" no longer accepted ``
+        for (i, _) in r.match_indices(" no longer accepted") {
+            let head = &r[..i];
+            let lit = head.rsplit_once("`: ").map(|(_, l)| l).unwrap_or(head);
+            if lit.starts_with('"') || lit.starts_with('\'') {
+                out.extend(literals_in(lit));
+            }
+        }
+    }
+    out
+}
+
+/// The member a reason says no longer accepts a value (`` `variant`: "x" no longer accepted ``)
+fn member_in_reason(r: &str) -> Option<String> {
+    let i = r.find(" no longer accepted")?;
+    let head = &r[..i];
+    let (before, _) = head.rsplit_once("`: ")?;
+    let name = before.rsplit_once('`').map(|(_, n)| n)?;
+    (!name.is_empty() && !name.contains(' ') && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')).then(|| name.to_string())
+}
+
+/// Each use of a changed export, judged by its change (true: a changed value's use)
+fn judge(s: &Scan) -> Vec<(Use, bool)> {
+    let mut out: Vec<(Use, bool)> = Vec::new();
+    let mut push = |u: Use, value: bool| {
+        if !out.iter().any(|(o, _)| o.line == u.line && o.export == u.export && o.verdict == u.verdict) {
+            out.push((u, value));
         }
     };
     let use_of = |spec: &str, export: &str, line: usize, verdict: &str, note: String| Use { file: String::new(), line, package: spec.to_string(), export: export.to_string(), verdict: verdict.to_string(), note };
-    // the references to each changed export: (line, Some(args) for a call)
-    let refs_to = |spec: &str, export: &str| -> Vec<(usize, Option<usize>)> {
-        let mut v = Vec::new();
-        for (name, line, args) in &s.refs {
-            let hit = match name.split_once('.') {
-                // `ns.Export` through a namespace binding
-                Some((ns, e)) => e == export && s.bindings.get(ns).is_some_and(|b| b.export.is_none() && b.spec == spec),
-                None => s.bindings.get(name).is_some_and(|b| b.spec == spec && b.export.as_deref() == Some(export)),
-            };
-            if hit {
-                v.push((*line, *args));
-            }
-        }
+    // the bindings standing for an export of `spec`: local names (and `ns.Export` through a namespace)
+    let names_of = |spec: &str, export: &str| -> Vec<String> {
+        let mut v: Vec<String> = s.bindings.iter().filter(|(_, b)| b.spec == spec && b.export.as_deref() == Some(export)).map(|(n, _)| n.clone()).collect();
+        v.extend(s.bindings.iter().filter(|(_, b)| b.spec == spec && b.export.is_none()).map(|(n, _)| format!("{n}.{export}")));
         v
     };
+    // the references to each changed export: (line, Some(args) for a call)
+    let refs_to = |spec: &str, export: &str| -> Vec<(usize, Option<usize>)> {
+        let names = names_of(spec, export);
+        s.refs.iter().filter(|(n, _, _)| names.contains(n)).map(|(_, l, a)| (*l, *a)).collect()
+    };
     for (spec, changes) in s.targets {
+        // the exports a change reaches consumers through: `Tooltip` for `TooltipProps` (it changed through it, or its
+        // signature names it)
+        let related = |owner: &str| -> Vec<String> {
+            let mut v = vec![owner.to_string()];
+            // (a component's props: `ButtonProps` reaches consumers through `<Button>`)
+            if let Some(component) = owner.strip_suffix("Props").filter(|c| !c.is_empty()) {
+                v.push(component.to_string());
+            }
+            for c in changes.iter().filter(|c| !c.name.contains('.')) {
+                let through = c.reason.as_deref().is_some_and(|r| r.contains(&format!("through `{owner}`")));
+                let names = c.after.as_deref().or(c.before.as_deref()).is_some_and(|sig| sig.split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$')).any(|w| w == owner));
+                if (through || names) && !v.contains(&c.name) {
+                    v.push(c.name.clone());
+                }
+            }
+            v
+        };
+        // the owners whose members changed: an export changed through one of them is felt where those members are
+        let member_owners: BTreeSet<&str> = changes.iter().filter_map(|c| c.name.split_once('.').map(|(o, _)| o)).collect();
         for c in changes {
             // a member's change: felt where its owner is used
             let (owner, member) = match c.name.split_once('.') {
                 Some((o, m)) => (o, Some(m)),
                 None => (c.name.as_str(), None),
             };
-            let imported_here: Vec<usize> = s.imported.iter().filter(|(sp, e, _)| sp == spec && e == owner).map(|(_, _, l)| *l).collect();
-            let refs = refs_to(spec, owner);
-            if imported_here.is_empty() && refs.is_empty() {
+            // (an object's key TypeScript says was removed - `` `KEY` removed: code reading it no longer compiles `` - is
+            // that member's change)
+            let implied = c.reason.as_deref().filter(|r| r.contains("removed: code reading it")).and_then(|r| r.split_once("` removed").map(|(h, _)| h)).and_then(|h| h.rsplit_once('`').map(|(_, m)| m.to_string()));
+            let member = member.or(implied.as_deref());
+            let imported_here: Vec<(usize, bool)> = s.imported.iter().filter(|(sp, e, _, _)| sp == spec && e == owner).map(|(_, _, l, r)| (*l, *r)).collect();
+            let rel_exports = related(owner);
+            let refs: Vec<(usize, Option<usize>)> = rel_exports.iter().take(1).flat_map(|e| refs_to(spec, e)).collect();
+            let rel_names: Vec<String> = rel_exports.iter().flat_map(|e| names_of(spec, e)).collect();
+            let rel_used = rel_names.iter().any(|n| s.refs.iter().any(|(r, _, _)| r == n));
+            if imported_here.is_empty() && refs.is_empty() && !rel_used {
                 continue;
             }
             let reason = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            // a re-export passes it on: what imports it from here is where it's felt
+            for (l, _) in imported_here.iter().filter(|(_, r)| *r) {
+                push(use_of(spec, &c.name, *l, REEXPORTS, format!("re-exports `{owner}`: {reason}")), false);
+            }
+            let imported_lines: Vec<usize> = imported_here.iter().filter(|(_, r)| !*r).map(|(l, _)| *l).collect();
+            if imported_lines.is_empty() && refs.is_empty() && !rel_used {
+                continue;
+            }
             if c.verdict == REVIEW {
                 // where it's used (its import only when nothing uses it past that)
-                let lines: Vec<usize> = if refs.is_empty() { imported_here.clone() } else { refs.iter().map(|(l, _)| *l).collect() };
+                let lines: Vec<usize> = if refs.is_empty() { imported_lines.clone() } else { refs.iter().map(|(l, _)| *l).collect() };
                 for l in lines {
-                    push(use_of(spec, &c.name, l, "review", reason.clone()));
+                    push(use_of(spec, &c.name, l, "review", reason.clone()), false);
                 }
                 continue;
             }
             // breaking
             if c.change == "removed" && member.is_none() {
-                for l in imported_here.iter().copied().chain(refs.iter().map(|(l, _)| *l)) {
-                    push(use_of(spec, &c.name, l, "breaks", format!("`{}` was removed", c.name)));
+                for l in imported_lines.iter().copied().chain(refs.iter().map(|(l, _)| *l)) {
+                    push(use_of(spec, &c.name, l, "breaks", format!("`{}` was removed", c.name)), false);
                 }
                 continue;
             }
+            let removed = removed_literals(c);
+            if let Some(member) = member {
+                // a member's change: where it's set (an attribute, a key), read (`.member`, destructured) or - when it's
+                // now required - left out
+                let now_required = c.reason.as_deref().is_some_and(|r| r.contains("now required")) || (c.before.as_deref().is_some_and(|b| b.contains("?:")) && c.after.as_deref().is_some_and(|a| !a.contains("?:") && !a.is_empty()));
+                let value_changed = c.reason.as_deref().is_some_and(|r| r.contains("value changed"));
+                let read_breaks = c.change == "removed" || c.reason.as_deref().is_some_and(|r| r.contains("code reading it no longer compiles"));
+                // the owner's own member (`Owner.KEY`)
+                for (b, m, l) in &s.members {
+                    if m == member && rel_names.iter().take(names_of(spec, owner).len()).any(|n| n == b) {
+                        if value_changed {
+                            push(use_of(spec, &c.name, *l, "review", format!("compiles, but `{}` now stands for another value: {reason}", c.name)), true);
+                        } else {
+                            push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
+                        }
+                    }
+                }
+                if value_changed {
+                    continue;
+                }
+                let tagged = |tag: &str| rel_names.iter().any(|n| n == tag);
+                // the value set where it's narrowed: only one the new type left out (a literal it no longer has, or one
+                // that can't be told)
+                let set_breaks = |value: &Option<String>| removed.is_empty() || c.change == "removed" || value.as_ref().is_none_or(|v| removed.contains(v));
+                for j in s.jsx.iter().filter(|j| tagged(&j.tag)) {
+                    if now_required {
+                        if !j.spread && !j.attrs.iter().any(|(n, _, _)| n == member) {
+                            push(use_of(spec, &c.name, j.line, "breaks", format!("leaves out `{member}`: {reason}")), false);
+                        }
+                        continue;
+                    }
+                    for (n, l, v) in &j.attrs {
+                        if n == member && set_breaks(v) {
+                            push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
+                        }
+                    }
+                }
+                for o in s.objects.iter().filter(|o| o.ctx.iter().any(|t| tagged(t))) {
+                    if now_required {
+                        if !o.spread && !o.keys.iter().any(|(n, _, _)| n == member) {
+                            push(use_of(spec, &c.name, o.line, "breaks", format!("leaves out `{member}`: {reason}")), false);
+                        }
+                        continue;
+                    }
+                    for (n, l, v) in &o.keys {
+                        if n == member && set_breaks(v) {
+                            push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
+                        }
+                    }
+                }
+                if read_breaks {
+                    for (m, l) in &s.reads {
+                        if m == member {
+                            push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
+                        }
+                    }
+                }
+                continue;
+            }
+            // changed through an owner whose members changed: felt where those members are (their own changes say where)
+            if c.reason.as_deref().is_some_and(|r| member_owners.iter().any(|o| r.contains(&format!("through `{o}`")))) {
+                continue;
+            }
             // a callable now requiring more arguments: only the calls passing too few break
+            let required_before = c.before.as_deref().and_then(crate::api::required_params);
             let required = c.after.as_deref().and_then(crate::api::required_params);
-            if let (Some(req), None) = (required, member) {
-                let calls: Vec<(usize, usize)> = refs.iter().filter_map(|(l, a)| a.map(|n| (*l, n))).collect();
+            let more_required = match (required_before, required) {
+                (Some(b), Some(a)) => a > b,
+                (None, Some(_)) => reason.contains("required"),
+                _ => false,
+            };
+            let calls: Vec<(usize, usize)> = refs.iter().filter_map(|(l, a)| a.map(|n| (*l, n))).collect();
+            if let (Some(req), true) = (required, more_required) {
                 if !calls.is_empty() {
                     for (l, n) in calls.into_iter().filter(|(_, n)| *n < req) {
-                        push(use_of(spec, &c.name, l, "breaks", format!("passes {n} argument{}: {reason}", if n == 1 { "" } else { "s" })));
+                        push(use_of(spec, &c.name, l, "breaks", format!("passes {n} argument{}: {reason}", if n == 1 { "" } else { "s" })), false);
                     }
                     continue;
                 }
             }
-            // anything else breaking: each use is where it's felt
-            let lines: Vec<usize> = if refs.is_empty() { imported_here } else { refs.iter().map(|(l, _)| *l).collect() };
+            // a value narrowed away (`'basil'` from `Topping`): where it's written
+            if !removed.is_empty() {
+                let mut hit = false;
+                for (v, l) in &s.literals {
+                    if removed.contains(v) {
+                        push(use_of(spec, &c.name, *l, "breaks", format!("`{v}`: {reason}")), false);
+                        hit = true;
+                    }
+                }
+                // (a member TypeScript names: the attributes and keys setting it, whatever their value)
+                if let Some(m) = c.reason.as_deref().and_then(member_in_reason) {
+                    let tagged = |tag: &str| rel_names.iter().any(|n| n == tag);
+                    for j in s.jsx.iter().filter(|j| tagged(&j.tag)) {
+                        for (n, l, v) in &j.attrs {
+                            if *n == m && v.as_ref().is_none_or(|v| removed.contains(v)) {
+                                push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
+                                hit = true;
+                            }
+                        }
+                    }
+                }
+                if hit || c.kind == "type" || c.kind == "interface" {
+                    continue;
+                }
+            }
+            // a callable's calls (a narrowed parameter, a changed return): each call is where it's felt; else each use
+            let lines: Vec<usize> = if !calls.is_empty() {
+                calls.iter().map(|(l, _)| *l).collect()
+            } else if refs.is_empty() {
+                imported_lines
+            } else {
+                refs.iter().map(|(l, _)| *l).collect()
+            };
             for l in lines {
-                push(use_of(spec, &c.name, l, "breaks", reason.clone()));
+                push(use_of(spec, &c.name, l, "breaks", reason.clone()), false);
             }
         }
     }
-    out.sort_by(|a, b| a.line.cmp(&b.line).then(a.export.cmp(&b.export)));
+    out.sort_by(|a, b| a.0.line.cmp(&b.0.line).then(a.0.export.cmp(&b.0.export)));
     out
 }
 
@@ -617,7 +1307,7 @@ mod tests {
     }
 
     fn uses(src: &str, file: &str) -> Vec<(usize, String, String)> {
-        let mut targets: Targets = HashMap::new();
+        let mut targets: HashMap<String, Vec<ApiChange>> = HashMap::new();
         targets.insert(
             "@acme/checkout-flow".into(),
             vec![
@@ -626,7 +1316,7 @@ mod tests {
             ],
         );
         let (_, u) = scan(Path::new(file), src, &targets).expect("parses");
-        u.into_iter().map(|u| (u.line, u.export, u.verdict)).collect()
+        u.into_iter().map(|(u, _)| (u.line, u.export, u.verdict)).collect()
     }
 
     #[test]
@@ -668,9 +1358,81 @@ mod tests {
 
     #[test]
     fn a_file_using_only_what_did_not_change_is_safe() {
-        let mut targets: Targets = HashMap::new();
+        let mut targets: HashMap<String, Vec<ApiChange>> = HashMap::new();
         targets.insert("@acme/checkout-flow".into(), vec![change("PaymentError", "removed", BREAKING, None, "export removed")]);
         let (imports, u) = scan(Path::new("a.ts"), "import { other } from '@acme/checkout-flow';\nother();\n", &targets).unwrap();
         assert_eq!((imports, u.len()), (1, 0));
+    }
+
+    fn judged(changes: Vec<ApiChange>, src: &str, file: &str) -> Vec<(usize, String, String)> {
+        let mut targets: HashMap<String, Vec<ApiChange>> = HashMap::new();
+        targets.insert("@acme/kitchen".into(), changes);
+        let (_, u) = scan(Path::new(file), src, &targets).expect("parses");
+        u.into_iter().map(|(u, _)| (u.line, u.export, u.verdict)).collect()
+    }
+
+    fn changed(name: &str, kind: &str, change_: &str, before: Option<&str>, after: Option<&str>, reason: &str) -> ApiChange {
+        ApiChange { name: name.into(), kind: kind.into(), change: change_.into(), before: before.map(String::from), after: after.map(String::from), verdict: BREAKING.into(), reason: Some(reason.into()), probe: false }
+    }
+
+    #[test]
+    fn a_narrowed_parameter_breaks_each_call_not_only_short_ones() {
+        let c = changed("knead", "function", "changed", Some("knead(flour: Grams): Dough"), Some("knead(flour: 500 | 1000): Dough"), "parameter `flour`: number no longer accepted (now 500 | 1000) (TypeScript)");
+        let u = judged(vec![c], "import { knead } from '@acme/kitchen';\n\nexport const d = knead(250);\n", "a.ts");
+        assert_eq!(u, [(3, "knead".into(), "breaks".into())]);
+    }
+
+    #[test]
+    fn a_narrowed_member_breaks_only_where_it_is_set_to_what_was_removed() {
+        let props = changed("TooltipProps.placement", "property", "changed", Some("placement?: 'top' | 'right' | 'left'"), Some("placement?: 'top' | 'right'"), "narrower (TypeScript): code reading it is fine, code creating it no longer fits");
+        let comp = changed("Tooltip", "function", "changed", Some("function Tooltip(p: TooltipProps)"), Some("function Tooltip(p: TooltipProps)"), "through `TooltipProps`: parameter 1: TooltipProps no longer accepted (TypeScript)");
+        let src = "import { Tooltip, type TooltipProps } from '@acme/kitchen';\nconst a = <Tooltip placement=\"top\">x</Tooltip>;\nconst b = <Tooltip\n  placement=\"left\">x</Tooltip>;\nconst c = <Tooltip>x</Tooltip>;\nexport const p: TooltipProps = { placement: 'left' };\nexport const side = (t: TooltipProps) => t.placement;\n";
+        let u = judged(vec![props, comp], src, "a.tsx");
+        assert_eq!(u, [(4, "TooltipProps.placement".into(), "breaks".into()), (6, "TooltipProps.placement".into(), "breaks".into())], "{u:?}");
+    }
+
+    #[test]
+    fn a_member_made_required_breaks_where_it_is_left_out() {
+        let props = changed("TooltipProps.content", "property", "changed", Some("content?: ReactNode"), Some("content: ReactNode"), "now required (TypeScript): code creating it without it no longer compiles");
+        let comp = changed("Tooltip", "function", "changed", None, None, "through `TooltipProps`: parameter 1: TooltipProps no longer accepted (TypeScript)");
+        let src = "import { Tooltip } from '@acme/kitchen';\nconst a = <Tooltip content=\"hi\">x</Tooltip>;\nconst b = <Tooltip>x</Tooltip>;\nconst c = <Tooltip {...rest}>x</Tooltip>;\n";
+        assert_eq!(judged(vec![props, comp], src, "a.tsx"), [(3, "TooltipProps.content".into(), "breaks".into())]);
+    }
+
+    #[test]
+    fn a_removed_member_breaks_where_it_is_read_not_where_its_type_is_named() {
+        let c = changed("HotPizza.celsius", "property", "removed", Some("celsius: number"), None, "property removed");
+        let src = "import type { HotPizza } from '@acme/kitchen';\n\nexport function route(pizza: HotPizza) {\n  const id = pizza.id;\n  return pizza.celsius > 60 ? id : '';\n}\n";
+        assert_eq!(judged(vec![c], src, "a.ts"), [(5, "HotPizza.celsius".into(), "breaks".into())]);
+    }
+
+    #[test]
+    fn a_value_narrowed_out_of_a_union_breaks_where_it_is_written() {
+        let c = changed("Topping", "type", "changed", Some("type Topping = \"cheese\" | \"basil\""), Some("type Topping = \"cheese\""), "narrower (TypeScript): code reading it is fine, code creating it no longer fits: \"basil\" | \"cheese\" → \"cheese\"");
+        let src = "import type { Topping } from '@acme/kitchen';\n\nexport function offset(t: Topping): number {\n  switch (t) {\n    case \"cheese\": return 1;\n    case \"basil\": return 2;\n  }\n}\n";
+        assert_eq!(judged(vec![c], src, "a.ts"), [(6, "Topping".into(), "breaks".into())]);
+    }
+
+    #[test]
+    fn a_re_export_passes_the_change_on_and_a_changed_value_is_reviewed() {
+        let removed = change("PaymentError", "removed", BREAKING, None, "export removed");
+        let u = judged(vec![removed], "export * from '@acme/kitchen';\n", "index.ts");
+        assert_eq!(u, [(1, "PaymentError".into(), REEXPORTS.into())]);
+        let value = changed("TimeUnit.MINUTES", "member", "changed", Some("MINUTES = 'minutes'"), Some("MINUTES = 'mins'"), "enum member's value changed (TypeScript): \"minutes\" → \"mins\"");
+        let src = "import { TimeUnit } from '@acme/kitchen';\nexport const u = TimeUnit.MINUTES;\nexport const h = TimeUnit.HOURS;\n";
+        let mut targets: HashMap<String, Vec<ApiChange>> = HashMap::new();
+        targets.insert("@acme/kitchen".into(), vec![value]);
+        let (_, u) = scan(Path::new("a.ts"), src, &targets).unwrap();
+        assert_eq!(u.iter().map(|(u, v)| (u.line, u.verdict.as_str(), *v)).collect::<Vec<_>>(), [(2, "review", true)]);
+    }
+
+    #[test]
+    fn a_key_typescript_says_was_removed_and_a_components_props_are_felt_where_they_are_used() {
+        let variant = changed("TypographyVariant", "variable", "changed", None, None, "inferred type: `HEADING_H2_LIGHT` removed: code reading it no longer compiles");
+        let src = "import { TypographyVariant, Typography } from '@acme/kitchen';\nconst a = <Typography variant={TypographyVariant.BODY} />;\nconst b = <Typography variant={TypographyVariant.HEADING_H2_LIGHT} />;\n";
+        assert_eq!(judged(vec![variant], src, "a.tsx"), [(3, "TypographyVariant".into(), "breaks".into())]);
+        let wrap = changed("StackProps.wrap", "property", "removed", Some("wrap?: FlexWrap"), None, "property removed");
+        let src = "import { Stack } from '@acme/kitchen';\nconst a = <Stack gap={2} />;\nconst b = <Stack wrap=\"wrap\" />;\n";
+        assert_eq!(judged(vec![wrap], src, "a.tsx"), [(3, "StackProps.wrap".into(), "breaks".into())]);
     }
 }

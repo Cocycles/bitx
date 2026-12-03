@@ -28,7 +28,7 @@ pub fn eject(pattern: &str, force: bool, keep_files: bool, skip_install: bool, a
             }
         }
         let failed = [
-            (&r.modified, "local changes (bitx diff shows them; --force discards them)"),
+            (&r.modified, bit_core::cmds!("local changes ({BIT} diff shows them; --force discards them)")),
             (&r.staged, "local versions not exported yet (--force drops them)"),
             (&r.not_exported, "not exported yet"),
         ];

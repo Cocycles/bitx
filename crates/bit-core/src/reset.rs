@@ -5,6 +5,7 @@
 //! staged-config. Files aren't touched, and the reset Version objects stay (like legacy).
 
 use std::collections::BTreeSet;
+use crate::program::BIT;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -142,7 +143,7 @@ pub fn reset_with(ws: &Workspace, patterns: &[String], all: bool, head_only: boo
         // refuses - the component would turn new while its id exists on the remote
         if new_head.is_none() && lane.as_ref().is_some_and(|l| l.is_new) && bitmap.entries.iter().any(|e| e.id() == st.id && !e.scope().is_empty()) {
             bail!(
-                "fatal: unable to find a new head for \"{}\".\nin case you're on a new lane that merged another lane, please either remove the component (bitx remove) or remove the lane",
+                "fatal: unable to find a new head for \"{}\".\nin case you're on a new lane that merged another lane, please either remove the component ({BIT} remove) or remove the lane",
                 st.id
             );
         }

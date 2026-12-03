@@ -74,3 +74,42 @@ pub fn store_prune(max_age_days: Option<u64>, dry_run: bool, as_json: bool) -> R
     }
     Ok(())
 }
+
+/// `bitx store install-runtime`: what commands install into ~/.bitx on first use (Bit's runtime, the default preview,
+/// the core templates, the prebuilt UI), installed now (bit_core::ui::runtime::install_ahead), and reported.
+pub fn store_install_runtime(version: Option<&str>, as_json: bool) -> Result<()> {
+    let pinned = bit_core::install::bit_runtime_version();
+    if let Some(v) = version.map(|v| v.trim().trim_start_matches('v')).filter(|v| *v != pinned) {
+        bail!(
+            "bitx {} runs on Bit {pinned}'s runtime only, not {v}: its core templates, default preview, prebuilt UI and Bit's release lockfile are pinned to {pinned}, and no command would use another version's runtime (the next install or pruning would remove it as an earlier generation)",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    let started = std::time::Instant::now();
+    let r = bit_core::ui::runtime::install_ahead()?;
+    let took = started.elapsed();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    let st = Style::detect();
+    let head = if r.updated {
+        format!("Bit {}'s runtime updated to the release's tree", r.version)
+    } else if r.installed {
+        format!("Bit {}'s runtime installed", r.version)
+    } else {
+        format!("Bit {}'s runtime is current, nothing to install", r.version)
+    };
+    let took = if took.as_secs() >= 60 { format!("{}m {}s", took.as_secs() / 60, took.as_secs() % 60) } else { format!("{:.1}s", took.as_secs_f64()) };
+    println!(" {} {} {}", st.green("✓"), st.bold(&head), st.dim(&format!("· {} in {} · {took}", bit_core::globals::human_bytes(r.bytes), r.path.display())));
+    if r.installed || r.updated {
+        for p in &r.components {
+            let state = if p.installed { st.green("installed") } else { st.dim("already there") };
+            println!("   {} {} {} {state}", st.dim("·"), p.what, st.dim(&format!("({})", p.package)));
+        }
+    }
+    if let Some(why) = &r.deferred {
+        println!("   {} Bit's runtime is outdated and wasn't updated now: in use by {why}. Run again once that ends.", st.yellow("!"));
+    }
+    Ok(())
+}

@@ -3,6 +3,7 @@
 //! whose scripts and habits say `bit`. Opt-in, and undone with `--remove`.
 
 use std::path::{Path, PathBuf};
+use bit_core::program::BIT;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
@@ -67,7 +68,7 @@ pub fn link_as(name: &str, remove: bool, force: bool, dir: Option<&str>, json: b
     if !foreign.is_empty() {
         if !force {
             bail!(
-                "{} exists and isn't bitx (the classic Bit CLI?): left alone. --force moves it aside as {name}-legacy, and bitx link --as {name} --remove puts it back",
+                "{} exists and isn't bitx (the classic Bit CLI?): left alone. --force moves it aside as {name}-legacy, and {BIT} link --as {name} --remove puts it back",
                 foreign[0].display()
             );
         }
@@ -145,7 +146,7 @@ fn report(st: &Style, json: bool, what: &str, name: &str, link: &Path, moved: &[
     for (from, to) in moved {
         println!("   {} {} {} {}", st.yellow("⚠"), from.display(), st.dim("moved aside as"), to.display());
     }
-    println!("   {}", st.dim(&format!("bitx link --as {name} --remove undoes it{}", if moved.is_empty() { "" } else { " and puts it back" })));
+    println!("   {}", st.dim(&format!("{BIT} link --as {name} --remove undoes it{}", if moved.is_empty() { "" } else { " and puts it back" })));
 }
 
 /// Where the command would be shadowed or not found: the directory off PATH, or another `name` earlier on it.
@@ -306,7 +307,9 @@ fn write_link(link: &Path, _name: &str, target: &Target) -> Result<()> {
     Ok(())
 }
 
-/// A `.cmd` shim: Windows symlinks need privileges, and npm's own `bitx` is a `.cmd` too.
+/// A `.cmd` shim: Windows symlinks need privileges, and npm's own `bitx` is a `.cmd` too. argv[0] is the target's
+/// there, so the name it runs as goes in `BITX_INVOKED_AS` (scoped to the shim by SETLOCAL; bitx clears it at
+/// startup, so nothing bitx runs inherits it).
 #[cfg(not(unix))]
 fn write_link(link: &Path, name: &str, target: &Target) -> Result<()> {
     std::fs::write(link, shim(name, target))?;
@@ -319,7 +322,8 @@ fn shim(name: &str, target: &Target) -> String {
         Target::Sibling(e) => format!("\"%~dp0{e}\""),
         Target::Exe(x) => format!("\"{}\"", x.display()),
     };
-    format!("@ECHO off\r\n{SHIM_MARK} {name}; bitx link --as {name} --remove removes it\r\n{run} %*\r\n")
+    let env = bit_core::program::INVOKED_AS_ENV;
+    format!("@ECHO off\r\n{SHIM_MARK} {name}; bitx link --as {name} --remove removes it\r\nSETLOCAL\r\nSET \"{env}={name}\"\r\n{run} %*\r\n")
 }
 
 #[cfg(test)]
@@ -386,7 +390,7 @@ mod tests {
     #[test]
     fn the_windows_shim_names_itself_and_runs_the_sibling() {
         let s = shim("bit", &Target::Sibling("bitx.cmd".into()));
-        assert!(s.contains(SHIM_MARK) && !s.contains("BITX_INVOKED_AS") && s.contains("\"%~dp0bitx.cmd\" %*"), "{s}");
+        assert!(s.contains(SHIM_MARK) && s.contains("\r\nSETLOCAL\r\nSET \"BITX_INVOKED_AS=bit\"\r\n\"%~dp0bitx.cmd\" %*"), "{s}");
         assert_eq!(legacy_path(Path::new("/b/bit.cmd"), "bit"), Path::new("/b/bit-legacy.cmd"));
         assert_eq!(legacy_path(Path::new("/b/bit"), "bit"), Path::new("/b/bit-legacy"));
     }

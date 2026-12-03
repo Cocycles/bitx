@@ -5,6 +5,7 @@
 //! would infer (legacy's schema extractor, run by bit.cloud's build, is the compiler-accurate one).
 
 use std::collections::{HashMap, HashSet};
+use crate::program::BIT;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
@@ -83,6 +84,10 @@ pub struct PackageApi {
     /// a package its package.json marks `private`: never published, so no consumers outside the repository
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// the declarations its exports name that it doesn't export itself (`type Base = {…}` in `export type Props =
+    /// Base & {…}`), through each other: a change in one is a change in the exports naming it (`local_changes`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty", rename = "localTypes")]
+    pub locals: Vec<ApiItem>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +157,7 @@ pub fn package_api_in(id: &str, dir: &Path, main_file: &str, packages: &std::syn
         let mut problems = Vec::new();
         let mut items = env.api(dir, main_file, &mut problems);
         items.sort_by(|a, b| kind_rank(&a.kind).cmp(&kind_rank(&b.kind)).then(a.name.cmp(&b.name)));
-        return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false };
+        return PackageApi { id: id.to_string(), main_file: main_file.to_string(), items, entries: Vec::new(), problems, private: false, locals: Vec::new() };
     }
     // (on a stack of its own: reading follows the module graph recursively)
     let (id, dir, main_file, packages) = (id.to_string(), dir.to_path_buf(), main_file.to_string(), packages.clone());
@@ -195,11 +200,12 @@ fn typescript_package_api(id: &str, dir: &Path, main_file: &str, packages: &std:
         }
     }
     mark_consumer_implemented(&mut items, &mut entries);
+    let locals = x.reachable_locals(items.iter().chain(entries.iter().flat_map(|e| e.items.iter())));
     if let Some(why) = &x.exhausted {
         crate::progress::log(&format!("api: {id}: {NOT_FULLY_ANALYSED} - {why}"));
         x.problems.push((main.clone(), format!("{NOT_FULLY_ANALYSED}: {why}")));
     }
-    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: !crate::workspace::manifest::publishes(&pj) }
+    PackageApi { id: id.to_string(), main_file: main, items, entries, problems: x.problems, private: !crate::workspace::manifest::publishes(&pj), locals }
 }
 
 /// The problem a package's API carries when reading it went over the extractor's budget: what it inherits from bases
@@ -591,6 +597,51 @@ impl Extractor {
             return false;
         }
         true
+    }
+
+    /// The declarations `items` name (in the files declaring them) that the package doesn't export, and those they name
+    /// in turn:
+    /// `type BaseProps = {…}` behind `export type Props = BaseProps & {…}`. Their members and text, compared like an
+    /// export's, are changes to the exports naming them (`local_changes`).
+    fn reachable_locals<'i>(&mut self, items: impl Iterator<Item = &'i ApiItem>) -> Vec<ApiItem> {
+        let words = |i: &ApiItem| -> HashSet<String> {
+            let mut t = i.signature.clone();
+            for m in &i.members {
+                t.push('\n');
+                t.push_str(&m.signature);
+            }
+            t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
+        };
+        let items: Vec<&ApiItem> = items.filter(|i| i.kind != "module" && i.kind != "namespace").collect();
+        // (what the package exports is its API already: a declaration its own module exports but the package doesn't is
+        // reached here)
+        let api: HashSet<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        let mut queue: Vec<(String, HashSet<String>)> = items.iter().map(|i| (i.file.clone(), words(i))).collect();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out: Vec<ApiItem> = Vec::new();
+        while let Some((file, names)) = queue.pop() {
+            // (a bound: a package of generated models names thousands)
+            if out.len() >= 2000 {
+                break;
+            }
+            let path = normalized(self.dir.join(&file));
+            if !path.starts_with(&self.dir) || !path.is_file() || !is_code(&path) {
+                continue;
+            }
+            let Some((module, tags)) = self.parse(&path) else { continue };
+            let locals = self.locals(&path, &module, &file, &tags);
+            for (name, b) in locals.0.iter() {
+                let Binding::Item(item) = b else { continue };
+                if !names.contains(name) || api.contains(name.as_str()) || !seen.insert((file.clone(), name.clone())) {
+                    continue;
+                }
+                queue.push((file.clone(), words(item)));
+                out.push(item.clone());
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then(a.file.cmp(&b.file)));
+        out.dedup_by(|a, b| a.name == b.name);
+        out
     }
 
     /// A module's exports as `bitx api` lists them: summaries filled, sorted by kind then name.
@@ -2255,7 +2306,7 @@ mod tests {
     #[test]
     fn types_left_to_inference_are_recognized() {
         let items = api(&[("index.ts", "function helper() { return 42; }\nexport const total = () => helper();\nexport function sum(a: number) { return helper() + a; }\nexport const LIMIT = helper();\nexport const typed = (): number => 1;\nexport function ann(a: number): number { return a; }\nexport interface Shape { a: number }\nexport class Box { get v() { return helper(); } size(): number { return 1; } }\n")]);
-        let pkg = PackageApi { id: "x".into(), main_file: "index.ts".into(), items, entries: vec![], problems: vec![], private: false };
+        let pkg = PackageApi { id: "x".into(), main_file: "index.ts".into(), items, ..Default::default() };
         let mut names = inferred_names(&pkg);
         names.sort();
         // `typed`, `ann` and `Shape` are written out; `Box` has a getter whose type is inferred
@@ -2777,7 +2828,7 @@ mod tests {
         assert!(breaking(&d).is_empty(), "{d:#?}");
         assert!(d.iter().filter(|c| c.name.starts_with("StrategyContext.")).all(|c| c.verdict == REVIEW && c.reason.as_deref().unwrap().contains("no longer declared as an interface")), "{d:#?}");
         let entry = |sub: &str, items: Vec<ApiItem>| EntryApi { subpath: sub.into(), main_file: "x.ts".into(), items };
-        let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), items: vec![], entries, problems: vec![], private: false };
+        let pkg = |entries: Vec<EntryApi>| PackageApi { id: "x".into(), main_file: "index.ts".into(), entries, ..Default::default() };
         let gone = api(&[("index.ts", "export const a = 1;\n")]);
         let d = package_diff(&pkg(vec![entry("./utilities/internal", gone.clone()), entry("./internal", gone.clone())]), &pkg(vec![entry("./utilities/internal", vec![])]));
         let names: Vec<&str> = d.iter().map(|c| c.name.as_str()).collect();
@@ -2984,6 +3035,27 @@ mod tests {
         let a = package_api("x", &dir, "index.ts");
         assert!(a.problems.is_empty(), "{:?}", a.problems);
         a.items
+    }
+
+    #[test]
+    fn a_member_removed_from_a_declaration_the_package_does_not_export_changes_the_export_naming_it() {
+        let read = |stack: &str| {
+            let dir = std::env::temp_dir().join(format!("bitx-api-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.ts"), "export { type StackProps, stack } from './stack';\n").unwrap();
+            std::fs::write(dir.join("stack.ts"), stack).unwrap();
+            let a = package_api("x", &dir, "index.ts");
+            let _ = std::fs::remove_dir_all(&dir);
+            a
+        };
+        let before = read("export type Base = { wrap?: string; gap?: number };\nexport type StackProps = Base & { spacing?: string };\nexport function stack(p: StackProps): string { return ''; }\n");
+        let now = read("export type Base = { gap?: number };\nexport type StackProps = Base & { spacing?: string };\nexport function stack(p: StackProps): string { return ''; }\n");
+        let changes = package_diff(&before, &now);
+        let wrap = changes.iter().find(|c| c.name == "StackProps.wrap").unwrap_or_else(|| panic!("{changes:?}"));
+        assert_eq!((wrap.change.as_str(), wrap.verdict.as_str()), ("removed", BREAKING), "{wrap:?}");
+        assert!(wrap.reason.as_deref().is_some_and(|r| r.contains("`Base`")), "{wrap:?}");
+        // the same package read twice: no change
+        assert!(package_diff(&before, &before).is_empty());
     }
 
     #[test]
@@ -4515,9 +4587,16 @@ pub fn dependent_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiCha
     out
 }
 
-/// The workspace components whose packages the code in `dir` imports and whose files differ from their current
-/// versions: (package name, that version). `memo` keeps each package's answer for the run.
-fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, dir: &Path, memo: &mut HashMap<String, Option<crate::models::Version>>) -> Vec<(String, crate::models::Version)> {
+/// What `modified_imports` found, kept for the run: each package's version and whether its files differ from it,
+/// and the workspace packages each directory's code imports.
+#[derive(Default)]
+struct ImportsMemo {
+    versions: HashMap<String, Option<(crate::models::Version, bool)>>,
+    imports: HashMap<PathBuf, Vec<String>>,
+}
+
+/// The workspace packages the code in `dir` imports (its own package aside).
+fn imported_packages(packages: &WorkspacePackages, dir: &Path) -> Vec<String> {
     // the component's own source, once
     let mut text = String::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -4535,27 +4614,108 @@ fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::B
             }
         }
     }
-    let mut out = Vec::new();
-    for (name, pdir) in &packages.dirs {
-        if pdir == dir || ![format!("'{name}'"), format!("\"{name}\""), format!("'{name}/"), format!("\"{name}/")].iter().any(|q| text.contains(q.as_str())) {
-            continue;
+    packages
+        .dirs
+        .iter()
+        .filter(|(name, pdir)| pdir != dir && [format!("'{name}'"), format!("\"{name}\""), format!("'{name}/"), format!("\"{name}/")].iter().any(|q| text.contains(q.as_str())))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// A workspace package's current version, and whether its files differ from it (one of the version's files reads
+/// otherwise now, or is gone). None: not a component with a version.
+fn package_version(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str) -> Option<(crate::models::Version, bool)> {
+    let pdir = packages.dirs.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone())?;
+    let e = bitmap.entries.iter().find(|e| pdir.ends_with(e.root_dir()) && !e.version().is_empty())?;
+    let v = crate::models::ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(repo, &h).ok().flatten())?;
+    let differs = v.value["files"].as_array().into_iter().flatten().any(|f| {
+        let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { return false };
+        let Ok(Some(obj)) = repo.load(hash) else { return true };
+        std::fs::read(pdir.join(rel)).map(|b| b != obj.body).unwrap_or(true)
+    });
+    Some((v, differs))
+}
+
+/// `modified_imports`' answers for the packages the code in `dirs` reaches through imports, worked out ahead - in
+/// parallel, a level of imports at a time - into `memo`: each package's imports and its version (what reading the
+/// components' files and their versions' objects one by one took, on a large change).
+fn prefetch_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, dirs: Vec<PathBuf>, memo: &mut ImportsMemo) {
+    use rayon::prelude::*;
+    let mut frontier: Vec<PathBuf> = dirs.into_iter().filter(|d| !memo.imports.contains_key(d)).collect();
+    frontier.sort();
+    frontier.dedup();
+    while !frontier.is_empty() {
+        let found: Vec<(PathBuf, Vec<String>)> = frontier.par_iter().map(|d| (d.clone(), imported_packages(packages, d))).collect();
+        let mut names: Vec<String> = found.iter().flat_map(|(_, i)| i.iter().cloned()).filter(|n| !memo.versions.contains_key(n)).collect();
+        names.sort();
+        names.dedup();
+        let versions: Vec<(String, Option<(crate::models::Version, bool)>)> = names.par_iter().map(|n| (n.clone(), package_version(repo, bitmap, packages, n))).collect();
+        for (d, i) in found {
+            memo.imports.insert(d, i);
         }
-        let answer = memo.entry(name.clone()).or_insert_with(|| {
-            let e = bitmap.entries.iter().find(|e| packages.dirs.iter().any(|(n, d)| n == name && d.ends_with(e.root_dir())) && !e.version().is_empty())?;
-            let v = crate::models::ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(repo, &h).ok().flatten())?;
-            // a file of the version that reads otherwise (or is gone) now
-            let differs = v.value["files"].as_array().into_iter().flatten().any(|f| {
-                let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { return false };
-                let Ok(Some(obj)) = repo.load(hash) else { return false };
-                std::fs::read(pdir.join(rel)).map(|b| b != obj.body).unwrap_or(true)
-            });
-            differs.then_some(v)
-        });
-        if let Some(v) = answer {
-            out.push((name.clone(), crate::models::Version { hash: v.hash.clone(), value: v.value.clone() }));
+        let mut next: Vec<PathBuf> = Vec::new();
+        for (n, v) in versions {
+            // (one without a version isn't followed further: `modified_imports` doesn't look past it)
+            if v.is_some() {
+                if let Some((_, d)) = packages.dirs.iter().find(|(pn, _)| *pn == n) {
+                    if !memo.imports.contains_key(d) {
+                        next.push(d.clone());
+                    }
+                }
+            }
+            memo.versions.insert(n, v);
         }
+        next.sort();
+        next.dedup();
+        frontier = next;
     }
-    out
+}
+
+/// The workspace components whose packages the code in `dir` imports and whose files differ from their current
+/// versions - directly, or through the workspace packages it imports that import them (those come along, at their
+/// versions: an old tree's copy of one resolves its imports to the old versions next to it, not to the edited
+/// files) - as (package name, version). `memo` keeps each package's answer for the run.
+fn modified_imports(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> Vec<(String, crate::models::Version)> {
+    fn version_of(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str, memo: &mut ImportsMemo) -> Option<(crate::models::Version, bool)> {
+        memo.versions
+            .entry(name.to_string())
+            .or_insert_with(|| package_version(repo, bitmap, packages, name))
+            .as_ref()
+            .map(|(v, d)| (crate::models::Version { hash: v.hash.clone(), value: v.value.clone() }, *d))
+    }
+    fn imports_of(packages: &WorkspacePackages, dir: &Path, memo: &mut ImportsMemo) -> Vec<String> {
+        if let Some(i) = memo.imports.get(dir) {
+            return i.clone();
+        }
+        let i = imported_packages(packages, dir);
+        memo.imports.insert(dir.to_path_buf(), i.clone());
+        i
+    }
+    // every workspace package reachable through imports, and whether a modified one is reachable from each
+    let mut reaches: HashMap<String, bool> = HashMap::new();
+    fn visit(repo: &crate::repo::Repository, bitmap: &crate::workspace::BitMap, packages: &WorkspacePackages, name: &str, memo: &mut ImportsMemo, reaches: &mut HashMap<String, bool>) -> bool {
+        if let Some(r) = reaches.get(name) {
+            return *r;
+        }
+        // (a cycle: not reaching through itself)
+        reaches.insert(name.to_string(), false);
+        let Some((_, differs)) = version_of(repo, bitmap, packages, name, memo) else { return false };
+        let mut r = differs;
+        if let Some(pdir) = packages.dirs.iter().find(|(n, _)| n == name).map(|(_, d)| d.clone()) {
+            for dep in imports_of(packages, &pdir, memo) {
+                r |= visit(repo, bitmap, packages, &dep, memo, reaches);
+            }
+        }
+        reaches.insert(name.to_string(), r);
+        r
+    }
+    let direct = imports_of(packages, dir, memo);
+    for name in &direct {
+        visit(repo, bitmap, packages, name, memo, &mut reaches);
+    }
+    let mut names: Vec<&String> = reaches.iter().filter(|(_, r)| **r).map(|(n, _)| n).collect();
+    names.sort();
+    names.into_iter().filter_map(|n| version_of(repo, bitmap, packages, n, memo).map(|(v, _)| (n.clone(), v))).collect()
 }
 
 /// `to` as a node_modules of links to what's in `from` (scoped packages one by one), `overrides` (package name →
@@ -4728,6 +4888,9 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     // alias or its target is the same signature
     let (before_items, now_items) = through_aliases(&before.items, &now.items);
     let mut out = diff(&before_items, &now_items);
+    // a declaration the exports name that isn't exported itself: its changes are theirs
+    let taken: HashSet<String> = out.iter().map(|c| c.name.clone()).collect();
+    out.extend(local_changes(before, now, "", &before.items, &now.items).into_iter().filter(|c| !taken.contains(&c.name)));
     // (Rust) what a macro call generates can't be read: its own line says so once - no line per member it had, no
     // line for each name a call is handed
     let mut generated: std::collections::HashSet<&str> = now.items.iter().filter(|i| i.kind == "generated").map(|i| i.name.as_str()).collect();
@@ -4759,7 +4922,12 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
     };
     for n in &now.entries {
         match before.entries.iter().find(|b| b.subpath == n.subpath) {
-            Some(b) => out.extend(diff(&b.items, &n.items).into_iter().map(|c| mark(ApiChange { name: format!("{}:{}", n.subpath, c.name), ..c }, &n.subpath))),
+            Some(b) => {
+                let mut changes = diff(&b.items, &n.items);
+                let taken: HashSet<String> = changes.iter().map(|c| c.name.clone()).collect();
+                changes.extend(local_changes(before, now, "", &b.items, &n.items).into_iter().filter(|c| !taken.contains(&c.name)));
+                out.extend(changes.into_iter().map(|c| mark(ApiChange { name: format!("{}:{}", n.subpath, c.name), ..c }, &n.subpath)))
+            }
             // (a package that had a single entry gains its first subpaths: added, not a change to the main one)
             None => out.push(mark(entry(&n.subpath, "added"), &n.subpath)),
         }
@@ -4780,18 +4948,84 @@ pub fn package_diff(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> {
 
 const PRIVATE_LABEL: &str = "private package (not published)";
 
+/// The changes of the declarations the exports name that aren't exported (`PackageApi::locals`), as changes of the
+/// exports that reach them and read the same (`StackProps.wrap` removed when `StackProps = BaseStackOwnProps & …`
+/// and `BaseStackOwnProps` lost `wrap`): a member's under the export's name when it's a shape, else the export changed.
+fn local_changes(before: &PackageApi, now: &PackageApi, prefix: &str, old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
+    if before.locals.is_empty() && now.locals.is_empty() {
+        return Vec::new();
+    }
+    // (a declaration added changes nothing until an export names it - and then that export's text changed)
+    let changes: Vec<ApiChange> = diff(&before.locals, &now.locals).into_iter().filter(|c| c.change != "added" || c.name.contains('.')).collect();
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    let words = |i: &ApiItem| -> HashSet<String> {
+        let mut t = i.signature.clone();
+        for m in &i.members {
+            t.push('\n');
+            t.push_str(&m.signature);
+        }
+        t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let local_words: HashMap<&str, HashSet<String>> = now.locals.iter().chain(before.locals.iter()).map(|l| (l.name.as_str(), words(l))).collect();
+    let mut out: Vec<ApiChange> = Vec::new();
+    for n in new {
+        let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
+        if o.signature != n.signature || n.kind == "module" || n.kind == "namespace" {
+            continue;
+        }
+        // the locals it reaches, through each other
+        let mut reached: HashSet<String> = HashSet::new();
+        let mut stack: Vec<HashSet<String>> = vec![words(n)];
+        while let Some(ws) = stack.pop() {
+            for (l, lw) in &local_words {
+                if ws.contains(*l) && reached.insert(l.to_string()) {
+                    stack.push(lw.clone());
+                }
+            }
+        }
+        for c in &changes {
+            let (local, member) = match c.name.split_once('.') {
+                Some((l, m)) => (l, Some(m)),
+                None => (c.name.as_str(), None),
+            };
+            if !reached.contains(local) {
+                continue;
+            }
+            let shape = n.kind == "interface" || n.kind == "type";
+            let why = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            let reason = Some(format!("{why} (in `{local}`, which `{}` includes and isn't exported)", n.name));
+            let change = match member {
+                Some(m) if shape => ApiChange { name: format!("{prefix}{}.{m}", n.name), reason, ..c.clone() },
+                _ => ApiChange { name: format!("{prefix}{}", n.name), kind: n.kind.clone(), change: "changed".into(), before: c.before.clone(), after: c.after.clone(), verdict: c.verdict.clone(), reason, probe: false },
+            };
+            if !out.iter().any(|x| x.name == change.name) {
+                out.push(change);
+            }
+        }
+    }
+    out
+}
+
 /// An entry point named internal (`./internal`, `./utilities/internal`): not consumer API.
 fn internal_entry(sub: &str) -> bool {
     sub.split('/').any(|seg| seg == "internal" || seg == "_internal" || seg == "__internal")
 }
 
-/// A snapped version's files (from the scope's objects) written into `dir`; its main file.
-fn write_version(repo: &crate::repo::Repository, v: &crate::models::Version, dir: &Path) -> Option<String> {
-    let main = v.value["mainFile"].as_str()?.to_string();
+/// A snapped version's files (from the scope's objects) written into `dir`; its main file. A file whose object the
+/// scope doesn't have (or can't read) is an error: the version read without it would lose its exports - read as
+/// removed, a wrong verdict.
+fn write_version(repo: &crate::repo::Repository, v: &crate::models::Version, dir: &Path) -> Result<String> {
+    let main = v.value["mainFile"].as_str().ok_or_else(|| anyhow::anyhow!("version {} has no main file", v.hash))?.to_string();
     let _ = std::fs::remove_dir_all(dir);
     for f in v.value["files"].as_array().into_iter().flatten() {
         let (Some(rel), Some(hash)) = (f["relativePath"].as_str(), f["file"].as_str()) else { continue };
-        let Ok(Some(obj)) = repo.load(hash) else { continue };
+        let obj = match repo.load(hash) {
+            Ok(Some(obj)) => obj,
+            Ok(None) => anyhow::bail!("{rel} of version {} is missing from the local scope (object {hash}): {BIT} import fetches it", &v.hash[..v.hash.len().min(9)]),
+            Err(e) => anyhow::bail!("{rel} of version {} couldn't be read (object {hash}): {e:#}", &v.hash[..v.hash.len().min(9)]),
+        };
         let path = dir.join(rel);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -4808,16 +5042,16 @@ fn write_version(repo: &crate::repo::Repository, v: &crate::models::Version, dir
             let _ = std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(pj).unwrap_or_default());
         }
     }
-    Some(main)
+    Ok(main)
 }
 
 /// The API of a snapped version: its files in a scratch directory, extracted.
-pub fn version_api(repo: &crate::repo::Repository, id: &str, v: &crate::models::Version) -> Option<PackageApi> {
+pub fn version_api(repo: &crate::repo::Repository, id: &str, v: &crate::models::Version) -> Result<PackageApi> {
     let dir = std::env::temp_dir().join(format!("bitx-api-{}-{}", std::process::id(), &v.hash[..v.hash.len().min(16)]));
-    let main = write_version(repo, v, &dir)?;
-    let api = package_api(id, &dir, &main);
+    let main = write_version(repo, v, &dir);
+    let api = main.map(|main| package_api(id, &dir, &main));
     let _ = std::fs::remove_dir_all(&dir);
-    Some(api)
+    api
 }
 
 /// The API changes of the workspace's components with changes of their own (new ones have no API to compare),
@@ -4828,10 +5062,62 @@ pub fn changed_components(ws: &crate::workspace::Workspace, typescript: bool) ->
 }
 
 /// `changed_components`, with what the TypeScript pass did (and the exports left to inference it couldn't compare)
+/// (A failure to work them out is in the pass's `api_error`, the map empty: never read as "no API change".)
 pub fn changed_components_with_pass(ws: &crate::workspace::Workspace, typescript: bool) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
-    let Some(api) = crate::status::status(ws).ok().map(|r| r.with_api(ws)).and_then(|r| r.api) else { return Default::default() };
+    let failed = |why: String| (Default::default(), TypesPass { api_error: Some(why), ..Default::default() });
+    let report = match crate::status::status(ws) {
+        Ok(r) => r.with_api(ws),
+        Err(e) => return failed(format!("{e:#}")),
+    };
+    let api = match (report.api, report.api_error) {
+        (Some(api), _) => api,
+        (None, why) => return failed(why.unwrap_or_else(|| "the API changes couldn't be worked out".into())),
+    };
     let mut list: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
     let pass = if typescript { refine_with_typescript(ws, &mut list) } else { TypesPass::default() };
+    (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
+}
+
+/// The API changes of the workspace components without changes of their own that depend (directly or through other
+/// workspace components) on one whose files changed: what a tag auto-tags along. Each one's exports are compared
+/// through the workspace's TypeScript between its version, reading its changed dependencies at their versions too,
+/// and now - a type it names from a dependency that narrowed narrows its own API, its text the same
+/// (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed). What `bitx tag` and `ci merge` bump an auto-tagged
+/// dependent by. Those whose API reads the same aren't in the map. Without TypeScript (or the workspace installed)
+/// nothing can be compared: the pass's `skipped` says why. `seeds`: the changed components to start from - those
+/// whose own API changed (None: every component whose files changed); a change that leaves a component's API as it
+/// was (a default value, an implementation) can't change its dependents' types.
+pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSet<crate::models::ComponentId>>) -> (std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, TypesPass) {
+    let report = match crate::status::status(ws) {
+        Ok(r) => r,
+        Err(e) => return (Default::default(), TypesPass { api_error: Some(format!("{e:#}")), ..Default::default() }),
+    };
+    let changed: HashSet<&crate::models::ComponentId> = report.components.iter().filter(|c| c.files_modified() && !c.is_new).map(|c| &c.id).collect();
+    let starts: HashSet<&crate::models::ComponentId> = changed.iter().copied().filter(|id| seeds.is_none_or(|s| s.contains(*id))).collect();
+    if starts.is_empty() {
+        return Default::default();
+    }
+    // the dependents, transitively (what a tag takes along: versioned, unchanged themselves)
+    let mut reached: HashSet<&crate::models::ComponentId> = starts.clone();
+    loop {
+        let before = reached.len();
+        for c in &report.components {
+            if !reached.contains(&c.id) && !c.is_new && !c.local_only && !c.version.is_empty() && c.fs_component_deps.iter().any(|d| reached.contains(d)) {
+                reached.insert(&c.id);
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
+    let mut list: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> =
+        report.components.iter().filter(|c| reached.contains(&c.id) && !changed.contains(&c.id) && !c.has_own_changes()).map(|c| (c.id.clone(), Some(Vec::new()))).collect();
+    if list.is_empty() {
+        return Default::default();
+    }
+    crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
+    let pass = refine(ws, &mut list, true, &mut |_, _| {});
+    crate::progress::log("api types: dependents compared");
     (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
 }
 
@@ -4866,6 +5152,13 @@ pub struct TypesPass {
     /// their verdicts are syntax's, what they inherit from bases left unread reviewed
     #[serde(rename = "notFullyAnalysed", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub partial: std::collections::BTreeMap<String, String>,
+    /// components TypeScript failed on (their changes keep syntax's verdicts, in `partial` too): not cached
+    #[serde(skip)]
+    pub failed: std::collections::BTreeSet<String>,
+    /// the API changes couldn't be worked out at all (status failed, a version couldn't be read): what was found is
+    /// nothing, and that isn't "no API change" - a tag or merge bumping by the API stops, a report says it
+    #[serde(rename = "apiError", skip_serializing_if = "Option::is_none")]
+    pub api_error: Option<String>,
 }
 
 /// The nearest tsconfig.json from `dir` up to `root`.
@@ -4997,7 +5290,7 @@ fn read_judged(dir: &Path, key: &str) -> Option<JudgedEntry> {
     serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()
 }
 
-/// Caches `entry` under `key` in `dir`, dropping entries not used for a week (every edit makes new keys)
+/// Caches `entry` under `key` in `dir` (`prune_judged` drops the stale ones, once a run)
 fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
     if crate::workspace::stat_cache::no_cache() || std::fs::create_dir_all(dir).is_err() {
         return;
@@ -5007,12 +5300,140 @@ fn write_judged(dir: &Path, key: &str, entry: &JudgedEntry) {
     if std::fs::write(&tmp, serde_json::to_vec(entry).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
     }
+}
+
+/// Drops the cached verdicts in `dir` not used for a week (every edit makes new keys)
+fn prune_judged(dir: &Path) {
+    if crate::workspace::stat_cache::no_cache() {
+        return;
+    }
     let week = std::time::Duration::from_secs(7 * 24 * 3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week) {
             let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// The old trees of a run (`write_old_trees`) out of the way: moved aside at once, and removed - with what earlier runs
+/// left aside (one that ended first) - while the command goes on.
+fn remove_old_trees(cache: &Path) {
+    let Some(parent) = cache.parent() else { return };
+    let aside = parent.join(format!(".removed-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    if std::fs::rename(cache, &aside).is_err() {
+        let _ = std::fs::remove_dir_all(cache);
+        return;
+    }
+    let parent = parent.to_path_buf();
+    std::thread::spawn(move || {
+        for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(".removed-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
+}
+
+/// A component TypeScript is to judge (`refine`): its changes, its directory, its current API and the changed workspace
+/// packages its old version imports (read before its old version is written), and its version.
+struct Todo<'a> {
+    id: &'a crate::models::ComponentId,
+    e: &'a crate::workspace::BitMapEntry,
+    list: &'a Vec<ApiChange>,
+    new_dir: PathBuf,
+    now: Option<PackageApi>,
+    deps: Option<Vec<(String, crate::models::Version)>>,
+    v: crate::models::Version,
+}
+
+/// A component's old version as written for TypeScript (`write_old_trees`).
+enum OldTree {
+    /// its tree's root, its directory there, its API read there, the changed packages it imports whose versions
+    /// couldn't be written (name, why), and how long writing and reading it took
+    Written { root: PathBuf, dir: PathBuf, api: PackageApi, dep_errors: Vec<(String, String)>, took: std::time::Duration },
+    /// its own version couldn't be written: why
+    Unwritten(String),
+}
+
+/// The old versions of the components to judge, written under `cache` for TypeScript to read beside the workspace:
+/// one tree for all of them - each at its directory, and each changed workspace package they import written once,
+/// under the tree's node_modules (an old tree's copy resolves its imports to the old versions next to it, not to the
+/// edited files), not once per component that imports it. (A component whose directory nests in another's gets a
+/// tree of its own: one version's files would land in the other's.) Written, and each one's API read, in parallel.
+fn write_old_trees(repo: &crate::repo::Repository, packages: &WorkspacePackages, cache: &Path, todo: &[Todo]) -> Vec<OldTree> {
+    use rayon::prelude::*;
+    let shared = cache.join("shared");
+    let roots: Vec<PathBuf> = todo
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let dir = Path::new(t.e.root_dir());
+            let nests = todo.iter().enumerate().any(|(j, o)| j != i && (Path::new(o.e.root_dir()).starts_with(dir) || dir.starts_with(o.e.root_dir())));
+            if nests {
+                cache.join(&t.v.hash[..t.v.hash.len().min(16)])
+            } else {
+                shared.clone()
+            }
+        })
+        .collect();
+    // each tree's changed packages, once: (root, name) → version
+    let mut wanted: std::collections::BTreeMap<(PathBuf, String), &crate::models::Version> = std::collections::BTreeMap::new();
+    for (t, root) in todo.iter().zip(&roots) {
+        for (name, dv) in t.deps.iter().flatten() {
+            wanted.entry((root.clone(), name.clone())).or_insert(dv);
+        }
+    }
+    let written: HashMap<(PathBuf, String), std::result::Result<PathBuf, String>> = wanted
+        .par_iter()
+        .map(|((root, name), dv)| {
+            let dir = root.join("node_modules").join(name);
+            let r = write_version(repo, dv, &dir).map(|main| {
+                before_package_json(&dir, name, &main);
+                dir
+            });
+            ((root.clone(), name.clone()), r.map_err(|e| format!("{e:#}")))
+        })
+        .collect();
+    // each tree's written packages, by name
+    let mut by_root: HashMap<PathBuf, HashMap<String, PathBuf>> = HashMap::new();
+    for ((root, name), r) in &written {
+        if let Ok(dir) = r {
+            by_root.entry(root.clone()).or_default().insert(name.clone(), dir.clone());
+        }
+    }
+    // (each one's own imports resolve as the workspace's copy of it resolves them - the old versions of the others
+    // in their place: a package with node_modules of its own gets the same links. One without finds the others where
+    // the workspace's copy finds them, up the tree - in the tree's node_modules, before the workspace's)
+    let mirrors: Vec<(&HashMap<String, PathBuf>, &String, &PathBuf, PathBuf)> = by_root
+        .values()
+        .flat_map(|w| w.iter().filter_map(move |(n, d)| packages.dirs.iter().find(|(pn, _)| pn == n).map(|(_, pdir)| (w, n, d, pdir.join("node_modules")))))
+        .filter(|(_, _, _, own)| own.is_dir())
+        .collect();
+    mirrors.par_iter().for_each(|(w, name, dir, own)| {
+        let others: HashMap<String, PathBuf> = w.iter().filter(|(n, _)| n != name).map(|(n, d)| (n.clone(), d.clone())).collect();
+        mirror_node_modules(own, &dir.join("node_modules"), &others);
+    });
+    let none = HashMap::new();
+    todo.par_iter()
+        .zip(roots.par_iter())
+        .map(|(t, root)| {
+            let started = std::time::Instant::now();
+            let dir = root.join(t.e.root_dir());
+            let main = match write_version(repo, &t.v, &dir) {
+                Ok(m) => m,
+                Err(e) => return OldTree::Unwritten(format!("{e:#}")),
+            };
+            let tree = by_root.get(root).unwrap_or(&none);
+            // a package with node_modules of its own (pnpm's isolated layout): the old tree gets the same links, the old
+            // versions of the changed imports in their place
+            if t.new_dir.join("node_modules").is_dir() {
+                mirror_node_modules(&t.new_dir.join("node_modules"), &dir.join("node_modules"), tree);
+            }
+            let dep_errors: Vec<(String, String)> = t.deps.iter().flatten().filter_map(|(name, _)| written.get(&(root.clone(), name.clone())).and_then(|r| r.as_ref().err()).map(|e| (name.clone(), e.clone()))).collect();
+            let api = package_api(&t.id.to_string(), &dir, &main);
+            OldTree::Written { root: root.clone(), dir, api, dep_errors, took: started.elapsed() }
+        })
+        .collect()
 }
 
 fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, before_judging: &mut BeforeJudging) -> TypesPass {
@@ -5041,19 +5462,39 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     let mut not_installed: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     // the workspace's component packages, and which of them differ from their versions (each checked once)
     let packages = workspace_packages_at(&ws.root, &bitmap.entries);
-    let mut modified_memo: HashMap<String, Option<crate::models::Version>> = HashMap::new();
+    let mut modified_memo = ImportsMemo::default();
+    // components whose old version (or a dependency's) couldn't be written: compared by syntax alone, and said
+    let mut unwritten: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     // first what decides each component's verdicts, and whether an earlier run judged them already (cheap); then, for
     // the rest, their old versions written and read, and TypeScript run over them (what takes the time)
-    struct Todo<'a> {
-        id: &'a crate::models::ComponentId,
-        e: &'a crate::workspace::BitMapEntry,
-        list: &'a Vec<ApiChange>,
-        new_dir: PathBuf,
-        now: Option<PackageApi>,
-        deps: Option<Vec<(String, crate::models::Version)>>,
-        v: crate::models::Version,
-    }
     let mut todo: Vec<Todo> = Vec::new();
+    // (with probes, each one's current API - read in parallel: a parse of its files each)
+    let started = std::time::Instant::now();
+    let mut nows: HashMap<&crate::models::ComponentId, PackageApi> = if probes {
+        use rayon::prelude::*;
+        changes
+            .par_iter()
+            .filter_map(|(id, c)| c.as_ref().map(|_| id))
+            .filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| (id, package_api(&id.to_string(), &ws.root.join(e.root_dir()), e.main_file()))))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    if probes {
+        crate::progress::log(&format!("api types: {} current APIs read in {:?}", nows.len(), started.elapsed()));
+    }
+    // (what the ones compared through their imports alone import, and those packages' versions - what the loop below
+    // asks for them - read ahead in parallel)
+    let early: Vec<PathBuf> = changes
+        .iter()
+        .filter(|(id, c)| c.as_ref().is_some_and(|l| !l.iter().any(|x| x.verdict == REVIEW)) && nows.get(id).is_some_and(|now| inferred_names(now).is_empty()))
+        .filter_map(|(id, _)| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| ws.root.join(e.root_dir())))
+        .collect();
+    if !early.is_empty() {
+        let started = std::time::Instant::now();
+        prefetch_imports(&repo, &bitmap, &packages, early, &mut modified_memo);
+        crate::progress::log(&format!("api types: their imports and those packages' versions read in {:?}", started.elapsed()));
+    }
     for (id, list) in changes.iter().filter_map(|(id, c)| c.as_ref().map(|c| (id, c))) {
         let has_review = list.iter().any(|x| x.verdict == REVIEW);
         if !probes && !has_review {
@@ -5061,7 +5502,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         }
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
         let new_dir = ws.root.join(e.root_dir());
-        let now = if probes { Some(package_api(&id.to_string(), &new_dir, e.main_file())) } else { None };
+        let now = if probes { nows.remove(id) } else { None };
         let has_inferred = now.as_ref().is_some_and(|now| !inferred_names(now).is_empty());
         // the workspace components it imports that changed since their versions: its own types may have changed
         // through theirs, its text the same (`tooltip?: Omit<TooltipProps, …>` when TooltipProps narrowed) - here
@@ -5107,37 +5548,44 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         let judging: std::collections::BTreeSet<crate::models::ComponentId> = todo.iter().map(|t| t.id.clone()).collect();
         before_judging(&standing, &judging);
     }
-    for Todo { id, e, list, new_dir, now, deps, v } in todo {
-        let now = now.unwrap_or_else(|| package_api(&id.to_string(), &new_dir, e.main_file()));
-        let deps = deps.unwrap_or_else(|| modified_imports(&repo, &bitmap, &packages, &new_dir, &mut modified_memo));
-        let old_dir = cache.join(&v.hash[..v.hash.len().min(16)]).join(e.root_dir());
-        let t = std::time::Instant::now();
-        let Some(old_main) = write_version(&repo, &v, &old_dir) else { continue };
-        // the old version's imports of those components resolve to their versions too, not to the edited files: next
-        // to it, under its tree's node_modules (found before the workspace's)
-        let old_root = cache.join(&v.hash[..v.hash.len().min(16)]);
-        let mut written: HashMap<String, PathBuf> = HashMap::new();
-        for (name, dv) in &deps {
-            let dir = old_root.join("node_modules").join(name);
-            if let Some(main) = write_version(&repo, dv, &dir) {
-                before_package_json(&dir, name, &main);
-                // (its own imports resolve as the workspace's copy of it resolves them)
-                if let Some((_, pdir)) = packages.dirs.iter().find(|(n, _)| n == name) {
-                    mirror_node_modules(&pdir.join("node_modules"), &dir.join("node_modules"), &HashMap::new());
-                }
-                written.insert(name.clone(), dir);
+    // each one's current API (read in parallel: a parse of its files each) and the changed workspace packages its old
+    // version imports (in order: memoized for the run)
+    {
+        use rayon::prelude::*;
+        todo.par_iter_mut().filter(|t| t.now.is_none()).for_each(|t| t.now = Some(package_api(&t.id.to_string(), &t.new_dir, t.e.main_file())));
+    }
+    let rest: Vec<PathBuf> = todo.iter().filter(|t| t.deps.is_none()).map(|t| t.new_dir.clone()).collect();
+    if !rest.is_empty() {
+        prefetch_imports(&repo, &bitmap, &packages, rest, &mut modified_memo);
+    }
+    for t in todo.iter_mut().filter(|t| t.deps.is_none()) {
+        t.deps = Some(modified_imports(&repo, &bitmap, &packages, &t.new_dir, &mut modified_memo));
+    }
+    let started = std::time::Instant::now();
+    let old_trees = write_old_trees(&repo, &packages, &cache, &todo);
+    if !todo.is_empty() {
+        crate::progress::log(&format!("api types: {} old versions written and read in {:?}", todo.len(), started.elapsed()));
+    }
+    for (Todo { id, list, new_dir, now, deps, .. }, tree) in todo.into_iter().zip(old_trees) {
+        let (now, deps) = (now.unwrap_or_default(), deps.unwrap_or_default());
+        let (old_root, old_dir, before) = match tree {
+            OldTree::Unwritten(err) => {
+                // said, not skipped: the verdict stands on syntax alone
+                crate::progress::log(&format!("api types: {id}'s version couldn't be written: {err}"));
+                unwritten.insert(id.to_string(), format!("its version couldn't be read: {err}"));
+                continue;
             }
-        }
-        // a package with node_modules of its own (pnpm's isolated layout): the old tree gets the same links, the old
-        // versions of the changed imports in their place
-        if new_dir.join("node_modules").is_dir() {
-            mirror_node_modules(&new_dir.join("node_modules"), &old_dir.join("node_modules"), &written);
-        }
-        if !deps.is_empty() {
-            crate::progress::log(&format!("api types: {id}'s old version imports the old versions of {}", deps.iter().map(|(n, d)| format!("{n} ({})", &d.hash[..d.hash.len().min(8)])).collect::<Vec<_>>().join(", ")));
-        }
-        let before = package_api(&id.to_string(), &old_dir, &old_main);
-        crate::progress::log(&format!("api types: old version of {id} written and read in {:?}", t.elapsed()));
+            OldTree::Written { root, dir, api, dep_errors, took } => {
+                for (name, err) in dep_errors {
+                    unwritten.insert(id.to_string(), format!("the version of `{name}` it imports couldn't be read: {err}"));
+                }
+                if !deps.is_empty() {
+                    crate::progress::log(&format!("api types: {id}'s old version imports the old versions of {}", deps.iter().map(|(n, d)| format!("{n} ({})", &d.hash[..d.hash.len().min(8)])).collect::<Vec<_>>().join(", ")));
+                }
+                crate::progress::log(&format!("api types: old version of {id} written and read in {took:?}"));
+                (root, dir, api)
+            }
+        };
         let mut list = list.clone();
         let mut extra = typescript_probes(&before, &now, &list, probes);
         // every export reading the same, when a component it imports changed: compared through the types it names
@@ -5148,7 +5596,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         }
         list.extend(extra);
         if list.iter().any(|x| x.verdict == REVIEW) {
-            items.extend(typescript_items(&ws.root, &cache.join(&v.hash[..v.hash.len().min(16)]), &id.to_string(), &before, &old_dir, &now, &new_dir, &list));
+            items.extend(typescript_items(&ws.root, &old_root, &id.to_string(), &before, &old_dir, &now, &new_dir, &list));
             by_id.insert(id.to_string(), list);
         }
     }
@@ -5159,11 +5607,12 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     }
     let mut pass = judge_items(ws, items, &mut by_id);
     crate::progress::log(&format!("api types: TypeScript over {n_items} items in {:?} ({} from the cache)", t.elapsed(), hits.len()));
-    let _ = std::fs::remove_dir_all(&cache);
+    remove_old_trees(&cache);
     settle_probes(&mut by_id, &mut pass);
     // what this run judged, for the next one (not when TypeScript failed: the next run tries again)
     if pass.ran || (n_items == 0 && pass.skipped.is_none()) {
-        for (id, key, original) in keys {
+        // (not a component TypeScript failed on, or one read in part: the next run tries again)
+        for (id, key, original) in keys.into_iter().filter(|(id, _, _)| !pass.failed.contains(id) && !unwritten.contains_key(id)) {
             let entry = JudgedEntry {
                 version: pass.version.clone(),
                 changes: by_id.get(&id).cloned().unwrap_or_else(|| original.into_iter().filter(|c| !c.probe).collect()),
@@ -5171,10 +5620,14 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
             };
             write_judged(&judged_dir, &key, &entry);
         }
+        prune_judged(&judged_dir);
+    }
+    for (id, why) in unwritten {
+        pass.partial.entry(id).or_insert(why);
     }
     if !not_installed.is_empty() {
         pass.uncompared.extend(not_installed);
-        pass.skipped.get_or_insert_with(|| "the workspace isn't installed (bitx install)".into());
+        pass.skipped.get_or_insert_with(|| crate::cmds!("the workspace isn't installed ({BIT} install)").into());
     }
     for (id, entry) in hits {
         if !entry.version.is_empty() {
@@ -5255,7 +5708,7 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
                 && dirs.get(id).is_none_or(|d| crate::toolchain::Toolchain::of(&ws.root, &ws.root.join(d)).is_none())
         });
         if typescript_review && !ws.root.join("node_modules").is_dir() {
-            pass.skipped = Some("the workspace isn't installed (bitx install)".into());
+            pass.skipped = Some(crate::cmds!("the workspace isn't installed ({BIT} install)").into());
         }
         return pass;
     }
@@ -5323,6 +5776,16 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
     }
     pass.ran = true;
     pass.version = v["version"].as_str().unwrap_or_default().to_string();
+    crate::progress::log(&format!("api types: TypeScript {}: programs created in {} ms, judged in {} ms", pass.version, v["timings"]["program"], v["timings"]["judge"]));
+    // a component TypeScript failed on: its changes keep syntax's verdicts - said (not fully analysed), logged, and
+    // never cached as judged
+    for e in v["errors"].as_array().into_iter().flatten() {
+        let Some(id) = e["id"].as_str().filter(|i| *i != "*") else { continue };
+        let first = e["error"].as_str().and_then(|x| x.lines().next()).unwrap_or("TypeScript failed").to_string();
+        crate::progress::log(&format!("api types: TypeScript failed on {id}: {}", e["error"].as_str().unwrap_or_default()));
+        pass.failed.insert(id.to_string());
+        pass.partial.entry(id.to_string()).or_insert(format!("TypeScript failed on it: {first}"));
+    }
     for r in v["results"].as_array().into_iter().flatten() {
         let (Some(id), Some(name), Some(verdict)) = (r["id"].as_str(), r["name"].as_str(), r["verdict"].as_str()) else { continue };
         let Some(list) = changes.get_mut(id) else { continue };
@@ -5380,7 +5843,7 @@ fn apply_typescript_verdict(c: &mut ApiChange, verdict: &str, reason: Option<&st
 /// A version's API, from the scope's cache when it's been extracted before: a version never changes, so its API
 /// is extracted once (`<scope>/cache/api/<hash>.json`, keyed by the extractor's own version too, and stamped with the
 /// bitx that extracted it - another build extracts it again). Not under `BITX_NO_CACHE=1`.
-fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v: &crate::models::Version) -> Option<PackageApi> {
+fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v: &crate::models::Version) -> Result<PackageApi> {
     #[derive(Serialize, Deserialize)]
     struct Stamped {
         stamp: String,
@@ -5390,12 +5853,12 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
     let stamp = crate::workspace::stat_cache::build_stamp();
     let file = scope.join("cache").join("api").join(format!("{}-{}.json", API_CACHE_VERSION, v.hash));
     if let Some(cached) = std::fs::read(&file).ok().filter(|_| !no_cache).and_then(|b| serde_json::from_slice::<Stamped>(&b).ok()).filter(|c| c.stamp == stamp) {
-        return Some(cached.api);
+        return Ok(cached.api);
     }
     let api = version_api(repo, id, v)?;
     // a version whose files couldn't all be read isn't cached: the next run tries again
     if !api.problems.is_empty() || no_cache {
-        return Some(api);
+        return Ok(api);
     }
     let stamped = Stamped { stamp: stamp.to_string(), api };
     if let Some(dir) = file.parent() {
@@ -5405,11 +5868,11 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
             let _ = std::fs::rename(&tmp, &file);
         }
     }
-    Some(stamped.api)
+    Ok(stamped.api)
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v16";
+const API_CACHE_VERSION: &str = "v17";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {
@@ -5419,19 +5882,23 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
     let entries: Vec<_> = bitmap.entries.iter().filter(|e| ids.contains(&e.id())).collect();
     let mut out: Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)> = entries
         .par_iter()
-        .map(|e| {
+        .map(|e| -> Result<(crate::models::ComponentId, Option<Vec<ApiChange>>)> {
             let id = e.id();
+            // never versioned: everything is new, nothing to compare
+            if e.version().is_empty() {
+                return Ok((id, None));
+            }
             let now = package_api(&id.to_string(), &ws.root.join(e.root_dir()), e.main_file());
-            let before = crate::models::ModelComponent::load(&repo, &id)
-                .ok()
-                .flatten()
-                .and_then(|m| m.resolve(e.version()))
-                .filter(|_| !e.version().is_empty())
-                .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
-                .and_then(|v| cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v));
-            (id, before.map(|b| package_diff(&b, &now)))
+            // a version that can't be read is an error, not "new": a modified component read as new would have no
+            // API change, and be tagged as a patch
+            let unreadable = |why: String| anyhow::anyhow!("{id}@{}: its API couldn't be compared - {why}", e.version());
+            let model = crate::models::ModelComponent::load(&repo, &id).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(crate::cmds!("it's missing from the local scope ({BIT} import)").into()))?;
+            let hash = model.resolve(e.version()).ok_or_else(|| unreadable(crate::cmds!("the local scope doesn't have that version ({BIT} import)").into()))?;
+            let v = crate::models::Version::load(&repo, &hash).map_err(|err| unreadable(format!("{err:#}")))?.ok_or_else(|| unreadable(format!("its version object {hash} is missing from the local scope ({BIT} import)")))?;
+            let before = cached_version_api(&repo, &ws.scope_path, &id.to_string(), &v).map_err(|err| unreadable(format!("{err:#}")))?;
+            Ok((id, Some(package_diff(&before, &now))))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }

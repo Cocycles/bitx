@@ -15,6 +15,7 @@
 //! pushed objects are the original scope's own, `--original-scope`): the signed Versions are what `--push` sends.
 
 use std::path::{Path, PathBuf};
+use crate::program::BIT;
 use crate::platform::Canonical;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -45,6 +46,9 @@ pub struct SignOptions {
     /// run the tasks bitx supports and skip the rest, the build recorded as failed (local benchmarking and tests;
     /// never pushed to bit.cloud)
     pub partial: bool,
+    /// the Versions recorded without the `modified` entry a sign adds (`sign. buildStatus: <status>`): the build of a
+    /// version made in this run (update-dependencies, `_tag`), which legacy records with no modified log
+    pub no_modified_log: bool,
 }
 
 #[derive(Debug, Default)]
@@ -109,7 +113,7 @@ pub fn sign(scope_dir: &Path, remote: &Remote, ids: &[String], opts: &SignOption
         std::env::set_var("BITX_INSTALL_CAPSULES", "1");
     }
     let repo = Repository::open(scope_dir)?;
-    let ws_dir = scope_dir.join("tmp").join(format!("sign-{}", uuid::Uuid::new_v4().simple()));
+    let ws_dir = build_root(scope_dir).join(format!("sign-{}", uuid::Uuid::new_v4().simple()));
     let result = sign_in(scope_dir, &repo, remote, ids, opts, &ws_dir, lane.as_ref());
     if !opts.keep_workspace {
         discard(&ws_dir);
@@ -240,14 +244,14 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let (unsupported, pipelines) = unsupported_tasks(&ws, repo, &js_versions)?;
     if !unsupported.is_empty() && !opts.partial {
         let lines: Vec<String> = unsupported.iter().map(|(id, tasks)| format!("  {id}: {}", tasks.join(", "))).collect();
-        bail!("bitx sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
+        bail!("{BIT} sign can't build these components natively yet - their pipelines have tasks it doesn't run:\n{}", lines.join("\n"));
     }
     // 4. the build, native: never Bit's runtime - each env's own compiler (its TypeScript and tsconfig) as a plain
     // process, then bitx's pack. A sign replaces the version's build data, as legacy's does.
     // (`--tasks`: only those tasks, for components a core env builds - a crate, a Python project, a Java module;
     // a JavaScript pipeline doesn't take it yet)
     if !opts.tasks.is_empty() && !js_versions.is_empty() {
-        bail!("bitx sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
+        bail!("{BIT} sign --tasks isn't supported for JavaScript components yet: {}", js_versions.iter().map(|(id, _, _)| id.to_string()).collect::<Vec<_>>().join(", "));
     }
     let originals: Vec<(String, Vec<u8>)> =
         versions.iter().map(|(_, _, h)| Ok((h.clone(), repo.read_compressed(h)?.ok_or_else(|| anyhow!("the Version {h} vanished"))?))).collect::<Result<_>>()?;
@@ -287,7 +291,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     report.published = build.built.iter().map(|(_, p)| p.clone()).collect();
     let who = crate::lane::Identity::load(scope_dir);
     for (id, _, hash) in &versions {
-        let obj = signed_version(repo, hash, status, &who)?;
+        let obj = signed_version(repo, hash, status, (!opts.no_modified_log).then_some(&who))?;
         repo.write_compressed(hash, &obj.compress()?)?;
         report.objects.push((id.clone(), obj));
         report.signed.push((id.clone(), hash.clone()));
@@ -503,10 +507,14 @@ fn clear_build_data(repo: &Repository, hash: &str) -> Result<()> {
     repo.write_compressed(hash, &RawObject::json(ObjectType::Version, hash.to_string(), &v)?.compress()?)
 }
 
-/// The Version `hash` as signed: its `buildStatus`, and the `modified` log entry legacy's enrichComp adds.
-fn signed_version(repo: &Repository, hash: &str, status: &str, who: &crate::lane::Identity) -> Result<RawObject> {
+/// The Version `hash` as signed: its `buildStatus`, and the `modified` log entry legacy's enrichComp adds (`who`: none
+/// for a version made in the same run, which legacy saves without one).
+fn signed_version(repo: &Repository, hash: &str, status: &str, who: Option<&crate::lane::Identity>) -> Result<RawObject> {
     let mut v = Version::load(repo, hash)?.ok_or_else(|| anyhow!("the Version {hash} vanished"))?.value;
     v["buildStatus"] = json!(status);
+    let Some(who) = who else {
+        return RawObject::json(ObjectType::Version, hash.to_string(), &v);
+    };
     let mut log = Map::new();
     if let Some(u) = &who.username {
         log.insert("username".into(), u.clone().into());
@@ -523,9 +531,27 @@ fn signed_version(repo: &Repository, hash: &str, status: &str, who: &crate::lane
     RawObject::json(ObjectType::Version, hash.to_string(), &v)
 }
 
+/// Where the builds' workspaces go: legacy's capsules root when the config sets one (`capsules_root_base_dir`, Ripple
+/// sets it to its capsules volume) with its build-capsules directory (`capsules_build_components_base_dir`, relative to
+/// the root), else the scope's own `tmp`.
+pub fn build_root(scope_dir: &Path) -> PathBuf {
+    let cfg = crate::remote::GlobalConfig::load();
+    let clean = |v: String| v.trim().trim_matches('\'').trim_matches('"').to_string();
+    match cfg.get("capsules_root_base_dir").map(clean).filter(|v| !v.is_empty()) {
+        Some(root) => {
+            let root = PathBuf::from(root);
+            match cfg.get("capsules_build_components_base_dir").map(clean).filter(|v| !v.is_empty()) {
+                Some(base) => root.join(base),
+                None => root,
+            }
+        }
+        None => scope_dir.join("tmp"),
+    }
+}
+
 /// The build's workspace at `dir`: its local scope is the bare scope (`.bit` links to it), so what it imports lands
 /// there and the versions it builds are the scope's.
-fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace> {
+pub(crate) fn build_workspace(scope_dir: &Path, dir: &Path) -> Result<Workspace> {
     std::fs::create_dir_all(dir)?;
     let scope_real = scope_dir.canonical()?;
     crate::platform::link_dir_absolute(&scope_real, &dir.join(".bit"))?;
@@ -570,7 +596,7 @@ fn plural(n: usize) -> &'static str {
 /// The build's workspace removed without waiting: moved aside (`tmp/sign-trash-<id>`) and deleted by a background
 /// `rm -rf` - its install's thousands of files take far longer to delete than the build took (a CI pod discards it
 /// anyway). Without a background remover (Windows), removed here.
-fn discard(dir: &Path) {
+pub(crate) fn discard(dir: &Path) {
     // BITX_SIGN_KEEP=1: the build's workspace kept, to look into a build
     if std::env::var_os("BITX_SIGN_KEEP").is_some() {
         eprintln!("the build's workspace: {}", dir.display());

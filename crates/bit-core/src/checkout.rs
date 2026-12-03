@@ -12,6 +12,7 @@
 //! components new on the remote lane are brought into the workspace (unless `workspace_only`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::program::BIT;
 use std::fs;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -178,7 +179,7 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         bail!("specify the components to check out (ids, names or patterns), or --all");
     }
     if opts.workspace_only && opts.to != To::Head {
-        bail!("--workspace-only only applies to \"bitx checkout head\"");
+        bail!("--workspace-only only applies to \"{BIT} checkout head\"");
     }
     ensure_workspace_config_resolved(ws)?;
     let repo = Repository::open(&ws.scope_path)?;
@@ -287,7 +288,7 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
             continue;
         }
         let Some(model) = ModelComponent::load(&repo, &id)? else {
-            report.skipped.push((id, "not in the local scope (bitx import it)".into()));
+            report.skipped.push((id, crate::cmds!("not in the local scope ({BIT} import it)").into()));
             continue;
         };
         let from_hash = model.resolve(entry.version()).ok_or_else(|| anyhow!("{id}: version {} isn't in the local scope", entry.version()))?;
@@ -641,7 +642,7 @@ pub(crate) fn sync_remote_lane(
                 let d = diverge(&graph, Some(local), Some(remote_head))?;
                 if d.is_diverged() {
                     report.merge_pending.push(id.clone());
-                    report.skipped.push((id.clone(), "diverged from the remote lane: snap history differs (bitx lane merge, or bitx reset)".into()));
+                    report.skipped.push((id.clone(), crate::cmds!("diverged from the remote lane: snap history differs ({BIT} lane merge, or {BIT} reset)").into()));
                 } else if d.is_target_ahead() {
                     moves.push((id.clone(), remote_head.clone()));
                 }
@@ -678,7 +679,7 @@ pub(crate) fn plan_component(
         }
     }
     let Some(target) = Version::load(repo, to_hash)? else {
-        report.skipped.push((id, format!("{} isn't in the local scope (bitx import it)", model.display_version(to_hash))));
+        report.skipped.push((id, format!("{} isn't in the local scope ({BIT} import it)", model.display_version(to_hash))));
         return Ok(None);
     };
     // the workspace's version is the merge base: without it (a cold scope) every file would read as modified

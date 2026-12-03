@@ -3,6 +3,7 @@
 //! (scopes/scope/objects/models/model-component.ts, scopes/component/snap-distance/get-diverge-data.ts).
 
 use std::cell::RefCell;
+use crate::program::BIT;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
@@ -329,7 +330,7 @@ pub fn ensure_local_head(repo: &Repository, graph: &VersionGraph, model: &ModelC
         return Ok(());
     }
     anyhow::bail!(
-        "error: the local head of \"{id}\" is {head}, which is missing from the VersionHistory object and its Version object cannot be loaded locally.\nthis can happen when a previous import/fetch was interrupted or when the local scope is out of sync.\ntry running \"bitx import {id} --objects\"."
+        "error: the local head of \"{id}\" is {head}, which is missing from the VersionHistory object and its Version object cannot be loaded locally.\nthis can happen when a previous import/fetch was interrupted or when the local scope is out of sync.\ntry running \"{BIT} import {id} --objects\"."
     )
 }
 

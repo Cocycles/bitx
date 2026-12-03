@@ -205,7 +205,7 @@ fn render(ws: &Workspace, rows: &[Row], total: usize, elapsed: Duration, opts: &
 
     // header
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let mut left = format!(" {} {} {}", st.bold("bitx list"), st.dim("·"), st.cyan(&name));
+    let mut left = format!(" {} {} {}", st.bold(bit_core::cmds!("{BIT} list")), st.dim("·"), st.cyan(&name));
     if let Some(sc) = &common_scope {
         left.push_str(&format!(" {} {}", st.dim("·"), sc));
     }
