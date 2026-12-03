@@ -457,6 +457,7 @@ impl Downloader {
         // a tarball not at the conventional name: the registry keeps a version's key normalized but its file as
         // published (esprima-fb's `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) -
         // the packument's dist.tarball says where, on the same registry
+        let not_found = |e: &anyhow::Error| format!("{e:#}").contains("HTTP 404");
         let first = match first {
             Err(e) if not_found(&e) => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != regs.tarball_url(name, version)) {
                 Some(url) => self.fetch_from(regs, store, &registry, &url, integrity).map_err(|t| anyhow!("{e:#}; {url}: {t:#}")),
