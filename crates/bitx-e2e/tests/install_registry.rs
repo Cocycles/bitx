@@ -327,6 +327,12 @@ impl Cloud {
     }
 
     fn with_token(h: &Helper, token: Option<&str>) -> Self {
+        // a package store of the case's own: the cases publish the same packages, and one already in a shared store
+        // would be installed from it, its registry never asked for the tarball these cases check
+        let store = h.root.join("home/.bitx/store");
+        if store.is_symlink() {
+            std::fs::remove_file(&store).unwrap();
+        }
         let npm = h.extra_npm_registry("npm", &[]);
         let bit = match token {
             Some(t) => h.extra_npm_registry("bit-registry", &["--require-token", t]),
