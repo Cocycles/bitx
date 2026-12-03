@@ -50,15 +50,18 @@ jobs:
         run: cargo check --release -p bit-cli --features dev-tools
 
       # the installers and the Homebrew formula: shellcheck, install.sh against a fake release of this build (served on
-      # loopback), install.ps1 parsed, the formula rendered from a fake SHA256SUMS and checked by Ruby
+      # loopback), get.bit.dev's publishing against a fake bucket, install.ps1 parsed, the formula rendered from a fake
+      # SHA256SUMS and checked by Ruby
       - name: installers and Homebrew formula
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          if command -v shellcheck >/dev/null; then shellcheck scripts/install.sh scripts/test-install.sh scripts/homebrew-formula.sh scripts/release-archives.sh; fi
+          if command -v shellcheck >/dev/null; then shellcheck scripts/install.sh scripts/test-install.sh scripts/homebrew-formula.sh scripts/release-archives.sh scripts/publish-downloads.sh scripts/test-publish-downloads.sh; fi
           scripts/test-install.sh target/release/bit
           if [ "$RUNNER_OS" = Linux ]; then INSTALL_SH_SHELL=dash scripts/test-install.sh target/release/bit; fi
+          # get.bit.dev's publishing, against a fake bucket (and its IAM model) on loopback
+          scripts/test-publish-downloads.sh
           if command -v pwsh >/dev/null; then
             pwsh -NoProfile -Command '$e = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$e); if ($e) { $e; exit 1 }'
           fi

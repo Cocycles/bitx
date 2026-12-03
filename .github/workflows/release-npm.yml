@@ -3,7 +3,8 @@
 # settings on npmjs.com trust GitHub Actions, Cocycles/bitx, release-npm.yml). After npm, a GitHub release
 # v<version> gets the notes, each platform's archive (bitx-<version>-<target>.tar.gz / .zip, with build provenance
 # attestations), install.sh, install.ps1 and SHA256SUMS; then the Homebrew tap (Cocycles/homebrew-tap) gets the
-# formula, when the HOMEBREW_TAP_TOKEN secret is set.
+# formula, when the HOMEBREW_TAP_TOKEN secret is set. The same assets go to the download bucket behind
+# https://get.bit.dev (job `downloads`, keyless: Workload Identity Federation, see docs/downloads.md).
 # Pushing a v* tag builds and packs, publishing nothing.
 name: release-npm
 
@@ -211,6 +212,57 @@ jobs:
             printf '\nEach archive below has the binary for one platform; SHA256SUMS verifies them, and `gh attestation verify <archive> -R Cocycles/bitx` checks one was built by this workflow.\n'
           } > notes.md
           gh release create "v$v" dist/release/* --target "$GITHUB_SHA" --title "bitx $v" $mark --notes-file notes.md
+
+  # the download mirror, once npm has the version: the pack job's assets uploaded to the GCS bucket served by
+  # https://get.bit.dev, at GitHub's layout (download/v<version>/<asset>), so the installers take
+  # BITX_RELEASES_URL=https://get.bit.dev as is. Keyless: the job's GitHub OIDC token is exchanged through Workload
+  # Identity Federation (direct, no service account) for a short-lived token that may only create objects in that
+  # bucket - and only for this workflow, on main, in Cocycles/bitx (the provider's condition, by numeric ids). No
+  # secret is involved; the identifiers are repository variables. Write-once and safe to re-run: see
+  # scripts/publish-downloads.sh. Infrastructure: infra/downloads (Terraform), docs/downloads.md.
+  downloads:
+    needs: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    # until the mirror is set up (the GCP_DOWNLOADS_* variables), the job only says so, like homebrew-tap without
+    # its token; once it is, any failure here fails the job (the GitHub release and npm don't depend on it)
+    env:
+      CONFIGURED: ${{ vars.GCP_DOWNLOADS_WIF_PROVIDER != '' && vars.GCP_DOWNLOADS_BUCKET != '' }}
+    steps:
+      - name: no GCP_DOWNLOADS_* variables, no mirror upload
+        if: env.CONFIGURED != 'true'
+        run: echo "::notice::GCP_DOWNLOADS_WIF_PROVIDER / GCP_DOWNLOADS_BUCKET aren't set - get.bit.dev wasn't updated (docs/downloads.md)"
+      - uses: actions/checkout@v4
+        if: env.CONFIGURED == 'true'
+      - uses: actions/download-artifact@v4
+        if: env.CONFIGURED == 'true'
+        with:
+          name: release-assets
+          path: dist/release
+      - name: the assets are this version's
+        if: env.CONFIGURED == 'true'
+        run: |
+          set -euo pipefail
+          test "$(ls dist/release/bitx-${{ inputs.version }}-* | wc -l)" -eq 5
+          (cd dist/release && sha256sum -c SHA256SUMS)
+      # authenticated right before the upload: direct Workload Identity Federation, no service account, no key
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        if: env.CONFIGURED == 'true'
+        with:
+          workload_identity_provider: ${{ vars.GCP_DOWNLOADS_WIF_PROVIDER }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+        if: env.CONFIGURED == 'true'
+      - name: upload to the download bucket (write-once) and check get.bit.dev serves it
+        if: env.CONFIGURED == 'true'
+        env:
+          BITX_DOWNLOADS_BUCKET: ${{ vars.GCP_DOWNLOADS_BUCKET }}
+          BITX_DOWNLOADS_URL: ${{ vars.BITX_DOWNLOADS_URL }}
+          # a release on npm's next tag doesn't move get.bit.dev's latest (as it isn't GitHub's latest release)
+          BITX_DOWNLOADS_CHANNEL: ${{ inputs.npm-tag == 'next' && 'next' || 'latest' }}
+        run: scripts/publish-downloads.sh "${{ inputs.version }}" dist/release
 
   # the Homebrew tap: Formula/bitx.rb rendered from the release's SHA256SUMS, pushed to Cocycles/homebrew-tap. Needs
   # the HOMEBREW_TAP_TOKEN secret (a token with contents: write on that repository); without it the job only says so,
