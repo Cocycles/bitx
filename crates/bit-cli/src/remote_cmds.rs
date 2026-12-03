@@ -2166,6 +2166,13 @@ pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: 
 }
 
 pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Option<&str>, skip_tasks: Option<&str>, skip_tests: bool, loose: bool) -> Result<()> {
+    build_with(ids, dir, unmodified, tasks, skip_tasks, skip_tests, loose, false)
+}
+
+/// `checks`: `ci verify`'s build - crates, Python projects and Java modules compiled in the workspace (their tests,
+/// next, reuse it) with a quick check that each builds on its own, not a second, isolated compile.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Option<&str>, skip_tasks: Option<&str>, skip_tests: bool, loose: bool, checks: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     // a pattern wins over --unmodified; neither: the new and modified components, with their dependents
@@ -2224,12 +2231,25 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             continue;
         }
         header();
-        env.build(&ws, &dirs, &out, &mut |b| {
+        let mut report = |b: bit_core::core_envs::Built| {
             if !b.ok {
                 failed += 1;
             }
             println!("   {} {:<16} {}", if b.ok { st.green("✓") } else { st.red("✖") }, b.name, st.dim(&format!("{} · {:.1}s", b.how, b.secs)));
-        })?;
+        };
+        if checks {
+            // compiled where the workspace builds (reused by the tests next, and by the repository's own build)
+            let started = Instant::now();
+            let only: Vec<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
+            let compile_failed = env.compile(&ws, &only)?;
+            for (d, name) in &dirs {
+                let ok = !compile_failed.iter().any(|(f, _)| f == d);
+                report(bit_core::core_envs::Built { name: name.clone(), ok, how: env.compile_label(&ws), secs: started.elapsed().as_secs_f64() });
+            }
+            env.check_isolated(&ws, &dirs, &out, &mut report)?;
+        } else {
+            env.build(&ws, &dirs, &out, &mut report)?;
+        }
     }
     if !js.is_empty() {
         header();

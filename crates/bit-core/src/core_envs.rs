@@ -159,6 +159,17 @@ pub trait CoreEnv: Sync {
     fn is_test_file(&self, _rel: &str, _abs: &Path) -> bool {
         false
     }
+    /// Whether the component at `dir` turns its tests off for bitx (`test = false` in its manifest's Bit settings:
+    /// tests that need a setup only the repository's own CI makes - bitx's e2e crate needs a built binary): built and
+    /// versioned, its tests left to the repository.
+    fn tests_off(&self, _dir: &Path) -> bool {
+        false
+    }
+    /// A quick check that each component (dir, name) builds on its own, for `ci verify` (whose compile and tests run in
+    /// the workspace, reusing its build): by default its isolated build itself.
+    fn check_isolated(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
+        self.build(ws, dirs, out, done)
+    }
     /// How `bitx test` names its run (`pytest`, `mvn test`).
     fn test_label(&self, ws: &Workspace) -> String;
     /// Whether its tests can run, and why not.
@@ -387,6 +398,9 @@ impl CoreEnv for Python {
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         Some(crate::python::TEST_PATTERNS)
     }
+    fn tests_off(&self, dir: &Path) -> bool {
+        crate::python::read_pyproject(dir).and_then(|v| v.get("tool")?.get("bit")?.get("test")?.as_bool()) == Some(false)
+    }
     fn test_label(&self, _ws: &Workspace) -> String {
         "pytest".into()
     }
@@ -552,6 +566,9 @@ impl CoreEnv for Java {
     }
     fn test_patterns(&self) -> Option<&'static [&'static str]> {
         Some(crate::java::TEST_PATTERNS)
+    }
+    fn tests_off(&self, dir: &Path) -> bool {
+        crate::java::bit_setting(dir, "test").as_deref() == Some("false")
     }
     fn test_label(&self, ws: &Workspace) -> String {
         if gradle(ws) { "gradle test" } else { "mvn test" }.into()
@@ -753,6 +770,9 @@ impl CoreEnv for Cargo {
         // integration tests; unit tests live in the sources (`is_test_file`)
         Some(&["tests/**/*.rs"])
     }
+    fn tests_off(&self, dir: &Path) -> bool {
+        std::fs::read_to_string(dir.join("Cargo.toml")).ok().and_then(|s| toml::from_str::<toml::Value>(&s).ok()).and_then(|v| v.get("package")?.get("metadata")?.get("bit")?.get("test")?.as_bool()) == Some(false)
+    }
     fn is_test_file(&self, rel: &str, abs: &Path) -> bool {
         rel.starts_with("src/") && rel.ends_with(".rs") && std::fs::read_to_string(abs).is_ok_and(|s| s.contains("#[test]") || s.contains("::test]"))
     }
@@ -770,6 +790,20 @@ impl CoreEnv for Cargo {
             cmd.arg("-p").arg(name);
         }
         Ok(crate::test_runner::exec(&mut cmd)?.success())
+    }
+    fn check_isolated(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
+        // each crate laid out on its own (its standalone Cargo.toml, the lock, the root's [patch]) and resolved by
+        // cargo there, without compiling: what an isolated build would fail on first - inheritance, patches, path
+        // dependencies, features - in seconds
+        let only_dirs: Vec<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
+        for c in crate::cargo::isolate(&ws.root, &only_dirs, out)? {
+            if !dirs.iter().any(|(d, _)| ws.root.join(d).file_name() == c.dir.file_name() || crate::cargo::crate_name(&ws.root.join(d)).as_deref() == Some(c.crate_name.as_str())) {
+                continue;
+            }
+            let (ok, secs) = timed(|| crate::cargo::run_isolated(&c.dir, &["metadata".to_string(), "--format-version".to_string(), "1".to_string(), "--quiet".to_string()]))?;
+            done(Built { name: c.crate_name, ok, how: "resolves on its own", secs });
+        }
+        Ok(())
     }
     fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
         // each crate as a standalone package (workspace inheritance resolved), built on its own
@@ -865,4 +899,33 @@ fn source_files(dir: &Path, exts: &[&str], env: &'static dyn CoreEnv) -> Vec<(St
     }
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `test = false` in a component's own manifest turns its tests off for bitx, in each language's place for Bit
+    /// settings; anything else leaves them on
+    #[test]
+    fn a_manifest_can_turn_its_tests_off() {
+        let d = std::env::temp_dir().join(format!("bitx-tests-off-{}", uuid::Uuid::new_v4().simple()));
+        let w = |rel: &str, src: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        w("e2e/Cargo.toml", "[package]\nname = \"e2e\"\nversion = \"0.1.0\"\n\n[package.metadata.bit]\ntest = false\n");
+        w("core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n");
+        w("py/pyproject.toml", "[project]\nname = \"py\"\nversion = \"1.0.0\"\n\n[tool.bit]\ntest = false\n");
+        w("py2/pyproject.toml", "[project]\nname = \"py2\"\nversion = \"1.0.0\"\n");
+        w("jv/pom.xml", "<project><artifactId>jv</artifactId><properties><bit.test>false</bit.test></properties></project>");
+        let env = |rel: &str| for_dir(&d, &d.join(rel)).unwrap_or_else(|| panic!("no core env for {rel}"));
+        assert!(env("e2e").tests_off(&d.join("e2e")));
+        assert!(!env("core").tests_off(&d.join("core")));
+        assert!(env("py").tests_off(&d.join("py")));
+        assert!(!env("py2").tests_off(&d.join("py2")));
+        assert!(env("jv").tests_off(&d.join("jv")));
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

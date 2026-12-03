@@ -415,11 +415,13 @@ fn relative_path(from: &Path, to: &Path) -> String {
 /// `cargo <args>` in a crate laid out on its own (an isolated build), in its own `target/`: a CARGO_TARGET_DIR the
 /// caller set (CI, a test harness) would send its build and package elsewhere.
 pub fn run_isolated(dir: &Path, args: &[String]) -> Result<bool> {
+    // (`cargo metadata`'s answer is its JSON on stdout: not for the terminal - its errors are on stderr)
+    let quiet = args.first().is_some_and(|a| a == "metadata");
     let status = Command::new("cargo")
         .args(args)
         .current_dir(dir)
         .env("CARGO_TARGET_DIR", dir.join("target"))
-        .stdout(std::process::Stdio::inherit())
+        .stdout(if quiet { std::process::Stdio::null() } else { std::process::Stdio::inherit() })
         .stderr(std::process::Stdio::inherit())
         .status()
         .context("running cargo (is the Rust toolchain installed?)")?;

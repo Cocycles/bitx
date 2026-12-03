@@ -118,8 +118,11 @@ pub fn plan(ws: &Workspace, args: &[String], unmodified: bool) -> Result<Vec<Gro
         let set = crate::fs_version::dev_globset(&patterns);
         let prefix = format!("{}/", entry.root_dir());
         let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+        // (a core env component whose manifest turns its tests off: none of its files run here)
+        let tests_off = core.is_some_and(|e| e.tests_off(&dir));
         let all_specs: Vec<String> = component_files(&ignore, entry.root_dir(), &nested)?
             .into_iter()
+            .filter(|_| !tests_off)
             .filter(|f| set.is_match(&f.relative_path) || core.is_some_and(|e| e.is_test_file(&f.relative_path, &f.abs)))
             .map(|f| f.relative_path)
             .collect();
