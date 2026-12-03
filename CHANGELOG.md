@@ -18,6 +18,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
+  unknown argument.
 - `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
   the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
   (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.

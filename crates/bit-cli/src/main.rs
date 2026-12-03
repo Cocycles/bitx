@@ -192,6 +192,10 @@ fn run() -> Result<()> {
 
 /// Legacy's `bit lane` without a sub-command lists the lanes, taking `lane list`'s flags (`bit lane -d`).
 fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    // legacy's `bit -v` prints the version, as `--version` and `-V` do (alone only: commands keep their own -v)
+    if args.len() == 2 && args[1] == "-v" {
+        args[1] = "--version".into();
+    }
     if args.get(1).is_some_and(|a| a == "lane") {
         let next = args.get(2).and_then(|a| a.to_str());
         if next.is_none() || next.is_some_and(|a| a.starts_with('-') && !matches!(a, "-h" | "--help")) {

@@ -198,3 +198,12 @@ fn without_git_lanes_only() {
 fn usage(out: &str, cmd: &str) -> bool {
     out.contains(&format!("Usage: bitx {cmd}"))
 }
+
+/// Legacy's `bit -v`: the version, the same as `--version` and `-V`.
+#[test]
+fn dash_v_alone_prints_the_version() {
+    let out = |a: &str| std::process::Command::new(common::bin()).arg(a).output().unwrap();
+    let v = out("-v");
+    assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
+    assert_eq!(String::from_utf8_lossy(&v.stdout), String::from_utf8_lossy(&out("--version").stdout));
+}
