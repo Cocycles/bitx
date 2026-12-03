@@ -2,7 +2,8 @@
 # test-install.sh BITX_BINARY: runs scripts/install.sh against a fake release served on loopback (an archive of
 # BITX_BINARY and SHA256SUMS, laid out like GitHub's releases), with HOME and the install dirs in a temp dir.
 # Checks: install, upgrade in place, latest through the releases/latest redirect, a checksum mismatch refused, an
-# unknown arch's error, the PATH line (and --modify-path), an npm install of bitx warned about, wget instead of curl.
+# unknown arch's error, the PATH line (and --modify-path), an npm install of bitx warned about, wget instead of curl,
+# a mirror without the redirect (its releases/latest a file holding the version).
 # Needs python3 (the server). INSTALL_SH_SHELL=dash runs install.sh with another shell (default sh). CI runs it after building bitx; locally: scripts/test-install.sh target/release/bit
 set -euo pipefail
 BIN=$(cd "$(dirname "${1:?usage: test-install.sh BITX_BINARY}")" && pwd)/$(basename "$1")
@@ -171,7 +172,22 @@ else
   echo "skip - wget not installed"
 fi
 
-# 9. no temp files left behind
+# 9. a mirror without GitHub's redirect (get.bit.dev): its releases/latest is a file holding the version
+mkdir -p "$T/www/mirror"
+cp -R "$T/www/releases/download" "$T/www/mirror/download"
+printf '1.0.0\n' >"$T/www/mirror/latest"
+github_releases=$BITX_RELEASES_URL
+export BITX_RELEASES_URL="http://127.0.0.1:$port/mirror"
+run --dir "$T/mirror/bin" || fail "install the latest from a mirror"
+grep -q '^version=1.0.0$' "$T/mirror/bin/.bitx-install" || fail "mirror: latest read from its latest file (1.0.0)"
+grep -q "^source=$BITX_RELEASES_URL$" "$T/mirror/bin/.bitx-install" || fail "mirror: installed from it"
+rm "$T/www/mirror/latest"
+if run --dir "$T/mirror2/bin"; then fail "installed with no latest on the mirror"; fi
+grep -q "couldn't find the latest bitx release at $BITX_RELEASES_URL/latest" "$T/out" || fail "mirror without latest: clear error"
+export BITX_RELEASES_URL=$github_releases
+ok "mirror: latest read from its latest file; without one, a clear error"
+
+# 10. no temp files left behind
 [ -z "$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'bitx-install.*' -newer "$T/port" 2>/dev/null)" ] || fail "temp dirs left behind"
 ok "temp files cleaned up"
 
