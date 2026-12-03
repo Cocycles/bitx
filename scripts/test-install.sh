@@ -63,7 +63,8 @@ EOF
 python3 -I "$T/server.py" "$T/www" 1.1.0 "$T/port" &
 SERVER=$!
 for _ in $(seq 50); do [ -f "$T/port" ] && break; sleep 0.1; done
-export BITX_RELEASES_URL="http://127.0.0.1:$(cat "$T/port")/releases"
+port=$(cat "$T/port")
+export BITX_RELEASES_URL="http://127.0.0.1:$port/releases"
 
 export HOME=$T/home
 mkdir -p "$HOME"
