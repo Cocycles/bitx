@@ -216,6 +216,11 @@ pub struct ExportOptions {
     pub create_scopes: bool,
     /// an interactive terminal's yes/no question, for an admin whose export needs a missing scope
     pub ask_create_scope: Option<fn(&str) -> bool>,
+    /// Versions the remote has that changed here, sent along with their component's export (legacy pushToScopes
+    /// `includeParents`: the snaps a tag-from-scope marked hidden)
+    pub resend: Vec<(ComponentId, String)>,
+    /// legacy's `exportOrigin` sent to bit.cloud (none: `export`; update-dependencies and `_tag` send theirs)
+    pub origin: Option<&'static str>,
 }
 
 /// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
@@ -497,6 +502,9 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         };
         let mut objects: Vec<Outgoing> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        // existing Versions resent (`resend`): a scope directory replaces its copy when only `hidden` and the
+        // modification log differ
+        let mut resent: BTreeSet<String> = BTreeSet::new();
         // (component scope, object) a version sent references but the local scope doesn't have
         let mut missing: Vec<(String, String)> = Vec::new();
         // the home-scope heads sent along for a lane scope's closure (not versions being exported)
@@ -564,6 +572,12 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                     }
                 }
             }
+            for (_, v) in opts.resend.iter().filter(|(id, _)| *id == p.id) {
+                if let Some(raw) = repo.read_compressed(v)? {
+                    push(&mut objects, &mut seen, v.clone(), ObjectType::Version, raw);
+                    resent.insert(v.clone());
+                }
+            }
             for v in p.versions.iter().filter(|v| !remote_has.contains(*v)) {
                 let raw = repo.read_compressed(v)?.ok_or_else(|| anyhow!("{}: version {v} is missing locally", p.id))?;
                 push(&mut objects, &mut seen, v.clone(), ObjectType::Version, raw);
@@ -620,12 +634,16 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             match &target {
                 Target::File(_) if opts.resume.is_some() => bail!("--resume is for an export to a scope server, not a scope directory"),
                 Target::Direct(url) if opts.resume.is_some() => crate::remote::resume_direct(remote, url, opts.resume.as_deref().expect("resume"))?,
-                Target::File(dir) => persist_to_scope(dir, &repo, comps, &objects, lane.as_ref(), false)?,
+                Target::File(dir) => {
+                    persist_to_scope(dir, &repo, comps, &objects, lane.as_ref(), false)?;
+                    replace_resent(dir, &objects, &resent)?;
+                }
                 Target::Direct(url) => crate::remote::push_direct(remote, url, &objects.iter().map(|o| (o.hash.clone(), o.compressed.clone())).collect::<Vec<_>>())?,
                 Target::Hub => {
                     let entries: Vec<(String, Vec<u8>)> = objects.iter().map(|o| (format!("{scope}/{}", o.hash), o.compressed.clone())).collect();
                     IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let pushed = remote.push_hub(&entries, opts.git.as_ref());
+                    let push_options = crate::remote::push_options_header_from(opts.origin.unwrap_or("export"), opts.git.as_ref());
+                    let pushed = remote.push_hub_with(&entries, push_options.clone());
                     IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                     let data = match pushed {
                         Ok(d) => d,
@@ -634,7 +652,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                         Err(e) if e.downcast_ref::<crate::remote::AnswerLost>().is_some() => {
                             wait_for_remote_heads(remote, scope, lane_id.as_ref(), comps, &format!("{e:#}"), &|| {
                                 IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
-                                let r = remote.push_hub(&entries, opts.git.as_ref()).map(|_| ());
+                                let r = remote.push_hub_with(&entries, push_options.clone()).map(|_| ());
                                 IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                                 r
                             })?;
@@ -1530,6 +1548,31 @@ pub const SIGN_MARKER: &str = ".bitx-sign";
 /// The build data a sign records on a Version (legacy SignMain/enrichComp): its `buildStatus`, `modified` log,
 /// dependencies graph ref, and its extensions' `data`. Everything else of a Version is its content (files,
 /// dependencies, parents, log): a sign that differs there isn't a sign.
+/// The resent Versions (`ExportOptions::resend`) over a scope directory's copies: only when what differs is `hidden`
+/// and the modification log (legacy's receiving scope takes a re-exported Version's hidden flag the same way).
+fn replace_resent(dir: &Path, objects: &[Outgoing], resent: &BTreeSet<String>) -> Result<()> {
+    if resent.is_empty() {
+        return Ok(());
+    }
+    let remote = Repository::open(dir)?;
+    let strip = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("hidden");
+            o.remove("modified");
+        }
+        v
+    };
+    for o in objects.iter().filter(|o| resent.contains(&o.hash)) {
+        let Some(theirs) = remote.load(&o.hash)? else { continue };
+        let ours = RawObject::decompress(&o.compressed)?.json_value()?;
+        if strip(&theirs.json_value()?) == strip(&ours) {
+            remote.write_compressed(&o.hash, &o.compressed)?;
+        }
+    }
+    Ok(())
+}
+
 fn only_build_data_differs(theirs: &Value, ours: &Value) -> bool {
     let strip = |v: &Value| -> Value {
         let mut v = v.clone();

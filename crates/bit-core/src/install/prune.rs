@@ -78,9 +78,9 @@ impl PruneReport {
     }
 }
 
-/// The package store's base directory (`BITX_STORE`, else `~/.bitx/store`)
+/// The package store's base directory (`BITX_STORE`, else the config's `package-manager.cache`, else `~/.bitx/store`)
 fn store_base() -> PathBuf {
-    std::env::var_os("BITX_STORE").map(PathBuf::from).unwrap_or_else(|| crate::platform::bitx_dir().join("store"))
+    crate::platform::store_dir()
 }
 
 /// How many slices the daily pruning splits the store into (by its entries' two-hex-digit directory): each day's pruning

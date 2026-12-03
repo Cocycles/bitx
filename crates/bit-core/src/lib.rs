@@ -33,6 +33,7 @@ pub mod lane_mirror;
 pub mod preview_build;
 pub mod previews;
 pub mod sign;
+pub mod from_scope;
 pub mod snap;
 pub mod version_builder;
 pub mod api;

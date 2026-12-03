@@ -26,6 +26,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `--json` reports what it installed. `--version` accepts only the Bit version bitx runs on. Store pruning keeps the
   prebuilt UI, the preview runtime and the schema extractor's TypeScript as packages the runtime uses, however long
   they go unused.
+- `update-dependencies '<json>'` (`--lane`, `--tag`, `--push`, `--simulation`), what Ripple CI runs to update a
+  component's dependents: from a new bare scope, each component's current version (its lane head on a lane) is
+  snapped or tagged with the dependencies given at their exact versions - the lane's head, else the highest tag the
+  range allows - its Version recorded as legacy records it (dependency entries and the dependency-resolver data at
+  the new versions, flattened dependencies and edges recomputed, the `ci` log), built natively, saved and pushed. A
+  failed build fails the command and saves nothing. `--simulation` takes the versions to snap and the dependencies as
+  given and never pushes.
+- `_tag '<json>'` (`--push`, `--rebuild`, `--increment`), what Ripple CI runs to release after a merge: each snap
+  becomes a tag with the snap's log and the dependencies at their exact versions, its build data copied from the
+  snap when every snap was built successfully (the snaps marked hidden), else built again.
+- `sign --report-dir <dir>`: a report per component build - `summary.json`, and per component its status, tasks,
+  errors, artifacts and its own log (format `bitx-sign-report/1`, in `docs/sign-report.md`). One component failing
+  doesn't keep the others' reports from being written.
+- The legacy config keys Ripple sets: `capsules_root_base_dir` with `capsules_build_components_base_dir` is where
+  `sign`, `update-dependencies` and `_tag` build, `package-manager.cache` is the package store (`BITX_STORE` wins);
+  the aspect-capsule keys (`use_dated_capsules`, `capsules_scopes_aspects_base_dir`) are ignored, bitx doesn't load
+  aspects into capsules.
 
 ### Changed
 
@@ -46,6 +63,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   and imports are read in parallel; and the TypeScript pass answers its repeated questions about a type once. On a
   design-system workspace, a tag taking 76 dependents along went from over three minutes to about fifteen seconds,
   one taking 120 from about ten minutes to about thirty. The bumps, and what the tag says of them, are the same.
+- `install` goes through bit.cloud's registry by default, as legacy Bit does (`installFromBitDevRegistry`, default
+  `true`): when the default registry is unset or npm's, bit.cloud's registry (or the `registry` in Bit's config)
+  takes its place and serves npm's packages too, with your bit.cloud token sent to it when you're logged in, and
+  anonymous access otherwise. A custom default registry (an Artifactory) and an `.npmrc`'s scope routes are never
+  replaced; `installFromBitDevRegistry: false` installs from npm directly. This replaces asking npm first and falling
+  back to bit.cloud. A `bit.lock` that records npm's tarball of a package bit.cloud repacks still installs: that
+  tarball comes from npm. `bitx doctor` and the "couldn't reach" message name bit.cloud's registry as Bit's default.
 
 ### Fixed
 
@@ -167,16 +191,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `BITX_NODE_OPTIONS`: Node options put first in `NODE_OPTIONS` for every Node process bitx starts, so a sandbox's
   preload (a network guard, an env scrub) runs in `run`'s apps, dev servers, build tasks and tests; `BITX_COMMAND` names
   the running command. `NODE_OPTIONS` itself always reaches them unchanged.
-
-### Changed
-
-- `install` goes through bit.cloud's registry by default, as legacy Bit does (`installFromBitDevRegistry`, default
-  `true`): when the default registry is unset or npm's, bit.cloud's registry (or the `registry` in Bit's config)
-  takes its place and serves npm's packages too, with your bit.cloud token sent to it when you're logged in, and
-  anonymous access otherwise. A custom default registry (an Artifactory) and an `.npmrc`'s scope routes are never
-  replaced; `installFromBitDevRegistry: false` installs from npm directly. This replaces asking npm first and falling
-  back to bit.cloud. A `bit.lock` that records npm's tarball of a package bit.cloud repacks still installs: that
-  tarball comes from npm. `bitx doctor` and the "couldn't reach" message name bit.cloud's registry as Bit's default.
 
 ## [0.1.0-alpha.15] - 2026-12-03
 

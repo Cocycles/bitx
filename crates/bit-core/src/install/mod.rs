@@ -5613,7 +5613,7 @@ pub fn global_virtual_store_root() -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
     flag?;
-    let store = std::env::var_os("BITX_STORE").map(PathBuf::from).unwrap_or_else(|| crate::platform::bitx_dir().join("store"));
+    let store = crate::platform::store_dir();
     Some(store.join("virtual"))
 }
 

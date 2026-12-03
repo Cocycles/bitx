@@ -353,9 +353,7 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> Result<Self> {
-        let base = std::env::var_os("BITX_STORE").map(PathBuf::from).unwrap_or_else(|| {
-            crate::platform::home_dir().join(".bitx").join("store")
-        });
+        let base = crate::platform::store_dir();
         let root = base.join("v1");
         fs::create_dir_all(&root)?;
         Ok(Self { root })

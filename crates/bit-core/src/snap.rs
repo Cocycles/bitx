@@ -178,7 +178,7 @@ fn start_version(model: Option<&ModelComponent>, base: Option<&Semver>) -> Optio
 /// The version legacy's ModelComponent.getVersionToAdd gives: `exact`, else the latest tag bumped
 /// `increment_by` times (a component without tags from 0.0.0). `base`: the manifest's version (manifest mode),
 /// bumped from when it's past the latest tag.
-fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, release: &str, exact: Option<&str>, increment_by: u32, pre_id: Option<&str>, base: Option<&Semver>) -> Result<String> {
+pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, release: &str, exact: Option<&str>, increment_by: u32, pre_id: Option<&str>, base: Option<&Semver>) -> Result<String> {
     let exists = |v: &str| model.is_some_and(|m| m.tags().iter().any(|(t, _)| t == v));
     if let Some(v) = exact {
         if exists(v) {
@@ -2786,15 +2786,172 @@ pub(crate) fn component_order(v: Value) -> Value {
 /// snap made by bitx is told from a classic CLI's, while legacy's semver checks of it (version-validator's lt/gt)
 /// ignore build metadata and still compare the runtime version.
 /// The Version schema legacy 2.2.x writes (CURRENT_SCHEMA, SchemaName.Harmony2).
+/// A new Version made from a scope's Version (no workspace: `update-dependencies`, `_tag`), for its flattened data.
+pub(crate) struct ScopeVersion<'a> {
+    pub id: &'a ComponentId,
+    /// the version's name (its tag, else its hash)
+    pub name: &'a str,
+    /// the new Version, its direct dependencies already at their new versions
+    pub value: &'a mut Value,
+    /// the Version it was made from (its flattened edges are the previous graph)
+    pub parent: Option<&'a Version>,
+}
+
+/// Each new Version's `flattenedDependencies` and `flattenedEdgesRef` as legacy's FlattenedDependenciesGetter /
+/// FlattenedEdgesGetter compute them for versions made from a scope (snapping's `_addFlattenedDependenciesToComponents`,
+/// what update-dependencies and tag-from-scope call): the same merged graph `bitx snap` builds - the components' own
+/// dependencies first, then their previous versions' flattened edges, then the stored edges of the dependencies
+/// neither covers (local, else fetched from their scopes). Returns the edge objects to write.
+pub(crate) fn flatten_scope_versions(repo: &Repository, items: &mut [ScopeVersion<'_>]) -> Result<Vec<RawObject>> {
+    let mut nodes = Nodes::default();
+    let mut remote: Option<crate::remote::Remote> = None;
+    let mut fetched: HashMap<String, RawObject> = HashMap::new();
+    let mut present_versions: std::collections::HashSet<(ComponentId, String)> = std::collections::HashSet::new();
+    let mut fetch_memo = FetchMemo::default();
+    let no_fetched: HashMap<String, RawObject> = HashMap::new();
+    let mut parent_graphs: Vec<Option<ParentGraph>> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        match it.parent {
+            Some(p) => {
+                let mut local = Nodes::default();
+                let g = flattened_of(repo, &no_fetched, p, &mut local)?;
+                parent_graphs.push(Some(ParentGraph::new(nodes.import(&local, g))));
+            }
+            None => parent_graphs.push(None),
+        }
+    }
+    let mut dependent_scopes: Vec<String> = items.iter().map(|i| i.id.scope.clone()).filter(|s| !s.is_empty()).collect();
+    dependent_scopes.sort();
+    dependent_scopes.dedup();
+    let in_batch: std::collections::HashSet<(ComponentId, String)> = items.iter().map(|i| (i.id.clone(), i.name.to_string())).collect();
+    {
+        let mut all: Vec<(ComponentId, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for it in items.iter() {
+            let ids = ["dependencies", "devDependencies"].into_iter().flat_map(|k| it.value[k].as_array().into_iter().flatten().map(|d| d["id"].clone()));
+            let exts = it.value["extensions"].as_array().into_iter().flatten().filter_map(|e| e.get("extensionId").filter(|x| x.is_object() && x["version"].is_string()).cloned());
+            for d in ids.chain(exts) {
+                let key = (ComponentId::new(d["scope"].as_str().unwrap_or(""), d["name"].as_str().unwrap_or("")), d["version"].as_str().unwrap_or("").to_string());
+                if !key.1.is_empty() && !in_batch.contains(&key) && seen.insert(key.clone()) {
+                    all.push(key);
+                }
+            }
+        }
+        prefetch_versions(repo, &mut remote, &mut fetched, &all, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+    }
+    let mut self_nodes: Vec<u32> = Vec::with_capacity(items.len());
+    let mut first_level: Vec<Vec<(u32, u32, u16)>> = Vec::with_capacity(items.len());
+    for it in items.iter() {
+        let self_node = nodes.id(&json!({ "scope": it.id.scope, "name": it.id.name, "version": it.name }));
+        let mut direct: Vec<(u32, u16)> = Vec::new();
+        for (key, kind) in [("dependencies", "prod"), ("devDependencies", "dev")] {
+            for d in it.value[key].as_array().into_iter().flatten() {
+                let id = nodes.id(&d["id"]);
+                direct.push((id, nodes.kind(kind)));
+            }
+        }
+        for e in it.value["extensions"].as_array().into_iter().flatten() {
+            if let Some(eid) = e.get("extensionId").filter(|x| x.is_object() && x["version"].is_string()) {
+                let id = nodes.id(eid);
+                direct.push((id, nodes.kind("ext")));
+            }
+        }
+        let mut edges: Vec<(u32, u32, u16)> = Vec::new();
+        let mut edge_at: IdMap<u32, usize> = IdMap::default();
+        for (id, kind) in direct {
+            match edge_at.get(&id) {
+                Some(&i) => edges[i].2 = kind,
+                None => {
+                    edge_at.insert(id, edges.len());
+                    edges.push((self_node, id, kind));
+                }
+            }
+        }
+        first_level.push(edges);
+        self_nodes.push(self_node);
+    }
+    let mut merged = MergedGraph::default();
+    for (root, edges) in self_nodes.iter().zip(&first_level) {
+        merged.node(*root);
+        for e in edges {
+            merged.edge(*e);
+        }
+    }
+    let batch_nodes: IdSet<u32> = self_nodes.iter().copied().collect();
+    let mut missing: Vec<u32> = merged.order.iter().copied().filter(|n| !batch_nodes.contains(n)).collect();
+    let mut covered: IdSet<u32> = IdSet::default();
+    for pg in parent_graphs.iter().flatten() {
+        for e in &pg.edges {
+            merged.edge(*e);
+        }
+        if !pg.edges.is_empty() {
+            covered.extend(pg.nodes.iter().copied());
+        }
+    }
+    missing.retain(|n| !covered.contains(n));
+    let key_of = |nodes: &Nodes, n: u32| -> (ComponentId, String) {
+        let j = &nodes.json[n as usize];
+        (ComponentId::new(j["scope"].as_str().unwrap_or(""), j["name"].as_str().unwrap_or("")), j["version"].as_str().unwrap_or("").to_string())
+    };
+    let keys: Vec<(ComponentId, String)> = missing.iter().map(|n| key_of(&nodes, *n)).filter(|k| !k.1.is_empty()).collect();
+    prefetch_versions(repo, &mut remote, &mut fetched, &keys, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+    let mut without_edges: Vec<(u32, Vec<u32>)> = Vec::new();
+    for n in &missing {
+        let (id, version) = key_of(&nodes, *n);
+        if version.is_empty() {
+            continue;
+        }
+        let Ok(g) = stored_flattened(repo, &fetched, &id, &version, &mut nodes) else { continue };
+        if g.edges.is_empty() && !g.flat.is_empty() {
+            without_edges.push((*n, g.flat.clone()));
+        }
+        for e in &g.edges {
+            merged.edge(*e);
+        }
+    }
+    if !without_edges.is_empty() {
+        let mut ids: Vec<u32> = Vec::new();
+        let mut seen: IdSet<u32> = IdSet::default();
+        for (n, flat) in &without_edges {
+            for m in flat.iter().chain(std::iter::once(n)) {
+                if seen.insert(*m) {
+                    ids.push(*m);
+                }
+            }
+        }
+        let keys: Vec<(ComponentId, String)> = ids.iter().map(|n| key_of(&nodes, *n)).filter(|k| !k.1.is_empty()).collect();
+        prefetch_versions(repo, &mut remote, &mut fetched, &keys, &dependent_scopes, &mut present_versions, &mut fetch_memo)?;
+        for n in ids {
+            let (id, version) = key_of(&nodes, n);
+            merged.node(n);
+            for e in direct_edges(repo, &fetched, &id, &version, n, &mut nodes) {
+                merged.edge(e);
+            }
+        }
+    }
+    let mut sources = Vec::with_capacity(items.len());
+    for (it, root) in items.iter_mut().zip(&self_nodes) {
+        let g = merged.successors_subgraph(*root);
+        it.value["flattenedDependencies"] = Value::Array(g.flat.iter().map(|n| nodes.json[*n as usize].clone()).collect());
+        let src = RawObject::source(nodes.edges_json(&g.edges).into_bytes());
+        it.value["flattenedEdgesRef"] = src.hash.clone().into();
+        if let Some(o) = it.value.as_object_mut() {
+            o.shift_remove("flattenedEdges");
+        }
+        sources.push(src);
+    }
+    Ok(sources)
+}
+
 pub(crate) const CURRENT_VERSION_SCHEMA: &str = "2.0.0";
 
-fn version_bit_version() -> String {
+pub(crate) fn version_bit_version() -> String {
     format!("{}+bitx.{}", crate::install::bit_runtime_version(), crate::remote::CLIENT_VERSION.replace('+', "."))
 }
 
 /// A Version as legacy's toObject writes it: its keys, in its order, falsy values dropped like pickBy, and what a
 /// parent copy carries that this Version replaced (inline edges, a flattened-deps object) left out.
-fn reorder_version(v: Value) -> Value {
+pub(crate) fn reorder_version(v: Value) -> Value {
     const ORDER: &[&str] = &[
         "files", "mainFile", "bindingPrefix", "schema", "log", "docs", "dependencies", "devDependencies",
         "flattenedDependencies", "flattenedDependenciesRef", "flattenedEdges", "flattenedEdgesRef", "dependenciesGraphRef",

@@ -852,7 +852,13 @@ impl Remote {
 /// a CI export's git context as `git`. JSON with every non-ASCII character escaped (`\uXXXX`): a header value is
 /// ASCII, and a branch name needn't be.
 pub fn push_options_header(git: Option<&crate::git_context::GitContext>) -> String {
-    let mut options = json!({ "origin": "export" });
+    push_options_header_from("export", git)
+}
+
+/// `push_options_header` with legacy's export origin (`exportOrigin`: `export`, `update-dependencies`, `tag`), which
+/// bit.cloud reads to tell a user's export from Ripple's own.
+pub fn push_options_header_from(origin: &str, git: Option<&crate::git_context::GitContext>) -> String {
+    let mut options = json!({ "origin": origin });
     if let Some(g) = git {
         options["git"] = serde_json::to_value(g).expect("a GitContext serializes");
     }
@@ -1520,6 +1526,17 @@ fn save_scope_url(scope: &str, url: Option<&str>) {
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_vec_pretty(&v).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod push_options_tests {
+    /// legacy's exportOrigin: Ripple's update-dependencies and tag-from-scope exports say so to bit.cloud
+    #[test]
+    fn the_export_origin_is_sent() {
+        assert_eq!(super::push_options_header(None), r#"{"origin":"export"}"#);
+        assert_eq!(super::push_options_header_from("update-dependencies", None), r#"{"origin":"update-dependencies"}"#);
+        assert_eq!(super::push_options_header_from("tag", None), r#"{"origin":"tag"}"#);
     }
 }
 

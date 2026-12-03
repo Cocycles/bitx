@@ -563,3 +563,94 @@ fn a_getter_api_aspect_envs_pipeline_is_read_and_the_refusal_printed_once() {
     let r: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
     assert!(r["tasks"].as_array().unwrap().iter().any(|t| t["id"] == "teambit.defender/tester:JestTest"), "{r}");
 }
+
+/// `--report-dir` (format bitx-sign-report/1, docs/sign-report.md): a report per component build - two Python
+/// projects, one that doesn't compile. Each gets its own JSON (status, its tasks with their errors, the artifacts its
+/// Version records) and log; the failing one doesn't keep the other's report from being complete, and the summary has
+/// both with the exit code `--save-exit-code-file` writes.
+#[test]
+fn report_dir_writes_a_report_per_component() {
+    if !python().arg("--version").output().is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no Python on this machine");
+        return;
+    }
+    let h = Helper::with_remote(R);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", "\"teambit.workspace/workspace\": {\n    \"languages\": [\"python\", \"java\"],", 1));
+    h.write("money/pyproject.toml", "[project]\nname = \"acme-money\"\nversion = \"1.2.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("money/src/acme_money/__init__.py", "def fmt(amount: int) -> str\n    return 1\n");
+    h.write("ledger/pyproject.toml", "[project]\nname = \"acme-ledger\"\nversion = \"0.3.0\"\n\n[build-system]\nrequires = [\"setuptools>=61\"]\nbuild-backend = \"setuptools.build_meta\"\n");
+    h.write("ledger/src/acme_ledger/__init__.py", "def total(xs: list) -> int:\n    return sum(xs)\n");
+    h.bit("add money --main src/acme_money/__init__.py");
+    h.bit("add ledger --main src/acme_ledger/__init__.py");
+    h.bit("snap --skip-build -m first");
+    h.bit("export");
+    let head = |name: &str| cat(&h, &h.ws, &format!("cat-component {R}/{name}"))["head"].as_str().unwrap().to_string();
+    let (money, ledger) = (format!("{R}/money@{}", head("money")), format!("{R}/ledger@{}", head("ledger")));
+    let scope = signer(&h, "signer");
+    let dir = h.root.join("sign-report");
+    let exit_file = h.root.join("exit-code.json");
+    let line = format!("sign {money} {ledger} --multiple --save-locally --report-dir {} --save-exit-code-file {}", dir.display(), exit_file.display());
+    let (ok, out) = bitx(&h, &scope, &line);
+    assert!(!ok, "a failed build exits 1: {out}");
+    let read = |p: &str| -> Value { serde_json::from_str(&fs::read_to_string(dir.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"))).unwrap() };
+    let summary = read("summary.json");
+    assert_eq!(summary["schema"], "bitx-sign-report/1");
+    assert_eq!(summary["result"], "failed");
+    assert_eq!(summary["exitCode"], 1);
+    assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(&exit_file).unwrap()).unwrap()["exitCode"], summary["exitCode"]);
+    let status_of = |id: &str| summary["components"].as_array().unwrap().iter().find(|c| c["id"] == id).map(|c| c["status"].clone()).unwrap_or_else(|| panic!("{id} isn't in {summary}"));
+    assert_eq!(status_of(&format!("{R}/money")), "failed");
+    assert_eq!(status_of(&format!("{R}/ledger")), "succeeded");
+    // the failing one: its compile task failed with its errors, in its JSON and its own log
+    let m = read(&format!("components/{R}__money.json"));
+    assert_eq!(m["status"], "failed");
+    let compile = m["tasks"].as_array().unwrap().iter().find(|t| t["name"] == "compile").unwrap_or_else(|| panic!("{m}"));
+    assert_eq!(compile["status"], "failed");
+    assert!(!compile["errors"].as_array().unwrap().is_empty(), "{compile}");
+    let mlog = fs::read_to_string(dir.join(format!("components/{R}__money.log"))).unwrap();
+    assert!(mlog.contains("compile") && mlog.contains("failed"), "{mlog}");
+    // the other one: every task it ran succeeded, its wheel recorded with the file's path and object hash; the
+    // Version's status is the run's (legacy fails every Version of a failed run)
+    let l = read(&format!("components/{R}__ledger.json"));
+    assert_eq!(l["status"], "succeeded", "{l}");
+    assert_eq!(l["buildStatus"], "failed");
+    assert!(l["tasks"].as_array().unwrap().iter().all(|t| t["status"] != "failed"), "{l}");
+    assert!(l["tasks"].as_array().unwrap().iter().all(|t| t["errors"].as_array().unwrap().is_empty()), "{l}");
+    let lname = fs::read_to_string(dir.join(format!("components/{R}__ledger.log"))).unwrap();
+    assert!(!lname.contains("acme_money"), "ledger's log has only its own lines: {lname}");
+    let wheel = l["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "wheel").unwrap_or_else(|| panic!("{l}"));
+    assert!(wheel["files"][0]["path"].as_str().unwrap().ends_with(".whl") && wheel["files"][0]["hash"].as_str().is_some_and(|h| h.len() == 40), "{wheel}");
+    assert!(dir.join("sign.log").is_file());
+}
+
+/// The legacy config keys Ripple sets: `capsules_root_base_dir` + `capsules_build_components_base_dir` place the
+/// build's workspace (instead of the scope's tmp), `package-manager.cache` is the package store; the aspect-capsule
+/// keys are accepted and change nothing. Also legacy's config file, written directly as Ripple writes it, is read
+/// when bitx has no config of its own.
+#[test]
+fn ripples_config_keys_place_the_build_and_the_store() {
+    let (h, id) = exported_unbuilt();
+    let scope = signer(&h, "signer");
+    let caps = h.root.join("capsules-root");
+    // legacy's config file, as Ripple's executor writes it (bitx imports it once, having none yet)
+    let legacy_cfg = if cfg!(windows) { h.root.join("home").join("AppData").join("Local").join("Bit").join("config") } else { h.root.join("home").join("Library").join("Caches").join("Bit").join("config") };
+    fs::create_dir_all(&legacy_cfg).unwrap();
+    let cfg = json!({ "capsules_root_base_dir": caps.display().to_string(), "use_dated_capsules": "true", "capsules_scopes_aspects_base_dir": "_aspect_cache/scope-aspects", "cache_lock_only_capsules": "true", "interactive": "false" });
+    fs::write(legacy_cfg.join("config.json"), cfg.to_string()).unwrap();
+    for (k, v) in [("capsules_build_components_base_dir", "sign-capsules/2026-11-3/abc")] {
+        let (ok, out) = bitx(&h, &scope, &format!("config set {k} {v}"));
+        assert!(ok, "{out}");
+    }
+    let (ok, out) = bitx(&h, &scope, &format!("sign {id} --partial --always-succeed --keep-workspace"));
+    assert!(ok, "{out}");
+    let expected = caps.join("sign-capsules/2026-11-3/abc");
+    assert!(out.contains(&format!("the build's workspace: {}", expected.display())) || out.contains(&format!("the build's workspace: {}", expected.canonicalize().unwrap_or(expected.clone()).display())), "{out}");
+    let store = h.root.join("pm-cache");
+    let (ok, out) = bitx(&h, &scope, &format!("config set package-manager.cache {}", store.display()));
+    assert!(ok, "{out}");
+    let (ok, out) = bitx(&h, &scope, "globals --json");
+    assert!(ok, "{out}");
+    let g: Value = serde_json::from_str(&out[out.find('{').unwrap()..]).unwrap();
+    assert_eq!(g["bitx Package Store"], store.display().to_string(), "{g}");
+}

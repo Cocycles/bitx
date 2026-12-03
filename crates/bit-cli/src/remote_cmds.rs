@@ -2160,7 +2160,7 @@ pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
 /// `bitx sign`: legacy's report (`the following N component(s) were signed with build-status "<status>"`, the
 /// build's error before it), exit code 1 when the build failed unless `--always-succeed`, and the code written to
 /// `--save-exit-code-file` as Ripple reads it.
-pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: bool, exit_code_file: Option<&std::path::Path>, legacy_output: bool, report_file: Option<&std::path::Path>) -> Result<()> {
+pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: bool, exit_code_file: Option<&std::path::Path>, legacy_output: bool, report_file: Option<&std::path::Path>, report_dir: Option<&std::path::Path>) -> Result<()> {
     let st = Style::detect();
     let started = std::time::Instant::now();
     let without_version: Vec<&str> = ids.iter().filter(|i| !i.contains('@')).map(String::as_str).collect();
@@ -2206,9 +2206,76 @@ pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: 
         };
         std::fs::write(p, serde_json::to_string_pretty(&report)?)?;
     }
+    if let Some(dir) = report_dir {
+        let outcome = match &result {
+            Ok(r) => Ok(r.as_ref()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        crate::sign_view::write_report_dir(dir, ids, outcome, total_ms, code, opts.lane.as_deref())?;
+    }
     result?;
     if code != 0 {
         std::process::exit(code);
+    }
+    Ok(())
+}
+
+/// `bitx update-dependencies <data>` (legacy's private command, Ripple's "update dependents" step): legacy's report -
+/// `the following N component(s) were updated:` and each component with its updated dependencies.
+pub fn update_dependencies(data: &str, opts: &bit_core::from_scope::UpdateDepsOptions, exit_code_file: Option<&std::path::Path>) -> Result<()> {
+    let run = || -> Result<bit_core::from_scope::FromScopeReport> {
+        let items = bit_core::from_scope::parse_update_items(data)?;
+        let scope = std::env::current_dir()?;
+        bit_core::from_scope::update_dependencies(&scope, &Remote::new(), &items, opts)
+    };
+    let result = run();
+    write_exit_code(exit_code_file, i32::from(result.is_err()))?;
+    let r = result?;
+    let st = Style::detect();
+    let blocks: Vec<String> = r.versioned.iter().map(|v| format!("{}\n{}", st.bold(&format!("{}@{}", v.id, v.version)), v.dependencies.iter().map(|d| format!("\t{d}")).collect::<Vec<_>>().join("\n"))).collect();
+    println!("the following {} component(s) were updated:\n{}", r.versioned.len(), blocks.join("\n\n"));
+    if r.build_status != bit_core::sign::SUCCEED {
+        println!("{}", st.yellow(&format!("the build was recorded as {} (--partial)", r.build_status)));
+    }
+    if r.exported {
+        println!("exported the updated components");
+    }
+    Ok(())
+}
+
+/// `bitx _tag <data>` (legacy's private TagFromScopeCmd, Ripple's release): `tagging using bitx <version> version`,
+/// then legacy's tag report (`N component(s) tagged`, each with its new version).
+pub fn tag_from_scope(data: &str, opts: &bit_core::from_scope::TagFromScopeOptions, exit_code_file: Option<&std::path::Path>) -> Result<()> {
+    println!("tagging using bitx {} version", env!("CARGO_PKG_VERSION"));
+    let run = || -> Result<bit_core::from_scope::FromScopeReport> {
+        let items = bit_core::from_scope::parse_tag_items(data)?;
+        let scope = std::env::current_dir()?;
+        bit_core::from_scope::tag_from_scope(&scope, &Remote::new(), &items, opts)
+    };
+    let result = run();
+    write_exit_code(exit_code_file, i32::from(result.is_err()))?;
+    let r = result?;
+    let st = Style::detect();
+    if r.versioned.is_empty() {
+        println!("{}", st.yellow("nothing to tag"));
+        return Ok(());
+    }
+    println!("{}", st.green(&format!("{} component(s) tagged", r.versioned.len())));
+    println!("(use \"bit export\" to push these components to a remote\")");
+    println!("(use \"bit reset\" to unstage versions)\n");
+    println!("{}", st.bold("changed components:"));
+    for v in &r.versioned {
+        println!("     > {}@{}", v.id, v.version);
+    }
+    if r.exported {
+        println!("\nexported the tagged components");
+    }
+    Ok(())
+}
+
+fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
+    if let Some(p) = path {
+        std::fs::write(p, serde_json::to_string(&serde_json::json!({ "exitCode": code }))?)?;
     }
     Ok(())
 }

@@ -45,6 +45,19 @@ pub fn bitx_dir() -> PathBuf {
     home_dir().join(".bitx")
 }
 
+/// The package store's base directory: `BITX_STORE`, else the global config's `package-manager.cache` (legacy's
+/// package-manager cache directory, which Ripple CI points at its cache volume), else `~/.bitx/store`.
+pub fn store_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BITX_STORE").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    static CONFIGURED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CONFIGURED
+        .get_or_init(|| crate::remote::GlobalConfig::load().get("package-manager.cache").map(|v| v.trim().trim_matches('\'').trim_matches('"').to_string()).filter(|v| !v.is_empty()).map(PathBuf::from))
+        .clone()
+        .unwrap_or_else(|| bitx_dir().join("store"))
+}
+
 /// Link directory `link` → `target`, replacing what's there: a relative symlink on Unix, a junction
 /// (absolute, no privileges needed) on Windows.
 pub fn link_dir(target: &Path, link: &Path) -> Result<()> {

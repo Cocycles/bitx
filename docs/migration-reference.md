@@ -199,6 +199,28 @@ The same command prepares a machine that will lose network access later.
 
 <!-- TODO(maintainers): recommend whether to cache ~/.bitx/runtime in CI (the generated files don't). -->
 
+### Ripple CI
+
+What Bit Cloud's Ripple CI runs, from a new bare scope, natively (never Bit's runtime: each env's own tools run as
+plain processes):
+
+| Legacy | bitx | Note |
+| --- | --- | --- |
+| `bit sign <ids> --lane <id> --multiple --push --save-exit-code-file <f>` | Same | `--multiple` is legacy's default since it was deprecated (sign from a new bare scope, components of any scopes): accepted, nothing changes. `--report-dir <dir>` adds a report per component ([sign-report.md](sign-report.md)). |
+| `bit update-dependencies '<json>' --lane <id>`, `--tag`, `--push` | Same | Snaps (or tags) each component's current version with the dependencies given at their exact versions (a lane's head, else the highest tag the range allows), builds it, saves and pushes it. A failed build fails the command and saves nothing. |
+| `bit update-dependencies '<json>' --simulation --lane <id>` | Same | Lane simulations: the versions to snap and the dependencies taken as given, saved in the scope, never pushed |
+| `bit _tag '<json>' --push --rebuild --increment <level>` | Same | Each snap becomes a tag: its build data copied when every snap was built successfully (the snaps marked hidden), else built again (`--rebuild`, legacy's `--rebuild-artifacts`) |
+
+The legacy global config keys Ripple sets (`bitx config set`, or legacy's `config.json`, which bitx imports when it
+has no config of its own):
+
+| Key | bitx |
+| --- | --- |
+| `capsules_root_base_dir` | Where `sign`, `update-dependencies` and `_tag` build (their workspace), instead of the scope's `tmp` |
+| `capsules_build_components_base_dir` | The builds' directory inside `capsules_root_base_dir` (relative to it), as legacy's build capsules |
+| `package-manager.cache` | The package store (as `BITX_STORE`, which wins) |
+| `use_dated_capsules`, `capsules_scopes_aspects_base_dir`, `capsules_scopes_aspects_dated_dir`, `cache_lock_only_capsules` | Ignored: they place the capsules legacy loads a scope's aspects and envs in; bitx reads envs without loading them |
+
 ## Behaviour differences
 
 | Area | What changed |

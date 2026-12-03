@@ -1552,6 +1552,102 @@ enum Cmd {
         #[arg(short, long)]
         ids: bool,
     },
+    /// Update dependencies of components and snap (or tag) them, from a new bare scope
+    ///
+    /// Native; Ripple CI's "update dependents" step (legacy's private `update-dependencies`). DATA is a JSON array of
+    /// {"componentId", "dependencies": ["scope/name@<version|range>"], "versionToTag"?, "versionToSnap"?}.
+    #[command(name = "update-dependencies", hide = true)]
+    UpdateDependencies {
+        /// the components and their dependencies (JSON)
+        data: String,
+        /// tag once the build is completed (by default it snaps)
+        #[arg(long)]
+        tag: bool,
+        /// simulation purpose: the versions to snap and the dependencies as given; never pushed
+        #[arg(long)]
+        simulation: bool,
+        /// export the updated objects to the original scopes once tagged/snapped
+        #[arg(long)]
+        push: bool,
+        /// message to be saved as part of the version log (default "update-dependencies")
+        #[arg(long)]
+        message: Option<String>,
+        /// username to be saved as part of the version log (default "ci")
+        #[arg(long)]
+        username: Option<String>,
+        /// email to be saved as part of the version log (default "ci@bit.dev")
+        #[arg(long)]
+        email: Option<String>,
+        /// the lane the components are on: fetched from the lane scope, snapped on the lane
+        #[arg(long, value_name = "LANE_ID")]
+        lane: Option<String>,
+        /// avoid throwing an error when running on a non-new scope
+        #[arg(long)]
+        skip_new_scope_validation: bool,
+        /// (tests, benchmarks) build what bitx runs natively, the build recorded as failed instead of failing
+        #[arg(long, hide = true)]
+        partial: bool,
+        /// write the exit code to this file as `{"exitCode": N}`
+        #[arg(long, value_name = "PATH")]
+        save_exit_code_file: Option<PathBuf>,
+    },
+    /// Tag components from a new bare scope, reusing their snaps' build (legacy's private `_tag`)
+    ///
+    /// Native; Ripple CI's release after a merge. DATA is a JSON array of {"componentId" (with the snap's version),
+    /// "dependencies"?, "versionToTag"?, "prereleaseId"?, "message"?}.
+    #[command(name = "_tag", hide = true)]
+    TagFromScope {
+        /// the components to tag (JSON)
+        data: String,
+        /// export the updated objects to the original scopes once done
+        #[arg(long)]
+        push: bool,
+        /// run the full build pipeline instead of using the saved artifacts from the last snap
+        #[arg(long, visible_alias = "rebuild")]
+        rebuild_artifacts: bool,
+        /// ignore the package.json created by the last snap
+        #[arg(long)]
+        ignore_last_pkg_json: bool,
+        /// a component checked out to an older version: the new version becomes the head
+        #[arg(long)]
+        override_head: bool,
+        /// tag an older version without moving the head
+        #[arg(long)]
+        detach_head: bool,
+        /// tag even when the version given is older than the head
+        #[arg(short = 'I', long)]
+        ignore_newest_version: bool,
+        /// the message of components whose data has none (default: the snap's message)
+        #[arg(short, long)]
+        message: Option<String>,
+        /// one version for components whose data has no versionToTag
+        #[arg(short = 'v', long = "ver")]
+        ver: Option<String>,
+        /// major, premajor, minor, preminor, patch, prepatch or prerelease (default patch)
+        #[arg(short = 'l', long)]
+        increment: Option<String>,
+        /// pre-release identifier ("dev" gives 1.0.1-dev.0)
+        #[arg(long)]
+        prerelease_id: Option<String>,
+        #[arg(short, long)]
+        patch: bool,
+        #[arg(long)]
+        minor: bool,
+        #[arg(long)]
+        major: bool,
+        /// --increment prerelease, with an optional identifier
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        pre_release: Option<String>,
+        /// bump this many times
+        #[arg(long, default_value_t = 1)]
+        increment_by: u32,
+        /// (tests, benchmarks) build what bitx runs natively, the build recorded as failed instead of failing
+        #[arg(long, hide = true)]
+        partial: bool,
+        /// write the exit code to this file as `{"exitCode": N}`
+        #[arg(long, value_name = "PATH")]
+        save_exit_code_file: Option<PathBuf>,
+    },
     /// Complete the build of snapped or tagged components, from a bare scope
     ///
     /// Native; what Ripple CI runs.
@@ -1601,6 +1697,11 @@ enum Cmd {
         /// write the sign's report (every step and task per env and component, errors, timings) as JSON
         #[arg(long, value_name = "PATH")]
         save_report_file: Option<PathBuf>,
+        /// write a report per component build into this directory: `summary.json`, and per component
+        /// `components/<id>.json` (status, tasks, artifacts) and `components/<id>.log` (format: bitx-sign-report/1,
+        /// docs/sign-report.md)
+        #[arg(long, value_name = "DIR")]
+        report_dir: Option<PathBuf>,
     },
     /// (dev) the schema artifact bitx's build records for each component (`<out>/<id>/artifacts/schema.json`, the
     /// layout of `bitx artifacts --out-dir`): a parity check against legacy's
@@ -2835,7 +2936,27 @@ impl Cli {
             }
             Cmd::Compile { ids, force, verbose } => crate::remote_cmds::compile(&ids, force, verbose),
             Cmd::SchemaArtifacts { pattern, out_dir, versions_from, port } => crate::pkg_view::schema_artifacts(pattern.as_deref(), &out_dir, versions_from.as_deref(), port),
-            Cmd::Sign { ids, multiple: _, always_succeed, push, lane, rebuild, original_scope, save_locally, reuse_capsules: _, tasks, save_exit_code_file, keep_workspace, partial, legacy_output, save_report_file } => {
+            Cmd::UpdateDependencies { data, tag, simulation, push, message, username, email, lane, skip_new_scope_validation, partial, save_exit_code_file } => {
+                let opts = bit_core::from_scope::UpdateDepsOptions { tag, simulation, push, message, username, email, lane, skip_new_scope_validation, partial };
+                crate::remote_cmds::update_dependencies(&data, &opts, save_exit_code_file.as_deref())
+            }
+            Cmd::TagFromScope { data, push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, ver, increment, prerelease_id, patch, minor, major, pre_release, increment_by, partial, save_exit_code_file } => {
+                let release = if pre_release.is_some() {
+                    Some("prerelease".to_string())
+                } else if major {
+                    Some("major".to_string())
+                } else if minor {
+                    Some("minor".to_string())
+                } else if patch {
+                    Some("patch".to_string())
+                } else {
+                    increment
+                };
+                let pre_id = prerelease_id.or(pre_release.filter(|p| !p.is_empty()));
+                let opts = bit_core::from_scope::TagFromScopeOptions { push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, release, pre_id, increment_by, exact: ver, partial };
+                crate::remote_cmds::tag_from_scope(&data, &opts, save_exit_code_file.as_deref())
+            }
+            Cmd::Sign { ids, multiple: _, always_succeed, push, lane, rebuild, original_scope, save_locally, reuse_capsules: _, tasks, save_exit_code_file, keep_workspace, partial, legacy_output, save_report_file, report_dir } => {
                 let opts = bit_core::sign::SignOptions {
                     lane,
                     push,
@@ -2845,8 +2966,9 @@ impl Cli {
                     tasks: tasks.map(|t| t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default(),
                     keep_workspace,
                     partial,
+                    no_modified_log: false,
                 };
-                crate::remote_cmds::sign(&ids, &opts, always_succeed, save_exit_code_file.as_deref(), legacy_output, save_report_file.as_deref())
+                crate::remote_cmds::sign(&ids, &opts, always_succeed, save_exit_code_file.as_deref(), legacy_output, save_report_file.as_deref(), report_dir.as_deref())
             }
             Cmd::Build { ids, dir, unmodified, tasks, skip_tasks, skip_tests, loose } => warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::build(&ids, dir, unmodified, tasks.as_deref(), skip_tasks.as_deref(), skip_tests, loose)),
             Cmd::Run { app, port, skip_compile, watch, no_browser, args, .. } if watch => {
@@ -2886,6 +3008,8 @@ impl Cli {
                     git: None,
                     create_scopes,
                     ask_create_scope: crate::export_view::create_scope_question(),
+                    resend: Vec::new(),
+                    origin: None,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
