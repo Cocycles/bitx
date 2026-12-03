@@ -20,6 +20,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
   unknown argument.
+- Ripple CI builds of manifest-mode workspaces no longer fail publishing to npm. A version recorded its package.json
+  name as `packageJson.name` in its pkg config, and Bit's publish task sends any component with that set to an
+  external registry, so a package named the way Bit Cloud names it (`@owner/scope.name`) failed with `ENEEDAUTH`
+  against npmjs.org and blocked the components after it. A snap now leaves out a name Bit derives from the id
+  anyway; the workspace still names and links the package by it. A package with a name of its own records it and
+  is published as before. Versions already exported keep theirs until their next snap.
 - `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
   the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
   (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.

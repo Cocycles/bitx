@@ -89,4 +89,13 @@ fn a_custom_name_is_said_with_its_registry_and_recorded_on_its_version() {
     let pkg = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pkg/pkg").unwrap_or_else(|| panic!("no pkg aspect: {v}"));
     assert_eq!(pkg["data"]["customPackage"], json!({ "name": "@slice/oven", "registry": "https://npm.slice.dev/" }));
     assert_eq!(pkg["config"]["packageJson"]["publishConfig"]["registry"], "https://npm.slice.dev");
+    assert_eq!(pkg["config"]["packageJson"]["name"], "@slice/oven", "a name of its own is recorded: legacy publishes it");
+
+    // the name Bit Cloud serves anyway isn't recorded in the config: legacy's publisher would send it to npm
+    let comp: Value = { let o = h.bit("cat-component cocycles.slice/served"); serde_json::from_str(&o[o.find('{').unwrap()..]).unwrap() };
+    let v: Value = { let o = h.bit(&format!("cat-object {}", comp["head"].as_str().unwrap())); serde_json::from_str(&o[o.find('{').unwrap()..]).unwrap() };
+    let pkg = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pkg/pkg").unwrap_or_else(|| panic!("no pkg aspect: {v}"));
+    assert!(pkg["config"]["packageJson"]["name"].is_null(), "{pkg}");
+    let dr = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.dependencies/dependency-resolver").unwrap();
+    assert_eq!(dr["data"]["packageName"], "@cocycles/slice.served");
 }
