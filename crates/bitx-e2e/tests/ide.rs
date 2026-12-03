@@ -138,19 +138,6 @@ fn api_impact_locates_the_changes_and_the_uses_they_break() {
     assert_eq!(call["line"], 2, "{r}");
 }
 
-fn git(h: &Helper, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(&h.ws)
-        .env("GIT_AUTHOR_NAME", "dev")
-        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
-        .env("GIT_COMMITTER_NAME", "dev")
-        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
-}
-
 /// An npm workspace on git's `main`: `lib`, and `app` calling it. Then on a branch, `lib`'s `retry` gets a required
 /// parameter (uncommitted).
 fn packages_on_a_branch(h: &Helper) {
@@ -160,11 +147,11 @@ fn packages_on_a_branch(h: &Helper) {
     h.write("packages/lib/index.ts", "export function retry(id: string): boolean { return id.length > 0; }\n");
     h.write("packages/app/package.json", &json!({ "name": "app", "version": "1.0.0", "main": "index.ts", "dependencies": { "lib": "*" } }).to_string());
     h.write("packages/app/index.ts", "import { retry } from 'lib';\nexport const go = () => retry('a');\n");
-    git(h, &["init", "-q"]);
-    git(h, &["checkout", "-qb", "main"]);
-    git(h, &["add", "-A"]);
-    git(h, &["commit", "-qm", "init"]);
-    git(h, &["checkout", "-qb", "feature"]);
+    h.git(&["init", "-q"]);
+    h.git(&["checkout", "-qb", "main"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "init"]);
+    h.git(&["checkout", "-qb", "feature"]);
     h.write("packages/lib/index.ts", "export function retry(id: string, attempts: number): boolean { return id.length > attempts; }\n");
 }
 

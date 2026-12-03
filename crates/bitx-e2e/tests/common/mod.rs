@@ -417,6 +417,20 @@ impl Helper {
         self.ws.join(relative)
     }
 
+    /// `git <args>` in the workspace, as a fixed author; panics when it fails
+    pub fn git(&self, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&self.ws)
+            .env("GIT_AUTHOR_NAME", "dev")
+            .env("GIT_AUTHOR_EMAIL", "dev@example.com")
+            .env("GIT_COMMITTER_NAME", "dev")
+            .env("GIT_COMMITTER_EMAIL", "dev@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
+    }
+
     /// `.bitmap` as JSON (comment header skipped).
     pub fn bitmap(&self) -> Value {
         let s = self.read(".bitmap");
