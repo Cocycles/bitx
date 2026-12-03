@@ -769,6 +769,21 @@ pub fn root_module_name(root: &Path) -> Option<String> {
     read_pom(root).and_then(|p| p.artifact_id).or_else(|| gradle_settings(root).as_deref().and_then(gradle_root_name))
 }
 
+/// A root that is only a Java build - an aggregator pom (`<packaging>pom</packaging>`) or Gradle settings including
+/// projects - and no module of its own: its files (the root pom, `.mvn`, settings, build-logic, shared templates) are
+/// the workspace-root component its modules build with.
+pub fn is_aggregator_root(root: &Path) -> bool {
+    root_tool(root).is_some() && !is_module(root)
+}
+
+/// The main file of a root Java build: its pom, else its Gradle settings.
+pub fn root_build_file(root: &Path) -> String {
+    if root.join(POM).is_file() {
+        return POM.into();
+    }
+    GRADLE_SETTINGS.iter().find(|f| root.join(f).is_file()).map(|f| f.to_string()).unwrap_or_else(|| POM.into())
+}
+
 /// Bit's settings for a module (`bit.name`, `bit.scope`, `bit.kind`): Maven `<properties>`, else gradle.properties.
 pub fn bit_setting(dir: &Path, key: &str) -> Option<String> {
     let key = format!("bit.{key}");
@@ -1261,7 +1276,7 @@ pub fn root_build_files(root: &Path, dir: &str) -> Vec<(String, String)> {
 pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]) -> Option<Vec<u8>> {
     // (the root build files of every module it lays out: a dependency under another folder needs that folder's pom)
     let mut files = root_build_files(root, dir);
-    for (_, d) in deps {
+    for (_, d) in deps.iter().filter(|(_, d)| d != "." ) {
         for f in root_build_files(root, d) {
             if !files.iter().any(|(k, _)| *k == f.0) {
                 files.push(f);

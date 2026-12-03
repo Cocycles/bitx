@@ -190,7 +190,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
             let bare = component.split('@').next().unwrap_or(&component).to_string();
             // (under `repo/`: the build's tree holds the repository's files only - not the workspace's own, which a
             // license check over the tree (Apache RAT) would refuse)
-            path_per_id.insert(bare.clone(), format!("{JAVA_TREE}/{dir}"));
+            path_per_id.insert(bare.clone(), if dir == "." { JAVA_TREE.to_string() } else { format!("{JAVA_TREE}/{dir}") });
             if component.contains('@') && bare != id.to_string() && !checkout.iter().any(|c| c.split('@').next() == Some(bare.as_str())) {
                 checkout.push(component);
             }
@@ -205,7 +205,12 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     let write = crate::import::ImportOptions { override_local: true, path_per_id, as_in_repository, ..Default::default() };
     crate::import::import(&ws, remote, &checkout, &write).context("checking out the components to build")?;
     if !java_files.is_empty() {
-        crate::java::lay_out_root(&ws.root.join(JAVA_TREE), &java_files)?;
+        let tree = ws.root.join(JAVA_TREE);
+        crate::java::lay_out_root(&tree, &java_files)?;
+        // (the workspace-root component carries the repository's bitx files: not the build's)
+        for f in ["workspace.jsonc", crate::workspace::manifest::LOCK, crate::workspace::BITMAP] {
+            let _ = std::fs::remove_file(tree.join(f));
+        }
     }
     // the workspace components a version's bitx graph builds with (a crate's path dependencies) that this run doesn't
     // sign: their versions' objects, so the isolated build can lay them out
@@ -229,6 +234,12 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     }
     phases.push(("import".into(), t_import.elapsed().as_millis(), format!("{} component{}", versions.len(), plural(versions.len()))));
     let t_install = std::time::Instant::now();
+    // (only core env components to build - crates, Python projects, Java modules: no JavaScript install; their own
+    // builds install what they need. A Java build's workspace-root component is thousands of files to scan for none)
+    let only_core = {
+        let bitmap = ws.bitmap()?;
+        versions.iter().all(|(id, _, _)| bitmap.entries.iter().find(|e| e.id() == *id).is_some_and(|e| crate::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir())).is_some()))
+    };
     // the envs' peers installed for their components, as legacy's sign installs its capsules (installPeersFromEnvs):
     // an env's test runner's types (`@types/jest`) and the like, which the components' own dependencies don't name.
     // Read before the install (an env not installed yet from the package store), so one install plans the components'
@@ -249,10 +260,14 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
     // the same on every run - a version without a recorded graph resolves its ranges now. (legacy resolves every range
     // at build time, so its artifacts drift with the registry; a parity check counts that drift as legacy's)
     // (core env components aren't installed here: their build installs them from each version's graph)
-    crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
-    let installed = crate::install::install(&ws, remote, false, false, false, false);
-    crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
-    let installed = installed.context("installing the components' dependencies")?;
+    let installed = if only_core {
+        crate::install::InstallReport::default()
+    } else {
+        crate::install::SKIP_CORE_ENV_INSTALLS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let installed = crate::install::install(&ws, remote, false, false, false, false);
+        crate::install::SKIP_CORE_ENV_INSTALLS.store(false, std::sync::atomic::Ordering::Relaxed);
+        installed.context("installing the components' dependencies")?
+    };
     // an install that couldn't fetch a package laid nothing out: the build would run against an empty node_modules
     if installed.fetch_failed {
         bail!("installing the components' dependencies failed:\n  {}", installed.failures.join("\n  "));

@@ -1481,6 +1481,14 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         Some((format!("{dep}@{version}"), crate::core_envs::normalize(entry.root_dir())))
                     })
                     .collect();
+                // (the workspace-root component - the root build's files - at the version it has after this snap)
+                let mut deps = deps;
+                if let Some(r) = bitmap.entries.iter().find(|e| e.is_workspace_root()).filter(|_| crate::java::root_tool(&ws.root).is_some()) {
+                    let version = version_of.get(&r.id()).cloned().unwrap_or_else(|| r.version().to_string());
+                    if !version.is_empty() {
+                        deps.push((format!("{}@{version}", r.id()), crate::workspace::files::WORKSPACE_ROOT_DIR.to_string()));
+                    }
+                }
                 if let Some(bytes) = crate::java::version_graph(&ws.root, &crate::core_envs::normalize(p.entry.root_dir()), &p.s.id.to_string(), &deps) {
                     let src = RawObject::source(bytes);
                     b.v["dependenciesGraphRef"] = src.hash.clone().into();
