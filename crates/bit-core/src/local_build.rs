@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::program::BIT;
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 
 use crate::models::{ext_id, ComponentId, Version};
