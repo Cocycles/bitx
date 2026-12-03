@@ -668,8 +668,9 @@ mod tests {
         fs::create_dir_all(rt.join("bit-2.0.0")).unwrap();
         fs::write(rt.join("bit-2.0.0/bit.lock"), serde_json::json!({ "x": { "integrity": "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=" } }).to_string()).unwrap();
         let live = runtime_packages(&rt, &["bit-2.2.164".to_string()]);
-        assert_eq!(live.len(), 1);
+        // (the store pins this machine's registry cache knows are in it too: only what the locks decide is asserted)
         assert!(live.contains(&Path::new("sha512").join("00").join("0".repeat(126))));
+        assert!(!live.iter().any(|p| p.starts_with("sha1")), "a runtime that isn't current kept its packages: {live:?}");
         fs::remove_dir_all(&rt).unwrap();
     }
 
