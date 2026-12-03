@@ -214,6 +214,34 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
         }
         apps.extend(scripted);
     }
+    // crates, Python projects and Java modules that are programs (a binary crate, a project with scripts, a module
+    // with a main class): run with their own toolchain (`run::start`)
+    let with_app: BTreeSet<ComponentId> = apps.iter().map(|a| a.id.clone()).collect();
+    for e in entries.iter().filter(|e| !with_app.contains(&e.id())) {
+        let dir = ws.root.join(e.root_dir());
+        let Some(env) = crate::core_envs::for_dir(&ws.root, &dir) else { continue };
+        if !matches!(env.kind(&dir, e.root_dir(), 0).kind, Some(crate::units::APP) | Some(crate::units::SERVICE)) {
+            continue;
+        }
+        let t = env.toolchain().name().to_string();
+        if !types.contains(&t) {
+            types.push(t.clone());
+        }
+        let id = e.id();
+        apps.push(App {
+            name: id.name.rsplit('/').next().unwrap_or(&id.name).to_string(),
+            app_type: t,
+            application_type: None,
+            version: e.version().to_string(),
+            root_dir: e.root_dir().to_string(),
+            file: e.main_file().to_string(),
+            env: Some(crate::core_envs::env_id(env.toolchain())),
+            port: None,
+            inferred_name: false,
+            script: None,
+            id,
+        });
+    }
     apps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.to_string().cmp(&b.id.to_string())));
     Ok(AppList { apps, app_types: types })
 }

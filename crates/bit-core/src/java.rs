@@ -1147,6 +1147,37 @@ fn included_builds(settings: &str) -> Vec<String> {
     out
 }
 
+/// The build tool's command at `root` (its wrapper first), for a command bitx runs on a module's behalf.
+pub fn command(root: &Path, t: BuildTool) -> Result<Command> {
+    tool(root, t)
+}
+
+/// Gradle task paths for `dirs` (relative to the build root).
+pub fn tasks(dirs: &[String], task: &str) -> Vec<String> {
+    gradle_tasks(dirs, task)
+}
+
+/// Whether a Gradle project applies (or configures) the application plugin: `gradle run` runs it.
+pub fn applies_application(dir: &Path) -> bool {
+    let Some(build) = gradle_build_file(dir).and_then(|p| std::fs::read_to_string(p).ok()) else { return false };
+    gradle_plugins(&build).iter().any(|p| p == "application" || p == "org.springframework.boot") || build.lines().any(|l| l.trim_start().starts_with("application {") || l.trim_start().starts_with("application{"))
+}
+
+/// The module's main class (`com.acme.Cli`; a Kotlin file's top-level `main`: `com.acme.CliKt`), from its main file.
+pub fn main_class(dir: &Path) -> Option<String> {
+    let main = main_file(dir);
+    let src = std::fs::read_to_string(dir.join(&main)).ok()?;
+    if !(src.contains("static void main(") || src.contains("fun main(")) {
+        return None;
+    }
+    let stem = main.rsplit('/').next()?.rsplit_once('.')?.0.to_string();
+    let class = if main.ends_with(".kt") { format!("{stem}Kt") } else { stem };
+    Some(match declared_package(&src) {
+        Some(pkg) if !pkg.is_empty() => format!("{pkg}.{class}"),
+        _ => class,
+    })
+}
+
 /// The build a module builds through: the workspace root's when it has one (a pom or a Gradle build), else the
 /// nearest Gradle settings above the module, else its topmost pom - a Java build in a folder of a polyglot repository
 /// (`backend/`), or a sign's layout of one (`repo/`).
