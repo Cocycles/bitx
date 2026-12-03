@@ -16,7 +16,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Lanes & merge", &["lane", "switch", "merge"]),
     ("Dependencies & envs", &["deps", "env", "aspect", "update", "uninstall", "link", "set-peer", "unset-peer", "why", "audit", "dependents", "graph", "use", "eject"]),
     ("CI", &["ci", "ripple", "sign"]),
-    ("Workspace & config", &["config", "scope", "ws-config", "eject-conf", "globals", "store", "clear-cache", "doctor", "mcp", "whoami", "logout", "version"]),
+    ("Workspace & config", &["config", "scope", "ws-config", "eject-conf", "globals", "store", "clear-cache", "doctor", "mcp", "whoami", "logout", "version", "upgrade"]),
     (ADVANCED, &["cat", "cat-object", "cat-component", "cat-version-history", "cat-lane", "verify-scope", "pattern", "refactor", "run-action", "debug-load", "debug-deps", "debug-component"]),
 ];
 

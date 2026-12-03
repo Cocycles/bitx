@@ -379,6 +379,20 @@ enum Cmd {
         #[arg(long)]
         verbose: bool,
     },
+    /// Upgrade bitx the way it was installed (npm, Homebrew, the installer, cargo)
+    ///
+    /// Runs that method's own command, printed first; --check only says whether a newer release exists.
+    Upgrade {
+        /// only say whether a newer release exists (npm's latest for an npm install, else GitHub's latest release)
+        #[arg(long)]
+        check: bool,
+        /// this version instead of the latest (npm, the installer, cargo; Homebrew has the tap's only)
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// print the command that would run, and run nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Bit's global config (shared with the classic bit CLI): list, get, set, del
     Config {
         #[command(subcommand)]
@@ -3103,6 +3117,7 @@ impl Cli {
             }
             Cmd::Logout => crate::account_cmds::logout(),
             Cmd::Version { json, verbose } => crate::account_cmds::version(json, verbose),
+            Cmd::Upgrade { check, version, dry_run } => crate::upgrade_cmd::run(crate::upgrade_cmd::Opts { check, version, dry_run }),
             Cmd::Config { action, json } => match action {
                 None => crate::account_cmds::config_list(None, json),
                 Some(ConfigCmd::List { origin, json: list_json }) => crate::account_cmds::config_list(origin.as_deref(), json || list_json),
@@ -3171,6 +3186,7 @@ impl Cmd {
                 | Cmd::Login { .. }
                 | Cmd::Logout
                 | Cmd::Version { .. }
+                | Cmd::Upgrade { .. }
                 | Cmd::Config { .. }
                 | Cmd::RefreshHeads
                 | Cmd::Globals { .. }

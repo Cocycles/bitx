@@ -3,6 +3,8 @@ name = "bit-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "bitx, the native Bit CLI (installed as bitx by npm, Homebrew, the installers and cargo-binstall)"
+repository = "https://github.com/Cocycles/bitx"
 
 [[bin]]
 name = "bit"
@@ -13,6 +15,16 @@ path = "src/main.rs"
 dev-tools = []
 # pnpm's engine for workspace.jsonc "installer": "pnpm" (off by default: +34 MB)
 pnpm = ["bit-core/pnpm"]
+
+# cargo-binstall: the GitHub release's archives (scripts/release-archives.sh names them), binary bitx[.exe] inside
+# (`cargo binstall --git https://github.com/Cocycles/bitx bit-cli`)
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/bitx-{ version }-{ target }{ archive-suffix }"
+bin-dir = "bitx{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [dependencies]
 ureq.workspace = true

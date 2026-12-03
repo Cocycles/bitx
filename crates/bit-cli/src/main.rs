@@ -8,6 +8,7 @@ mod clone_cmds;
 mod commands;
 mod help_view;
 mod install_method;
+mod upgrade_cmd;
 mod remote_cmds;
 mod list_view;
 mod app_view;

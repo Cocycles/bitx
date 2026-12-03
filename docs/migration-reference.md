@@ -12,6 +12,20 @@ This is the reference for the [migration guide](migration-guide.md).
 | installer (macOS, Linux) | `bitx` | `curl -fsSL https://github.com/Cocycles/bitx/releases/latest/download/install.sh \| sh` (`--version`, `--dir`, `--modify-path`, `--quiet`) |
 | installer (Windows) | `bitx` | `irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 \| iex` (`-Version`, `-Dir`, `-ModifyPath`, `-Quiet`) |
 | Homebrew | `bitx` | `brew install cocycles/tap/bitx`, `brew upgrade bitx` |
+| cargo-binstall (the release's binary) | `bit` | `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` |
+| cargo (a build from source) | `bit` | `cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli` |
+
+`bitx upgrade` upgrades a copy the way it was installed, with that method's own command, printed before it runs:
+npm's (or pnpm's, Yarn's, Bun's) global install, Homebrew, the installer (same directory, same mirror) or cargo. It
+never installs one method over another, never uses sudo (a directory you can't write is reported, with the command),
+and never touches a classic `bit`. For a project's devDependency or bvm it says what to run. `--check` compares with
+the latest release (npm's `latest` tag for an npm install, else GitHub's latest release), `--version <v>` pins one
+(not with Homebrew, whose tap has the latest only), and `--dry-run` prints the command without running it.
+
+cargo names the command after the crate's binary, `bit`, so put its directory after the classic CLI's on `PATH`, or
+rename it. bitx isn't on crates.io (it depends on pnpm's crates from git), so `cargo binstall` and `cargo install`
+take the repository (`--git`) and a release's tag; `cargo binstall bitx` would look for an unrelated crate.
+`cargo binstall` downloads the same archive and checks nothing beyond HTTPS; the installers verify `SHA256SUMS`.
 
 This page writes commands as `bitx`, as the generated CI files do. With bvm's default, type `bit`.
 With bvm, `bvm link bit-legacy <legacy version>` keeps the legacy CLI available as `bit-legacy`.

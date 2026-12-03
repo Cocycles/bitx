@@ -39,7 +39,13 @@ The installer verifies the download against the release's `SHA256SUMS` and edits
 line that adds its directory to `PATH` (`--modify-path`, or `-ModifyPath` on Windows, adds it for you). Run it
 again to upgrade, and use `--version <version>` to pin a release in CI. If bitx is also installed from npm, it
 leaves that copy alone and tells you which one comes first on `PATH`. `bitx version --verbose` shows how the
-running copy was installed and the command that upgrades it.
+running copy was installed and the command that upgrades it; `bitx upgrade` runs that command (`--dry-run` prints
+it, `--check` only says whether a newer release exists).
+
+**With cargo.** `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` installs the
+release's prebuilt binary, and `cargo install --git https://github.com/Cocycles/bitx --tag v<version> --locked bit-cli`
+builds it from source. Both name the command `bit` (the crate's binary name), so keep `~/.cargo/bin` after the
+classic CLI on `PATH` if you use both.
 
 To type `bit` for bitx too (your scripts and habits say `bit`), link it next to npm's `bitx`:
 

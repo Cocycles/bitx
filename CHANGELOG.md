@@ -10,12 +10,24 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `scope create --display-name <name>`: the scope's display name on bit.cloud, instead of the one generated from its
   components (or its name).
+- `bitx upgrade`: upgrades bitx the way it was installed, with that method's own command, printed before it runs:
+  npm's global install (into the same prefix), pnpm, Yarn or Bun's global install, Homebrew (`brew upgrade bitx`),
+  the installer again (same directory, same mirror) or cargo (the latest release's tag). It never installs one method
+  over another and never uses sudo: a directory you can't write is reported with the command. `--check` says whether
+  a newer release exists (npm's `latest` for an npm install, else GitHub's latest release), `--version <v>` pins one,
+  `--dry-run` prints the command and runs nothing. A project's dependency, bvm and other copies get what to run.
+- cargo-binstall installs the release's prebuilt binary:
+  `cargo binstall --git https://github.com/Cocycles/bitx --tag v<version> bit-cli` (from this release's tag on).
+- A post-release workflow (`install-smoke`) installs each published release with install.sh (sh, dash), install.ps1,
+  npm and Homebrew on Linux, macOS and Windows, and checks the version, the detected install method and `--help`.
 
 ### Changed
 
 - `install` that plans again (a changed manifest, lock or env): the package store is looked up, and the packages'
   manifests read, in parallel, and each component's directory is listed once per install instead of once per
   component depending on it.
+- `bitx version --verbose`: npm's global install under a prefix of its own (a Node install's directory on Windows)
+  is npm's global install, and a pnpm, Yarn or Bun global install names its own upgrade command.
 
 ### Fixed
 

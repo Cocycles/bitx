@@ -1,0 +1,255 @@
+# After a release is published: installs it the ways users do (install.sh with sh and dash, install.ps1, npm,
+# Homebrew) on fresh runners, and checks each copy: `bitx --version` is the release, `bitx version --verbose` names
+# the method it came from, and `bitx --help` runs (no network, no workspace). A failure fails this workflow and
+# opens nothing. Only the default token, read-only.
+#
+# Runs when release-npm completes with its github-release job done (a dry run or a tag push skips that job, so
+# nothing was published and nothing runs here), or by hand for a version (default: the latest GitHub release).
+# A release on GitHub's latest is installed through the "latest" URLs and npm's latest tag, as the README says; an
+# older version or a pre-release is pinned, and Homebrew (the tap has the latest only) is skipped.
+name: install-smoke
+
+on:
+  workflow_run:
+    workflows: [release-npm]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to check, e.g. 0.1.0 (default: the latest GitHub release)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: install-smoke-${{ github.event.workflow_run.id || github.run_id }}
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      published: ${{ steps.v.outputs.published }}
+      pinned: ${{ steps.v.outputs.pinned }}
+    steps:
+      - name: the published version
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+            # published = the run's github-release job succeeded (it's skipped unless publish=true)
+            done=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" --paginate -q '.jobs[] | select(.name == "github-release") | .conclusion')
+            if [ "$done" != success ]; then
+              echo "::notice::release-npm run $RUN_ID published nothing (github-release: ${done:-not run}); nothing to check"
+              echo "published=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            v=$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$HEAD_SHA" -q .content | base64 -d | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          else
+            v=${INPUT_VERSION#v}
+            if [ -z "$v" ]; then v=$(gh release view --json tagName -q .tagName); v=${v#v}; fi
+          fi
+          [ -n "$v" ] || { echo "::error::no version"; exit 1; }
+          # the GitHub release exists (the installers download from it)
+          gh release view "v$v" --json tagName >/dev/null || { echo "::error::no GitHub release v$v"; exit 1; }
+          latest=$(gh api "repos/$GH_REPO/releases/latest" -q .tag_name)
+          pinned=true; [ "$latest" = "v$v" ] && pinned=false
+          echo "bitx $v (GitHub's latest: $latest; pinned: $pinned)"
+          { echo "version=$v"; echo "published=true"; echo "pinned=$pinned"; } >> "$GITHUB_OUTPUT"
+
+  unix:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, method: installer, shell: sh }
+          - { os: ubuntu-latest, method: installer, shell: dash, modify-path: true }
+          - { os: ubuntu-latest, method: npm }
+          - { os: ubuntu-latest, method: homebrew, optional: true }
+          - { os: macos-latest, method: installer, shell: sh }
+          - { os: macos-latest, method: homebrew }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # Homebrew on Linux is a nice-to-have: slow, and a Linuxbrew hiccup isn't a broken release
+    continue-on-error: ${{ matrix.optional == true }}
+    env:
+      V: ${{ needs.release.outputs.version }}
+      PINNED: ${{ needs.release.outputs.pinned }}
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      # (installing a tap's formula clones the tap fresh: brew's own update isn't needed)
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: install.sh (${{ matrix.shell }})
+        if: matrix.method == 'installer'
+        env:
+          SHELL_NAME: ${{ matrix.shell }}
+          MODIFY_PATH: ${{ matrix.modify-path == true }}
+        run: |
+          set -euo pipefail
+          url=https://github.com/Cocycles/bitx/releases/latest/download/install.sh
+          args=()
+          [ "$PINNED" = true ] && args+=(--version "$V")
+          [ "$MODIFY_PATH" = true ] && args+=(--modify-path)
+          # SHELL picks the rc file the installer names (or edits): sh's is ~/.profile
+          curl -fsSL "$url" | SHELL=/bin/sh "$SHELL_NAME" -s -- ${args[@]+"${args[@]}"} | tee "$RUNNER_TEMP/install.log"
+          if [ "$MODIFY_PATH" = true ]; then
+            # --modify-path: a new shell reading ~/.profile finds bitx
+            # shellcheck disable=SC2016
+            found=$("$SHELL_NAME" -c '. "$HOME/.profile" >/dev/null 2>&1; command -v bitx')
+            test "$found" = "$HOME/.bitx/bin/bitx" || { echo "::error::a new shell finds bitx at '${found}', not ~/.bitx/bin/bitx"; cat "$HOME/.profile"; exit 1; }
+            dir=$(dirname "$found")
+          else
+            # the installer's PATH line, as printed: to use bitx, add it to PATH (in <rc>): export PATH="<dir>:$PATH"
+            # shellcheck disable=SC2016
+            dir=$(sed -n 's/^to use bitx, add it to PATH (in .*): export PATH="\(.*\):\$PATH"$/\1/p' "$RUNNER_TEMP/install.log")
+            test -n "$dir" || { echo "::error::the installer printed no PATH line"; exit 1; }
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+          echo "EXPECT_METHOD=installer" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        if: matrix.method == 'npm'
+        with:
+          node-version: 22
+      - name: npm i -g @cocycles/bitx
+        if: matrix.method == 'npm'
+        run: |
+          set -euo pipefail
+          spec=@cocycles/bitx; [ "$PINNED" = true ] && spec=@cocycles/bitx@$V
+          # npm's latest tag can reach the registry's mirrors a little after the publish
+          if [ "$PINNED" != true ]; then
+            for i in 1 2 3 4 5 6; do
+              [ "$(npm view @cocycles/bitx@latest version)" = "$V" ] && break
+              echo "npm's latest isn't $V yet ($i)"; sleep 30
+            done
+          fi
+          npm i -g "$spec"
+          echo "EXPECT_METHOD=npm" >> "$GITHUB_ENV"
+      - name: brew install cocycles/tap/bitx
+        if: matrix.method == 'homebrew' && needs.release.outputs.pinned != 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v brew >/dev/null; then
+            for b in /home/linuxbrew/.linuxbrew/bin/brew /opt/homebrew/bin/brew /usr/local/bin/brew; do
+              if [ -x "$b" ]; then eval "$("$b" shellenv)"; break; fi
+            done
+          fi
+          command -v brew >/dev/null || { echo "::error::no Homebrew on this runner"; exit 1; }
+          brew install cocycles/tap/bitx
+          dirname "$(brew --prefix)/bin/bitx" >> "$GITHUB_PATH"
+          echo "EXPECT_METHOD=homebrew" >> "$GITHUB_ENV"
+      - name: bitx is the release, says how it was installed, and runs
+        if: env.EXPECT_METHOD != ''
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          echo "bitx: $(command -v bitx)"
+          got=$(bitx --version | awk '{ print $NF }')
+          test "$got" = "$V" || { echo "::error::bitx --version is '$got', not $V"; exit 1; }
+          bitx version --verbose
+          by=$(bitx version --verbose --json | jq -r .installedBy)
+          test "$by" = "$EXPECT_METHOD" || { echo "::error::installed by '$by', not $EXPECT_METHOD"; exit 1; }
+          bitx --help > help.txt
+          grep -q "bitx" help.txt
+          # (releases with `bitx upgrade`): the upgrade it would run is this method's own
+          if bitx upgrade --help >/dev/null 2>&1; then
+            out=$(bitx upgrade --dry-run)
+            echo "$out"
+            case $EXPECT_METHOD in
+              npm) want='npm install --global' ;;
+              homebrew) want='brew upgrade bitx' ;;
+              installer) want='install.sh | sh -s -- --dir' ;;
+            esac
+            grep -qF "would run: " <<<"$out" || { echo "::error::bitx upgrade --dry-run names no command"; exit 1; }
+            grep -qF "$want" <<<"$out" || { echo "::error::bitx upgrade --dry-run doesn't run '$want'"; exit 1; }
+          fi
+      - name: Homebrew skipped (a pinned version)
+        if: matrix.method == 'homebrew' && needs.release.outputs.pinned == 'true'
+        run: echo "::notice::the tap has GitHub's latest release only; $V isn't it, so Homebrew wasn't checked"
+
+  windows:
+    needs: release
+    if: needs.release.outputs.published == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        method: [installer, npm]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      V: ${{ needs.release.outputs.version }}
+      PINNED: ${{ needs.release.outputs.pinned }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: irm install.ps1 | iex
+        if: matrix.method == 'installer'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PINNED -eq 'true') { $env:BITX_VERSION = $env:V }
+          # -ModifyPath, through its variable (irm | iex takes no parameters): the user PATH gets the directory
+          $env:BITX_MODIFY_PATH = '1'
+          irm https://github.com/Cocycles/bitx/releases/latest/download/install.ps1 | iex
+          $dir = Join-Path $env:LOCALAPPDATA 'bitx\bin'
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not (($userPath -split ';') -contains $dir)) { throw "the user PATH doesn't have $dir ($userPath)" }
+          # (a runner's steps don't read the registry's PATH: the next steps get it this way)
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          Add-Content -Path $env:GITHUB_ENV -Value 'EXPECT_METHOD=installer'
+      - uses: actions/setup-node@v4
+        if: matrix.method == 'npm'
+        with:
+          node-version: 22
+      - name: npm i -g @cocycles/bitx
+        if: matrix.method == 'npm'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $spec = '@cocycles/bitx'
+          if ($env:PINNED -eq 'true') { $spec = "@cocycles/bitx@$env:V" }
+          else {
+            foreach ($i in 1..6) {
+              if ((npm view '@cocycles/bitx@latest' version) -eq $env:V) { break }
+              Write-Host "npm's latest isn't $env:V yet ($i)"; Start-Sleep -Seconds 30
+            }
+          }
+          npm i -g $spec
+          if ($LASTEXITCODE -ne 0) { throw "npm i -g $spec failed" }
+          Add-Content -Path $env:GITHUB_ENV -Value 'EXPECT_METHOD=npm'
+      - name: bitx is the release, says how it was installed, and runs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:RUNNER_TEMP
+          Write-Host "bitx: $((Get-Command bitx).Source)"
+          $got = ((bitx --version) -split '\s+')[-1]
+          if ($LASTEXITCODE -ne 0 -or $got -ne $env:V) { throw "bitx --version is '$got', not $env:V" }
+          bitx version --verbose
+          $by = (bitx version --verbose --json | Out-String | ConvertFrom-Json).installedBy
+          if ($by -ne $env:EXPECT_METHOD) { throw "installed by '$by', not $env:EXPECT_METHOD" }
+          $help = bitx --help | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch 'bitx') { throw 'bitx --help failed' }
+          # (releases with `bitx upgrade`): the upgrade it would run is this method's own
+          bitx upgrade --help *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $out = bitx upgrade --dry-run | Out-String
+            Write-Host $out
+            $want = if ($env:EXPECT_METHOD -eq 'npm') { 'npm install --global' } else { 'install.ps1 | iex' }
+            if (-not $out.Contains('would run: ') -or -not $out.Contains($want)) { throw "bitx upgrade --dry-run doesn't run '$want'" }
+          }
+          $global:LASTEXITCODE = 0
