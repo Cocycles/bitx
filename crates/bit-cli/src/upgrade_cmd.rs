@@ -8,6 +8,7 @@
 //! (bit-cli), never a classic `bit`. bvm (which links bitx as `bit`) and a project's dependency are upgraded where
 //! they're managed, so for those it says what to run.
 
+use bit_core::program::BIT;
 use anyhow::{bail, Context, Result};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -63,7 +64,7 @@ pub fn run(opts: Opts) -> Result<()> {
     if opts.check {
         let latest = latest_version(&method).context("couldn't find the latest bitx release")?;
         match compare(&latest, current) {
-            Ordering::Greater => println!(" {} bitx {} is available: {}", st.yellow("↑"), st.bold(&latest), st.bold("bitx upgrade")),
+            Ordering::Greater => println!(" {} bitx {} is available: {}", st.yellow("↑"), st.bold(&latest), st.bold(&format!("{BIT} upgrade"))),
             _ => println!(" {} bitx {current} is the latest", st.green("✓")),
         }
         return Ok(());
@@ -121,7 +122,7 @@ pub fn run(opts: Opts) -> Result<()> {
     if !status.success() {
         bail!("the upgrade failed ({}): {}", status.code().map(|c| format!("exit code {c}")).unwrap_or_else(|| "killed".into()), step.line);
     }
-    println!(" {} upgraded; `bitx --version` to see the version", st.green("✓"));
+    println!(" {} upgraded; `{BIT} --version` to see the version", st.green("✓"));
     Ok(())
 }
 
