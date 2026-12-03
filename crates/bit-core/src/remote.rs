@@ -522,13 +522,16 @@ impl Remote {
     /// from `packages` - `[{ packageName, description?, keywords? }]` - and skipped for a given description), else,
     /// on a bit.cloud that doesn't have it yet, the scope service's plain createScope (a Harmony scope). Both refuse
     /// unless the user is an admin of `owner`.
-    pub fn create_scope(&self, owner: &str, name: &str, description: Option<&str>, public: bool, packages: &Value) -> Result<()> {
+    pub fn create_scope(&self, owner: &str, name: &str, description: Option<&str>, display_name: Option<&str>, public: bool, packages: &Value) -> Result<()> {
         if self.token.is_none() {
             bail!("not logged in: run `bitx login`");
         }
         let mut input = json!({ "owner": owner, "name": name, "private": !public });
         if let Some(d) = description {
             input["description"] = json!(d);
+        }
+        if let Some(n) = display_name {
+            input["displayName"] = json!(n);
         }
         if packages.as_array().is_some_and(|p| !p.is_empty()) {
             input["packages"] = packages.clone();
@@ -540,6 +543,9 @@ impl Remote {
                 let mut input = json!({ "scope": name, "owner": owner, "visibility": public, "harmony": true });
                 if let Some(d) = description {
                     input["description"] = json!(d);
+                }
+                if let Some(n) = display_name {
+                    input["displayName"] = json!(n);
                 }
                 self.cloud_graphql("mutation createScope($input: CreateScope) { createScope(input: $input) { __typename } }", json!({ "input": input }))?;
             }

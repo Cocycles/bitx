@@ -28,6 +28,8 @@ pub trait Cloud {
 #[derive(Debug, Default, Clone)]
 pub struct NewScope {
     pub description: Option<String>,
+    /// the scope's display name on bit.cloud (default: generated, or the scope's name)
+    pub display_name: Option<String>,
     pub public: bool,
     /// the packages going into it (bit.cloud generates the scope's display name, description and icon from them)
     pub packages: Vec<crate::package_naming::PackageHint>,
@@ -57,7 +59,7 @@ impl Cloud for crate::remote::Remote {
     }
     fn create_scope(&self, owner: &str, name: &str, new: &NewScope) -> Result<()> {
         let packages = serde_json::Value::Array(new.packages.iter().map(|p| p.to_json()).collect());
-        crate::remote::Remote::create_scope(self, owner, name, new.description.as_deref(), new.public, &packages)
+        crate::remote::Remote::create_scope(self, owner, name, new.description.as_deref(), new.display_name.as_deref(), new.public, &packages)
     }
 }
 

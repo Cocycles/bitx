@@ -1858,6 +1858,9 @@ enum ScopeCmd {
         /// the scope's description on bit.cloud
         #[arg(long)]
         description: Option<String>,
+        /// the scope's display name on bit.cloud (default: generated from its components, else its name)
+        #[arg(long)]
+        display_name: Option<String>,
         /// visible to everyone (default: private)
         #[arg(long, conflicts_with = "private")]
         public: bool,
@@ -2483,7 +2486,7 @@ impl Cli {
                 crate::component_cmds::scope_rename(&current_scope_name, &new_scope_name, &opts, skip_dependency_installation)
             }
             Cmd::Scope(ScopeCmd::RenameOwner { current_owner_name, new_owner_name, refactor, ast: _ }) => crate::component_cmds::scope_rename_owner(&current_owner_name, &new_owner_name, refactor),
-            Cmd::Scope(ScopeCmd::Create { scope, description, public, private: _, json }) => scope_create(&scope, description, public, json),
+            Cmd::Scope(ScopeCmd::Create { scope, description, display_name, public, private: _, json }) => scope_create(&scope, description, display_name, public, json),
             Cmd::Scope(ScopeCmd::Fork { original_scope, new_scope, pattern, ast: _, skip_dependency_installation }) => {
                 crate::component_cmds::scope_fork(&original_scope, new_scope.as_deref(), pattern.as_deref(), skip_dependency_installation)
             }
@@ -3192,7 +3195,7 @@ fn ci_create_scopes(on: bool) {
 }
 
 /// `bitx scope create`: bitx-only (legacy creates bit.cloud scopes in the web UI only)
-fn scope_create(scope: &str, description: Option<String>, public: bool, json: bool) -> Result<()> {
+fn scope_create(scope: &str, description: Option<String>, display_name: Option<String>, public: bool, json: bool) -> Result<()> {
     use bit_core::scope_create::{create_one, NewScope, Outcome};
     let remote = bit_core::remote::Remote::new();
     if !remote.cloud_api_allowed() {
@@ -3203,7 +3206,7 @@ fn scope_create(scope: &str, description: Option<String>, public: bool, json: bo
         .ok()
         .and_then(|ws| Some(bit_core::package_naming::package_hints(&ws.root, &ws.bitmap().ok()?.entries, |id| id.scope == scope).remove(scope).unwrap_or_default()))
         .unwrap_or_default();
-    let outcome = create_one(&remote, scope, &NewScope { description, public, packages })?;
+    let outcome = create_one(&remote, scope, &NewScope { description, display_name, public, packages })?;
     let st = crate::pretty::Style::detect();
     if json {
         println!("{}", serde_json::json!({ "scope": scope, "created": outcome == Outcome::Created, "alreadyExists": outcome == Outcome::AlreadyExists }));

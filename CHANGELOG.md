@@ -6,6 +6,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `scope create --display-name <name>`: the scope's display name on bit.cloud, instead of the one generated from its
+  components (or its name).
+
 ### Changed
 
 - `install` that plans again (a changed manifest, lock or env): the package store is looked up, and the packages'
