@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
+  the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
+  (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.
+
 ## [0.1.0-alpha.16] - 2026-12-03
 
 ### Added
