@@ -6,6 +6,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- `install` that plans again (a changed manifest, lock or env): the package store is looked up, and the packages'
+  manifests read, in parallel, and each component's directory is listed once per install instead of once per
+  component depending on it.
+
 ### Fixed
 
 - `impact --repo` (and the CI report's `--impact-repo`): a consumer's code is now type-checked with TypeScript when
@@ -76,6 +82,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
   component are judged without their dots now; the component's own paths as they are.
 - `ci merge` says why a merged pull request's lane wasn't archived (the git host's error, the branch's lane not
   found); a failed `ci run` whose pull request host can't be reached says the comment wasn't posted.
+- `install`: a package directory deleted from node_modules - one only another package depends on, not just a root's -
+  is laid out again. The install said "already up to date" and left the package missing. Each install records the
+  package directories it laid out, and the next one checks they're all there before it says so (a few milliseconds
+  for 3,000 packages); an install that plans checks every package the plan lays out, so one deleted before this
+  version is repaired too.
+- `install`: a workspace moved or copied to another directory is linked again: its component packages linked the
+  files where it was (a renamed folder left them dangling, a copy used the original's files) while install said
+  "already up to date".
+- `install`: a workspace env (one of the workspace's components) is read from the workspace for its env.jsonc peers.
+  It was fetched from a registry at the version its components were tagged with - a network round-trip on every
+  install that plans, or, when the registry didn't have it, a second planning of the whole workspace. And an edit to
+  its env.jsonc, or a component set to another env, now installs again: "already up to date" missed both.
 
 ## [0.1.0-alpha.15] - 2026-12-03
 

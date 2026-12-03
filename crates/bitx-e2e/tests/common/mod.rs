@@ -255,6 +255,16 @@ impl Helper {
         h
     }
 
+    /// This workspace moved to `name` in the case directory (a renamed project folder): the workspace there, sharing
+    /// this case's HOME and remotes.
+    pub fn move_to(&self, name: &str) -> Helper {
+        self.settle();
+        let ws = self.root.join(name);
+        fs::rename(&self.ws, &ws).unwrap();
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
+        Helper { root: self.root.clone(), ws, owned: false, kept: Default::default() }
+    }
+
     /// Wait for bitx's background work in this workspace ([`wait_for_background`]).
     pub fn settle(&self) {
         wait_for_background(&self.ws);
