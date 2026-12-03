@@ -30,7 +30,7 @@ const TAR_MTIME: u64 = 499_162_500;
 const TYPES_SCRIPT: &str = include_str!("local_build_types.js");
 
 const COMPILER: (&str, &str, &str) = ("teambit.compilation/compiler", "TSCompiler", "compile components for artifact dist");
-const PACK_DESCRIPTION: &str = "Packing components into a .tgz file";
+pub(crate) const PACK_DESCRIPTION: &str = "Packing components into a .tgz file";
 const TESTER: &str = "teambit.defender/tester";
 const PKG: &str = "teambit.pkg/pkg";
 
@@ -221,7 +221,7 @@ fn dedupe_test_failures(lines: &[String]) -> Vec<String> {
     out
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     crate::lane::now_ms().parse().unwrap_or(0)
 }
 
@@ -993,11 +993,11 @@ pub fn npm_ignore(env: Option<&str>) -> String {
 
 /// Whether a package file stays out of the tarball under `.npmignore` (npm's own rule: the `.npmignore` itself
 /// never ships).
-fn npm_ignored(rules: &ignore::gitignore::Gitignore, rel: &str) -> bool {
+pub(crate) fn npm_ignored(rules: &ignore::gitignore::Gitignore, rel: &str) -> bool {
     rel == ".npmignore" || rules.matched_path_or_any_parents(rel, false).is_ignore()
 }
 
-fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignore {
+pub(crate) fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignore {
     let mut b = ignore::gitignore::GitignoreBuilder::new("");
     for line in npm_ignore(env).lines().filter(|l| !l.is_empty()) {
         let _ = b.add_line(None, line);
@@ -1237,7 +1237,7 @@ pub(crate) fn package_json(id: &ComponentId, name: &str, version: &str, v: &Vers
 
 /// (dependencies, devDependencies, peerDependencies) of a Version: the dependency-resolver's list (packages and
 /// components by package name), else the Version's own package maps and component dependencies.
-fn dependency_maps(v: &Version, dr_data: &Value) -> (Value, Value, Value) {
+pub(crate) fn dependency_maps(v: &Version, dr_data: &Value) -> (Value, Value, Value) {
     let (mut deps, mut dev, mut peers) = (Map::new(), Map::new(), Map::new());
     let as_version = |raw: &str| if crate::hash::is_hash(raw) { format!("0.0.0-{raw}") } else { raw.to_string() };
     match dr_data["dependencies"].as_array() {
@@ -1304,7 +1304,7 @@ pub fn tarball_manifest(tgz: &[u8]) -> Option<Value> {
 }
 
 /// A gzipped tar of `package/<path>` entries, byte-for-byte the same for the same files.
-fn tarball(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+pub(crate) fn tarball(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
     let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
     for (rel, bytes) in entries {
         let mut header = tar::Header::new_gnu();

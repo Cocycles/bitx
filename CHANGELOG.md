@@ -36,6 +36,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `_tag '<json>'` (`--push`, `--rebuild`, `--increment`), what Ripple CI runs to release after a merge: each snap
   becomes a tag with the snap's log and the dependencies at their exact versions, its build data copied from the
   snap when every snap was built successfully (the snaps marked hidden), else built again.
+- `_tag` from built snaps runs legacy's tag pipeline on the copied build: each tag is packed (the snap's files and
+  artifacts with the snap's package.json at the tag's version and dependency versions) and, for a component whose
+  pkg config publishes to an external registry (`packageJson.publishConfig` or `packageJson.name`), published with
+  `npm publish` - releases made by Ripple CI reach npm as they did with legacy. A failed publish fails the tag.
 - `sign --report-dir <dir>`: a report per component build - `summary.json`, and per component its status, tasks,
   errors, artifacts and its own log (format `bitx-sign-report/1`, in `docs/sign-report.md`). One component failing
   doesn't keep the others' reports from being written.

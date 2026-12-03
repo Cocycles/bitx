@@ -281,7 +281,19 @@ fn tag_from_built_snaps_reuses_their_build() {
     let t1 = remote_version(&h, "remote-scope/comp1", "2.0.0");
     let t2 = remote_version(&h, "remote-scope/comp2", "0.1.0");
     assert_eq!(t1["buildStatus"], "succeed");
-    assert_eq!(ext(&t1, "teambit.pipelines/builder")["data"], ext(&snap1, "teambit.pipelines/builder")["data"], "the snap's build data");
+    // the snap's build data, with the tag pipeline's run first (combineBuildDataFrom): the package repacked as the tag
+    let (tb, sb) = (&ext(&t1, "teambit.pipelines/builder")["data"], &ext(&snap1, "teambit.pipelines/builder")["data"]);
+    let artifact = |b: &Value, name: &str| b["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == name).cloned().unwrap_or(Value::Null);
+    assert_eq!(artifact(tb, "dist"), artifact(sb, "dist"), "the snap's dist");
+    let pkg = artifact(tb, "package tar file");
+    assert!(pkg["files"][0]["relativePath"].as_str().unwrap().ends_with("remote-scope-comp1-2.0.0.tgz"), "{pkg}");
+    assert_eq!(tb["pipeline"][0]["taskName"], "PackComponents", "{}", tb["pipeline"]);
+    let pkg_json = tb["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").unwrap()["data"]["pkgJson"].clone();
+    assert_eq!((pkg_json["version"].as_str(), pkg_json["componentId"]["version"].as_str()), (Some("2.0.0"), Some("2.0.0")), "{pkg_json}");
+    let t2 = remote_version(&h, "remote-scope/comp2", "0.1.0");
+    let t2b = &ext(&t2, "teambit.pipelines/builder")["data"];
+    let pj2 = t2b["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").unwrap()["data"]["pkgJson"].clone();
+    assert_eq!(pj2["dependencies"]["@remote-scope/comp1"], "2.0.0", "the tag's dependency versions: {pj2}");
     assert_eq!(t1["log"]["message"], "release one");
     assert_eq!(t1["log"]["username"], snap1["log"]["username"]);
     assert_ne!(t1["log"]["date"], snap1["log"]["date"]);
@@ -342,4 +354,44 @@ fn an_unbuilt_snap_is_built_again() {
     assert!(pkg["files"][0]["relativePath"].as_str().unwrap().ends_with("comp1-0.0.1.tgz"), "the tag's own package: {pkg}");
     // an unbuilt snap isn't hidden
     assert!(remote_version(&h, "remote-scope/comp1", &s1).get("hidden").is_none_or(|x| x.is_null()));
+}
+
+
+/// A component that publishes to an external registry (its pkg config's `publishConfig`) is published when its built
+/// snap is tagged: legacy's tag pipeline runs on the copied build (PackComponents, then PublishComponents' `npm
+/// publish`), here against the case's loopback registry. The tag's package is the snap's repacked at the tag's version.
+#[test]
+fn tag_from_built_snaps_publishes_to_the_external_registry() {
+    const CI: &str = "ci.remote";
+    let h = Helper::with_remote(CI);
+    let reg = h.npm_registry(&["@ci"]);
+    let ws = h.read("workspace.jsonc");
+    let registry = format!("{}/", reg.url);
+    h.write("workspace.jsonc", &ws.replacen("\"teambit.workspace/workspace\": {", &format!("\"teambit.workspace/variants\": {{ \"*\": {{ \"teambit.pkg/pkg\": {{ \"packageJson\": {{ \"publishConfig\": {{ \"scope\": \"@ci\", \"registry\": \"{registry}\" }} }} }} }} }},\n  \"teambit.workspace/workspace\": {{"), 1));
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.bit("add comp1");
+    h.bit("snap -m first-snap");
+    h.bit("export");
+    let remote = h.root.join(CI);
+    let snap = cat(&h, &remote, &format!("cat-object {} --scope {}", sha1("ci.remote/comp1"), remote.display()))["head"].as_str().unwrap().to_string();
+    let scope = h.root.join("tagger");
+    fs::create_dir_all(&scope).unwrap();
+    assert!(bitx(&h, &scope, &["init", "--bare", "tagger"]).0);
+    let sj = scope.join("scope.json");
+    let mut v: Value = serde_json::from_str(&fs::read_to_string(&sj).unwrap()).unwrap();
+    v["remotes"][CI] = Value::String(format!("file://{}", remote.display()));
+    fs::write(&sj, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let data = format!(r#"[{{"componentId":"ci.remote/comp1@{snap}"}}]"#);
+    let (ok, out) = bitx(&h, &scope, &["_tag", &data, "--push"]);
+    assert!(ok, "{out}");
+    let packument = reg.packument("@ci/remote.comp1").unwrap_or_else(|| panic!("@ci/remote.comp1 wasn't published:\n{out}"));
+    assert!(packument["versions"]["0.0.1"].is_object(), "{packument}");
+    assert_eq!(packument["dist-tags"]["latest"], "0.0.1", "{packument}");
+    let comp = cat(&h, &remote, &format!("cat-component ci.remote/comp1 --scope {}", remote.display()));
+    let t = cat(&h, &remote, &format!("cat-object {} --scope {}", comp["versions"]["0.0.1"].as_str().unwrap(), remote.display()));
+    let b = &ext(&t, "teambit.pipelines/builder")["data"];
+    let publish = b["pipeline"].as_array().unwrap().iter().find(|p| p["taskName"] == "PublishComponents").unwrap_or_else(|| panic!("{}", b["pipeline"]));
+    assert_eq!(publish["errors"], json!([]));
+    let pkg = b["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").unwrap();
+    assert_eq!(pkg["data"]["publishedPackage"], "@ci/remote.comp1@0.0.1", "{pkg}");
 }

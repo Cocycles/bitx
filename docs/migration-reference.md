@@ -209,7 +209,7 @@ plain processes):
 | `bit sign <ids> --lane <id> --multiple --push --save-exit-code-file <f>` | Same | `--multiple` is legacy's default since it was deprecated (sign from a new bare scope, components of any scopes): accepted, nothing changes. `--report-dir <dir>` adds a report per component ([sign-report.md](sign-report.md)). |
 | `bit update-dependencies '<json>' --lane <id>`, `--tag`, `--push` | Same | Snaps (or tags) each component's current version with the dependencies given at their exact versions (a lane's head, else the highest tag the range allows), builds it, saves and pushes it. A failed build fails the command and saves nothing. |
 | `bit update-dependencies '<json>' --simulation --lane <id>` | Same | Lane simulations: the versions to snap and the dependencies taken as given, saved in the scope, never pushed |
-| `bit _tag '<json>' --push --rebuild --increment <level>` | Same | Each snap becomes a tag: its build data copied when every snap was built successfully (the snaps marked hidden), else built again (`--rebuild`, legacy's `--rebuild-artifacts`) |
+| `bit _tag '<json>' --push --rebuild --increment <level>` | Same | Each snap becomes a tag: its build data copied when every snap was built successfully (the snaps marked hidden) and the tag pipeline run on it - the tag packed, and published with `npm publish` when its pkg config publishes to an external registry - else built again (`--rebuild`, legacy's `--rebuild-artifacts`) |
 
 The legacy global config keys Ripple sets (`bitx config set`, or legacy's `config.json`, which bitx imports when it
 has no config of its own):

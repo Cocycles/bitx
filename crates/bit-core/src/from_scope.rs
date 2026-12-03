@@ -806,7 +806,18 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
     let mut undo = Undo::default();
     write_versions(&repo, &planned, edges, None, opts.detach_head, &mut undo)?;
     let mut hidden: Vec<(ComponentId, String)> = Vec::new();
+    let mut published: Vec<String> = Vec::new();
     let report = if populate {
+        // legacy's tag pipeline on the copied build (tagListener with populateArtifactsFrom: no build task runs, the
+        // tag pipeline's do - PackComponents packs the tag, PublishComponents publishes it to an external registry);
+        // a failed task fails the tag (throwOnError) and nothing is saved
+        match tag_pipeline_on_copied_build(&repo, remote, &planned) {
+            Ok(p) => published = p,
+            Err(e) => {
+                undo.apply(&repo);
+                return Err(e);
+            }
+        }
         // the snaps tagged are marked hidden (legacy updateHiddenProp: `hidden`, a modified entry "marked as hidden")
         let who = crate::lane::Identity::load(scope_dir);
         let mut txn = Transaction::new();
@@ -847,10 +858,207 @@ pub fn tag_from_scope(scope_dir: &Path, remote: &Remote, items: &[TagDataItem], 
         Some(r)
     };
     let mut out = finish(planned, report);
+    out.published.extend(published);
     out.hidden = hidden.iter().map(|(id, h)| format!("{id}@{h}")).collect();
     if opts.push {
         push(scope_dir, remote, None, hidden, "tag")?;
         out.exported = true;
     }
     Ok(out)
+}
+
+/// legacy's tag pipeline on a tag whose build is copied from its snap (builder.tagListener with populateArtifactsFrom:
+/// the build pipeline runs only the aspect tasks, the tag pipeline runs - pkg's PreparePackages, PackComponents and
+/// PublishComponents - in a capsule holding the snap's artifacts), natively:
+/// - PackComponents: the snap's package repacked as the tag - its files, with the package.json of the snap's build
+///   (the pkg aspect's `pkgJson`; isolator.mergePkgJsonFromLastBuild) at the tag's version and componentId and with
+///   the tag's dependency versions for the dependencies it has. (`--ignore-last-pkg-json`: the tag's own package.json.)
+///   PreparePackages only writes the capsule's .npmignore: no report entry, and the snap's package already left out
+///   what it ignores.
+/// - PublishComponents: `npm publish <tarball> --quiet` (with a pre-release's `--tag <id>` and the pkg config's
+///   `packageManagerPublishArgs`) when the component publishes to an external registry (its pkg config has
+///   `packageJson.name` or `packageJson.publishConfig`, and not `avoidPublishToNPM`) - npm as a plain process, with
+///   the user's npm config, as legacy's Publisher runs it.
+/// The tag's builder data is then legacy's combineBuildDataFrom: these tasks' report, artifact and pkg data first, the
+/// snap's others after. Returns the packages published (`name@version`).
+fn tag_pipeline_on_copied_build(repo: &Repository, remote: &Remote, planned: &[Planned]) -> Result<Vec<String>> {
+    use crate::local_build::{now, PACK_ARTIFACT, PACK_DESCRIPTION};
+    const PKG: &str = "teambit.pkg/pkg";
+    const BUILDER: &str = "teambit.pipelines/builder";
+    let mut published = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for p in planned {
+        let mut v = Version::load(repo, &p.hash)?.ok_or_else(|| anyhow!("the Version {} vanished", p.hash))?;
+        let tag = p.tag.clone().unwrap_or_else(|| p.name.clone());
+        let name = crate::install::recorded_package_name(&v).unwrap_or_else(|| crate::deps::detect::component_package_name(&p.id));
+        let pack_start = now();
+        let mut pack_errors: Vec<String> = Vec::new();
+        let snap_builder = p.base.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(BUILDER)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+        // the package.json: the snap's build's (pkgJson), at the tag (legacy mergePkgJsonFromLastBuild)
+        let dr = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(crate::fs_version::DEP_RESOLVER_ASPECT)).map(|e| e["data"].clone()).unwrap_or(Value::Null);
+        let (deps, dev, peers) = crate::local_build::dependency_maps(&v, &dr);
+        let last = snap_builder["aspectsData"].as_array().into_iter().flatten().find(|a| a["aspectId"] == PKG).map(|a| a["data"]["pkgJson"].clone()).filter(|p| p.is_object());
+        let pj: Option<Value> = match last {
+            Some(mut pj) => {
+                pj["version"] = json!(tag);
+                if pj["componentId"].is_object() {
+                    pj["componentId"]["version"] = json!(tag);
+                }
+                for (key, current) in [("dependencies", &deps), ("devDependencies", &dev), ("peerDependencies", &peers)] {
+                    if let (Some(last), Some(cur)) = (pj[key].as_object_mut(), current.as_object()) {
+                        for (dep, range) in last.iter_mut() {
+                            if let Some(c) = cur.get(dep) {
+                                *range = c.clone();
+                            }
+                        }
+                    }
+                }
+                Some(pj)
+            }
+            None => {
+                pack_errors.push(format!("getPkgJsonFromLastBuild, unable to find pkgJson of pkg aspect for {}@{}. to workaround this, use --ignore-last-pkg-json flag", p.id, p.base_hash));
+                None
+            }
+        };
+        // the capsule legacy packs: the component's files, the snap's artifacts but the pkg aspect's (isolator
+        // getArtifacts with populateArtifactsFrom), the package.json above; less what its .npmignore leaves out
+        let mut tar: Option<(String, Vec<u8>)> = None;
+        if let Some(pj) = pj.as_ref() {
+            match capsule_entries(repo, remote, &p.id, &v, &snap_builder) {
+                Ok(mut entries) => {
+                    entries.retain(|(rel, _)| rel != "package.json");
+                    entries.push(("package.json".into(), crate::json::stringify_indent(pj, 2)?.into_bytes()));
+                    let rules = crate::local_build::npm_ignore_rules(v.env().as_deref());
+                    entries.retain(|(rel, _)| rel == "package.json" || !crate::local_build::npm_ignored(&rules, rel));
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    entries.dedup_by(|a, b| a.0 == b.0);
+                    let tar_name = format!("package-tar/{}-{tag}.tgz", name.trim_start_matches('@').replace('/', "-"));
+                    tar = Some((tar_name, crate::local_build::tarball(&entries)?));
+                }
+                Err(e) => pack_errors.push(format!("failed packing {}: {e:#}", p.id)),
+            }
+        }
+        let pack_end = now();
+        // PublishComponents
+        let pkg_config = v.value["extensions"].as_array().into_iter().flatten().find(|e| ext_id(e).as_deref() == Some(PKG)).map(|e| e["config"].clone()).unwrap_or(Value::Null);
+        let publishes = pkg_config["avoidPublishToNPM"] != true && (pkg_config["packageJson"]["name"].as_str().is_some_and(|n| !n.is_empty()) || !crate::version_builder::js_falsy(&pkg_config["packageJson"]["publishConfig"]) && !pkg_config["packageJson"]["publishConfig"].is_null());
+        let mut publish_report: Option<Value> = None;
+        let mut published_pkg: Option<String> = None;
+        if publishes && pack_errors.is_empty() {
+            let start = now();
+            let mut errors = Vec::new();
+            if let Some((tar_name, bytes)) = &tar {
+                match npm_publish(tar_name, bytes, &tag, &pkg_config) {
+                    Ok(()) => published_pkg = Some(format!("{}@{tag}", pj.as_ref().and_then(|p| p["name"].as_str()).unwrap_or(&name))),
+                    Err(e) => errors.push(e),
+                }
+            }
+            publish_report = Some(json!({ "taskId": PKG, "taskName": "PublishComponents", "taskDescription": "Publishing components to the package registry", "startTime": start, "endTime": now(), "errors": errors, "warnings": [] }));
+            failures.extend(errors.iter().map(|e| format!("{}: {e}", p.id)));
+        }
+        failures.extend(pack_errors.iter().map(|e| format!("{}: {e}", p.id)));
+        // the builder data: this run's first, then the snap's (combineBuildDataFrom)
+        let (aspect, task, artifact) = PACK_ARTIFACT;
+        let mut pipeline = vec![json!({ "taskId": aspect, "taskName": task, "taskDescription": PACK_DESCRIPTION, "startTime": pack_start, "endTime": pack_end, "errors": pack_errors, "warnings": [] })];
+        pipeline.extend(publish_report);
+        let mut artifacts: Vec<Value> = Vec::new();
+        if let Some((tar_name, bytes)) = tar {
+            let obj = RawObject::source(bytes);
+            repo.write(&obj)?;
+            artifacts.push(json!({ "name": artifact, "generatedBy": aspect, "storage": "default", "task": { "id": aspect, "name": task }, "files": [{ "relativePath": tar_name, "file": obj.hash }] }));
+        }
+        let mut pkg_data = Map::new();
+        if let Some(pj) = &pj {
+            pkg_data.insert("pkgJson".into(), pj.clone());
+        }
+        if let Some(pp) = &published_pkg {
+            pkg_data.insert("publishedPackage".into(), json!(pp));
+            published.push(pp.clone());
+        }
+        let mut aspects_data = vec![json!({ "aspectId": PKG, "data": Value::Object(pkg_data) })];
+        for a in snap_builder["artifacts"].as_array().into_iter().flatten() {
+            if !artifacts.iter().any(|x| x["task"]["id"] == a["task"]["id"] && x["task"]["name"] == a["task"]["name"] && x["name"] == a["name"]) {
+                artifacts.push(a.clone());
+            }
+        }
+        for a in snap_builder["aspectsData"].as_array().into_iter().flatten() {
+            if !aspects_data.iter().any(|x| x["aspectId"] == a["aspectId"]) {
+                aspects_data.push(a.clone());
+            }
+        }
+        for t in snap_builder["pipeline"].as_array().into_iter().flatten() {
+            if !pipeline.iter().any(|x| x["taskId"] == t["taskId"] && x["taskName"] == t["taskName"]) {
+                pipeline.push(t.clone());
+            }
+        }
+        for e in v.value["extensions"].as_array_mut().into_iter().flatten() {
+            if ext_id(e).as_deref() == Some(BUILDER) {
+                if !e["data"].is_object() {
+                    e["data"] = json!({});
+                }
+                e["data"]["pipeline"] = Value::Array(pipeline.clone());
+                e["data"]["artifacts"] = Value::Array(artifacts.clone());
+                e["data"]["aspectsData"] = Value::Array(aspects_data.clone());
+            }
+        }
+        repo.write_compressed(&p.hash, &RawObject::json(ObjectType::Version, p.hash.clone(), &v.value)?.compress()?)?;
+    }
+    if !failures.is_empty() {
+        bail!("the tag pipeline failed:\n{}", failures.join("\n"));
+    }
+    Ok(published)
+}
+
+/// The files of the capsule legacy packs a tag from (populateArtifactsFrom): the Version's own files and the files
+/// of the snap's artifacts but the pkg aspect's (the snap's package), fetched from the component's scope when the
+/// scope doesn't have them.
+fn capsule_entries(repo: &Repository, remote: &Remote, id: &ComponentId, v: &Version, snap_builder: &Value) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut wanted: Vec<(String, String)> = v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();
+    for a in snap_builder["artifacts"].as_array().into_iter().flatten() {
+        if a["generatedBy"] == "teambit.pkg/pkg" || a["task"]["id"] == "teambit.pkg/pkg" {
+            continue;
+        }
+        for f in a["files"].as_array().into_iter().flatten() {
+            if let (Some(rel), Some(h)) = (f["relativePath"].as_str(), f["file"].as_str()) {
+                wanted.push((rel.to_string(), h.to_string()));
+            }
+        }
+    }
+    let missing: Vec<String> = wanted.iter().filter(|(_, h)| !repo.has(h)).map(|(_, h)| h.clone()).collect();
+    if !missing.is_empty() {
+        crate::import::fetch_objects_into(repo, remote, &id.scope, None, &missing).with_context(|| format!("fetching the artifacts of {id}"))?;
+    }
+    wanted
+        .into_iter()
+        .map(|(rel, h)| Ok((rel.clone(), repo.load(&h)?.ok_or_else(|| anyhow!("the file {rel} ({h}) isn't in the scope"))?.body)))
+        .collect()
+}
+
+/// legacy's Publisher.publishOneCapsule: `npm publish <tarball> --quiet`, a pre-release's identifier as its dist-tag,
+/// then the pkg config's `packageManagerPublishArgs` - run where the tarball is, with the user's npm config.
+fn npm_publish(tar_name: &str, bytes: &[u8], tag: &str, pkg_config: &Value) -> std::result::Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("bitx-publish-{}", uuid::Uuid::new_v4().simple()));
+    let file = tar_name.rsplit('/').next().unwrap_or(tar_name).to_string();
+    let run = || -> std::result::Result<(), String> {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(&file), bytes).map_err(|e| e.to_string())?;
+        let mut args: Vec<String> = vec!["publish".into(), file.clone(), "--quiet".into()];
+        // (getTagFlagForPreRelease: a pre-release whose first identifier isn't numeric)
+        if let Some(id) = Semver::parse(tag).and_then(|s| s.pre.first().cloned()).filter(|id| id.parse::<u64>().is_err()) {
+            args.extend(["--tag".to_string(), id]);
+        }
+        for a in pkg_config["packageManagerPublishArgs"].as_array().into_iter().flatten().filter_map(|a| a.as_str()) {
+            args.extend(a.split(' ').filter(|s| !s.is_empty()).map(String::from));
+        }
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        crate::progress::log(&format!("_tag: {npm} {} at {}", args.join(" "), dir.display()));
+        let out = std::process::Command::new(npm).args(&args).current_dir(&dir).stdin(std::process::Stdio::null()).output().map_err(|e| format!("failed running npm {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!("failed running npm {} at {}: {}{}", args.join(" "), dir.display(), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(())
+    };
+    let r = run();
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
