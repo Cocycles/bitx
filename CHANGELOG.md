@@ -61,8 +61,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   versions are written into one tree for all the dependents - each changed dependency's old version once, not once
   per dependent importing it - and written, read and removed off the way in parallel; the dependents' current APIs
   and imports are read in parallel; and the TypeScript pass answers its repeated questions about a type once. On a
-  design-system workspace, a tag taking 76 dependents along went from over three minutes to about fifteen seconds,
-  one taking 120 from about ten minutes to about thirty. The bumps, and what the tag says of them, are the same.
+  design-system workspace, a tag taking 76 dependents along went from over two minutes to about 13 seconds, one
+  taking 120 from over eight minutes to about 20. The bumps, and what the tag says of them, are the same.
 - `install` goes through bit.cloud's registry by default, as legacy Bit does (`installFromBitDevRegistry`, default
   `true`): when the default registry is unset or npm's, bit.cloud's registry (or the `registry` in Bit's config)
   takes its place and serves npm's packages too, with your bit.cloud token sent to it when you're logged in, and
