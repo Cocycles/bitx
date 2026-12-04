@@ -342,8 +342,126 @@ fn main_to_lane_with_file_conflicts_reports_them_and_does_not_export() {
     assert_eq!(lane_head_in(&h, &remote, &format!("{R}/dev"), "comp2"), comp2_on_lane);
 }
 
+/// merge from scope, main to lane when they are diverged (legacy's e2e): the merge snap has two parents, main's and
+/// the lane's, and `--push` exports it
 #[test]
-fn main_to_lane_diverged_without_conflicts_is_refused() {
+fn main_to_lane_diverged_is_merge_snapped_and_pushed() {
+    let h = Helper::with_remote(R);
+    populate(&h, 2, "");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.bit("snap --unmodified -m first-snap-on-lane-dev");
+    let comp2_on_lane = head_of_lane(&h, "dev", "comp2");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.bit("tag --unmodified -m second-tag-on-main");
+    h.bit("tag --unmodified -m third-tag-on-main");
+    h.bit("export");
+    let (comp1_on_main, comp2_on_main) = (head(&h, "comp1"), head(&h, "comp2"));
+    let b = bare(&h, "bare-merge");
+    let (ok, out) = merge_json(&h, &b, &["main", &format!("{R}/dev"), "--push"]);
+    assert!(ok, "{out}");
+    let lane = format!("{R}/dev");
+    let (comp1_now, comp2_now) = (lane_head_in(&h, &b, &lane, "comp1"), lane_head_in(&h, &b, &lane, "comp2"));
+    assert_ne!(comp1_now, comp1_on_main);
+    assert_ne!(comp2_now, comp2_on_main);
+    let v = object_in(&h, &b, &comp2_now);
+    assert_eq!(parents(&v), [comp2_on_lane.clone(), comp2_on_main.clone()], "{v}");
+    assert_eq!(v["log"]["message"], format!("merge {R}/main"), "{v}");
+    // the merged dependency: comp2 at its merge snap
+    assert_eq!(object_in(&h, &b, &comp1_now)["dependencies"][0]["id"]["version"], comp2_now.as_str());
+    let mut snapped = strs(&out["snappedIds"]);
+    snapped.sort();
+    assert_eq!(snapped, [format!("{R}/comp1@{comp1_now}"), format!("{R}/comp2@{comp2_now}")], "{out}");
+    let mut merged = strs(&out["mergedNow"]);
+    merged.sort();
+    assert_eq!(merged, snapped);
+    assert_eq!(out["autoSnappedIds"], json!([]));
+    let remote = h.root.join(R);
+    assert_eq!(lane_head_in(&h, &remote, &lane, "comp1"), comp1_now);
+    assert_eq!(lane_head_in(&h, &remote, &lane, "comp2"), comp2_now);
+    // the lane's history: the merge, then the snap
+    let hist = lane_history_in(&h, &remote, &lane);
+    let messages: Vec<&str> = hist["history"].as_object().unwrap().values().filter_map(|e| e["log"]["message"].as_str()).collect();
+    assert!(messages.contains(&"merge from \"bare-merge/main\"") && messages.contains(&"snap"), "{messages:?}");
+}
+
+/// a diverged component's dependents on the lane, direct and through another lane component, are snapped along with
+/// it and pushed with the lane
+#[test]
+fn main_to_lane_diverged_snaps_the_dependents_on_the_lane() {
+    let h = Helper::with_remote(R);
+    populate(&h, 3, "");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.bit("snap --unmodified");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.bit("tag comp3 --unmodified --skip-auto-tag");
+    h.bit("export");
+    let b = bare(&h, "bare-merge");
+    let (ok, out) = merge_json(&h, &b, &["main", &format!("{R}/dev"), "--push"]);
+    assert!(ok, "{out}");
+    let lane = format!("{R}/dev");
+    let heads: Vec<String> = ["comp1", "comp2", "comp3"].iter().map(|c| lane_head_in(&h, &b, &lane, c)).collect();
+    assert_eq!(out["snappedIds"], json!([format!("{R}/comp3@{}", heads[2])]), "{out}");
+    assert_eq!(out["autoSnappedIds"], json!([format!("{R}/comp2@{}", heads[1]), format!("{R}/comp1@{}", heads[0])]), "{out}");
+    let comp2 = object_in(&h, &b, &heads[1]);
+    assert_eq!(comp2["log"]["message"], "bump dependencies versions");
+    assert_eq!(comp2["dependencies"][0]["id"]["version"], heads[2].as_str());
+    assert_eq!(object_in(&h, &b, &heads[0])["dependencies"][0]["id"]["version"], heads[1].as_str());
+    let remote = h.root.join(R);
+    for (c, hd) in ["comp1", "comp2", "comp3"].iter().zip(&heads) {
+        assert_eq!(&lane_head_in(&h, &remote, &lane, c), hd);
+    }
+}
+
+/// `--build` builds the merge snaps (as sign does, `--partial`: what bitx builds natively); a build that fails leaves no
+/// merge snap, reports legacy's merge-snap error and exports nothing
+#[test]
+fn main_to_lane_diverged_build() {
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("add comp1");
+    h.bit("tag");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const one: number = 1; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("snap");
+    let on_lane = head_of_lane(&h, "dev", "comp1");
+    h.bit("export");
+    sw(&h, "switch main -x");
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
+    h.bit("tag");
+    h.bit("export");
+    let lane = format!("{R}/dev");
+    let b = bare(&h, "bare-merge");
+    let (ok, out) = run_in(&h, &b, &["_merge-lane", "main", &lane, "--build", "--partial"], &[]);
+    assert!(ok, "{out}");
+    assert!(out.contains("the following 1 components were snapped"), "{out}");
+    let head = lane_head_in(&h, &b, &lane, "comp1");
+    let v = object_in(&h, &b, &head);
+    assert_ne!(v["buildStatus"], "pending", "{v}");
+    let builder = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").unwrap();
+    assert!(builder["data"]["pipeline"].is_array(), "{builder}");
+    let content = String::from_utf8(Command::new(bin()).args(["cat-object", v["files"][0]["file"].as_str().unwrap(), "--scope", &b.display().to_string()]).env("HOME", h.root.join("home")).output().unwrap().stdout).unwrap();
+    assert_eq!(content, "export const one: number = 1; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
+    // without --partial, the env's pipeline isn't fully native here: the build fails, the merge snap isn't kept
+    let b2 = bare(&h, "bare-merge-2");
+    let (ok, out) = run_in(&h, &b2, &["_merge-lane", "main", &lane, "--build", "--push"], &[]);
+    assert!(ok, "{out}");
+    assert!(out.contains("the following error was thrown while snapping the components:"), "{out}");
+    assert!(!out.contains("successfully exported"), "{out}");
+    assert_eq!(lane_head_in(&h, &b2, &lane, "comp1"), on_lane);
+    assert_eq!(lane_head_in(&h, &h.root.join(R), &lane, "comp1"), on_lane);
+}
+
+/// an aspect whose data both sides changed (here: the env set on main) needs the aspects loaded to calculate it, which
+/// a bare scope does with Bit's runtime: refused before anything changes
+#[test]
+fn main_to_lane_diverged_with_aspect_data_conflicts_is_refused() {
     let h = Helper::with_remote(R);
     populate(&h, 1, "");
     h.bit("tag");
@@ -352,14 +470,15 @@ fn main_to_lane_diverged_without_conflicts_is_refused() {
     h.bit("snap --unmodified");
     h.bit("export");
     sw(&h, "switch main -x");
-    h.bit("tag --unmodified");
+    h.bit("env set comp1 teambit.react/react");
+    h.bit("tag");
     h.bit("export");
     let b = bare(&h, "bare-merge");
     let before = lane_head_in(&h, &h.root.join(R), &format!("{R}/dev"), "comp1");
     let (ok, err) = merge_json(&h, &b, &["main", &format!("{R}/dev"), "--push"]);
-    assert!(!ok);
+    assert!(!ok, "{err}");
     assert_eq!(err["code"], 1);
-    assert!(err["error"].as_str().unwrap().contains("need a merge snap"), "{err}");
+    assert!(err["error"].as_str().unwrap().contains("the data of these aspects changed on both sides"), "{err}");
     assert_eq!(lane_head_in(&h, &h.root.join(R), &format!("{R}/dev"), "comp1"), before);
 }
 

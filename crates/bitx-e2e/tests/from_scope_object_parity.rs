@@ -337,3 +337,162 @@ fn merge_lane_not_up_to_date_matches_legacy() {
     let t = merge_legacy(&h, &lb, &theirs, &format!("{R}/dev"), "main", &[]);
     assert_eq!(o, t);
 }
+
+// `_merge-lane main <lane>` with diverged components and no conflicts: legacy's merge snaps (snapFromScope with the
+// merged config and dependencies) and the lane's components snapped along. The new versions' hashes are random: each
+// side's are replaced by a name before comparing (in the JSON, the lane, the Versions and their edges).
+
+/// The lane `remote-scope/dev` of the scope `dir` after a merge: (the lane, each component's head Version with its
+/// edges, normalized, by name, the history entries) with the new versions' hashes named `<new:name>`.
+fn merged_lane(h: &Helper, dir: &Path, before: &Value, out: &Value) -> (Value, Value, Vec<Value>, Value) {
+    let d = dir.display().to_string();
+    let lane = json_of(h, dir, &["cat-lane", "remote-scope/dev", "--scope", &d]);
+    let old: Vec<String> = before["components"].as_array().unwrap().iter().map(|c| c["head"].as_str().unwrap().to_string()).collect();
+    let mut names: Vec<(String, String)> = Vec::new();
+    let mut versions = serde_json::Map::new();
+    for c in lane["components"].as_array().unwrap() {
+        let (name, head) = (c["id"]["name"].as_str().unwrap().to_string(), c["head"].as_str().unwrap().to_string());
+        if !old.contains(&head) {
+            names.push((head.clone(), format!("<new:{name}>")));
+        }
+        let mut v = object_normalized(h, dir, &head);
+        let edges = v["flattenedEdgesRef"].as_str().map(|r| json_of(h, dir, &["cat-object", r, "--scope", &d])).unwrap_or(Value::Null);
+        let o = v.as_object_mut().unwrap();
+        for k in ["flattenedEdgesRef", "bitVersion", "batchId"] {
+            if o.contains_key(k) {
+                o.insert(k.into(), json!("<normalized>"));
+            }
+        }
+        v["log"]["date"] = json!("<now>");
+        if v["origin"]["lane"].is_object() {
+            v["origin"]["lane"]["hash"] = json!("<lane>");
+        }
+        versions.insert(name, json!({ "version": v, "edges": edges }));
+    }
+    let rename = |v: Value| -> Value {
+        let mut s = serde_json::to_string(&v).unwrap();
+        for (hash, name) in &names {
+            s = s.replace(hash, name);
+        }
+        serde_json::from_str(&s).unwrap()
+    };
+    let mut lane = lane;
+    lane["log"] = json!("<normalized>");
+    let hist: Vec<Value> = lane_history(h, dir, "remote-scope/dev").into_iter().map(&rename).collect();
+    (rename(lane), rename(Value::Object(versions)), hist, rename(out.clone()))
+}
+
+fn diverged_parity(h: &Helper, lb: &Path) {
+    let (ours, theirs) = (bare(h, "bitx-scope"), bare(h, "legacy-scope"));
+    let before = json_of(h, &h.root.join(R), &["cat-lane", "remote-scope/dev", "--scope", &h.root.join(R).display().to_string()]);
+    let o = merge_bitx(h, &ours, &["main", "remote-scope/dev"]);
+    let t = merge_legacy(h, lb, &theirs, "main", "remote-scope/dev", &[]);
+    assert!(!o["snappedIds"].as_array().unwrap().is_empty(), "{o}");
+    let (lo, vo, ho, oo) = merged_lane(h, &ours, &before, &o);
+    let (lt, vt, ht, ot) = merged_lane(h, &theirs, &before, &t);
+    assert_eq!(oo, ot, "the --json data");
+    assert_eq!(lo, lt, "the lane");
+    for (name, ov) in vo.as_object().unwrap() {
+        let tv = &vt[name];
+        let keys = |v: &Value| v["version"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(ov), keys(tv), "{name}: the fields, in order");
+        assert_eq!(ov["version"], tv["version"], "{name}'s Version");
+        assert_eq!(ov["edges"], tv["edges"], "{name}'s flattened edges");
+    }
+    let norm = |mut v: Vec<Value>, name: &str| {
+        for e in v.iter_mut() {
+            if let Some(m) = e["log"]["message"].as_str() {
+                e["log"]["message"] = json!(m.replace(name, "<bare>"));
+            }
+        }
+        v
+    };
+    assert_eq!(norm(ho, "bitx-scope"), norm(ht, "legacy-scope"), "the LaneHistory");
+}
+
+fn two_comps(h: &Helper) {
+    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two + 1;\n");
+    h.write("comp2/index.ts", "export const two: number = 2;\n");
+    h.bit("add comp1");
+    h.bit("add comp2");
+    h.bit("link");
+}
+
+#[test]
+fn merge_main_to_lane_diverged_dependencies_match_legacy() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = Helper::with_remote(R);
+    two_comps(&h);
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.bit("snap comp1 --unmodified --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    h.bit("tag --unmodified --skip-build -m second-tag-on-main");
+    h.bit("export");
+    diverged_parity(&h, &lb);
+}
+
+#[test]
+fn merge_main_to_lane_diverged_files_match_legacy() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("add comp1");
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.write("comp1/index.ts", "export const one: number = 1; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base';\n");
+    h.bit("snap --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    h.write("comp1/index.ts", "export const one: number = 1;\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
+    h.bit("tag --skip-build -m on-main");
+    h.bit("export");
+    diverged_parity(&h, &lb);
+}
+
+#[test]
+fn merge_main_to_lane_diverged_new_dependency_matches_legacy() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "export const one: number = 1;\n");
+    h.bit("add comp1");
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.bit("snap comp1 --unmodified --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    h.write("comp3/index.ts", "export const three: number = 3;\n");
+    h.bit("add comp3");
+    h.write("comp1/index.ts", "import { three } from '@remote-scope/comp3';\nexport const one: number = three - 2;\n");
+    h.bit("link");
+    h.bit("tag --skip-build -m new-dep-on-main");
+    h.bit("export");
+    diverged_parity(&h, &lb);
+}
+
+#[test]
+fn merge_main_to_lane_diverged_snaps_the_lane_dependents_as_legacy() {
+    let Some(lb) = legacy_bit() else { return eprintln!("skipped: BITX_LEGACY_BIT isn't set") };
+    let h = Helper::with_remote(R);
+    h.write("comp1/index.ts", "import { two } from '@remote-scope/comp2';\nexport const one: number = two - 1;\n");
+    h.write("comp2/index.ts", "import { three } from '@remote-scope/comp3';\nexport const two: number = three - 1;\n");
+    h.write("comp3/index.ts", "export const three: number = 3;\n");
+    for c in ["comp1", "comp2", "comp3"] {
+        h.bit(&format!("add {c}"));
+    }
+    h.bit("link");
+    h.bit("tag --skip-build");
+    h.bit("export");
+    h.bit("lane create dev");
+    h.bit("snap --unmodified --skip-build -m on-lane");
+    h.bit("export");
+    h.bit("switch main -x");
+    h.write("comp3/index.ts", "export const three: number = 3; // on-main\n");
+    h.bit("tag comp3 --skip-build --skip-auto-tag -m comp3-on-main");
+    h.bit("export");
+    diverged_parity(&h, &lb);
+}

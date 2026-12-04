@@ -2425,7 +2425,7 @@ pub fn tag_from_scope(data: &str, opts: &bit_core::from_scope::TagFromScopeOptio
 /// `--json` prints legacy's `data` (`mergedNow`, `mergedPreviously`, ...) or, when the merge fails, `{ code: 1,
 /// error }` with exit code 1 - only that JSON on stdout. Without it, legacy's report.
 #[allow(clippy::too_many_arguments)]
-pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<String>, title: Option<String>, title_base64: Option<String>, push: bool, keep_readme: bool, no_squash: bool, include_deps: bool, json: bool) -> Result<()> {
+pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<String>, title: Option<String>, title_base64: Option<String>, push: bool, build: bool, partial: bool, keep_readme: bool, no_squash: bool, include_deps: bool, json: bool) -> Result<()> {
     use base64::Engine;
     if include_deps && pattern.is_none() {
         anyhow::bail!("\"--include-deps\" flag is relevant only for --pattern flag");
@@ -2440,7 +2440,9 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     };
     // legacy's --json handler doesn't pass the title on (the report does)
     let snap_message = if json { None } else { decoded.or(title) };
-    let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message };
+    // (nor --build)
+    let build = build && !json;
+    let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message, build, partial };
     let run = || -> Result<bit_core::merge_lane_scope::MergeFromScopeResult> {
         let scope = std::env::current_dir()?;
         bit_core::merge_lane_scope::merge_from_scope(&scope, &Remote::new(), &opts)
@@ -2467,12 +2469,21 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
     if !r.merged_now.is_empty() {
         blocks.push(format!("{}\n{}", st.green(&format!("successfully merged {} components from {from} to {to_name}", r.merged_now.len())), r.merged_now.join("\n")));
     }
+    if !r.snapped_ids.is_empty() {
+        blocks.push(format!("{}{}", st.bold(&format!("the following {} components were snapped\n", r.snapped_ids.len())), r.snapped_ids.join("\n")));
+    }
+    if !r.auto_snapped_ids.is_empty() {
+        blocks.push(format!("{}{}", st.bold(&format!("the following {} components were auto snapped\n", r.auto_snapped_ids.len())), r.auto_snapped_ids.join("\n")));
+    }
     if !r.unmerged.is_empty() {
         blocks.push(format!("{}\n{}", st.bold(&format!("the following {} components were not merged", r.unmerged.len())), r.unmerged.iter().map(|(id, reason)| format!("{id} ({reason})")).collect::<Vec<_>>().join("\n")));
     }
     if !r.conflicts.is_empty() {
         let list: Vec<String> = r.conflicts.iter().map(|c| format!("{} (files: {}) (config: {})", c.id, if c.files.is_empty() { "N/A".to_string() } else { c.files.join(", ") }, c.config)).collect();
         blocks.push(format!("{}\n{}", st.bold(&format!("the following {} components have conflicts, the merge was not completed", r.conflicts.len())), list.join("\n")));
+    }
+    if let Some(e) = &r.merge_snap_error {
+        blocks.push(format!("{}\n{}", st.bold("the following error was thrown while snapping the components:"), st.red(e)));
     }
     if let Some(e) = r.export.as_ref().filter(|e| !e.exported.is_empty()) {
         blocks.push(format!("{}\n{}", st.bold(&format!("successfully exported {} components", e.exported.len())), e.exported.join("\n")));

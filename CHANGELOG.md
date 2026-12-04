@@ -6,6 +6,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- `_merge-lane main <lane>` (Bit Cloud's "update from main") merges diverged components without conflicts, as
+  legacy does from a bare scope: a merge snap of each (its files 3-way merged, the merged config and dependencies,
+  dependencies on lane components at the lane's versions, `merge <source>` as the message, the lane's and main's
+  heads as parents), and the lane's components depending on them snapped along (`bump dependencies versions`). The
+  `--json` output lists them in `snappedIds` and `autoSnappedIds`, `--push` exports them with the lane, and
+  `--build` builds them natively as `sign` does; a failed build keeps none of them (legacy's `mergeSnapError`, and
+  nothing is exported). A merge where an aspect's data changed on both sides, which legacy calculates again by
+  loading the aspects, is still refused.
+
 ## [0.1.0-alpha.17] - 2026-12-04
 
 ### Added

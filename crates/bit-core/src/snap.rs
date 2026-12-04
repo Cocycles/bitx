@@ -2692,7 +2692,7 @@ fn env_of_extensions(exts: &[Value]) -> Option<String> {
 
 /// The builder's `plannedTasks`: reuse the parent's when it had planned tasks; otherwise rebuild the plan
 /// from the tasks it executed (bit.cloud recomputes the plan when it builds).
-fn planned_tasks(_repo: &Repository, data: &Value) -> Value {
+pub(crate) fn planned_tasks(_repo: &Repository, data: &Value) -> Value {
     if let Some(p) = data.get("plannedTasks") {
         return p.clone();
     }
