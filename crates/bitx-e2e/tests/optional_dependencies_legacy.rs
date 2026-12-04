@@ -386,7 +386,7 @@ fn show_marks_optional_dependencies() {
 #[test]
 fn optional_dependencies_in_the_built_package_json() {
     let h = setup();
-    h.bit("build button");
+    h.bit("build --dir build button");
     let pkg = built_package_json(&h, &format!("@{R}/button"));
     assert_eq!(pkg["optionalDependencies"], json!({ "is-odd": "3.0.1" }), "{pkg}");
     assert_eq!(pkg["peerDependenciesMeta"], json!({ "react": { "optional": true } }), "{pkg}");

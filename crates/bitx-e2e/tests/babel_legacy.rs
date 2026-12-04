@@ -182,7 +182,7 @@ fn the_dist_file_runs() {
 #[ignore = "by design: bitx has no local capsules (bitx build builds each component isolated under build/<name>; the capsule pipeline runs on Ripple CI)"]
 fn build_generates_the_dists_on_the_capsule() {
     let h = setup();
-    h.bit("build");
+    h.bit("build --dir build");
     let capsule = h.path("build/bar");
     assert!(capsule.join("dist").is_dir());
     assert!(capsule.join("dist/foo.js").is_file());

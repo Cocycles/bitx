@@ -2545,7 +2545,9 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     let (core, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = selected.iter().copied().partition(|e| core_env(e).is_some());
     // (manifest mode: a repo's own build/ folder is often its output or source - the env pipeline's goes with the
     // other tools' caches)
-    let out = dir.unwrap_or_else(|| if ws.is_manifest_mode() { ws.root.join("node_modules").join(".cache").join("bitx").join("build") } else { ws.root.join("build") });
+    // outside the workspace's own files, as legacy builds in its capsules (a build/ there showed in git, in searches and
+    // to tools scanning the workspace); `--dir build` puts it where it was
+    let out = dir.unwrap_or_else(|| if ws.is_manifest_mode() { ws.root.join("node_modules").join(".cache").join("bitx").join("build") } else { bit_core::build_pipeline::capsules_root(&ws).join("build") });
     let started = Instant::now();
     let mut failed = 0;
     let mut header_printed = false;

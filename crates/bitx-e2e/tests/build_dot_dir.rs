@@ -21,7 +21,7 @@ fn a_workspace_in_a_dot_directory_copies_docs_files_to_dist_and_previews_them() 
     h.bit("add hello");
     h.bit("env set hello teambit.mdx/mdx");
     h.bit("install");
-    let r = h.run("build hello --unmodified");
+    let r = h.run("build --dir build hello --unmodified");
     assert!(r.ok, "{}", r.out);
     assert!(r.out.contains("GeneratePreview"), "no preview task in the build:\n{}", r.out);
     assert_eq!(h.read("build/hello/dist/hello.docs.mdx"), DOCS, "the docs file goes to dist as it is");

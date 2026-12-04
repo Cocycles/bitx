@@ -1835,7 +1835,7 @@ enum Cmd {
     Build {
         /// components to build (default: the new and modified ones, their dependents and dependencies)
         ids: Vec<String>,
-        /// build directory (default: build/)
+        /// build directory (default: outside the workspace, beside its capsules in the cache; the run says where)
         #[arg(long)]
         dir: Option<PathBuf>,
         /// include unmodified components (by default, only new and modified components are built)

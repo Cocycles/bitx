@@ -883,7 +883,7 @@ fn plus_peer_of_a_dependent_resolves_in_the_built_manifest() {
     set_empty_env(&h);
     empty_env_peer(&h, &format!("@{R}/comp2"), "+", "^0.0.1");
     h.bit("env set comp1 empty-env");
-    h.bit("build");
+    h.bit("build --dir build");
     let pkg = built_package_json(&h, &format!("@{R}/comp1"));
     // "+" resolved to "^0.0.1" (the supportedRange with comp2's actual version)
     assert_eq!(pkg["peerDependencies"][format!("@{R}/comp2")], "^0.0.1", "{pkg}");

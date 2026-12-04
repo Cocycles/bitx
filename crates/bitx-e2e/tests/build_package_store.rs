@@ -42,13 +42,13 @@ fn workspace_with_a_transitive_type() -> Helper {
 #[test]
 fn build_names_an_inferred_type_from_a_package_reached_through_another() {
     let h = workspace_with_a_transitive_type();
-    let out = h.run("build");
+    let out = h.run("build --dir build");
     assert!(out.ok && !out.out.contains("TS2742"), "{}", out.out);
     let dts = fs::read_to_string(h.path("build/comp1/dist/index.d.ts")).unwrap();
     assert!(dts.contains("@ci/shape"), "{dts}");
     // a second build reuses the store and builds the same
     let _ = fs::remove_dir_all(h.path("build"));
-    let again = h.run("build");
+    let again = h.run("build --dir build");
     assert!(again.ok, "{}", again.out);
     assert_eq!(fs::read_to_string(h.path("build/comp1/dist/index.d.ts")).unwrap(), dts);
 }
@@ -92,6 +92,6 @@ fn build_warns_about_an_env_bit_cannot_load() {
     set_bitmap_config(&h, "node-env", json!({ "teambit.envs/env": {} }));
     h.bit(&format!("env set comp1 {R}/node-env"));
     h.bit("install");
-    let out = h.run("build");
+    let out = h.run("build --dir build");
     assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
 }

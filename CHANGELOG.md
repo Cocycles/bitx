@@ -74,6 +74,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- `build` writes its output outside the workspace in a .bitmap workspace, beside the workspace's capsules in the cache
+  (as legacy builds in its capsules), instead of a `build/` folder that showed in git, in searches and to tools
+  scanning the workspace. The run prints where; `--dir build` keeps the old place.
 - `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
   1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
   cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,

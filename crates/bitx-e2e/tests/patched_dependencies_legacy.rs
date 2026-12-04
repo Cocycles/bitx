@@ -114,7 +114,7 @@ fn patch_applied_in_workspace() {
 #[ignore = "bitx missing: patchedDependencies (neither the workspace install nor the build's capsule install applies it)"]
 fn patch_applied_in_capsule() {
     let h = patched_ws();
-    h.bit("build");
+    h.bit("build --dir build");
     let capsule = h.path("build/comp1");
     let resolved: Option<PathBuf> = capsule
         .ancestors()

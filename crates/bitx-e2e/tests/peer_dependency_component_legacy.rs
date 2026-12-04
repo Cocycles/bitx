@@ -133,7 +133,7 @@ fn set_peer(range: &str) -> (Helper, Run) {
     h.populate_in(R, 2);
     h.bit(&format!("set-peer comp2 {range}"));
     h.bit("install");
-    let build = h.run("build");
+    let build = h.run("build --dir build");
     (h, build)
 }
 
@@ -141,7 +141,7 @@ fn set_peer(range: &str) -> (Helper, Run) {
 fn set_peer_snapped(range: &str) -> (Helper, Run) {
     let (h, _) = set_peer(range);
     h.bit("snap");
-    let build = h.run("build");
+    let build = h.run("build --dir build");
     (h, build)
 }
 
@@ -208,7 +208,7 @@ fn unset_peer_removes_the_config() {
     h.bit("deps set comp2 is-odd@1.0.0");
     h.bit("unset-peer comp2");
     h.bit("snap");
-    let _ = h.run("build");
+    let _ = h.run("build --dir build");
     let comp = cat(&h, "comp2@latest");
     let config = cat_dr(&comp)["config"].clone();
     assert!(config.get("peer").is_none(), "{config}");
@@ -273,7 +273,7 @@ fn set_peer_existing() -> (Helper, Run) {
     h.bit("snap");
     h.bit("set-peer comp2 0");
     h.bit("install");
-    let build = h.run("build");
+    let build = h.run("build --dir build");
     (h, build)
 }
 
