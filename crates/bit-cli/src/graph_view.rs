@@ -299,7 +299,9 @@ fn model(ws: &Workspace, include_dependencies: bool) -> Result<Model> {
 /// `include_dependencies`.
 fn nodes_and_edges(ws: &Workspace, include_dependencies: bool) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
     let remote = bit_core::remote::Remote::new();
-    let g = bit_core::comp_graph::DepsGraph::build_workspace(ws, &remote)?;
+    // the workspace components only: what's outside it isn't walked (its recorded graphs fetched and read), as
+    // none of it is shown
+    let g = if include_dependencies { bit_core::comp_graph::DepsGraph::build_workspace(ws, &remote)? } else { bit_core::comp_graph::DepsGraph::build_workspace_local(ws, &remote)? };
     let local: Option<HashSet<String>> = (!include_dependencies).then(|| ws.bitmap().map(|b| b.entries.iter().map(|e| e.id_with_version()).collect())).transpose()?;
     let keep = |n: &str| local.as_ref().is_none_or(|l| l.contains(n));
     let nodes: Vec<String> = g.nodes.iter().filter(|n| keep(n)).cloned().collect();
