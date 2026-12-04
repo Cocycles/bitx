@@ -36,6 +36,8 @@ fn packages() -> Vec<Pkg> {
         Pkg { name: "pl-dep-b", version: "1.1.0", extra: json!({}) },
         Pkg { name: "pl-dep-a", version: "1.0.0", extra: json!({ "dependencies": { "pl-dep-b": "^1.0.0" } }) },
         Pkg { name: "@pl/peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-dep-b": "^1.0.0" } }) },
+        Pkg { name: "pl-major", version: "1.0.0", extra: json!({}) },
+        Pkg { name: "pl-major", version: "2.0.0", extra: json!({}) },
     ]
 }
 
@@ -381,4 +383,38 @@ fn without_the_setting_no_pnpm_lock_is_written() {
     assert!(!h.path("pnpm-lock.yaml").exists());
     assert!(!out.contains(WARNING), "{out}");
     assert!(h.path("bit.lock").is_file());
+}
+
+/// A manifest-mode pnpm workspace adopted from its own pnpm-lock.yaml: most packages use pl-major 2 (the root's), one
+/// pins 1 - it gets its own 1 in its node_modules on the first install (the plan after the adoption places it), as
+/// pnpm laid it out
+#[test]
+fn an_adopted_pnpm_lock_keeps_a_packages_own_major() {
+    let h = Helper::new();
+    let (url, integrities) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    for (dir, range) in [("a", "^2.0.0"), ("b", "^2.0.0"), ("old", "^1.0.0")] {
+        h.write(&format!("packages/{dir}/package.json"), &json!({ "name": format!("@acme/{dir}"), "version": "1.0.0", "main": "index.js", "dependencies": { "pl-major": range } }).to_string());
+        h.write(&format!("packages/{dir}/index.js"), "module.exports = require('pl-major');\n");
+    }
+    let i1 = &integrities["pl-major@1.0.0"];
+    let i2 = &integrities["pl-major@2.0.0"];
+    h.write(
+        "pnpm-lock.yaml",
+        &format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {{}}\n\n  packages/a:\n    dependencies:\n      pl-major:\n        specifier: ^2.0.0\n        version: 2.0.0\n\n  packages/b:\n    dependencies:\n      pl-major:\n        specifier: ^2.0.0\n        version: 2.0.0\n\n  packages/old:\n    dependencies:\n      pl-major:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  pl-major@1.0.0:\n    resolution: {{integrity: {i1}}}\n\n  pl-major@2.0.0:\n    resolution: {{integrity: {i2}}}\n\nsnapshots:\n\n  pl-major@1.0.0: {{}}\n\n  pl-major@2.0.0: {{}}\n"
+        ),
+    );
+    h.bit("init --manifest");
+    h.bit("install");
+    let version_from = |dir: &str| -> String {
+        let out = std::process::Command::new("node").current_dir(h.ws.join(format!("packages/{dir}"))).args(["-p", "require('pl-major/package.json').version"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(version_from("a"), "2.0.0");
+    assert_eq!(version_from("old"), "1.0.0", "the package pinning ^1 gets its own 1.0.0");
 }

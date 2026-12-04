@@ -338,7 +338,10 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     // adopted from pnpm-lock.yaml: its peer choices are pnpm's, which bit.lock's own resolution then
     // revisits - plan once more from the bit.lock just written, so one install lands where every next
     // one stays (else the second install would change node_modules again)
-    let mut second = install_once(ws, remote, Force::No, legacy_roots, frozen, accept_registry_integrity, false)?;
+    // (planned for real: the first pass's fingerprint can match already, and the fast path then skips what only this
+    // plan does - a component's own version where the root's doesn't fit it: a package pinning next@15 beside the
+    // root's 16)
+    let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false)?;
     second.seeded_from = first.seeded_from;
     second.adopted_pnpm_edits = first.adopted_pnpm_edits;
     second.pnpm_lock_written |= first.pnpm_lock_written;
