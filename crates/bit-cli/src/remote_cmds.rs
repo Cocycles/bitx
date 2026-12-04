@@ -2415,6 +2415,66 @@ pub fn tag_from_scope(data: &str, opts: &bit_core::from_scope::TagFromScopeOptio
     Ok(())
 }
 
+/// `bitx _merge-lane <from> [to]` (legacy's private MergeLaneFromScopeCmd, what Bit Cloud's change requests run):
+/// `--json` prints legacy's `data` (`mergedNow`, `mergedPreviously`, ...) or, when the merge fails, `{ code: 1,
+/// error }` with exit code 1 - only that JSON on stdout. Without it, legacy's report.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<String>, title: Option<String>, title_base64: Option<String>, push: bool, keep_readme: bool, no_squash: bool, include_deps: bool, json: bool) -> Result<()> {
+    use base64::Engine;
+    if include_deps && pattern.is_none() {
+        anyhow::bail!("\"--include-deps\" flag is relevant only for --pattern flag");
+    }
+    // (legacy's report checks it; its --json handler goes on and fails merging main into main)
+    if !json && from == "main" && to.is_none() {
+        anyhow::bail!("to merge from the main lane, specify the target lane");
+    }
+    let decoded = match title_base64 {
+        Some(t) => Some(String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(t.trim()).map_err(|e| anyhow::anyhow!("--title-base64: {e}"))?).into_owned()),
+        None => None,
+    };
+    // legacy's --json handler doesn't pass the title on (the report does)
+    let snap_message = if json { None } else { decoded.or(title) };
+    let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message };
+    let run = || -> Result<bit_core::merge_lane_scope::MergeFromScopeResult> {
+        let scope = std::env::current_dir()?;
+        bit_core::merge_lane_scope::merge_from_scope(&scope, &Remote::new(), &opts)
+    };
+    if json {
+        use std::io::Write;
+        let (value, code) = match run() {
+            Ok(r) => (r.to_json(), 0),
+            Err(e) => (bit_core::merge_lane_scope::error_json(&format!("{e:#}")), 1),
+        };
+        // legacy: JSON.stringify(data, null, 2), nothing after it
+        let mut out = std::io::stdout().lock();
+        out.write_all(bit_core::json::stringify_indent(&value, 2)?.as_bytes())?;
+        out.flush()?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    let r = run()?;
+    let st = Style::detect();
+    let to_name = to.unwrap_or("main");
+    let mut blocks: Vec<String> = Vec::new();
+    if !r.merged_now.is_empty() {
+        blocks.push(format!("{}\n{}", st.green(&format!("successfully merged {} components from {from} to {to_name}", r.merged_now.len())), r.merged_now.join("\n")));
+    }
+    if !r.unmerged.is_empty() {
+        blocks.push(format!("{}\n{}", st.bold(&format!("the following {} components were not merged", r.unmerged.len())), r.unmerged.iter().map(|(id, reason)| format!("{id} ({reason})")).collect::<Vec<_>>().join("\n")));
+    }
+    if !r.conflicts.is_empty() {
+        let list: Vec<String> = r.conflicts.iter().map(|c| format!("{} (files: {}) (config: {})", c.id, if c.files.is_empty() { "N/A".to_string() } else { c.files.join(", ") }, c.config)).collect();
+        blocks.push(format!("{}\n{}", st.bold(&format!("the following {} components have conflicts, the merge was not completed", r.conflicts.len())), list.join("\n")));
+    }
+    if let Some(e) = r.export.as_ref().filter(|e| !e.exported.is_empty()) {
+        blocks.push(format!("{}\n{}", st.bold(&format!("successfully exported {} components", e.exported.len())), e.exported.join("\n")));
+    }
+    println!("{}", blocks.join("\n\n"));
+    Ok(())
+}
+
 fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
     if let Some(p) = path {
         std::fs::write(p, serde_json::to_string(&serde_json::json!({ "exitCode": code }))?)?;

@@ -221,6 +221,8 @@ pub struct ExportOptions {
     pub resend: Vec<(ComponentId, String)>,
     /// legacy's `exportOrigin` sent to bit.cloud (none: `export`; update-dependencies and `_tag` send theirs)
     pub origin: Option<&'static str>,
+    /// only these components (a bare-scope merge pushes the components it merged, legacy pushToScopes' `ids`)
+    pub only: Option<BTreeSet<ComponentId>>,
 }
 
 /// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
@@ -305,6 +307,9 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             let new_component = new_ids.contains(&st.id);
             plans.push(Plan { id: st.id, model: st.model, head: st.head, versions: st.versions, new_component });
         }
+    }
+    if let Some(only) = &opts.only {
+        plans.retain(|p| only.contains(&p.id));
     }
     // --fork-lane-new-scope: the new scope has none of the lane - the components inherited unchanged go too (their
     // lane head), else it would reject a lane referencing components it doesn't have
@@ -1352,6 +1357,14 @@ fn persist_to_scope(dir: &Path, local: &Repository, comps: &[&Plan], objects: &[
                 bail!("the signed Version {} differs from the scope's in more than its build data: not replaced", o.hash);
             }
             remote.write_compressed(&o.hash, &o.compressed)?;
+        } else if o.kind == ObjectType::Version {
+            // a squash rewrote a Version the remote has (a lane's snap merged into main): its parents and `squashed`
+            // replace the scope's copy, as legacy's receiving scope writes the Versions it gets
+            let theirs = remote.load_required(&o.hash)?.json_value()?;
+            let ours = RawObject::decompress(&o.compressed)?.json_value()?;
+            if ours.get("squashed").is_some_and(|s| !s.is_null()) && (ours["parents"] != theirs["parents"] || ours["squashed"] != theirs["squashed"]) {
+                remote.write_compressed(&o.hash, &o.compressed)?;
+            }
         }
     }
     // a lane: the Lane as exported (its heads build on the remote's), LaneHistory entries merged

@@ -82,6 +82,7 @@ pub mod unmerged;
 pub mod merge;
 pub mod config_merge;
 pub mod lane_merge;
+pub mod merge_lane_scope;
 pub mod lane_diff;
 pub mod comp_graph;
 pub mod graph_image;

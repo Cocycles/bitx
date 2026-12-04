@@ -26,6 +26,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `--coverage` and `--update-snapshot` are accepted (the tests run once, as usual).
 - `install` installs the envs workspace.jsonc lists for the generator (`teambit.generator/generator` `envs`), as
   legacy adds them to the root policy; `templates` and `create` install a missing one first.
+- `bitx _merge-lane <source-lane> [<target-lane>]` (legacy's private bare-scope merge, what Bit Cloud's change
+  requests run): merges a lane into main (squashed, unless `--no-squash`) or into another lane, or main into a lane,
+  from a bare scope, as legacy's mergeFromScope does - the source must be up to date with the target, `--pattern`
+  (with `--include-deps`), `--title` / `--title-base64`, `--keep-readme`, the target lane's history entry, and
+  `--push` to the components' scopes (or the lane's) with legacy's `lane-merge` origin. `--json` prints legacy's
+  object (`mergedNow`, `mergedPreviously`, `unmerged`, `conflicts`, `exportResult`, ...) and `{ "code": 1, "error" }`
+  on failure. Conflicts are reported without exporting; diverged components that would need a merge snap made from
+  the scope are refused for now.
 
 ### Fixed
 

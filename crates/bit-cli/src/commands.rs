@@ -1702,6 +1702,48 @@ enum Cmd {
         #[arg(long, value_name = "PATH")]
         save_exit_code_file: Option<PathBuf>,
     },
+    /// Merge a remote lane into another lane or main via a bare-scope (not workspace)
+    ///
+    /// Native (legacy's private `_merge-lane`, what Bit Cloud's change requests run). To merge from a workspace, use
+    /// "lane merge". The lane must be up-to-date with the other lane; diverged components that need a merge snap
+    /// aren't merged from a bare scope yet.
+    #[command(name = "_merge-lane", hide = true)]
+    MergeLaneFromScope {
+        /// lane-id to merge from or "main"
+        from_lane: String,
+        /// lane-id to merge to. default is "main"
+        to_lane: Option<String>,
+        /// partially merge the lane with the specified component-pattern
+        #[arg(long)]
+        pattern: Option<String>,
+        /// if provided, it replaces the original message with this title and append squashed snaps messages
+        #[arg(long)]
+        title: Option<String>,
+        /// same as --title flag but the title is base64 encoded
+        #[arg(long)]
+        title_base64: Option<String>,
+        /// export the updated objects to the original scopes once done
+        #[arg(long)]
+        push: bool,
+        /// in case of snap during the merge, run the build-pipeline (similar to bit snap --build)
+        #[arg(long)]
+        build: bool,
+        /// skip deleting the lane readme component after merging
+        #[arg(long)]
+        keep_readme: bool,
+        /// relevant for merging lanes into main, which by default squash.
+        #[arg(long)]
+        no_squash: bool,
+        /// relevant for "--pattern". merge also dependencies of the given components
+        #[arg(long)]
+        include_deps: bool,
+        /// helpful when last merge failed during export. do not skip components that seemed to be merged
+        #[arg(long)]
+        re_merge: bool,
+        /// output as json format
+        #[arg(short, long)]
+        json: bool,
+    },
     /// Complete the build of snapped or tagged components, from a bare scope
     ///
     /// Native; what Ripple CI runs.
@@ -3015,6 +3057,9 @@ impl Cli {
                 let opts = bit_core::from_scope::UpdateDepsOptions { tag, simulation, push, message, username, email, lane, skip_new_scope_validation, partial };
                 crate::remote_cmds::update_dependencies(&data, &opts, save_exit_code_file.as_deref())
             }
+            Cmd::MergeLaneFromScope { from_lane, to_lane, pattern, title, title_base64, push, build: _, keep_readme, no_squash, include_deps, re_merge: _, json } => {
+                crate::remote_cmds::merge_lane_from_scope(&from_lane, to_lane.as_deref(), pattern, title, title_base64, push, keep_readme, no_squash, include_deps, json)
+            }
             Cmd::TagFromScope { data, push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, ver, increment, prerelease_id, patch, minor, major, pre_release, increment_by, partial, save_exit_code_file } => {
                 let release = if pre_release.is_some() {
                     Some("prerelease".to_string())
@@ -3085,6 +3130,7 @@ impl Cli {
                     ask_create_scope: crate::export_view::create_scope_question(),
                     resend: Vec::new(),
                     origin: None,
+                    only: None,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),

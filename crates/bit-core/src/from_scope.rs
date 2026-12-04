@@ -178,7 +178,7 @@ pub struct FromScopeReport {
     pub published: Vec<String>,
 }
 
-fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
+pub(crate) fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
     if !crate::sign::is_bare_scope(scope_dir) {
         bail!("{msg}");
     }
@@ -186,13 +186,13 @@ fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
 }
 
 /// A workspace whose local scope is the bare scope, for the imports and the export (removed after).
-struct TempWs {
-    ws: crate::workspace::Workspace,
+pub(crate) struct TempWs {
+    pub(crate) ws: crate::workspace::Workspace,
     dir: PathBuf,
 }
 
 impl TempWs {
-    fn new(scope_dir: &Path, kind: &str) -> Result<Self> {
+    pub(crate) fn new(scope_dir: &Path, kind: &str) -> Result<Self> {
         let dir = scope_dir.join("tmp").join(format!("{kind}-{}", uuid::Uuid::new_v4().simple()));
         let ws = crate::sign::build_workspace(scope_dir, &dir)?;
         Ok(Self { ws, dir })
@@ -205,7 +205,7 @@ impl Drop for TempWs {
     }
 }
 
-fn scope_name(repo: &Repository) -> String {
+pub(crate) fn scope_name(repo: &Repository) -> String {
     repo.scope_json().ok().flatten().and_then(|s| s["name"].as_str().map(String::from)).unwrap_or_default()
 }
 
