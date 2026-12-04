@@ -96,7 +96,15 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     };
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     let mut selected: Vec<ComponentId> = Vec::new();
-    for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified())) {
+    // by default the new and modified components and their workspace dependents, transitively (legacy's
+    // getComponentsByUserInput with includeDependents: a change is tested where it's used too)
+    let dependents: std::collections::BTreeSet<ComponentId> = if changed {
+        let seeds: Vec<ComponentId> = report.components.iter().filter(|st| st.is_new || st.is_modified()).map(|st| st.id.clone()).collect();
+        crate::impact::workspace_dependents(&report, &seeds).into_keys().collect()
+    } else {
+        Default::default()
+    };
+    for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified() || dependents.contains(&st.id))) {
         let Some(entry) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
         // (spec files given by path: only their components, as legacy's getComponentsByTestFiles)
         if files.is_empty() || given.iter().any(|(_, _, owner)| owner == entry.root_dir()) {

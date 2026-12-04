@@ -19,6 +19,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `test` without ids tests the new and modified components and their workspace dependents, as legacy does: a change
+  in a component is tested where other components use it too. It tested only the changed components.
 - `lane switch` from main with components waiting to be exported refuses with legacy's message, before its other
   checks, as legacy does.
 
