@@ -3101,14 +3101,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // packages in the workspace's install, lock and audit (BITX_RUNTIME=full installs it in the workspace)
     let forced_harmony = ws.config()?.is_some_and(|c| harmony_in_policy(&c));
     // a component's own version in its context (own_ctx): the variant built against its own peers, in the node's place
-    let link_own_version = |ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, target: &Path| -> Result<bool> {
-        // (`<store>/<node>/node_modules/<name>`, the name one or two parts: `@scope/name`)
-        let node_path = target.ancestors().nth(name.split('/').count() + 1);
-        let variant = node_path.and_then(|p| p.file_name()).and_then(|d| own_ctx.get(&(c.root_dir.to_string(), d.to_string_lossy().to_string())));
-        match (variant, node_path.and_then(Path::parent)) {
-            (Some(v), Some(store)) => link_own_version(ws_root, nm, forced_harmony, c, name, &store.join(node_dir(v)).join("node_modules").join(name)),
-            _ => link_own_version(ws_root, nm, forced_harmony, c, name, target),
-        }
+    let link_own_version = |ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, node: &str, layout: &OwnLayout| -> Result<bool> {
+        let variant = own_ctx.get(&(c.root_dir.to_string(), node_dir(node)));
+        link_own_version(ws_root, nm, forced_harmony, c, name, variant.map(String::as_str).unwrap_or(node), layout)
     };
     // (never for bitx's own installs in ~/.bitx/runtime: every link of Bit's runtime itself resolves into the runtime,
     // and would be taken for a stale one and removed)
@@ -3143,7 +3138,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     remove_renamed_component_dirs(&nm, &comps);
     link_component_bins(ws, &nm, &comps)?;
     // a component whose own graph wants another version than the root's gets it in its own node_modules
-    // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement
+    // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement - a real copy there
+    // in the hoisted layout (no virtual store to link into)
+    let own_placed: std::sync::Mutex<HashSet<PathBuf>> = Default::default();
+    let own_layout = if flat { OwnLayout::Hoisted(&store, &versions, &own_placed) } else { OwnLayout::Isolated(&pnpm) };
     let graph_of: HashMap<&ComponentId, &Value> = graphs.iter().map(|(id, g)| (id, g)).collect();
     // what the workspace policy lists is the policy's version in every component (the root's copy), unless a
     // component's own config pins it (legacy: the workspace policy, then component config, decide the version)
@@ -3261,13 +3259,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 variants.clear();
             }
             for (name, node) in own.iter().chain(variants.iter()) {
-                dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(node)).join("node_modules").join(name.as_str()))?;
+                dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, node, &own_layout)?;
                 nested += 1;
             }
             // what an earlier install linked here by this rule and no longer does (the rules below link their own again)
             for name in names.iter().filter(|n| !own.contains_key(n.as_str()) && !variants.contains_key(n.as_str())) {
                 if !ws_packages.contains_key(name.as_str()) {
-                    dirs_relinked |= unlink_own_version(&ws.root, &nm, c, name);
+                    dirs_relinked |= unlink_own_version(&ws.root, &nm, c, name, &own_layout);
                 }
             }
         }
@@ -3286,7 +3284,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             let id = canon_id.as_str();
             let Some((name, ver)) = parse_node_id(peers::split_node_id(id).0) else { continue };
             if policy_decides(&c.id, &name) {
-                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name);
+                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name, &own_layout);
                 continue;
             }
             // peers have one workspace version; only a component's own declared version (its config's or its env's)
@@ -3294,10 +3292,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             if peer_plan.chosen.contains_key(&name) {
                 match pinned_exceptions.get(&(c.id.clone(), name.clone())) {
                     Some(own) => {
-                        dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, &name, &pnpm.join(node_dir(own)).join("node_modules").join(&name))?;
+                        dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, &name, own, &own_layout)?;
                         nested += 1;
                     }
-                    None => dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name),
+                    None => dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name, &own_layout),
                 }
                 continue;
             }
@@ -3308,10 +3306,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             let differs = app_node || root_choice.get(name.as_str()).is_none_or(|r| parse_node_id(r).map(|(_, rv)| rv) != Some(ver.clone()));
             if differs {
-                dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, &name, &pnpm.join(node_dir(id)).join("node_modules").join(&name))?;
+                dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, &name, id, &own_layout)?;
                 nested += 1;
             } else {
-                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name);
+                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name, &own_layout);
             }
         }
     }
@@ -3345,7 +3343,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             // another version of an aspect is the workspace's copy, except an app's own pin
             if aspect_rule.is_aspect(name) && aspect_rule.app_pins(&c.id, name).is_none() {
-                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, name);
+                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, name, &own_layout);
                 continue;
             }
             let Some(node) = own_node(&format!("{name}@{ver}"))
@@ -3354,7 +3352,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 continue;
             };
             if root_choice.get(name.as_str()).is_none_or(|r| parse_node_id(r).map(|(_, rv)| rv).as_ref() != Some(ver)) {
-                dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(&node)).join("node_modules").join(name))?;
+                dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &node, &own_layout)?;
                 nested += 1;
             }
         }
@@ -3365,7 +3363,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for (cid, name, _, r) in own_ranges(&status_report, &comps, &ws_packages, &root_deps) {
         let Some(c) = comps.iter().find(|c| c.id == cid) else { continue };
         if aspect_rule.is_aspect(&name) && aspect_rule.app_pins(&cid, &name).is_none() {
-            dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name);
+            dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name, &own_layout);
             continue;
         }
         // a workspace peer's version the range allows is the component's too; one it doesn't allow isn't: the
@@ -3390,7 +3388,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         if root_choice.get(name.as_str()).and_then(|id| parse_node_id(id)).is_some_and(|(_, v)| satisfies(&v)) {
             // the graph's version (linked above) is one its current range no longer allows: the root's
             if from_graph.is_some() {
-                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name);
+                dirs_relinked |= unlink_own_version(&ws.root, &nm, c, &name, &own_layout);
             }
             continue;
         }
@@ -3401,7 +3399,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             .max_by(|a, b| a.1.cmp(&b.1));
         if let Some((id, _)) = best {
             let id = own_node(peers::split_node_id(id).0).unwrap_or_else(|| id.clone());
-            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, &name, &pnpm.join(node_dir(&id)).join("node_modules").join(&name))?;
+            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, &name, &id, &own_layout)?;
             nested += 1;
         }
     }
@@ -3412,7 +3410,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         for (name, base) in &app.pins {
             let in_context = |n: &String| app_nodes.contains(n) || renamed.iter().any(|(old, new)| new == n && app_nodes.contains(old));
             let Some(node) = nodes.iter().filter(|n| peers::split_node_id(n).0 == base.as_str()).max_by_key(|n| (in_context(n), std::cmp::Reverse(n.len()))) else { continue };
-            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(node)).join("node_modules").join(name))?;
+            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, node, &own_layout)?;
             nested += 1;
         }
     }
@@ -3421,7 +3419,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let Some(c) = comps.iter().find(|c| c.id == *cid) else { continue };
         let node = follow(node.clone());
         if nodes.contains(&node) {
-            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(&node)).join("node_modules").join(name))?;
+            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &node, &own_layout)?;
             nested += 1;
         }
     }
@@ -3429,8 +3427,26 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for (cid, name, variant) in &own_ctx_links {
         let Some(c) = comps.iter().find(|c| c.id == *cid) else { continue };
         if nodes.contains(variant) {
-            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(variant)).join("node_modules").join(name))?;
+            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, variant, &own_layout)?;
             nested += 1;
+        }
+    }
+    // nodeLinker "hoisted": a copy in a component's node_modules this install didn't place is a version it no longer
+    // gets on its own (it takes the root's now): it goes, as npm removes an extraneous nested package - left there, it
+    // shadows the root's version. (Not the root package's: its node_modules is the workspace's.)
+    if flat {
+        let placed = own_placed.lock().unwrap();
+        for c in &comps {
+            let dir = ws.root.join(&c.root_dir);
+            if dir == ws.root {
+                continue;
+            }
+            for (_, p) in top_level_entries(&dir.join("node_modules")) {
+                let real_package = fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) && p.join("package.json").is_file();
+                if real_package && !placed.contains(&p) && fs::remove_dir_all(&p).is_ok() {
+                    dirs_relinked = true;
+                }
+            }
         }
     }
     report.nested_links = nested;
@@ -4665,10 +4681,35 @@ fn dedupe_to_root_copies(
 /// source files: editors, type checks, the build's capsules) - as pnpm links a component importer's dependencies into
 /// `<rootDir>/node_modules`. Something there that isn't a link (a package installed into the dir by hand) stays.
 /// Whether the dir's link changed (what the component's status reads from there).
-fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, target: &Path) -> Result<bool> {
-    symlink_relative(target, &nm.join(&c.package_name).join("node_modules").join(name))?;
+/// How a component's own version is laid out: linked into the virtual store (isolated), or - nodeLinker "hoisted",
+/// which has none - a real copy in the component's node_modules, as npm and Yarn nest a version other than the root's
+pub(crate) enum OwnLayout<'a> {
+    Isolated(&'a Path),
+    /// (the copies this install placed: any other in a component's node_modules is a stale one)
+    Hoisted(&'a Store, &'a BTreeMap<(String, String), String>, &'a std::sync::Mutex<HashSet<PathBuf>>),
+}
+
+fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, node: &str, layout: &OwnLayout) -> Result<bool> {
     let dir = ws_root.join(&c.root_dir);
     let at = dir.join("node_modules").join(name);
+    let target = match layout {
+        OwnLayout::Isolated(pnpm) => pnpm.join(node_dir(node)).join("node_modules").join(name),
+        OwnLayout::Hoisted(store, versions, placed) => {
+            // (the component's own folder holds the copy; its linked package points at it)
+            if !dir.is_dir() || bit_owns_root(name, forced_harmony) {
+                return Ok(false);
+            }
+            let Some((real, ver)) = parse_node_id(node.split('(').next().unwrap_or(node)) else { return Ok(false) };
+            let before = installed_version_at(&at);
+            hoisted::place(store, versions, &real, &ver, &at)?;
+            placed.lock().unwrap().insert(at.clone());
+            symlink_relative(&at, &nm.join(&c.package_name).join("node_modules").join(name))?;
+            link_bins(&dir.join("node_modules"), name)?;
+            return Ok(installed_version_at(&at) != before);
+        }
+    };
+    let target = target.as_path();
+    symlink_relative(target, &nm.join(&c.package_name).join("node_modules").join(name))?;
     let not_a_link = fs::symlink_metadata(&at).is_ok_and(|m| !m.file_type().is_symlink());
     // (Bit's own harmony and legacy stay the root's: legacy never installs them for a component)
     if !dir.is_dir() || not_a_link || bit_owns_root(name, forced_harmony) {
@@ -4711,12 +4752,21 @@ fn remove_dangling_bins(bin_dir: &Path) {
     let _ = fs::remove_dir(bin_dir);
 }
 
+/// The version of the package installed at `dir` (its package.json), if any
+fn installed_version_at(dir: &Path) -> Option<String> {
+    fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from))
+}
+
 /// A component's own version of `name` unlinked (the root's is its version now): from its package's `node_modules`,
-/// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's). Whether the
-/// dir's went.
-fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str) -> bool {
+/// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
+/// hoisted layout, the real copy placed there (npm and Yarn remove a nested copy the root's version replaces; left
+/// there, it shadows the root's). Whether the dir's went.
+fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, layout: &OwnLayout) -> bool {
     crate::platform::remove_link(&nm.join(&c.package_name).join("node_modules").join(name));
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
+    if matches!(layout, OwnLayout::Hoisted(..)) && fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && at.join("package.json").is_file() {
+        return fs::remove_dir_all(&at).is_ok();
+    }
     let Ok(target) = fs::read_link(&at) else { return false };
     let real = if target.is_absolute() { target } else { at.parent().unwrap_or(&at).join(target) };
     let ours = crate::build_store::normalize(&real).starts_with(nm.join(".pnpm"));

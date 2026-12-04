@@ -388,6 +388,15 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             candidates.push(s);
         }
     }
+    // manifest mode, nothing named: a package with no files to version (all of them ignored - a fixture a test
+    // generates) isn't one of the repo's to version - skipped, said
+    if ws.is_manifest_mode() && only.is_empty() {
+        let empty: Vec<String> = candidates.iter().filter(|c| c.ignored_dir || c.no_files).map(|c| c.id.to_string()).collect();
+        if !empty.is_empty() {
+            crate::progress::step(format!("skipped {} package{} with no files to version (all ignored): {}", empty.len(), if empty.len() == 1 { "" } else { "s" }, empty.join(", ")), None);
+            candidates.retain(|c| !(c.ignored_dir || c.no_files));
+        }
+    }
     // an invalid component (no files left, its main file gone) can't be versioned (legacy refuses)
     let invalid: Vec<String> = candidates.iter().filter(|c| c.is_invalid() && !c.pending_delete).map(|c| c.id.to_string()).collect();
     if !invalid.is_empty() {
