@@ -904,6 +904,14 @@ fn revert_to_a_version_whose_files_are_not_local() {
     assert!(!comp1_file(&b).contains("v2"), "{}", comp1_file(&b));
 }
 
+/// (bitx) and for diff between two versions
+#[test]
+fn diff_against_a_version_whose_files_are_not_local() {
+    let (_h, b) = older_version_without_files();
+    let out = b.bit(&format!("diff {R}/comp1 0.0.1 0.0.2"));
+    assert!(out.contains("v2"), "{out}");
+}
+
 // ---------------------------------------------------------------- modified component without conflicts
 
 fn modified_without_conflicts() -> Helper {

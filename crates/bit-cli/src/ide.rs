@@ -167,8 +167,17 @@ fn version_of(ws: &Workspace, repo: &Repository, id: &str) -> Result<(ComponentI
         let model = ModelComponent::load(repo, &cid)?.ok_or_else(|| anyhow!("unable to find {cid} in the local scope, please run \"bit import\""))?;
         model.resolve(&version).ok_or_else(|| anyhow!("unable to find the Version object of {cid}@{version}, please run \"bit import\""))?
     };
+    ensure_version(repo, &cid, &hash);
     let v = Version::load(repo, &hash)?.ok_or_else(|| anyhow!("unable to find the Version object of {cid}@{hash}, please run \"bit import\""))?;
     Ok((cid, v))
+}
+
+/// A version the IDE reads files of (it opens them by hash): the Version and its files, fetched when the local scope
+/// lacks them (history fetched for `log` brings Versions without their files). Failing that, what's local is used.
+fn ensure_version(repo: &Repository, id: &ComponentId, hash: &str) {
+    if !id.scope.is_empty() {
+        let _ = bit_core::checkout::ensure_version(repo, &bit_core::remote::Remote::new(), id, hash);
+    }
 }
 
 pub(crate) fn source(repo: &Repository, hash: &str) -> String {
@@ -1104,7 +1113,10 @@ fn changed_files_from_parent(id: &str) -> Result<Value> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let (cid, v) = version_of(&ws, &repo, id)?;
-    let parent = v.parents().first().and_then(|p| Version::load(&repo, p).ok().flatten());
+    let parent = v.parents().first().and_then(|p| {
+        ensure_version(&repo, &cid, p);
+        Version::load(&repo, p).ok().flatten()
+    });
     let parent_files: HashMap<String, String> = parent.map(|p| p.files().into_iter().map(|f| (f.relative_path, f.hash)).collect()).unwrap_or_default();
     let dir = bitmap.entries.iter().find(|e| e.id() == cid).map(|e| comp_dir(&ws, e)).unwrap_or_else(|| ws.root.clone());
     let files = v.files();

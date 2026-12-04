@@ -207,12 +207,7 @@ pub fn versions(repo: &Repository, remote: &crate::remote::Remote, id: &Componen
 
 /// A Version from the local scope, fetched from the component's scope (with its files) when it isn't.
 fn load_or_fetch(repo: &Repository, remote: &crate::remote::Remote, id: &ComponentId, hash: &str) -> Result<Version> {
-    if let Some(v) = Version::load(repo, hash)? {
-        if v.files().iter().all(|f| repo.has(&f.hash)) {
-            return Ok(v);
-        }
-    }
-    crate::checkout::fetch_version(repo, remote, id, hash).map_err(|e| e.context(format!("fetching {id}@{hash}")))?;
+    crate::checkout::ensure_version(repo, remote, id, hash).map_err(|e| e.context(format!("fetching {id}@{hash}")))?;
     Version::load(repo, hash)?.ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))
 }
 

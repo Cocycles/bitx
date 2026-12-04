@@ -1079,11 +1079,21 @@ pub(crate) fn remote_lane_refs(repo: &Repository, lane: &LaneId, comps: &[(Compo
 
 /// Whether the local scope has the Version object and every file it lists (`log` keeps a Version without its
 /// files, which a checkout to it couldn't write).
-fn has_version_and_files(repo: &Repository, hash: &str) -> bool {
+pub fn has_version_and_files(repo: &Repository, hash: &str) -> bool {
     match Version::load(repo, hash) {
         Ok(Some(v)) => v.files().iter().all(|f| repo.has(&f.hash)),
         _ => false,
     }
+}
+
+/// Before reading a version's files: fetch from the component's scope the Version and the files the local scope
+/// lacks (history fetched for `log` or a merge brings Versions without their files, as `log` shouldn't download
+/// every version's files).
+pub fn ensure_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
+    if has_version_and_files(repo, hash) {
+        return Ok(());
+    }
+    fetch_version(repo, remote, id, hash)
 }
 
 /// Fetch one Version object of `id` (unless the local scope has it) and the files it references that the local
