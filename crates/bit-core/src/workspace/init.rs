@@ -261,6 +261,11 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     // own - install writes none of an env's (bitx ws-config write does, when asked)
     if manifest_mode && !super::manifest::discover(dir, None)?.is_empty() {
         ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace-config-files", "enableWorkspaceConfigWrite"], &json!(false))?;
+        // a Yarn or npm repo: node_modules laid out as its own tool lays it out (hoisted, a version other than the
+        // root's nested under its dependent) - what its packages' builds and type checks were written against
+        if !dir.join("pnpm-lock.yaml").is_file() && (dir.join("yarn.lock").is_file() || dir.join("package-lock.json").is_file()) {
+            ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.dependencies/dependency-resolver", "nodeLinker"], &json!("hoisted"))?;
+        }
     }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
     if !manifest_mode {
