@@ -8,6 +8,7 @@ pub mod network;
 pub mod npm_config;
 pub mod optional_peers;
 pub mod osv;
+mod repo_locks;
 pub mod overrides;
 pub mod peers;
 pub mod pnpm_lock;
@@ -235,11 +236,33 @@ pub fn node_dir(id: &str) -> String {
 /// `accept_registry_integrity`: a package whose recorded integrity matches no tarball the registry serves
 /// is verified against the registry's published integrity, which is then recorded in bit.lock.
 pub fn install(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
+    if let Some(file) = tracked_node_modules(&ws.root) {
+        bail!(
+            "node_modules is committed to git here ({file}, …): an install replaces it, and git would see those files deleted.\n\
+             this repo ships its own dependencies - install with the tool it uses, or untrack node_modules first (git rm -r --cached node_modules)"
+        );
+    }
     // (~/.bitx is kept small by the CLI's install, inline, once it's done: prune::prune_if_due)
     let report = install_settled(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
     // what else watches this workspace (bitx watch, an IDE) reloads what the install replaced (legacy's onPostInstall)
     crate::watch::publish_event(&ws.scope_path, "onPostInstall");
     Ok(report)
+}
+
+/// The highest version the workspace's own lockfiles (yarn.lock, package-lock.json, pnpm-lock.yaml) resolve per package
+pub fn repo_locked_versions(root: &Path) -> HashMap<String, String> {
+    repo_locks::versions(root)
+}
+
+/// A file under the workspace's node_modules that git tracks (a repo that commits its dependencies: npm's own CLI)
+fn tracked_node_modules(root: &Path) -> Option<String> {
+    let nm = root.join("node_modules");
+    if !nm.is_dir() {
+        return None;
+    }
+    let out = std::process::Command::new("git").arg("-C").arg(root).args(["ls-files", "-z", "--", "node_modules"]).stderr(std::process::Stdio::null()).output().ok()?;
+    out.status.success().then_some(())?;
+    out.stdout.split(|b| *b == 0).find(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned())
 }
 
 fn install_settled(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool, frozen: bool, accept_registry_integrity: bool) -> Result<InstallReport> {
@@ -707,6 +730,19 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         cached
     };
+    // the versions the repo's own lockfile resolves (yarn.lock, package-lock.json on its first install; its own
+    // pnpm-lock.yaml's per-range choices on every manifest-mode install): kept wherever the ranges allow - adopting
+    // bitx, or editing one package.json, doesn't move the rest to newer releases
+    if (cached.is_null() && !seeded) || ws.is_manifest_mode() {
+        for (n, vs) in repo_locks::locked(&ws.root) {
+            let have = prefer.entry(n).or_default();
+            for v in vs {
+                if !have.contains(&v) {
+                    have.push(v);
+                }
+            }
+        }
+    }
     let mut lock_changed = old_cache.exists() || seeded;
     let (overrides, override_warnings) = ws.config()?.map(|c| overrides::parse(&c)).unwrap_or_default();
     report.override_warnings = override_warnings;
@@ -1111,7 +1147,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         root_votes.remove(name);
     }
     let known: Vec<&String> = edges.keys().chain(edges.values().flatten()).chain(root_votes.values().flat_map(|v| v.keys())).collect();
-    let (mut wanted, missing_by_comp, mut own_extras) = wanted_packages(&status_report, &comps, &root_votes, &ws_packages, &root_deps, &known, &legacy_root_ranges);
+    let (mut wanted, missing_by_comp, mut own_extras) = wanted_packages(&status_report, &comps, &root_votes, &ws_packages, &root_deps, &known, &legacy_root_ranges, &repo_locks::versions(&ws.root));
     for w in env_own {
         if !wanted.contains(&w) {
             wanted.push(w.clone());
@@ -1230,6 +1266,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let list: Vec<String> = wanted.iter().take(8).map(|(n, r)| format!("{n}@{r}")).collect();
         bail!("bit.lock is out of date: {} package(s) would be resolved ({}{}). run {BIT} install and commit bit.lock", wanted.len(), list.join(", "), if wanted.len() > 8 { ", …" } else { "" });
     }
+    // manifest mode: the versions this install resolves for imports nothing declared yet (written by the pass below)
+    let mut resolved_now: HashMap<String, String> = HashMap::new();
     if !wanted.is_empty() {
         let t_res = Instant::now();
         let mut existing: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -1348,37 +1386,29 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             cache_pkgs.insert(p.id.clone(), v);
         }
         lock_changed = true;
-        // unversioned imports get a version in the component's own package.json (manifest mode); a pnpm
+        // unversioned imports get a version (written into the component's package.json by the pass below); a pnpm
         // workspace's manifests stay untouched - the imports are installed and reported
         let keep_manifests = ws.root.join("pnpm-workspace.yaml").is_file();
         for (root_dir, names) in &missing_by_comp {
-            let pj_path = ws.root.join(root_dir).join("package.json");
-            let Ok(src) = fs::read_to_string(&pj_path) else { continue };
-            let Ok(mut pj) = serde_json::from_str::<Value>(&src) else { continue };
-            let mut changed = false;
             for n in names {
                 let Some((_, _, id)) = r.picked.iter().find(|(pn, _, _)| pn == n) else { continue };
                 let Some((_, ver)) = parse_node_id(id) else { continue };
-                if !pj["dependencies"].is_object() {
-                    pj["dependencies"] = json!({});
-                }
                 if keep_manifests {
                     report.undeclared.push(format!("{n}@^{ver} → {root_dir}"));
                     continue;
                 }
-                if pj["dependencies"].get(n).is_none() {
-                    pj["dependencies"][n] = json!(format!("^{ver}"));
-                    changed = true;
-                    report.added.push(format!("{n}@^{ver} → {root_dir}/package.json"));
-                }
-            }
-            if changed {
-                fs::write(&pj_path, format!("{}\n", crate::json::stringify_indent(&pj, 2)?))?;
+                resolved_now.insert(n.clone(), format!("^{ver}"));
             }
         }
         report.resolved = r.packages.len();
         report.resolve_skipped = r.skipped;
         report.resolve_ms = t_res.elapsed().as_millis();
+    }
+    // manifest mode: each component's package.json dependency fields as its imports and its env say (see
+    // workspace::manifest_deps) - not in a frozen install (CI: nothing written) nor a pnpm workspace (its manifests are
+    // pnpm's: reported above)
+    if ws.is_manifest_mode() && !frozen && !ws.root.join("pnpm-workspace.yaml").is_file() {
+        report.added.extend(sync_manifest_deps(ws, &status_report, &comps, &resolved_now)?);
     }
     // overrides: every matching reference - in the stored graphs, bit.lock's packages, the roots - goes to
     // the override's version (or is removed); what only the replaced versions used drops out
@@ -2964,6 +2994,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .collect();
     comps.par_iter().try_for_each(|c| -> Result<()> { link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id)) })?;
     remove_renamed_component_dirs(&nm, &comps);
+    link_component_bins(ws, &nm, &comps)?;
     // a component whose own graph wants another version than the root's gets it in its own node_modules
     // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement
     let graph_of: HashMap<&ComponentId, &Value> = graphs.iter().map(|(id, g)| (id, g)).collect();
@@ -5277,6 +5308,49 @@ fn legacy_root_ranges(
         .collect()
 }
 
+/// A component whose env isn't loaded or installed yet: its policy (peers, dev dependencies, hidden tooling) and its
+/// dev-file patterns aren't known, so what belongs in its package.json can't be told
+pub(crate) fn env_unknown(ws: &Workspace, st: &crate::status::ComponentStatus, is_ws_component: &dyn Fn(&str) -> bool) -> bool {
+    st.env_not_loaded.is_some()
+        || st.issues.env.as_deref().is_some_and(|env| {
+            let (id, ver) = ComponentId::parse_scoped(env);
+            let bare = id.to_string();
+            !crate::env_policy::is_core_env(&bare)
+                && !is_ws_component(&bare)
+                && crate::compile::find_package_version(&ws.root.join("node_modules"), &crate::deps::detect::component_package_name(&id), ver.as_deref().unwrap_or("")).is_none()
+        })
+}
+
+/// Manifest mode: the imports nothing in a component's package.json declares, added in the field each belongs in
+/// (`manifest_deps::add_missing`: React the env's peer, a test-only import a dev dependency) - nothing already there
+/// touched; the changes, as `install` reports them (`+ clsx ^2.1.1 → packages/button/package.json`)
+fn sync_manifest_deps(ws: &Workspace, report: &crate::status::StatusReport, comps: &[WsComponent], resolved: &HashMap<String, String>) -> Result<Vec<String>> {
+    use crate::workspace::manifest_deps as md;
+    let mut out = Vec::new();
+    for st in &report.components {
+        let Some(c) = comps.iter().find(|c| c.id == st.id) else { continue };
+        // its env not installed yet (the first round of a fresh install): its policy - peers, dev dependencies, what's
+        // hidden - isn't known, so nothing is added for it until the round that has it
+        if env_unknown(ws, st, &|bare| comps.iter().any(|c| c.id.to_string() == bare)) {
+            continue;
+        }
+        let pj_path = ws.root.join(&c.root_dir).join("package.json");
+        let Some(pj) = fs::read(&pj_path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        // no dependency fields: Bit manages them - computed, installed, recorded; never written here
+        if md::bit_managed(&pj) {
+            continue;
+        }
+        let mut wanted = md::wanted(&st.issues.ordered.packages, &st.issues.ordered.imported, &st.issues.ordered.imported_runtime, &|n| resolved.get(n).cloned());
+        md::without_ancestor_provided(&mut wanted, &pj, &md::ancestor_package_jsons(&ws.root, &ws.root.join(&c.root_dir)));
+        let (new_pj, changes) = md::add_missing(&pj, &wanted);
+        if !changes.is_empty() {
+            fs::write(&pj_path, format!("{}\n", crate::json::stringify_indent(&new_pj, 2)?))?;
+            out.extend(changes.iter().map(|ch| format!("{} → {}/package.json", md::describe(ch), c.root_dir)));
+        }
+    }
+    Ok(out)
+}
+
 fn wanted_packages(
     report: &crate::status::StatusReport,
     comps: &[WsComponent],
@@ -5285,6 +5359,7 @@ fn wanted_packages(
     root_deps: &BTreeMap<String, String>,
     known: &[&String],
     legacy_root_ranges: &HashMap<String, String>,
+    repo_locked: &HashMap<String, String>,
 ) -> (Vec<(String, String)>, BTreeMap<String, Vec<String>>, HashSet<(String, String)>) {
     let dirs: HashMap<&ComponentId, &str> = comps.iter().map(|c| (&c.id, c.root_dir.as_str())).collect();
     let mut wanted: BTreeMap<String, String> = BTreeMap::new();
@@ -5345,7 +5420,8 @@ fn wanted_packages(
             if ws_packages.contains_key(name) || root_votes.contains_key(name) || st.issues.ordered.packages.iter().any(|p| p.name == *name && !p.version.is_empty()) {
                 continue;
             }
-            wanted.entry(name.clone()).or_insert_with(|| "latest".to_string());
+            // the version the repo's own lockfile resolves it to (hoisted there: what it runs on), else the latest
+            wanted.entry(name.clone()).or_insert_with(|| repo_locked.get(name).map(|v| format!("^{v}")).unwrap_or_else(|| "latest".to_string()));
             missing.entry(dir.to_string()).or_default().push(name.clone());
         }
     }
@@ -5878,6 +5954,32 @@ fn symlink_relative(target: &Path, link: &Path) -> Result<()> {
 }
 
 
+/// Manifest mode: `node_modules/.bin/<cmd>` for each workspace package's own `bin` (a repo's build tool kept as a
+/// package - radix's `radix-build` -, run by its other packages' scripts), its source file linked, as pnpm links a
+/// workspace package's bins
+fn link_component_bins(ws: &Workspace, nm: &Path, comps: &[WsComponent]) -> Result<()> {
+    if !ws.is_manifest_mode() {
+        return Ok(());
+    }
+    for c in comps {
+        let dir = ws.root.join(&c.root_dir);
+        let Some(pj) = fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        let leaf = c.package_name.rsplit('/').next().unwrap_or(&c.package_name).to_string();
+        let bins: Vec<(String, String)> = match &pj["bin"] {
+            Value::String(s) => vec![(leaf, s.clone())],
+            Value::Object(m) => m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect(),
+            _ => Vec::new(),
+        };
+        for (cmd, rel) in bins {
+            let target = dir.join(rel.trim_start_matches("./"));
+            if target.is_file() {
+                crate::platform::link_bin(&target, &nm.join(".bin"), &cmd)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `node_modules/.bin/<cmd>` for a root package's `bin` entries.
 fn link_bins(nm: &Path, name: &str) -> Result<()> {
     let pkg_dir = nm.join(name);
@@ -5889,11 +5991,45 @@ fn link_bins(nm: &Path, name: &str) -> Result<()> {
         Value::Object(m) => bins.extend(m.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))),
         _ => {}
     }
+    // an npm alias (`typescript71`: npm:typescript@7.1) never takes a command another package already has: the
+    // workspace's `typescript` keeps `tsc`, as pnpm keeps it
+    let alias = pj["name"].as_str().is_some_and(|real| real != name);
     for (cmd, rel) in bins {
         let target = pkg_dir.join(rel.trim_start_matches("./"));
+        let taken = fs::symlink_metadata(nm.join(".bin").join(&cmd)).is_ok() || fs::symlink_metadata(nm.join(".bin").join(format!("{cmd}.cmd"))).is_ok();
+        if alias && taken {
+            continue;
+        }
         crate::platform::link_bin(&target, &nm.join(".bin"), &cmd)?;
     }
     Ok(())
+}
+
+/// The top-level folders a package.json's path fields point into (`main`, `module`, `types`, `exports`, `files`,
+/// `bin`): `build/legacy/index.cjs` → `build`. Not `.`, `..`, `node_modules` or a pattern's wildcard part.
+fn manifest_output_dirs(pj: &Value) -> Vec<String> {
+    fn paths(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|x| paths(x, out)),
+            Value::Object(m) => m.values().for_each(|x| paths(x, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for k in ["main", "module", "types", "typings", "exports", "files", "bin", "browser"] {
+        paths(&pj[k], &mut all);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for p in all {
+        let p = p.trim_start_matches('!').trim_start_matches("./");
+        let Some((top, _)) = p.split_once('/') else { continue };
+        if top.is_empty() || top == "." || top == ".." || top == "node_modules" || top.contains('*') || out.iter().any(|o| o == top) {
+            continue;
+        }
+        out.push(top.to_string());
+    }
+    out
 }
 
 /// The legacy layout for a workspace component: a directory of symlinks to its source files, its
@@ -5925,15 +6061,46 @@ fn link_component(ws: &Workspace, nm: &Path, ignore: &WorkspaceIgnore, root_dirs
     for f in files.iter().filter(|f| f.relative_path != "package.json" && !(at_root && crate::workspace::files::WORKSPACE_OWN_FILES.contains(&f.relative_path.as_str()))) {
         symlink_absolute(&f.abs, &dir.join(&f.relative_path))?;
     }
-    let pj_path = dir.join("package.json");
-    let mut pj = component_package_json(c, env_pkg);
-    // declarations the local compile doesn't emit (the build does): editors resolve types from the source
-    for key in ["types", "typings"] {
-        if pj[key].as_str().is_some_and(|t| !c.main_file.is_empty() && !ws.root.join(&c.root_dir).join(t).exists() && !dir.join(t).exists()) {
-            pj[key] = json!(c.main_file);
+    // manifest mode: the build output the package's own manifest points at (`build/modern/index.js`, `lib/`),
+    // ignored by git and so not among its files, linked from its folder - before the build makes it too - as npm
+    // links the whole folder: a workspace package importing it finds what its build script produced
+    if ws.is_manifest_mode() {
+        let src_dir = ws.root.join(&c.root_dir);
+        if let Some(own) = fs::read(src_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            for top in manifest_output_dirs(&own) {
+                let link = dir.join(&top);
+                // (Windows: a junction to a folder that exists - the next install links one the build made since)
+                let ready = cfg!(unix) || src_dir.join(&top).is_dir();
+                // dist/ too when the package builds itself (its build script's output, never bitx's compile): what
+                // bitx compiled there before goes
+                let own_build = crate::package_script::script(&src_dir, "build").is_some();
+                if top == "dist" && own_build {
+                    if let Ok(m) = fs::symlink_metadata(&link) {
+                        if m.is_dir() && !m.file_type().is_symlink() {
+                            fs::remove_dir_all(&link)?;
+                        }
+                    }
+                }
+                if (top != "dist" || own_build) && ready && fs::symlink_metadata(&link).is_err() && !src_dir.join(&top).is_file() {
+                    crate::platform::link_dir_absolute(&src_dir.join(&top), &link)?;
+                }
+            }
         }
     }
-    add_types_condition(&mut pj);
+    let pj_path = dir.join("package.json");
+    let mut pj = component_package_json(c, env_pkg);
+    // manifest mode, a package that builds itself: its types are what its build emits, as its own package.json says
+    // (pointed at the source, TypeScript compiles a dependency's .tsx under the importer's options)
+    let own_build = ws.is_manifest_mode() && crate::package_script::script(&ws.root.join(&c.root_dir), "build").is_some();
+    if !own_build {
+        // declarations the local compile doesn't emit (the build does): editors resolve types from the source
+        for key in ["types", "typings"] {
+            if pj[key].as_str().is_some_and(|t| !c.main_file.is_empty() && !ws.root.join(&c.root_dir).join(t).exists() && !dir.join(t).exists()) {
+                pj[key] = json!(c.main_file);
+            }
+        }
+        add_types_condition(&mut pj);
+    }
     // renamed into place: a link from an earlier install is replaced, never written through, and a compile reading it
     // at the same time (is it the component's own package?) never sees it half written
     crate::platform::write_replacing(&pj_path, format!("{}\n", crate::json::stringify_indent(&pj, 2)?).as_bytes())?;
@@ -6095,6 +6262,7 @@ pub fn link(ws: &Workspace, patterns: &[String], target: Option<&Path>) -> Resul
     // (each component's package in its own directory: linked in parallel)
     comps.par_iter().map(|c| link_component(ws, &nm, &ignore, &root_dirs, c, env_pkg.get(&c.id))).collect::<Result<Vec<()>>>()?;
     remove_renamed_component_dirs(&nm, &comps);
+    link_component_bins(ws, &nm, &comps)?;
     for c in &comps {
         let id = if c.bitmap_version.is_empty() { c.id.to_string() } else { format!("{}@{}", c.id, c.bitmap_version) };
         report.components.push((id, c.package_name.clone(), nm.join(&c.package_name)));

@@ -1068,7 +1068,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         println!("   {} {}", label(if packages.is_empty() { "packages" } else { "" }), cleanup.join(" · "));
     }
     for a in &r.added {
-        println!("   {} {} {a}", label("added"), st.green("+"));
+        // a manifest dependency change carries its own sign (`+ react … (peer)`, `− lodash`, `~ clsx a → b`)
+        match a.chars().next() {
+            Some('+') => println!("   {} {}", label("package.json"), st.green(a)),
+            Some('−') => println!("   {} {}", label("package.json"), st.red(a)),
+            Some('~') => println!("   {} {}", label("package.json"), st.yellow(a)),
+            _ => println!("   {} {} {a}", label("added"), st.green("+")),
+        }
     }
     if !r.undeclared.is_empty() {
         let n = r.undeclared.len();
@@ -2526,7 +2532,9 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     // crates, Python projects, Java modules: each built on its own by its core env (wheel, jar, cargo build)
     let core_env = |e: &bit_core::workspace::BitMapEntry| bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir()));
     let (core, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = selected.iter().copied().partition(|e| core_env(e).is_some());
-    let out = dir.unwrap_or_else(|| ws.root.join("build"));
+    // (manifest mode: a repo's own build/ folder is often its output or source - the env pipeline's goes with the
+    // other tools' caches)
+    let out = dir.unwrap_or_else(|| if ws.is_manifest_mode() { ws.root.join("node_modules").join(".cache").join("bitx").join("build") } else { ws.root.join("build") });
     let started = Instant::now();
     let mut failed = 0;
     let mut header_printed = false;
@@ -2547,6 +2555,86 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             }
             println!("   {} {:<16} {}", if b.ok { st.green("✓") } else { st.red("✖") }, b.name, st.dim(&format!("{} · {:.1}s", b.how, b.secs)));
         })?;
+    }
+    // manifest mode: a package with its own build script builds with it, as its repo does (then its own test script,
+    // unless --skip-tests); the rest through their envs
+    let (scripted, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
+        js.into_iter().partition(|e| bit_core::package_script::script(&ws.root.join(e.root_dir()), "build").is_some())
+    } else {
+        (Vec::new(), js)
+    };
+    // a package that isn't published and has no build script - the repo's own tooling (a build helper, test utils) -
+    // has nothing to build, as `pnpm -r build` skips it; a published one without a script builds through its env
+    let (js, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
+        js.into_iter().partition(|e| {
+            std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
+        })
+    } else {
+        (js, Vec::new())
+    };
+    if !unbuilt.is_empty() {
+        let names: Vec<&str> = unbuilt.iter().map(|e| e.root_dir()).collect();
+        let shown = if names.len() > 4 { format!("{} and {} more", names[..4].join(", "), names.len() - 4) } else { names.join(", ") };
+        println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to build in {shown}: not published, no build script")));
+    }
+    if !scripted.is_empty() {
+        let n = scripted.len();
+        println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{n} package{} with its own build script, run as npm runs it", if n == 1 { "" } else { "s" })));
+        let dirs: Vec<PathBuf> = scripted.iter().map(|e| ws.root.join(e.root_dir())).collect();
+        let jobs = bit_core::package_script::jobs();
+        let root = ws.root.clone();
+        // each package: its build, then its test unless --skip-tests (a failed build skips its test); several at once
+        let run_package = |dir: &std::path::Path| -> Vec<(&'static str, String, Result<bit_core::package_script::ScriptRun>)> {
+            let mut out = Vec::new();
+            let mut steps = vec!["build"];
+            if !skip_tests && bit_core::package_script::script(dir, "test").is_some() {
+                steps.push("test");
+            }
+            for step in steps {
+                let line = bit_core::package_script::script(dir, step).unwrap_or_default();
+                let r = bit_core::package_script::run(&root, dir, step);
+                let ok = r.as_ref().is_ok_and(|r| r.ok);
+                out.push((step, line, r));
+                if !ok {
+                    break;
+                }
+            }
+            out
+        };
+        let prog = crate::progress_view::Progress::start(&format!("build · {jobs} at once"));
+        bit_core::progress::phase("package scripts", dirs.len());
+        // what passed shows as it finishes (above the live line); what failed, with its output, after
+        let mut lines: Vec<String> = Vec::new();
+        bit_core::package_script::run_parallel(&dirs, jobs, run_package, |dir, results| {
+            let rel = dir.strip_prefix(&ws.root).unwrap_or(dir).display().to_string();
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            bit_core::progress::tick();
+            for (step, line, r) in results {
+                match r {
+                    Ok(r) if r.ok => bit_core::progress::step(format!("{rel:<32} {step}: {line}"), Some(r.took)),
+                    Ok(r) => {
+                        lines.push(format!("   {} {:<32} {}", st.red("✖"), rel, st.dim(&format!("{step}: {line} · {:.1}s", r.took.as_secs_f64()))));
+                        {
+                            let out: Vec<&str> = r.output.lines().collect();
+                            for l in &out[out.len().saturating_sub(30)..] {
+                                lines.push(format!("     {}", st.dim(l)));
+                            }
+                            if !(loose && step == "test") {
+                                failed += 1;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        lines.push(format!("   {} {:<32} {}", st.red("✖"), rel, st.dim(&format!("{step}: {e:#}"))));
+                        failed += 1;
+                    }
+                }
+            }
+        });
+        prog.finish();
+        for l in lines {
+            println!("{l}");
+        }
     }
     if !js.is_empty() {
         header();
@@ -2602,8 +2690,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
             anyhow::bail!("{}", bit_core::local_build::condense_for_terminal(&msg));
         }
-        // (no core env components: the pipeline's summary is the build's)
-        if core.is_empty() {
+        // (no core env components, no package built by its own script: the pipeline's summary is the build's)
+        if core.is_empty() && scripted.is_empty() {
             if !compact {
                 println!(" {} {}", st.green("✓"), summary);
             }
@@ -2612,7 +2700,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     }
     println!(" {} {}", if failed == 0 { st.green("✓") } else { st.red("✖") }, st.dim(&crate::progress_view::duration(started.elapsed())));
     if failed > 0 {
-        anyhow::bail!("{failed} component(s) failed to build on their own");
+        anyhow::bail!("{failed} component(s) failed to build");
     }
     Ok(())
 }

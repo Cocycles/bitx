@@ -267,13 +267,19 @@ impl StatusReport {
 }
 
 pub fn status(ws: &Workspace) -> Result<StatusReport> {
-    status_with(ws, false)
+    status_with(ws, false, false)
 }
 
 /// Status as install plans from it: package versions come from bit.lock first, node_modules only for what
 /// it doesn't record, so the plan depends on the sources and the lock, not on what a previous install left.
 pub fn status_for_install(ws: &Workspace) -> Result<StatusReport> {
-    status_with(ws, true)
+    status_with(ws, true, false)
+}
+
+/// Manifest mode: the components' dependencies as their imports and envs say, their package.json dependency fields
+/// left out (see `WorkspaceContext::derive_manifest_deps`) - what `bitx deps fix` compares them with
+pub fn status_derived_deps(ws: &Workspace) -> Result<StatusReport> {
+    status_with(ws, true, true)
 }
 
 /// `.bitmap` out of sync with the scope (legacy syncs it): an entry without a version whose component the scope
@@ -391,7 +397,7 @@ fn remote_has_tag(id: &ComponentId, version: &str) -> Result<bool> {
     Ok(fetched.iter().filter(|f| f.object.kind == crate::object::ObjectType::Component).filter_map(|f| f.object.json_value().ok()).any(|c| c["versions"][version].is_string()))
 }
 
-fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
+fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> Result<StatusReport> {
     // external package manager mode leaves the root component to the other package manager (legacy refuses both)
     if let Some(cfg) = ws.config()? {
         let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -418,7 +424,8 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
         _ => None,
     };
 
-    let cache = if ws.scope_path.is_dir() {
+    // (the derived run's results aren't status's: not from, nor into, its cache)
+    let cache = if ws.scope_path.is_dir() && !derive_manifest_deps {
         StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache"))
     } else {
         StatCache::disabled()
@@ -430,6 +437,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     if ws.scope_path.is_dir() {
         ctx.scan_cache = crate::deps::ScanCache::load(ws.scope_path.join("cache").join("nbit").join("scan-cache.json"));
     }
+    ctx.derive_manifest_deps = derive_manifest_deps;
     let unmerged: HashSet<ComponentId> = repo.as_ref().map(read_unmerged).transpose()?.unwrap_or_default();
     lap("setup");
 
@@ -1031,7 +1039,9 @@ fn component_status(
             .chain(fs_c.extension_dependencies.iter())
             .map(|d| ctx.parse_id(d).0)
             .collect();
-        st.env_not_loaded = st.issues.env.clone().and_then(|env| env_not_loaded(ctx, &env, &dir));
+        // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
+        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
+        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
     // a crate or a Python project is never linked into node_modules)

@@ -1,0 +1,8 @@
+# name	url	commit	shape
+formik	https://github.com/jaredpalmer/formik	91475adbf33579561e580eceea0c031f4ec2e992	yarn classic: library, React Native package, Next.js site
+primitives	https://github.com/radix-ui/primitives	eb3a2b7091293e27df8f9ba906632d8daa3d81a3	pnpm: 69 packages, published React libraries
+query	https://github.com/TanStack/query	e7916a9e2eb695531fe3aa7bc9983e3bc734889a	pnpm: React, Vue, Svelte, Solid, Angular, Preact, Lit
+vite	https://github.com/vitejs/vite	7d0c054f41ba1107a1d7d9ddae23930d9d6b4f8e	pnpm: Node packages, test playgrounds
+npm-cli	https://github.com/npm/cli	787f1520fa412e91a5792468f1c7f25b166867a6	npm workspaces, node_modules committed (install must refuse)
+shadcn	https://github.com/shadcn-ui/ui	c1ead5c92572ce6e95dc7bb3221feaf2b3aa59a7	pnpm + Turborepo
+ts-eslint	https://github.com/typescript-eslint/typescript-eslint	904973196321a8b480ae4da7414c7dfbd2dbc9ac	yarn berry + Nx

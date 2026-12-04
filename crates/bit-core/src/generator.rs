@@ -57,6 +57,8 @@ pub struct CreateReport {
     pub created: Vec<Created>,
     /// packages the template asks to install
     pub dependencies: Vec<String>,
+    /// a single-package repo made a workspace for its new component: the manifest that now lists `packages/*`
+    pub workspace_declared: Option<String>,
 }
 
 /// The envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`), as written.
@@ -235,6 +237,33 @@ fn in_workspace(ws: &Workspace, id: &str) -> Result<bool> {
 }
 
 /// `bitx create <template> <names…>`: each component from the template, tracked with its env
+/// Makes a single-package repo a workspace listing `packages/*`, the way its package manager declares one: pnpm's
+/// pnpm-workspace.yaml (a pnpm repo: its lockfile or `packageManager`), else package.json `workspaces` (npm, Yarn,
+/// Bun). The root package.json keeps everything else. Returns the file written.
+fn declare_packages_workspace(root: &std::path::Path) -> Result<String> {
+    let pj_path = root.join("package.json");
+    let src = std::fs::read_to_string(&pj_path).unwrap_or_default();
+    let mut pj: Value = serde_json::from_str(&src).unwrap_or_else(|_| serde_json::json!({}));
+    let pnpm = root.join("pnpm-lock.yaml").is_file() || pj["packageManager"].as_str().is_some_and(|p| p.starts_with("pnpm@"));
+    if pnpm {
+        let path = root.join("pnpm-workspace.yaml");
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let body = if existing.trim().is_empty() {
+            "packages:\n  - 'packages/*'\n".to_string()
+        } else if existing.lines().any(|l| l.trim_end() == "packages:") {
+            existing.replacen("packages:\n", "packages:\n  - 'packages/*'\n", 1)
+        } else {
+            format!("packages:\n  - 'packages/*'\n{existing}")
+        };
+        std::fs::write(&path, body)?;
+        return Ok("pnpm-workspace.yaml".into());
+    }
+    let indent = src.lines().nth(1).map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| *n > 0).unwrap_or(2);
+    pj["workspaces"] = serde_json::json!(["packages/*"]);
+    std::fs::write(&pj_path, format!("{}\n", crate::json::stringify_indent(&pj, indent)?))?;
+    Ok("package.json".into())
+}
+
 pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOptions) -> Result<CreateReport> {
     if names.is_empty() {
         bail!("name the component(s) to create");
@@ -265,6 +294,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     // the ids and where they go
     let default_scope = ws.default_scope()?;
     let mut planned: Vec<(ComponentId, String)> = Vec::new();
+    let mut workspace_declared: Option<String> = None;
     for raw in names {
         let (scope, name) = split_scope(raw);
         let scope = scope.or_else(|| opts.scope.clone()).or_else(|| default_scope.clone()).ok_or_else(|| anyhow!("failed finding defaultScope: pass --scope"))?;
@@ -282,6 +312,15 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         } else {
             None
         };
+        // a manifest repo whose manifests list no package folder (a single-package repo: an app, a library): the new
+        // component goes under packages/, which the repo's own manifest is made to list - its package manager installs
+        // it as it does any workspace package, and the root package stays a component
+        let manifest_dir = manifest_dir.or_else(|| {
+            (ws.is_manifest_mode() && opts.path.is_none()).then(|| format!("packages/{}", id.name.rsplit('/').next().unwrap_or(&id.name)))
+        });
+        if ws.is_manifest_mode() && opts.path.is_none() && workspace_declared.is_none() && crate::workspace::manifest::new_component_dir(&ws.root, ws.config()?.as_ref(), "x").is_none() {
+            workspace_declared = Some(declare_packages_workspace(&ws.root)?);
+        }
         let dir = match manifest_dir {
             Some(d) => d,
             None => component_path(ws, &id, opts.path.as_deref(), names.len())?,
@@ -331,8 +370,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
             let added = crate::add::add(ws, &crate::add::AddOptions { paths: vec![dir.clone()], cwd: ws.root.clone(), id: Some(id.name.clone()), main, scope: Some(id.scope.clone()), ..Default::default() })?;
             let root_dir = added.first().map(|a| a.root_dir.clone()).unwrap_or_else(|| dir.clone());
             // manifest mode: components are packages, so it gets its own package.json (its package name, main
-            // file, its name when the directory doesn't say it, what the template depends on) - install adds
-            // the versions of what it imports
+            // file, its name when the directory doesn't say it) - install writes its dependencies
             if ws.is_manifest_mode() && !base.join("package.json").exists() {
                 let mut pj = Map::new();
                 pj.insert("name".into(), crate::deps::detect::component_package_name(id).into());
@@ -347,19 +385,8 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
                 if crate::workspace::manifest::package_to_id(&pkg, ws_default) != Some((id.scope.clone(), id.name.clone())) {
                     pj.insert("bit".into(), json!({ "name": id.name, "scope": id.scope }));
                 }
-                let deps: Map<String, Value> = tpl["dependencies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| d.as_str())
-                    .map(|d| match d.rsplit_once('@').filter(|(n, _)| !n.is_empty()) {
-                        Some((n, v)) => (n.to_string(), Value::String(v.to_string())),
-                        None => (d.to_string(), Value::String("*".into())),
-                    })
-                    .collect();
-                if !deps.is_empty() {
-                    pj.insert("dependencies".into(), Value::Object(deps));
-                }
+                // (no dependency fields: the install that follows writes them from what the files import and what
+                // the env says - React the env's peer, a test library a dev dependency; see manifest_deps)
                 std::fs::write(base.join("package.json"), format!("{}\n", serde_json::to_string_pretty(&Value::Object(pj))?))?;
             }
 
@@ -425,7 +452,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         return Err(e);
     }
     let dependencies = tpl["dependencies"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect();
-    Ok(CreateReport { created, dependencies })
+    Ok(CreateReport { created, dependencies, workspace_declared })
 }
 
 #[derive(Default)]

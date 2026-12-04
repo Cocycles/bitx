@@ -75,6 +75,12 @@ fn importers_reason(importers: usize) -> String {
 pub fn detect_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
     if let Ok(src) = std::fs::read_to_string(dir.join("package.json")) {
         let pj: Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).unwrap_or(Value::Null);
+        // a Vite app: vite and the index.html it serves, at the package's root (a library built with vite has none) -
+        // unless its package.json says otherwise
+        let has_vite = ["dependencies", "devDependencies"].iter().any(|f| pj[*f].get("vite").is_some());
+        if has_vite && pj["bit"]["kind"].is_null() && dir.join("index.html").is_file() && npm_kind(&pj, rel, importers).kind != Some(SERVICE) {
+            return KindInfo { kind: Some(APP), reason: "depends on vite, serves index.html".into(), manifest_type: "package" };
+        }
         return npm_kind(&pj, rel, importers);
     }
     // a crate, a Python project, a Java module: its core env's
@@ -101,6 +107,9 @@ pub fn npm_kind(pj: &Value, rel: &str, importers: usize) -> KindInfo {
     if let Some(f) = app_framework {
         // expo / react-native / next as a dependency of a library would be a peer: dependencies and dev ones here
         return info(Some(APP), format!("depends on {f}"));
+    }
+    if all.iter().any(|d| d == "@react-router/dev") {
+        return info(Some(APP), "depends on @react-router/dev".to_string());
     }
     if runtime.iter().any(|d| d == "react-dom") {
         if let Some(b) = all.iter().find(|d| *d == "vite" || *d == "webpack") {

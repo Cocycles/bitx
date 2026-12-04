@@ -104,6 +104,9 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
         }
         println!("     {} {}", label("package"), c.package);
     }
+    if let Some(file) = &r.workspace_declared {
+        println!("\n   {} {}", st.dim("·"), st.dim(&format!("the repo is a workspace now: {file} lists packages/* (your package manager installs it too; the root package stays a component)")));
+    }
     println!();
     // the new components linked, their env installed (legacy onComponentCreate), and what the template asks for
     if !r.dependencies.is_empty() {
