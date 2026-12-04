@@ -17,6 +17,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   nothing is exported). A merge where an aspect's data changed on both sides, which legacy calculates again by
   loading the aspects, is still refused.
 
+### Fixed
+
+- `lane switch` from main with components waiting to be exported refuses with legacy's message, before its other
+  checks, as legacy does.
+
 ## [0.1.0-alpha.17] - 2026-12-04
 
 ### Added
