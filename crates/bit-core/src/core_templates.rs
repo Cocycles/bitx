@@ -176,16 +176,14 @@ fn gradle_settings(root: &Path) -> Option<std::path::PathBuf> {
     ["settings.gradle.kts", "settings.gradle"].iter().map(|f| root.join(f)).find(|p| p.is_file())
 }
 
-/// `my-scope.pricing` → `my_scope.pricing`: each part a Java identifier (`-` and other characters `_`, a leading
-/// digit prefixed).
+/// `my-scope.pricing` → `myscope.pricing`: each part a Java package name as the conventions write them - lowercase
+/// letters and digits only (Google's style, checkstyle's PackageName), a leading digit prefixed.
 fn java_package(dotted: &str) -> String {
     dotted
         .split('.')
+        .map(|p| p.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect::<String>())
         .filter(|p| !p.is_empty())
-        .map(|p| {
-            let id: String = p.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' }).collect();
-            if id.chars().next().is_some_and(|c| c.is_ascii_digit()) { format!("_{id}") } else { id }
-        })
+        .map(|p| if p.chars().next().is_some_and(|c| c.is_ascii_digit()) { format!("p{p}") } else { p })
         .collect::<Vec<_>>()
         .join(".")
 }

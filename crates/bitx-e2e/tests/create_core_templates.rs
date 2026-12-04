@@ -131,7 +131,7 @@ fn the_app_templates_run_with_bitx_run() {
     }
     if has("mvn") && has("java") {
         h.bit("create java-app pricing-cli");
-        assert!(h.path("my-scope/pricing-cli/src/main/java/my_scope/pricingcli/PricingCli.java").is_file(), "a Java package from my-scope");
+        assert!(h.path("my-scope/pricing-cli/src/main/java/myscope/pricingcli/PricingCli.java").is_file(), "a Java package from my-scope");
         apps.push("pricing-cli");
     }
     if has("python3") {
