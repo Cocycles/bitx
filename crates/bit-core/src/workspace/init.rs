@@ -264,7 +264,8 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     }
     // a new .bitmap workspace reads its components' own package.json files (none of them predates bitx: nothing a
     // legacy workspace ignored starts counting); an existing workspace, without the setting, doesn't
-    if !manifest_mode {
+    // (not Bit Cloud's workspace creation - legacy's --name / --generator: legacy's workspace.jsonc, as legacy writes it)
+    if !manifest_mode && !legacy_creation {
         ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace", "componentPackageJson"], &json!(true))?;
     }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
