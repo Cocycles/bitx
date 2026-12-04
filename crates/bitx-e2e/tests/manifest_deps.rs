@@ -217,4 +217,14 @@ fn a_bitmap_workspace_reads_component_package_json_only_when_asked() {
     assert!(on.contains("lodash") && on.contains("^4.17.0") && on.contains("core-js"), "{on}");
     let fix = h.bit("deps fix --dry-run");
     assert!(fix.contains("core-js"), "{fix}");
+    // its package.json `name` isn't recorded as the package name (only the workspace's pkg config names a .bitmap
+    // component's package): Ripple never sends it to an external registry for it
+    h.write("comps/button/node_modules/.keep", "");
+    let tagged = h.bit("tag --ignore-issues \"*\" --message t");
+    assert!(tagged.contains("tagged"), "{tagged}");
+    let hash = h.bit("cat-component button --json").lines().find(|l| l.contains("0.0.1")).unwrap_or_default().split('"').nth(3).unwrap_or_default().to_string();
+    if !hash.is_empty() {
+        let version = h.bit(&format!("cat-object {hash}"));
+        assert!(!version.contains("\"packageJson\":{\"name\":\"button\""), "{version}");
+    }
 }
