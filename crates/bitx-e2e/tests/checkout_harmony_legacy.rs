@@ -857,6 +857,53 @@ fn checkout_to_a_version_not_in_the_local_scope() {
     assert_eq!(version(&b, "comp1"), "0.0.1");
 }
 
+/// A workspace at comp1@0.0.2 whose local scope has 0.0.1's Version object but not its files (the state `log`
+/// leaves against bit.cloud: it fetches the history's Versions only).
+fn older_version_without_files() -> (Helper, Helper) {
+    let (h, b) = version_not_local();
+    b.bit(&format!("checkout 0.0.1 {R}/comp1"));
+    b.bit(&format!("checkout head {R}/comp1"));
+    let json = |line: &str| -> Value {
+        let out = b.bit(line);
+        serde_json::from_str(&out[out.find('{').unwrap_or(0)..]).unwrap_or_else(|e| panic!("bit {line}: {e}\n{out}"))
+    };
+    let comp = json(&format!("cat-component {R}/comp1"));
+    let old = json(&format!("cat-object {}", comp["versions"]["0.0.1"].as_str().unwrap()));
+    let new = json(&format!("cat-object {}", comp["versions"]["0.0.2"].as_str().unwrap()));
+    let hashes = |v: &Value| -> Vec<String> { v["files"].as_array().unwrap().iter().map(|f| f["file"].as_str().unwrap().to_string()).collect() };
+    let objects = [".bit/objects", ".git/bit/objects"].iter().map(|d| b.path(d)).find(|d| d.is_dir()).expect("the local scope's objects");
+    let mut removed = 0;
+    for f in hashes(&old).into_iter().filter(|f| !hashes(&new).contains(f)) {
+        fs::remove_file(objects.join(&f[..2]).join(&f[2..])).unwrap();
+        removed += 1;
+    }
+    assert!(removed > 0, "0.0.1 has files of its own");
+    (h, b)
+}
+
+fn comp1_file(b: &Helper) -> String {
+    b.read(&format!("{}/index.js", b.bitmap()["comp1"]["rootDir"].as_str().unwrap()))
+}
+
+/// (bitx) checkout to a version whose Version object is local but whose files aren't fetches them, as it does a
+/// missing Version
+#[test]
+fn checkout_to_a_version_whose_files_are_not_local() {
+    let (_h, b) = older_version_without_files();
+    b.bit(&format!("checkout 0.0.1 {R}/comp1"));
+    assert_eq!(version(&b, "comp1"), "0.0.1");
+    assert!(!comp1_file(&b).contains("v2"), "{}", comp1_file(&b));
+}
+
+/// (bitx) the same for revert
+#[test]
+fn revert_to_a_version_whose_files_are_not_local() {
+    let (_h, b) = older_version_without_files();
+    b.bit(&format!("revert {R}/comp1 0.0.1"));
+    assert_eq!(version(&b, "comp1"), "0.0.2");
+    assert!(!comp1_file(&b).contains("v2"), "{}", comp1_file(&b));
+}
+
 // ---------------------------------------------------------------- modified component without conflicts
 
 fn modified_without_conflicts() -> Helper {

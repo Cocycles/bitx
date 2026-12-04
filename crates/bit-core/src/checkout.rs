@@ -672,8 +672,9 @@ pub(crate) fn plan_component(
     report: &mut CheckoutReport,
 ) -> Result<Option<Plan>> {
     let id = entry.id();
-    if !repo.has(to_hash) && !id.scope.is_empty() {
-        // an older version than the local scope has: fetch it and its files
+    if !id.scope.is_empty() && !has_version_and_files(repo, to_hash) {
+        // an older version than the local scope has, or only its Version object (as `log` keeps one): fetch it and
+        // its files
         if let Err(e) = fetch_version(repo, remote, &id, to_hash) {
             report.fetch_error = Some(format!("{e:#}"));
         }
@@ -683,7 +684,7 @@ pub(crate) fn plan_component(
         return Ok(None);
     };
     // the workspace's version is the merge base: without it (a cold scope) every file would read as modified
-    if from_hash != to_hash && !repo.has(from_hash) && !id.scope.is_empty() {
+    if from_hash != to_hash && !id.scope.is_empty() && !has_version_and_files(repo, from_hash) {
         if let Err(e) = fetch_version(repo, remote, &id, from_hash) {
             report.fetch_error = Some(format!("{e:#}"));
         }
@@ -1076,9 +1077,21 @@ pub(crate) fn remote_lane_refs(repo: &Repository, lane: &LaneId, comps: &[(Compo
     Ok((path, crate::json::stringify_indent(&Value::Array(items), 2)?))
 }
 
-/// Fetch one Version object of `id` and the files it references from the component's scope.
+/// Whether the local scope has the Version object and every file it lists (`log` keeps a Version without its
+/// files, which a checkout to it couldn't write).
+fn has_version_and_files(repo: &Repository, hash: &str) -> bool {
+    match Version::load(repo, hash) {
+        Ok(Some(v)) => v.files().iter().all(|f| repo.has(&f.hash)),
+        _ => false,
+    }
+}
+
+/// Fetch one Version object of `id` (unless the local scope has it) and the files it references that the local
+/// scope lacks, from the component's scope.
 pub(crate) fn fetch_version(repo: &Repository, remote: &Remote, id: &ComponentId, hash: &str) -> Result<()> {
-    crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[hash.to_string()])?;
+    if !repo.has(hash) {
+        crate::import::fetch_objects_into(repo, remote, &id.scope, None, &[hash.to_string()])?;
+    }
     let ver = Version::load(repo, hash)?.ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))?;
     let files: Vec<String> = ver.files().into_iter().map(|f| f.hash).filter(|h| !repo.has(h)).collect();
     if !files.is_empty() {
