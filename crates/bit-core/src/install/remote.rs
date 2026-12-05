@@ -110,6 +110,7 @@ fn hosted_url(url: &str) -> Option<(Hosted, String, String)> {
 }
 
 fn git_url_spec(url: &str, committish: Option<String>) -> RemoteSpec {
+    // (an unsafe URL stays one: commit_of refuses it, with the reason)
     // (scp-like `git@github.com:owner/repo.git` - `git+ssh://git@github.com:owner/repo.git` in npm's form - is git's own)
     let url = match url.strip_prefix("ssh://") {
         Some(rest) if rest.split('/').next().is_some_and(|h| h.contains(':') && !h.rsplit(':').next().unwrap_or("").chars().all(|c| c.is_ascii_digit())) => rest.to_string(),
@@ -206,7 +207,24 @@ fn is_sha(s: &str) -> bool {
 }
 
 /// The commit a repository's ref names (its default branch's head without one), from `git ls-remote`.
+/// The transports a git dependency may use: never `ext::` or another helper that runs a command, whatever the user's
+/// git config allows
+const GIT_PROTOCOLS: &str = "https:http:ssh:git:file";
+
+/// A repository URL git reads as a URL, never as an option (`--upload-pack=…` from a package.json or a lockfile):
+/// `https://`, `http://`, `ssh://`, `git://`, `file://`, or scp-like `user@host:path`
+fn safe_git_url(url: &str) -> bool {
+    let scheme = ["https://", "http://", "ssh://", "git://", "file://"].iter().any(|s| url.starts_with(s));
+    let scp = url.split_once(':').is_some_and(|(host, path)| {
+        host.contains('@') && !host.contains('/') && !path.starts_with("//") && host.chars().all(|c| c.is_ascii_alphanumeric() || "@.-_".contains(c))
+    });
+    !url.starts_with('-') && !url.chars().any(|c| c.is_control() || c.is_whitespace()) && (scheme || scp)
+}
+
 fn commit_of(url: &str, committish: Option<&str>) -> Result<String> {
+    if !safe_git_url(url) {
+        bail!("{url}: not a git repository URL bitx fetches (https, ssh, git, file, or user@host:path)");
+    }
     if let Some(c) = committish.filter(|c| is_sha(c)) {
         return Ok(c.to_ascii_lowercase());
     }
@@ -214,8 +232,9 @@ fn commit_of(url: &str, committish: Option<&str>) -> Result<String> {
         bail!("a git dependency's semver range (#{}) isn't supported yet: pin a tag, branch or commit", committish.unwrap_or_default());
     }
     let out = Command::new("git")
-        .args(["ls-remote", url])
+        .args(["ls-remote", "--", url])
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS)
         .stdin(std::process::Stdio::null())
         .output()
         .with_context(|| format!("running git ls-remote {url} (is git installed?)"))?;
@@ -301,10 +320,13 @@ impl Downloader {
 
 /// The repository's commit `sha`, its files (not `.git`) as the store's package at `dest`.
 fn clone_into(url: &str, sha: &str, dest: &Path) -> Result<()> {
+    if !safe_git_url(url) || !is_sha(sha) {
+        bail!("{url}#{sha}: not a git repository URL and commit bitx fetches");
+    }
     let tmp = dest.with_extension(format!("git{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp)?;
     let git = |args: &[&str]| -> Result<()> {
-        let out = Command::new("git").args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null()).output().context("running git")?;
+        let out = Command::new("git").args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS).stdin(std::process::Stdio::null()).output().context("running git")?;
         if !out.status.success() {
             bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -312,7 +334,7 @@ fn clone_into(url: &str, sha: &str, dest: &Path) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         git(&["init", "-q"])?;
-        git(&["remote", "add", "origin", url])?;
+        git(&["remote", "add", "--", "origin", url])?;
         // the commit alone, when the server serves one by id; else the whole history
         if git(&["fetch", "-q", "--depth", "1", "origin", sha]).is_err() {
             git(&["fetch", "-q", "origin"])?;
@@ -343,6 +365,18 @@ fn read_manifest(dir: &PathBuf) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_urls_reach_git() {
+        for ok in ["https://github.com/a/b.git", "ssh://git@host/a/b.git", "git://host/a.git", "file:///tmp/repo", "git@github.com:a/b.git"] {
+            assert!(safe_git_url(ok), "{ok}");
+        }
+        for bad in ["--upload-pack=touch /tmp/x", "-u", "ext::sh -c touch% /tmp/x", "fd::3", "https://host/a b", "/tmp/repo", "host:path"] {
+            assert!(!safe_git_url(bad), "{bad}");
+        }
+        assert!(commit_of("--upload-pack=touch /tmp/x", Some("main")).is_err());
+        assert!(clone_into("file:///tmp/x", "--upload-pack=x", Path::new("/nonexistent/x")).is_err());
+    }
 
     fn git(url: &str, c: Option<&str>, hosted: Option<(Hosted, &str, &str)>) -> RemoteSpec {
         RemoteSpec::Git { url: url.into(), committish: c.map(String::from), hosted: hosted.map(|(h, o, r)| (h, o.into(), r.into())) }
