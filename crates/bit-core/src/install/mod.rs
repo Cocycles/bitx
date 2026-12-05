@@ -479,7 +479,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
         // bump when the plan or layout logic changes: installs made before it are planned again
-        let mut h = String::from("fp26\n");
+        let mut h = String::from("fp27\n");
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -2435,8 +2435,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
 
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
-        // components' own versions in their dirs): node_modules is laid out again
-        let mut h = String::from("layout 12\n");
+        // components' own versions in their dirs, and their bins): node_modules is laid out again
+        let mut h = String::from("layout 13\n");
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
             h.push_str(n);
@@ -3283,6 +3283,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     report.nested_links = nested;
     report.components_linked = comps.len();
+    // a component's own bins whose package went (its own version unlinked, pruned, or an earlier install's that this
+    // plan doesn't have): left there, the command fails instead of falling through to the root's
+    for c in &comps {
+        remove_dangling_bins(&ws.root.join(&c.root_dir).join("node_modules").join(".bin"));
+    }
     // legacy's root components: opt-in; a default install removes any (bitx start's preview entries stay - a running
     // dev server watches them) and says when they'd help
     {
@@ -4519,7 +4524,39 @@ fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsCompo
     }
     let before = fs::read_link(&at).ok();
     symlink_relative(target, &at)?;
+    // its commands too, in the dir's `node_modules/.bin`: a package script there runs its own version's (`next build`
+    // in a package pinning next 15 runs 15), where it would otherwise find the root's on PATH - as pnpm links an
+    // importer's bins
+    link_bins(&dir.join("node_modules"), name)?;
     Ok(fs::read_link(&at).ok() != before)
+}
+
+/// A `node_modules/.bin`'s commands whose script is gone: a dangling link (Unix), or a shim whose script isn't
+/// there (Windows: `<cmd>`, `<cmd>.cmd`, `<cmd>.ps1`).
+fn remove_dangling_bins(bin_dir: &Path) {
+    let Ok(rd) = fs::read_dir(bin_dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let is_link = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link && fs::metadata(&p).is_err() {
+            crate::platform::remove_link(&p);
+            continue;
+        }
+        // a shim: `exec node "$(dirname "$0")/<script>" "$@"`
+        if is_link || p.extension().is_some() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&p) else { continue };
+        let Some(rel) = text.split("$(dirname \"$0\")/").nth(1).and_then(|r| r.split('"').next()) else { continue };
+        if !text.starts_with("#!/bin/sh\nexec node ") || bin_dir.join(rel).exists() {
+            continue;
+        }
+        for f in [p.clone(), p.with_extension("cmd"), p.with_extension("ps1")] {
+            let _ = fs::remove_file(f);
+        }
+    }
+    // (left empty: gone too)
+    let _ = fs::remove_dir(bin_dir);
 }
 
 /// A component's own version of `name` unlinked (the root's is its version now): from its package's `node_modules`,

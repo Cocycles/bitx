@@ -36,8 +36,8 @@ fn packages() -> Vec<Pkg> {
         Pkg { name: "pl-dep-b", version: "1.1.0", extra: json!({}) },
         Pkg { name: "pl-dep-a", version: "1.0.0", extra: json!({ "dependencies": { "pl-dep-b": "^1.0.0" } }) },
         Pkg { name: "@pl/peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-dep-b": "^1.0.0" } }) },
-        Pkg { name: "pl-major", version: "1.0.0", extra: json!({}) },
-        Pkg { name: "pl-major", version: "2.0.0", extra: json!({}) },
+        Pkg { name: "pl-major", version: "1.0.0", extra: json!({ "bin": { "pl-major": "index.js" } }) },
+        Pkg { name: "pl-major", version: "2.0.0", extra: json!({ "bin": { "pl-major": "index.js" } }) },
     ]
 }
 
@@ -443,4 +443,38 @@ fn an_adopted_pnpm_11_lock_keeps_its_versions() {
     let out = std::process::Command::new("node").current_dir(h.ws.join("packages/a")).args(["-p", "require('pl-dep-b/package.json').version"]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.0.0", "the lock's 1.0.0, not a fresh 1.1.0");
     assert_eq!(h.read("pnpm-lock.yaml"), lock);
+}
+
+/// A package's own version of a package with a bin (one the root's isn't) gets its command in the package's
+/// `node_modules/.bin`, where its scripts find it before the root's - and loses it when it takes the root's version.
+#[test]
+fn a_packages_own_version_brings_its_own_bin() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    let write = |dir: &str, range: &str| {
+        h.write(&format!("packages/{dir}/package.json"), &json!({ "name": format!("@acme/{dir}"), "version": "1.0.0", "main": "index.js", "dependencies": { "pl-major": range } }).to_string());
+        h.write(&format!("packages/{dir}/index.js"), "module.exports = require('pl-major');\n");
+    };
+    for (dir, range) in [("a", "^2.0.0"), ("b", "^2.0.0"), ("old", "^1.0.0")] {
+        write(dir, range);
+    }
+    h.bit("init --manifest");
+    h.bit("install");
+    let bin_version = |rel: &str| -> Option<String> {
+        let real = std::fs::canonicalize(h.ws.join(rel)).ok()?;
+        let pj = real.parent()?.join("package.json");
+        Some(serde_json::from_str::<Value>(&std::fs::read_to_string(pj).ok()?).ok()?["version"].as_str()?.to_string())
+    };
+    assert_eq!(bin_version("packages/old/node_modules/.bin/pl-major").as_deref(), Some("1.0.0"));
+    assert_eq!(bin_version("node_modules/.bin/pl-major").as_deref(), Some("2.0.0"));
+    assert!(!h.ws.join("packages/a/node_modules/.bin/pl-major").exists(), "the root's version: the root's bin");
+    // the root's version now: its own bin goes (left there, it would point at nothing)
+    write("old", "^2.0.0");
+    h.bit("install");
+    assert!(std::fs::symlink_metadata(h.ws.join("packages/old/node_modules/.bin/pl-major")).is_err());
 }
