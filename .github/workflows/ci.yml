@@ -144,7 +144,7 @@ jobs:
         # the test files dealt out by their last timings (scripts/e2e-timings.tsv): 6 Linux shards, 4 macOS - 2 ran
         # past GitHub's 2-hour job limit (the account runs 5 macOS jobs at a time: one may queue). Linux runners
         # have 8 GB: 2 tests at once there, 4 on macOS; 4 Windows shards of 2 tests (4 at once lost both runners)
-        include: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2}]') }}
+        include: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || '[{"os":"ubuntu-latest","shard":4,"of":6,"threads":2}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     # (Windows: reported, not yet required - until the suite has been green on the Windows runners)
@@ -208,6 +208,26 @@ jobs:
           if [ "$RUNNER_OS" = Linux ]; then export NODE_OPTIONS=--max-old-space-size=1536; else export NODE_OPTIONS=--max-old-space-size=3072; fi
           # (Linux: memory and disk every 30s - a runner was shut down mid-job)
           if [ "$RUNNER_OS" = Linux ]; then (while sleep 30; do free -m | awk 'NR==2 {printf "[mem] used %s MB of %s MB", $3, $2}'; df -h / | awk 'NR==2 {print " · [disk] used " $3 " of " $2 " (" $5 ")"}'; done) & fi
+          # DIAGNOSTICS (not for merge): a bitx process alive for 15 minutes is a hang - dump what it waits on, then kill it
+          if [ "$RUNNER_OS" = Linux ]; then (
+            sudo apt-get install -y -qq gdb >/dev/null 2>&1 || echo "[hang] no gdb"
+            while sleep 60; do
+              for pid in $(pgrep -x 'bitx|bit'); do
+                age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
+                [ -n "$age" ] && [ "$age" -gt 900 ] || continue
+                echo "::group::[hang] bitx pid $pid, running ${age}s"
+                echo "cmd: $(tr '\0' ' ' < /proc/$pid/cmdline)"
+                echo "cwd: $(readlink /proc/$pid/cwd)"
+                ps -ef --forest | grep -v ' sleep ' | tail -40
+                grep -E '^(State|Threads)' /proc/$pid/status
+                for t in /proc/$pid/task/*; do echo "task ${t##*/}: wchan=$(cat $t/wchan) state=$(cut -d' ' -f3 $t/stat)"; done
+                sudo ls -l /proc/$pid/fd
+                sudo cat /proc/$pid/net/tcp /proc/$pid/net/tcp6 2>/dev/null | head -20
+                sudo gdb -p "$pid" -batch -ex 'thread apply all bt 40' 2>&1 | grep -vE '^\[(New|Thread debugging)' | head -400
+                echo "::endgroup::"
+                kill -9 "$pid"
+              done
+            done ) & fi
           SHARD=${{ matrix.shard }}/${{ matrix.of }} JOBS=1 THREADS=${{ matrix.threads }} ./scripts/e2e.sh
       - name: test logs
         if: failure()
