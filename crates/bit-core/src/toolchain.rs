@@ -370,24 +370,24 @@ pub fn manifest_deps_of(root: &Path, components: &HashMap<ComponentId, (String, 
     static NAMES: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<Names>)>>> = std::sync::OnceLock::new();
     let Some(env) = crate::core_envs::for_dir(root, dir) else { return Vec::new() };
     let rel = dir.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-    let names = {
-        let mut cache = NAMES.get_or_init(Default::default).lock().unwrap();
-        match cache.get(root).filter(|(n, _)| *n == components.len()) {
-            Some((_, m)) => m.clone(),
-            None => {
-                let mut m: Names = HashMap::new();
-                for (id, (_, d)) in components {
-                    let abs = root.join(d);
-                    if let Some(e) = crate::core_envs::for_dir(root, &abs) {
-                        for n in e.names(root, &abs) {
-                            m.insert((e.toolchain(), n), id.clone());
-                        }
+    // (the caches are read and filled under their lock, never computed under it: the computing can run rayon jobs,
+    // and a worker waiting in them can be handed another component's call here - which would wait on the lock forever)
+    let cached = NAMES.get_or_init(Default::default).lock().unwrap().get(root).filter(|(n, _)| *n == components.len()).map(|(_, m)| m.clone());
+    let names = match cached {
+        Some(m) => m,
+        None => {
+            let mut m: Names = HashMap::new();
+            for (id, (_, d)) in components {
+                let abs = root.join(d);
+                if let Some(e) = crate::core_envs::for_dir(root, &abs) {
+                    for n in e.names(root, &abs) {
+                        m.insert((e.toolchain(), n), id.clone());
                     }
                 }
-                let m = std::sync::Arc::new(m);
-                cache.insert(root.to_path_buf(), (components.len(), m.clone()));
-                m
             }
+            let m = std::sync::Arc::new(m);
+            NAMES.get_or_init(Default::default).lock().unwrap().insert(root.to_path_buf(), (components.len(), m.clone()));
+            m
         }
     };
     let own = components.iter().find(|(_, (_, d))| crate::core_envs::normalize(d) == crate::core_envs::normalize(&rel)).map(|(id, _)| id.clone());
@@ -408,16 +408,15 @@ pub fn manifest_deps_of(root: &Path, components: &HashMap<ComponentId, (String, 
     if let Some(own) = &own {
         type TestOnly = HashMap<ComponentId, Vec<ComponentId>>;
         static TEST_ONLY: std::sync::OnceLock<std::sync::Mutex<HashMap<std::path::PathBuf, (usize, std::sync::Arc<TestOnly>)>>> = std::sync::OnceLock::new();
-        let test_only = {
-            let mut cache = TEST_ONLY.get_or_init(Default::default).lock().unwrap();
-            match cache.get(root).filter(|(n, _)| *n == components.len()) {
-                Some((_, m)) => m.clone(),
-                None => {
-                    let list: Vec<(ComponentId, String)> = components.iter().map(|(id, (_, d))| (id.clone(), d.clone())).collect();
-                    let m = std::sync::Arc::new(manifest_graph(root, &list).test_only);
-                    cache.insert(root.to_path_buf(), (components.len(), m.clone()));
-                    m
-                }
+        let cached = TEST_ONLY.get_or_init(Default::default).lock().unwrap().get(root).filter(|(n, _)| *n == components.len()).map(|(_, m)| m.clone());
+        let test_only = match cached {
+            Some(m) => m,
+            None => {
+                // (manifest_graph runs rayon jobs: not under the lock)
+                let list: Vec<(ComponentId, String)> = components.iter().map(|(id, (_, d))| (id.clone(), d.clone())).collect();
+                let m = std::sync::Arc::new(manifest_graph(root, &list).test_only);
+                TEST_ONLY.get_or_init(Default::default).lock().unwrap().insert(root.to_path_buf(), (components.len(), m.clone()));
+                m
             }
         };
         for c in test_only.get(own).into_iter().flatten() {
