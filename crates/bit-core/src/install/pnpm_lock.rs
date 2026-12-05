@@ -73,7 +73,7 @@ fn snapshot_deps(snap: &Value) -> (Vec<String>, Map<String, Value>) {
             if r.starts_with("link:") {
                 continue;
             }
-            let id = if r.starts_with(|c: char| c.is_ascii_digit()) { format!("{link}@{r}") } else { r.to_string() };
+            let id = if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(r) { format!("{link}@{r}") } else { r.to_string() };
             if parse_node_id(&id).is_some_and(|(n, _)| n != *link) {
                 aliases.insert(id.clone(), Value::String(link.clone()));
             }
@@ -100,6 +100,24 @@ struct Graph {
     bitx: Value,
 }
 
+/// A package's `resolution` as pnpm records it: `{integrity}` for a registry's, `{integrity, tarball}` for a tarball's
+/// URL, `{tarball}` for a host's archive of a commit, `{commit, repo, type: git}` for another repository's.
+fn remote_resolution(id: &str, integrity: Option<&str>) -> Value {
+    let version = parse_node_id(id).map(|(_, v)| v).unwrap_or_default();
+    if !super::remote::is_remote_version(&version) {
+        return json!({ "integrity": integrity });
+    }
+    if let Some(rest) = version.strip_prefix("git+").or_else(|| version.starts_with("git://").then_some(version.as_str())) {
+        if let Some((repo, commit)) = rest.rsplit_once('#') {
+            return json!({ "commit": commit, "repo": repo, "type": "git" });
+        }
+    }
+    if super::remote::is_commit_version(&version) {
+        return json!({ "tarball": version });
+    }
+    json!({ "integrity": integrity, "tarball": version })
+}
+
 fn graph(plan: &Plan) -> Graph {
     let resolved = plan.packages["resolved"].as_object().cloned().unwrap_or_default();
     let mut packages: BTreeMap<String, Value> = BTreeMap::new();
@@ -111,9 +129,13 @@ fn graph(plan: &Plan) -> Graph {
     let mut unresolved: Map<String, Value> = Map::new();
     // nodes pnpm can install: those with an integrity (the others are reported as failures, as bitx does)
     let nodes: BTreeSet<String> = plan.nodes.iter().filter(|n| parse_node_id(n).is_some_and(|(name, ver)| plan.integrity.contains_key(&(name, ver)))).cloned().collect();
-    let meta = |integrity: Option<&str>, entry: Option<&Value>, has_bin: bool| -> Value {
+    let meta = |id: &str, integrity: Option<&str>, entry: Option<&Value>, has_bin: bool| -> Value {
         // (in pnpm's key order)
-        let mut m = json!({ "resolution": { "integrity": integrity } });
+        let mut m = json!({ "resolution": remote_resolution(id, integrity) });
+        // (a key that isn't `name@version` says its version: a tarball's, a repository's)
+        if let Some(v) = entry.and_then(|e| e["version"].as_str()) {
+            m["version"] = v.into();
+        }
         for k in ["cpu", "os", "libc"] {
             if let Some(v) = entry.map(|e| &e[k]).filter(|v| !v.is_null()) {
                 m[k] = v.clone();
@@ -139,7 +161,7 @@ fn graph(plan: &Plan) -> Graph {
             unresolved.insert(id.clone(), e.clone());
             continue;
         }
-        packages.insert(id.clone(), meta(e["integrity"].as_str(), Some(e), e["hasBin"].as_bool() == Some(true)));
+        packages.insert(id.clone(), meta(id, e["integrity"].as_str(), Some(e), e["hasBin"].as_bool() == Some(true)));
         if e.get("peers").is_none() {
             unknown_peers.push(id.clone());
         }
@@ -151,7 +173,7 @@ fn graph(plan: &Plan) -> Graph {
         let base = format!("{name}@{ver}");
         if !packages.contains_key(&base) {
             let integ = plan.integrity.get(&(name.clone(), ver.clone())).map(String::as_str);
-            packages.insert(base.clone(), meta(integ, None, plan.bins.get(&base).copied().unwrap_or(false)));
+            packages.insert(base.clone(), meta(&base, integ, None, plan.bins.get(&base).copied().unwrap_or(false)));
             graph_only.push(base.clone());
         }
         let mut deps = Map::new();
@@ -548,7 +570,7 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
 
     // what the importers reach, as a legacy install leaves its lockfile: nothing else
     let key_of = |name: &str, r: &str| -> String {
-        if r.starts_with(|c: char| c.is_ascii_digit()) || r.starts_with("file:") {
+        if r.starts_with(|c: char| c.is_ascii_digit()) || r.starts_with("file:") || super::remote::is_remote_version(r) {
             format!("{name}@{r}")
         } else {
             r.to_string()
@@ -603,7 +625,7 @@ pub fn legacy_lockfile(plan: &Plan, form: &LegacyForm) -> Value {
 /// workspace, so most of its nodes carry no suffix: added from each snapshot's dependencies, and every reference
 /// renamed. Returns node → pnpm id for the renamed ones.
 fn peer_suffixes(packages: &BTreeMap<String, Value>, snapshots: &mut BTreeMap<String, Value>) -> HashMap<String, String> {
-    let full = |link: &str, r: &str| if r.starts_with(|c: char| c.is_ascii_digit()) { format!("{link}@{r}") } else { r.to_string() };
+    let full = |link: &str, r: &str| if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(r) { format!("{link}@{r}") } else { r.to_string() };
     let mut renamed: HashMap<String, String> = HashMap::new();
     // a peer renamed in one pass changes its dependents' suffix in the next (bounded: peer chains are short)
     for _ in 0..5 {
@@ -970,7 +992,7 @@ pub(crate) fn installed_graph(root: &Path) -> Option<(HashMap<String, Vec<String
         if r.starts_with("link:") || r.starts_with("file:") || r.starts_with("workspace:") || r.contains("@file:") {
             return None;
         }
-        Some(if r.starts_with(|c: char| c.is_ascii_digit()) { format!("{name}@{r}") } else { r.to_string() })
+        Some(if r.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(&r) { format!("{name}@{r}") } else { r.to_string() })
     };
     let mut nodes: HashMap<String, Vec<String>> = HashMap::new();
     for (key, snap) in doc["snapshots"].as_hash().into_iter().flatten() {
@@ -1032,6 +1054,15 @@ fn convert(src: &str) -> Option<Value> {
         let mut v = json!({ "deps": [], "hasBin": meta["hasBin"].as_bool().unwrap_or(false) });
         if let Some(i) = scalar(&meta["resolution"]["integrity"]) {
             v["integrity"] = i.into();
+        }
+        // a tarball's or a repository's (`name@<url>`): its own version; a commit's content keyed by the commit
+        if let Some((_, version)) = parse_node_id(&id).filter(|(_, v)| super::remote::is_remote_version(v)) {
+            if let Some(own) = scalar(&meta["version"]) {
+                v["version"] = own.into();
+            }
+            if v["integrity"].is_null() && super::remote::is_commit_version(&version) {
+                v["integrity"] = super::remote::commit_integrity(&version).into();
+            }
         }
         for k in ["os", "cpu", "libc"] {
             let list: Vec<String> = meta[k].as_vec().into_iter().flatten().filter_map(scalar).collect();
@@ -1099,6 +1130,15 @@ fn convert(src: &str) -> Option<Value> {
                 let version = if dep.as_hash().is_some() { &dep["version"] } else { dep };
                 // roots are keyed by the name they're linked under, so an alias root needs nothing more
                 if let (Some(n), Some((id, _))) = (scalar(name), dep_id(name, version)) {
+                    // (a tarball's or a repository's: the spec that resolved to it, as an install records it)
+                    if let (Some(spec), Some(entry)) = (scalar(&dep["specifier"]), resolved.get_mut(&id)) {
+                        if parse_node_id(&id).is_some_and(|(_, v)| super::remote::is_remote_version(&v)) {
+                            let specs = entry.as_object_mut().unwrap().entry("specs").or_insert_with(|| json!([]));
+                            if let Some(list) = specs.as_array_mut().filter(|l| !l.iter().any(|x| x.as_str() == Some(spec.as_str()))) {
+                                list.push(spec.into());
+                            }
+                        }
+                    }
                     *votes.entry(n).or_default().entry(id).or_default() += 1;
                 }
             }
@@ -1134,7 +1174,7 @@ fn dep_id(name: &Yaml, version: &Yaml) -> Option<(String, Option<String>)> {
         return None;
     }
     let version = version.split('(').next()?.to_string();
-    if version.starts_with(|c: char| c.is_ascii_digit()) {
+    if version.starts_with(|c: char| c.is_ascii_digit()) || super::remote::is_remote_version(&version) {
         return Some((format!("{name}@{version}"), None));
     }
     let id = node_id(&version)?;

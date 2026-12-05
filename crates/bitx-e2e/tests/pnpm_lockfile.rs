@@ -445,6 +445,140 @@ fn an_adopted_pnpm_11_lock_keeps_its_versions() {
     assert_eq!(h.read("pnpm-lock.yaml"), lock);
 }
 
+// ---------------------------------------------------------------- tarball URLs and git repositories
+
+/// A local git repository (`file://`) holding the package `git-pkg`, its tags `v1.0.0` and `v1.1.0` (one commit each).
+/// Returns its URL and each tag's commit.
+fn git_repo(h: &Helper) -> (String, String, String) {
+    let dir = h.root.join("git-pkg");
+    fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let mut shas = Vec::new();
+    for v in ["1.0.0", "1.1.0"] {
+        fs::write(dir.join("package.json"), json!({ "name": "git-pkg", "version": v, "main": "index.js", "dependencies": { "pl-dep-b": "^1.0.0" } }).to_string()).unwrap();
+        fs::write(dir.join("index.js"), format!("module.exports = 'git {v}';\n")).unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", v]);
+        git(&["tag", &format!("v{v}")]);
+        shas.push(git(&["rev-parse", "HEAD"]));
+    }
+    (format!("file://{}", dir.display()), shas[0].clone(), shas[1].clone())
+}
+
+fn require_from(h: &Helper, dir: &str, expr: &str) -> String {
+    let out = Command::new("node").current_dir(h.ws.join(dir)).args(["-p", expr]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A tarball's URL and a git repository's tag install as pnpm keys them (`name@<url>`, `name@git+<repo>#<commit>`),
+/// their own dependencies from the registry; the next install is up to date without asking anything; a new tag is
+/// resolved again, and a cold store fetches them from bit.lock alone.
+#[test]
+fn a_tarball_url_and_a_git_tag_install_and_stay_locked() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    let (repo, v1, v11) = git_repo(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    let tarball = format!("{url}/pl-dep-a/-/pl-dep-a-1.0.0.tgz");
+    let manifest = |tag: &str| json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-a": tarball, "git-pkg": format!("git+{repo}#{tag}") } }).to_string();
+    h.write("packages/a/package.json", &manifest("v1.0.0"));
+    h.write("packages/a/index.js", "module.exports = [require('pl-dep-a'), require('git-pkg')];\n");
+    h.bit("init --manifest");
+    h.bit("install");
+    assert_eq!(require_from(&h, "packages/a", "require('pl-dep-a/package.json').version"), "1.0.0");
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.0.0");
+    // their own dependencies, from the registry
+    assert_eq!(require_from(&h, "packages/a", "require(require.resolve('pl-dep-b/package.json', { paths: [require.resolve('git-pkg')] })).version"), "1.1.0");
+    let lock = bit_lock(&h);
+    let git_id = format!("git-pkg@git+{repo}#{v1}");
+    assert_eq!(lock["packages"]["roots"]["pl-dep-a"], format!("pl-dep-a@{tarball}"));
+    assert_eq!(lock["packages"]["roots"]["git-pkg"], git_id);
+    let entry = &lock["packages"]["resolved"][&git_id];
+    assert_eq!(entry["version"], "1.0.0", "{entry}");
+    assert!(entry["specs"].as_array().unwrap().iter().any(|s| s == &json!(format!("git+{repo}#v1.0.0"))), "{entry}");
+    assert!(lock["packages"]["resolved"][format!("pl-dep-a@{tarball}")]["integrity"].as_str().unwrap().starts_with("sha512-"));
+
+    // up to date: the repository's tags move on, nothing is asked
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
+
+    // another tag: resolved again
+    h.write("packages/a/package.json", &manifest("v1.1.0"));
+    h.bit("install");
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.1.0");
+    assert_eq!(bit_lock(&h)["packages"]["roots"]["git-pkg"], format!("git-pkg@git+{repo}#{v11}"));
+
+    // a cold store and no node_modules: fetched from what bit.lock records (the repository by its commit)
+    h.remove("node_modules");
+    let before = h.read("bit.lock");
+    let cold = h.root.join("cold-store");
+    let r = h.run_with("install", &[("BITX_STORE", cold.to_str().unwrap())]);
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.1.0");
+    assert_eq!(h.read("bit.lock"), before);
+}
+
+/// With `"lockfile": "pnpm"`, pnpm-lock.yaml records them as pnpm does - a tarball's `{integrity, tarball}`, a
+/// repository's `{commit, repo, type: git}`, each with its own `version` - and a frozen install reads them back.
+#[test]
+fn pnpm_lock_records_a_tarball_and_a_git_repository_as_pnpm_does() {
+    let (h, _) = workspace(true);
+    let (repo, v1, _) = git_repo(&h);
+    let url = h.read(".npmrc").trim().trim_start_matches("registry=").trim_end_matches('/').to_string();
+    let tarball = format!("{url}/pl-dep-a/-/pl-dep-a-1.0.0.tgz");
+    set_dr(&h, "policy", json!({ "dependencies": { "pl-dep-a": tarball, "git-pkg": format!("git+{repo}#v1.0.0"), "pl-dep-b": "^1.0.0", "@pl/peer-user": "^1.0.0" } }));
+    h.write("comp1/index.js", "module.exports = [require('pl-dep-a'), require('git-pkg'), require('@pl/peer-user')];\n");
+    h.bit("install");
+    let lock = h.read("pnpm-lock.yaml");
+    assert!(lock.contains(&format!("  pl-dep-a@{tarball}:\n    resolution: {{integrity: sha512-")), "{lock}");
+    assert!(lock.contains(&format!(", tarball: {tarball}}}\n    version: 1.0.0\n")), "{lock}");
+    assert!(lock.contains(&format!("  git-pkg@git+{repo}#{v1}:\n    resolution: {{commit: {v1}, repo: '{repo}', type: git}}\n    version: 1.0.0\n")) || lock.contains(&format!("  git-pkg@git+{repo}#{v1}:\n    resolution: {{commit: {v1}, repo: {repo}, type: git}}\n    version: 1.0.0\n")), "{lock}");
+    h.remove("node_modules");
+    h.bit("install --frozen");
+    assert_eq!(installed_version(&h, "git-pkg"), "1.0.0");
+    assert_eq!(installed_version(&h, "pl-dep-a"), "1.0.0");
+}
+
+/// A repo's own pnpm-lock.yaml with a tarball and a git repository (pnpm's own keys and resolutions) is adopted with
+/// them: the locked commit is kept, though the tag has moved on since.
+#[test]
+fn an_adopted_pnpm_lock_keeps_a_tarball_and_a_git_commit() {
+    let h = Helper::new();
+    let (url, integrities) = mock_registry(&h);
+    let (repo, v1, _) = git_repo(&h);
+    // the tag the lock resolved is v1.0.0's commit; `main` is at v1.1.0 by now
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    let tarball = format!("{url}/pl-dep-a/-/pl-dep-a-1.0.0.tgz");
+    h.write("packages/a/package.json", &json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-a": tarball, "git-pkg": format!("git+{repo}#main") } }).to_string());
+    h.write("packages/a/index.js", "module.exports = [require('pl-dep-a'), require('git-pkg')];\n");
+    let (ia, ib) = (&integrities["pl-dep-a@1.0.0"], &integrities["pl-dep-b@1.0.0"]);
+    h.write(
+        "pnpm-lock.yaml",
+        &format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {{}}\n\n  packages/a:\n    dependencies:\n      git-pkg:\n        specifier: git+{repo}#main\n        version: git+{repo}#{v1}\n      pl-dep-a:\n        specifier: {tarball}\n        version: {tarball}\n\npackages:\n\n  git-pkg@git+{repo}#{v1}:\n    resolution: {{commit: {v1}, repo: '{repo}', type: git}}\n    version: 1.0.0\n\n  pl-dep-a@{tarball}:\n    resolution: {{integrity: {ia}, tarball: {tarball}}}\n    version: 1.0.0\n\n  pl-dep-b@1.0.0:\n    resolution: {{integrity: {ib}}}\n\nsnapshots:\n\n  git-pkg@git+{repo}#{v1}:\n    dependencies:\n      pl-dep-b: 1.0.0\n\n  pl-dep-a@{tarball}:\n    dependencies:\n      pl-dep-b: 1.0.0\n\n  pl-dep-b@1.0.0: {{}}\n"
+        ),
+    );
+    h.bit("init --manifest");
+    h.bit("install");
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.0.0", "the locked commit, not main's");
+    assert_eq!(require_from(&h, "packages/a", "require('pl-dep-a/package.json').version"), "1.0.0");
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
+}
+
 /// A package's own version of a package with a bin (one the root's isn't) gets its command in the package's
 /// `node_modules/.bin`, where its scripts find it before the root's - and loses it when it takes the root's version.
 #[test]

@@ -9,6 +9,7 @@ pub mod npm_config;
 pub mod optional_peers;
 pub mod osv;
 mod repo_locks;
+pub mod remote;
 pub mod overrides;
 pub mod peers;
 pub mod pnpm_lock;
@@ -848,11 +849,22 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             if overridden_names.contains(name.as_str()) {
                 return true;
             }
+            // a tarball's or a repository's: kept while a declared spec still names it (a range never does)
+            if let Some((_, version)) = parse_node_id(id).filter(|(_, v)| remote::is_remote_version(v)) {
+                let specs: Vec<&str> = cache_pkgs.get(id.as_str()).and_then(|e| e["specs"].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+                let names = |r: &String| remote::names(r, &version, &specs);
+                return match root_deps.get(name) {
+                    Some(policy) => names(policy),
+                    None => ranges.get(name).is_none_or(|declared| declared.iter().any(names)),
+                };
+            }
+            // (a remote spec: never this registry version)
+            let fits = |r: &String, v: &crate::semver::Semver| remote::RemoteSpec::parse(r).is_none() && range::Range::parse(r).is_none_or(|r| r.satisfies(v));
             let Some(v) = parse_node_id(id).and_then(|(_, v)| crate::semver::Semver::parse(&v)) else { return true };
             // the workspace policy sets the root's version (legacy: the root importer's direct dependency), over
             // what components not snapped since still declare - e.g. a merge bumped it
             if let Some(policy) = root_deps.get(name) {
-                return range::Range::parse(policy).is_none_or(|r| r.satisfies(&v));
+                return fits(policy, &v);
             }
             // (several ranges: the one legacy's root manifest has)
             if let Some(r) = legacy_root_ranges.get(name).and_then(|r| range::Range::parse(r)) {
@@ -860,7 +872,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             // the root holds one version (components that pin another get their own copy): the one an earlier install
             // chose stays while a component still declares a range it fits; a range bumped everywhere drops it
-            ranges.get(name).is_none_or(|declared| declared.iter().any(|r| range::Range::parse(r).is_none_or(|r| r.satisfies(&v))))
+            ranges.get(name).is_none_or(|declared| declared.iter().any(|r| fits(r, &v)))
         });
         if cache_roots.len() != before_ranges {
             lock_changed = true;
@@ -1325,7 +1337,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // known-bad versions block before anything is linked (OSV: malicious packages + advisories)
         crate::progress::phase(format!("checking {} new packages for known issues", r.packages.len()), 0);
         // (a file remote's components are private packages: not sent to OSV)
-        let osv = osv::check(&r.packages.values().filter(|p| !regs.scope_packages().owns(&p.name)).map(|p| (p.name.clone(), p.version.clone())).collect::<Vec<_>>());
+        let osv = osv::check(&r.packages.values().filter(|p| !regs.scope_packages().owns(&p.name) && !remote::is_remote_version(&p.version)).map(|p| (p.name.clone(), p.version.clone())).collect::<Vec<_>>());
         if !osv.malicious.is_empty() {
             let list: Vec<String> = osv.malicious.iter().map(|(p, ids)| format!("{p} ({})", ids.join(", "))).collect();
             bail!("refusing to install known-malicious versions: {}\nnothing was installed or recorded; pin a safe version of these packages", list.join("; "));
@@ -1377,6 +1389,18 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (a package missing a dependency that didn't resolve isn't recorded: the next install resolves it again)
         for p in r.packages.values().filter(|p| !r.incomplete.contains(&p.id)) {
             let mut v = json!({ "integrity": p.integrity, "deps": p.deps, "hasBin": p.has_bin });
+            // (a tarball's or a repository's: its own version, which its id doesn't say)
+            if remote::is_remote_version(&p.version) {
+                v["version"] = p.meta["version"].clone();
+                // (the specs an earlier install resolved to it too)
+                let mut specs: Vec<String> = cache_pkgs.get(&p.id).and_then(|e| e["specs"].as_array()).into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect();
+                for sp in &p.specs {
+                    if !specs.contains(sp) {
+                        specs.push(sp.clone());
+                    }
+                }
+                v["specs"] = json!(specs);
+            }
             record_peers(&mut v, &p.meta);
             if !p.aliases.is_empty() {
                 v["aliases"] = json!(p.aliases);

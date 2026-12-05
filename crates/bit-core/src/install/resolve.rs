@@ -27,6 +27,9 @@ pub struct ResolvedPkg {
     pub has_bin: bool,
     /// the registry entry (for os/cpu/libc)
     pub meta: Value,
+    /// a tarball's or a repository's: the specs that resolved to it (`git+https://…#v1.3.0`), recorded in bit.lock
+    /// so a later install knows a declared spec still means this package without asking the host
+    pub specs: Vec<String>,
 }
 
 /// Don't pick npm versions younger than `minutes` (hijacked releases are usually pulled within hours).
@@ -122,6 +125,9 @@ pub fn resolve(
     // peers wait until dependencies are resolved, then come from the nearest ancestor that has them
     // (pnpm's rule): (package, peer name, range), in resolution order (parents first)
     let mut peer_requests: Vec<(String, String, String)> = Vec::new();
+    // (name, remote spec) → the node id it resolved to in this run; the package store, opened for the first one
+    let mut remote_ids: HashMap<(String, String), String> = HashMap::new();
+    let remote_store: std::sync::OnceLock<Result<super::registry::Store>> = std::sync::OnceLock::new();
 
     loop {
     while !queue.is_empty() {
@@ -193,8 +199,52 @@ pub fn resolve(
             // an npm alias resolves its target; the dependent links it under the alias
             let (name, range, alias) = unalias(&link_name, &spec);
             let id = if !registry_spec(&range) {
-                res.skipped.push(format!("{name}@{range}"));
-                continue;
+                // a tarball's URL, a git repository (see `remote`): the same spec resolved once per install; a tarball
+                // URL the workspace already has is reused as it is
+                let Some(spec) = super::remote::RemoteSpec::parse(&range) else {
+                    res.skipped.push(format!("{name}@{range}"));
+                    continue;
+                };
+                let known = remote_ids.get(&(name.clone(), range.clone())).cloned().or_else(|| match &spec {
+                    super::remote::RemoteSpec::Tarball(url) => existing.get(&name).and_then(|vs| vs.iter().find(|(v, _)| v == url)).map(|(_, id)| id.clone()),
+                    _ => None,
+                });
+                let known = known.inspect(|id| {
+                    if let Some(p) = res.packages.get_mut(id) {
+                        if !p.specs.contains(&range) {
+                            p.specs.push(range.clone());
+                        }
+                    }
+                });
+                match known {
+                    Some(id) => id,
+                    None => {
+                        let store = match remote_store.get_or_init(super::registry::Store::open) {
+                            Ok(s) => s,
+                            Err(e) => bail!("opening the package store: {e:#}"),
+                        };
+                        match dl.resolve_remote(regs, store, &spec) {
+                            Ok(r) => {
+                                let id = format!("{name}@{}", r.version);
+                                remote_ids.insert((name.clone(), range.clone()), id.clone());
+                                if !res.packages.contains_key(&id) {
+                                    add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, r.version, r.integrity, prune_manifest(r.manifest));
+                                }
+                                if let Some(p) = res.packages.get_mut(&id) {
+                                    if !p.specs.contains(&range) {
+                                        p.specs.push(range.clone());
+                                    }
+                                }
+                                id
+                            }
+                            Err(e) => {
+                                res.failed.push(format!("{name}@{range}: {e:#}"));
+                                mark_incomplete(&mut res, parent.as_deref(), &link_name);
+                                continue;
+                            }
+                        }
+                    }
+                }
             // (the root the workspace keeps first - its node_modules' own version -, then what other roots resolved to)
             } else if let Some(id) = parent.as_ref().and_then(|_| prefer_direct(roots, &name, &range).or_else(|| prefer_direct(&direct, &name, &range))) {
                 id
@@ -256,31 +306,7 @@ pub fn resolve(
                 let id = format!("{name}@{version}");
                 let integrity = integrity_of(&entry).ok_or_else(|| anyhow!("{id} has no dist integrity"))?;
                 chosen.entry(name.clone()).or_default().push(version.clone());
-                // its dependencies (regular, optional) now; its non-optional peers after
-                let mut deps: Vec<(String, String)> = Vec::new();
-                for key in ["dependencies", "optionalDependencies"] {
-                    for (n, r) in entry[key].as_object().into_iter().flatten() {
-                        deps.push((n.clone(), r.as_str().unwrap_or("*").to_string()));
-                    }
-                }
-                deps.sort();
-                deps.dedup_by(|a, b| a.0 == b.0);
-                for (n, r) in &deps {
-                    if let Some(effective) = overridden(overrides, Some((name.as_str(), version.as_str())), n, r) {
-                        queue.push_back((n.clone(), effective, Some(id.clone()), r.clone()));
-                    }
-                }
-                for (n, r) in entry["peerDependencies"].as_object().into_iter().flatten() {
-                    if entry["peerDependenciesMeta"][n]["optional"].as_bool() != Some(true) && !deps.iter().any(|(d, _)| d == n) {
-                        if let Some(effective) = overridden(overrides, Some((name.as_str(), version.as_str())), n, r.as_str().unwrap_or("*")) {
-                            // (as pnpm reads a peer range: an invalid alternative - `<9 && ^8.0.0`, a dist-tag - is `*`)
-                            let effective = if effective.trim().starts_with("npm:") { effective } else { super::range::peer_range(&effective) };
-                            peer_requests.push((id.clone(), n.clone(), effective));
-                        }
-                    }
-                }
-                let has_bin = !entry["bin"].is_null() && entry["bin"] != Value::Object(Default::default());
-                res.packages.insert(id.clone(), ResolvedPkg { id: id.clone(), name: name.clone(), version, integrity, deps: vec![], aliases: BTreeMap::new(), has_bin, meta: entry });
+                add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, version, integrity, entry);
                 id
             };
             match &parent {
@@ -325,6 +351,46 @@ pub fn resolve(
     }
     }
     Ok(res)
+}
+
+/// A package new to this resolve: recorded, its dependencies (regular, optional) queued, its non-optional peers
+/// requested after them.
+#[allow(clippy::too_many_arguments)]
+fn add_package(
+    res: &mut Resolution,
+    queue: &mut VecDeque<(String, String, Option<String>, String)>,
+    peer_requests: &mut Vec<(String, String, String)>,
+    overrides: &[Override],
+    name: &str,
+    version: String,
+    integrity: String,
+    entry: Value,
+) {
+    let id = format!("{name}@{version}");
+    let mut deps: Vec<(String, String)> = Vec::new();
+    for key in ["dependencies", "optionalDependencies"] {
+        for (n, r) in entry[key].as_object().into_iter().flatten() {
+            deps.push((n.clone(), r.as_str().unwrap_or("*").to_string()));
+        }
+    }
+    deps.sort();
+    deps.dedup_by(|a, b| a.0 == b.0);
+    for (n, r) in &deps {
+        if let Some(effective) = overridden(overrides, Some((name, version.as_str())), n, r) {
+            queue.push_back((n.clone(), effective, Some(id.clone()), r.clone()));
+        }
+    }
+    for (n, r) in entry["peerDependencies"].as_object().into_iter().flatten() {
+        if entry["peerDependenciesMeta"][n]["optional"].as_bool() != Some(true) && !deps.iter().any(|(d, _)| d == n) {
+            if let Some(effective) = overridden(overrides, Some((name, version.as_str())), n, r.as_str().unwrap_or("*")) {
+                // (as pnpm reads a peer range: an invalid alternative - `<9 && ^8.0.0`, a dist-tag - is `*`)
+                let effective = if effective.trim().starts_with("npm:") { effective } else { super::range::peer_range(&effective) };
+                peer_requests.push((id.clone(), n.clone(), effective));
+            }
+        }
+    }
+    let has_bin = (!entry["bin"].is_null() && entry["bin"] != Value::Object(Default::default())) || entry["directories"]["bin"].is_string();
+    res.packages.insert(id.clone(), ResolvedPkg { id, name: name.to_string(), version, integrity, deps: vec![], aliases: BTreeMap::new(), has_bin, meta: entry, specs: vec![] });
 }
 
 /// `parent` (a package this resolve recorded) is missing its dependency `dep`, which didn't resolve: incomplete,
@@ -394,6 +460,19 @@ pub(crate) fn prune_packument(mut v: Value) -> Value {
         }
     }
     v
+}
+
+/// A package's own package.json (a tarball's, a repository's) cut down as a registry's version entry is
+/// (`VERSION_KEYS`), with the `hasInstallScript` a registry would give it.
+fn prune_manifest(manifest: Value) -> Value {
+    let mut doc = serde_json::json!({ "versions": { "_": manifest } });
+    doc = prune_packument(doc);
+    let mut entry = doc["versions"]["_"].take();
+    let scripts = &entry["scripts"];
+    if ["preinstall", "install", "postinstall"].iter().any(|k| scripts[*k].is_string()) {
+        entry["hasInstallScript"] = Value::Bool(true);
+    }
+    entry
 }
 
 /// `doc` keeping only the versions some of `ranges` allow, and the dist-tags' (marked `_partial`): Bit's runtime
