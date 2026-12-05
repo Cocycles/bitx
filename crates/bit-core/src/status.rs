@@ -139,7 +139,7 @@ impl ComponentStatus {
     /// Blocking issues, as (type, details).
     pub fn issue_list(&self) -> Vec<(&'static str, Vec<String>)> {
         let mut out = Vec::new();
-        if !self.issues.missing_packages.is_empty() {
+        if !self.issues.missing_packages.is_empty() && !self.issues.missing_packages_soft {
             out.push(("MissingPackagesDependenciesOnFs", self.issues.missing_packages.iter().cloned().collect()));
         }
         if !self.issues.relative_to_components.is_empty() {
@@ -963,6 +963,9 @@ fn component_status(
         // its dependencies' dependents, and no issues would let it be snapped)
         let (fs_c, issues) = from_filesystem(ctx, entry, &files, &hashes, &empty).map_err(|e| anyhow::anyhow!("{}: detecting its dependencies: {e:#}", st.id))?;
         st.issues = issues;
+        if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
+            st.warnings.push("MissingPackagesDependenciesOnFs");
+        }
         st.fs_component_deps = fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect();
         // the same link/dist warnings as a snapped component (legacy reports them for new ones too); never for
         // the workspace root, it isn't linked or compiled
@@ -1032,6 +1035,9 @@ fn component_status(
         let (fs_c, issues) = from_filesystem(ctx, entry, &on_disk, &hashes, &version)?;
         st.modified_reasons = Comparable::from_version(&version).diff(&fs_c).into_iter().filter(|r| r != "files").collect();
         st.issues = issues;
+        if st.issues.missing_packages_soft && !st.issues.missing_packages.is_empty() {
+            st.warnings.push("MissingPackagesDependenciesOnFs");
+        }
         st.fs_component_deps = fs_c
             .dependencies
             .iter()
