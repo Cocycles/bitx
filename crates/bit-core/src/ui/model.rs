@@ -139,8 +139,9 @@ impl Model {
         let repo = Repository::open(&self.ws.scope_path).ok()?;
         let model = ModelComponent::load(&repo, &cid).ok().flatten()?;
         let hash = model.resolve(version)?;
-        if crate::models::Version::load(&repo, &hash).ok().flatten().is_none() {
-            crate::checkout::fetch_version(&repo, &crate::remote::Remote::new(), &cid, &hash).ok()?;
+        // (its files too: the code tab reads them)
+        if crate::checkout::ensure_version(&repo, &crate::remote::Remote::new(), &cid, &hash).is_err() && crate::models::Version::load(&repo, &hash).ok().flatten().is_none() {
+            return None;
         }
         let v = crate::models::Version::load(&repo, &hash).ok().flatten()?;
         let hashes: BTreeMap<String, String> = v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect();

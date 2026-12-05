@@ -51,7 +51,13 @@ fn pair(ui: &Arc<Ui>, snap: &Snapshot, base_id: &str, compare_id: &str, repo: Op
     let at_ws = |v: &str| v.is_empty() || v == c.version;
     let stored = |v: &str, label: String| -> Result<Side> {
         let hash = m.resolve(v).ok_or_else(|| anyhow!("{key} has no version {v}"))?;
-        let ver = Version::load(repo, &hash)?.ok_or_else(|| anyhow!("{key}@{v} isn't in the local scope"))?;
+        // (a missing file would compare as emptied)
+        if !c.id.scope.is_empty() {
+            if let Err(e) = crate::checkout::ensure_version(repo, &crate::remote::Remote::new(), &c.id, &hash) {
+                eprintln!("unable to fetch {key}@{v}: {e:#}");
+            }
+        }
+        let ver =Version::load(repo, &hash)?.ok_or_else(|| anyhow!("{key}@{v} isn't in the local scope"))?;
         Ok(Side { label, files: ver.files().into_iter().map(|f| (f.relative_path, Src::Stored(f.hash))).collect() })
     };
     let dir = ui.model.ws.root.join(c.root_dir.as_deref().unwrap_or_default());
