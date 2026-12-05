@@ -800,7 +800,7 @@ pub fn written_by_bitx(root: &Path) -> bool {
 /// pnpm-lock.yaml (adopting one goes through [`seed`]).
 pub fn read_packages(root: &Path) -> Option<Value> {
     let src = std::fs::read_to_string(root.join(PNPM_LOCK)).ok()?;
-    let doc = YamlLoader::load_from_str(&src).ok()?.into_iter().next()?;
+    let doc = lock_document(&src)?;
     let bitx = yaml_json(&doc["bitx"]);
     if !bitx.is_object() {
         return None;
@@ -853,6 +853,18 @@ fn yaml_json(y: &Yaml) -> Value {
         Yaml::String(s) | Yaml::Real(s) => Value::String(s.clone()),
         _ => Value::Null,
     }
+}
+
+/// The lockfile's own document. pnpm 11 can write two into pnpm-lock.yaml: first the one locking pnpm itself and the
+/// config dependencies (`packageManagerDependencies`, `configDependencies`), then the lockfile with the workspace's
+/// importers and packages. A lockfile with one document is that document.
+pub(crate) fn lock_document(src: &str) -> Option<Yaml> {
+    let docs = YamlLoader::load_from_str(src).ok()?;
+    let is_lock = |d: &Yaml| ["packages", "snapshots", "bitx"].iter().any(|k| !d[*k].is_badvalue()) || d["importers"].as_hash().is_some_and(|h| {
+        h.values().any(|imp| ["dependencies", "devDependencies", "optionalDependencies"].iter().any(|k| !imp[*k].is_badvalue()))
+    });
+    let at = docs.iter().rposition(is_lock).unwrap_or(0);
+    docs.into_iter().nth(at)
 }
 
 /// `bit.lock`'s packages section (`roots`, `resolved`) from the workspace's pnpm-lock.yaml, if any.
@@ -936,7 +948,7 @@ pub fn legacy_specifiers(projects: &[super::legacy_manifests::Project]) -> BTree
 /// changes no version either.
 pub fn keeps(root: &Path, wanted: &[BTreeMap<String, BTreeMap<String, String>>], packages: &Value) -> bool {
     let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else { return false };
-    let Some(doc) = YamlLoader::load_from_str(&src).ok().and_then(|d| d.into_iter().next()) else { return false };
+    let Some(doc) = lock_document(&src) else { return false };
     let theirs = importer_specifiers(&yaml_json(&doc["importers"]));
     if !wanted.contains(&theirs) {
         return false;
@@ -952,7 +964,7 @@ pub fn keeps(root: &Path, wanted: &[BTreeMap<String, BTreeMap<String, String>>],
 #[allow(clippy::type_complexity)]
 pub(crate) fn installed_graph(root: &Path) -> Option<(HashMap<String, Vec<String>>, HashMap<String, HashMap<String, String>>, HashMap<String, Value>, Value)> {
     let src = std::fs::read_to_string(root.join(PNPM_LOCK)).ok()?;
-    let doc = YamlLoader::load_from_str(&src).ok()?.into_iter().next()?;
+    let doc = lock_document(&src)?;
     doc["snapshots"].as_hash()?;
     let full = |name: &str, r: &str| -> Option<String> {
         if r.starts_with("link:") || r.starts_with("file:") || r.starts_with("workspace:") || r.contains("@file:") {
@@ -1002,7 +1014,7 @@ pub(crate) fn installed_graph(root: &Path) -> Option<(HashMap<String, Vec<String
 /// `name@version` → integrity, from the workspace's pnpm-lock.yaml (empty without one).
 pub fn integrities(root: &Path) -> BTreeMap<String, String> {
     let Ok(src) = std::fs::read_to_string(root.join(PNPM_LOCK)) else { return BTreeMap::new() };
-    let Some(doc) = YamlLoader::load_from_str(&src).ok().and_then(|d| d.into_iter().next()) else { return BTreeMap::new() };
+    let Some(doc) = lock_document(&src) else { return BTreeMap::new() };
     doc["packages"]
         .as_hash()
         .into_iter()
@@ -1012,7 +1024,7 @@ pub fn integrities(root: &Path) -> BTreeMap<String, String> {
 }
 
 fn convert(src: &str) -> Option<Value> {
-    let doc = YamlLoader::load_from_str(src).ok()?.into_iter().next()?;
+    let doc = lock_document(src)?;
     let mut resolved: BTreeMap<String, Value> = BTreeMap::new();
     // metadata: integrity, bin, platform (v9: `packages`; v6: the same entries carry dependencies too)
     for (key, meta) in doc["packages"].as_hash().into_iter().flatten() {
@@ -1140,7 +1152,7 @@ fn scalar(y: &Yaml) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const V9: &str = "lockfileVersion: '9.0'
@@ -1192,6 +1204,36 @@ snapshots:
         assert_eq!(v["resolved"]["react-dom@18.3.1"]["integrity"], "sha512-dom");
         assert_eq!(v["resolved"]["typescript@5.9.3"]["hasBin"], true);
         assert_eq!(v["resolved"]["@esbuild/darwin-arm64@0.21.5"]["os"], json!(["darwin"]));
+    }
+
+    /// pnpm 11's document locking pnpm itself, ahead of the lockfile's own
+    pub(crate) const PM_DOC: &str = "---
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.18.0
+        version: 12.18.0
+packages:
+  pnpm@12.18.0:
+    resolution: {integrity: sha512-pnpm}
+    hasBin: true
+snapshots:
+  pnpm@12.18.0: {}
+---
+";
+
+    #[test]
+    fn a_lockfile_after_pnpms_own_document_is_the_one_read() {
+        let two = format!("{PM_DOC}{V9}");
+        assert_eq!(convert(&two), convert(V9));
+        assert!(convert(&two).unwrap()["resolved"].get("pnpm@12.18.0").is_none());
+        assert!(lock_document(&two).unwrap()["importers"]["packages/ui"].as_hash().is_some());
+        // one document, or only pnpm's: that document
+        assert!(lock_document(V9).unwrap()["importers"]["packages/ui"].as_hash().is_some());
+        assert!(lock_document(PM_DOC).unwrap()["packages"]["pnpm@12.18.0"].as_hash().is_some());
     }
 
     #[test]

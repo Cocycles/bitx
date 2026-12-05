@@ -418,3 +418,29 @@ fn an_adopted_pnpm_lock_keeps_a_packages_own_major() {
     assert_eq!(version_from("a"), "2.0.0");
     assert_eq!(version_from("old"), "1.0.0", "the package pinning ^1 gets its own 1.0.0");
 }
+
+/// pnpm 11 writes the document locking pnpm itself (`packageManagerDependencies`) ahead of the lockfile's own in
+/// pnpm-lock.yaml: adopting it keeps the versions the second document locks, not a fresh resolution (pl-dep-b 1.0.0,
+/// with 1.1.0 out), and leaves the file as it is.
+#[test]
+fn an_adopted_pnpm_11_lock_keeps_its_versions() {
+    let h = Helper::new();
+    let (url, integrities) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    h.write("packages/a/package.json", &json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-b": "^1.0.0" } }).to_string());
+    h.write("packages/a/index.js", "module.exports = require('pl-dep-b');\n");
+    let ib = &integrities["pl-dep-b@1.0.0"];
+    let lock = format!(
+        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.18.0\n        version: 12.18.0\n\npackages:\n\n  pnpm@12.18.0:\n    resolution: {{integrity: sha512-pnpm}}\n    hasBin: true\n\nsnapshots:\n\n  pnpm@12.18.0: {{}}\n\n---\nlockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {{}}\n\n  packages/a:\n    dependencies:\n      pl-dep-b:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  pl-dep-b@1.0.0:\n    resolution: {{integrity: {ib}}}\n\nsnapshots:\n\n  pl-dep-b@1.0.0: {{}}\n"
+    );
+    h.write("pnpm-lock.yaml", &lock);
+    h.bit("init --manifest");
+    h.bit("install");
+    let out = std::process::Command::new("node").current_dir(h.ws.join("packages/a")).args(["-p", "require('pl-dep-b/package.json').version"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.0.0", "the lock's 1.0.0, not a fresh 1.1.0");
+    assert_eq!(h.read("pnpm-lock.yaml"), lock);
+}
