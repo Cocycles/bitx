@@ -2951,6 +2951,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             let skip: HashSet<String> = ws_packages.keys().cloned().collect();
             hoisted_placements = hoisted::link(&nm, &nodes, &edges, &roots, &versions, &store, &aliases, &foreign, &skip)?;
+            write_modules_yaml(&nm, "hoisted", &BTreeMap::new())?;
         } else {
         fs::create_dir_all(&pnpm)?;
             // packages the plan no longer has (old peer variants, removed dependencies) leave .pnpm
@@ -3088,6 +3089,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             hoisted.par_iter().try_for_each(|(name, n)| -> Result<()> {
                 symlink_relative(&pnpm.join(node_dir(n)).join("node_modules").join(name), &pnpm.join("node_modules").join(name))
             })?;
+            write_modules_yaml(&nm, "isolated", &hoisted)?;
             // hoist links the plan no longer makes go (a pruned node's dangles; Node would still try it) - not while a
             // running app keeps the pruned nodes
             if report.prune_deferred == 0 {
@@ -6351,6 +6353,47 @@ fn link_component_bins(ws: &Workspace, nm: &Path, comps: &[WsComponent]) -> Resu
         }
     }
     Ok(())
+}
+
+/// `node_modules/.modules.yaml` in pnpm's form, saying what this layout is: tools that read a pnpm workspace's
+/// node_modules through it (nx's lockfile plugin: "node_modules was not installed with pnpm") work as with pnpm's
+/// own. Its `packageManager` is bitx's, so neither bitx ([`modules_yaml_by_bitx`]) nor pnpm takes it for a pnpm
+/// install: a later `pnpm install` lays node_modules out again as it would without the file.
+/// `hoisted`: the hidden hoist (`.pnpm/node_modules/<name>` → its node), pnpm's `hoistedDependencies`.
+fn write_modules_yaml(nm: &Path, node_linker: &str, hoisted: &BTreeMap<String, &String>) -> Result<()> {
+    let mut deps = serde_json::Map::new();
+    for (name, node) in hoisted {
+        deps.insert(node.to_string(), json!({ name.as_str(): "private" }));
+    }
+    let doc = json!({
+        "hoistedDependencies": deps,
+        "hoistPattern": ["*"],
+        "included": { "dependencies": true, "devDependencies": true, "optionalDependencies": true },
+        "layoutVersion": 5,
+        "nodeLinker": node_linker,
+        "packageManager": format!("{BITX_MODULES_PM}{}", env!("CARGO_PKG_VERSION")),
+        "pendingBuilds": [],
+        "publicHoistPattern": [],
+        "skipped": [],
+        "virtualStoreDir": ".pnpm",
+        "virtualStoreDirMaxLength": 120,
+    });
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    let path = nm.join(".modules.yaml");
+    if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+const BITX_MODULES_PM: &str = "bitx@";
+
+/// Whether `node_modules/.modules.yaml` is the one bitx's install writes (not pnpm's)
+pub fn modules_yaml_by_bitx(nm: &Path) -> bool {
+    fs::read(nm.join(".modules.yaml"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["packageManager"].as_str().is_some_and(|pm| pm.starts_with(BITX_MODULES_PM)))
 }
 
 /// `node_modules/.bin/<cmd>` for a root package's `bin` entries.
