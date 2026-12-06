@@ -24,7 +24,8 @@ use crate::pretty::Style;
 #[command(
     name = "apply",
     about = "Apply files and config to components from JSON: update, import, create or fork them, then install (and snap or tag, and export)",
-    long_about = "Apply files and config to components from JSON (Bit Cloud's apply): an array of\n  { componentId, files: [{ path, content (base64), delete }], aspects, isNew, mainFile, message, version, forkFrom,\n    dependencies, newDependencies }\nWorkspace components get the files and the aspects config; components the workspace lacks are imported first; isNew\nones are created at defaultDirectory; with forkFrom (all entries), forked. Then the dependencies are installed\n(--skip-dependency-installation skips it), and with --snap or --tag the components get versions (--push exports them).\n\n`bitx git apply` runs git's apply."
+    long_about = "Apply files and config to components from JSON (Bit Cloud's apply): an array of\n  { componentId, files: [{ path, content (base64), delete }], aspects, isNew, mainFile, message, version, forkFrom,\n    dependencies, newDependencies }\nWorkspace components get the files and the aspects config; components the workspace lacks are imported first; isNew\nones are created at defaultDirectory; with forkFrom (all entries), forked. Then the dependencies are installed\n(--skip-dependency-installation skips it), and with --snap or --tag the components get versions (--push exports them).",
+    after_help = "`bitx git apply` runs git's apply."
 )]
 pub struct ApplyArgs {
     /// the JSON array (or --file)
@@ -88,8 +89,14 @@ const BIT_FLAGS: &[&str] = &[
     "--skip-tests", "--disable-snap-pipeline", "--ignore-build-errors", "--rebuild-deps-graph", "-i", "--ignore-issues", "--stream", "--restart-vscode-servers",
 ];
 
-/// Whether `apply`'s arguments are Bit's: one of its flags (`--file=x` too), or the JSON data itself.
+/// Whether `apply`'s arguments are Bit's: one of its flags (`--file=x` too), or the JSON data itself - or only
+/// `--help`/`-h`, Bit's help (`bitx git apply --help` is git's).
 pub fn is_bit_apply(args: &[OsString]) -> bool {
+    if let [only] = args {
+        if only == "--help" || only == "-h" {
+            return true;
+        }
+    }
     args.iter().filter_map(|a| a.to_str()).any(|a| {
         let flag = a.split('=').next().unwrap_or(a);
         BIT_FLAGS.contains(&flag) || a.trim_start().starts_with('[')
@@ -117,7 +124,9 @@ struct Entry {
 
 /// `bitx apply …` (the arguments after `apply`).
 pub fn run(args: Vec<OsString>) -> Result<()> {
-    let a = ApplyArgs::try_parse_from(std::iter::once(OsString::from("apply")).chain(args)).map_err(|e| {
+    // (its usage line says how it runs: `bitx apply`)
+    let cmd = <ApplyArgs as clap::CommandFactory>::command().bin_name(format!("{} apply", bit_core::program::BIT));
+    let a = cmd.try_get_matches_from(std::iter::once(OsString::from("apply")).chain(args)).and_then(|m| <ApplyArgs as clap::FromArgMatches>::from_arg_matches(&m)).map_err(|e| {
         if matches!(e.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
             let _ = e.print();
             std::process::exit(0);
@@ -532,11 +541,15 @@ mod tests {
         assert!(is_bit_apply(&args(&["--file=/tmp/x"])));
         assert!(is_bit_apply(&args(&["[{\"componentId\":\"a/b\"}]"])));
         assert!(is_bit_apply(&args(&["-f", "data.json", "--snap"])));
+        // its help alone: Bit's
+        assert!(is_bit_apply(&args(&["--help"])));
+        assert!(is_bit_apply(&args(&["-h"])));
         // git's
         assert!(!is_bit_apply(&args(&["fix.patch"])));
         assert!(!is_bit_apply(&args(&["--check", "--index", "-p1", "fix.patch"])));
         assert!(!is_bit_apply(&args(&["-3", "--reject", "a.diff"])));
         assert!(!is_bit_apply(&args(&[])));
+        assert!(!is_bit_apply(&args(&["--help", "fix.patch"])));
     }
 
     #[test]

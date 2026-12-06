@@ -8,6 +8,45 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `checkout` and `revert` fetch the files of a version the local scope lacks, instead of failing on them; `graph` no
+  longer walks into components outside the workspace.
+- `create`, `templates` and `new` load a generator env whose code imports Bit's core aspects without declaring them
+  (bitdev.react/react-env's tester imports `@teambit/workspace`): they resolve from Bit's runtime, for `require` and ES
+  module imports alike, as `start` and the env host load envs. When the runtime isn't installed yet, the first env
+  that needs it installs it. `create react-app` right after `init --generator=bitdev.react/react-env` failed with
+  `Cannot find package '@teambit/workspace'`.
+- `new <starter> --env <env-id>` (or `--aspect`) runs the env's own starter when Bit's core aspects don't have it, as
+  legacy does: the env is installed for it (into ~/.bitx, at the given version or the latest) and its starters get
+  the env's component as `aspectComponent`. It said `template "react" was not found`.
+- `create --aspect` and `templates --aspect` take the env's id with or without a version, as legacy does, and
+  `templates --aspect` outside a workspace lists every starter, as legacy's does.
+- `bitx apply --help` (or `-h`) alone shows Bit's apply help - its flags, and its usage as `bitx apply` - instead
+  of git's `git apply` manual. `bitx git apply --help`, `apply <patch>` and git's flags stay git's.
+- An install that gets a 404 (or 400) from bit.cloud's registry (node-registry.bit.cloud, or the configured bit
+  registry) without a token sent says why: `not logged in to bit.cloud: its private packages answer 404 - run
+  "bitx login", or set BIT_CLOUD_TOKEN`.
+- The legacy CLI's login is used whenever bitx has no token of its own (no BIT_CLOUD_TOKEN or
+  BIT_CONFIG_USER_TOKEN, none in bitx's config or the OS credential store): its config's `user.token` is read on
+  every use, not only at the first-run import - with the credential store on too. The legacy CLI's files are only
+  read.
+- Two flaky tests: a `bitx start` e2e case whose picked port another process took before bitx bound it now tries
+  another port, and the runtime pruning unit tests wait out a dropped lock still held for a few ms by a process
+  another test thread was spawning.
+- `app list --json` ids are legacy's: a new component's id without a trailing `@` (`acme.demo/apps/hello`, not
+  `acme.demo/apps/hello@`), a tagged one's `id@version`.
+- `status --json` reports `MissingManuallyConfiguredPackages` as legacy does: packages a forced policy entry (the
+  env's, variants', or the component's config) sets that aren't installed, a `+` one too, in legacy's order, as a tag
+  blocker - `snap` and `tag` stop on it. A `+` entry no file imports is no longer `MissingPackagesDependenciesOnFs`.
+- `status --json` reports `MissingDists` whenever the component's env has a compiler (legacy's `getCompiler`: Bit's
+  core envs and the envs built on them, not a harmony-style `*.bit-env.js` env) and its package has no dist, as legacy
+  does - not only for components compiled before. Not a blocker.
+- Issues the workspace or a component ignores (`teambit.component/issues` `ignoreIssues`) are left out of `status`
+  and don't block `snap`/`tag`, as legacy's.
+- `status --json`'s `currentLaneId` on main is legacy's default lane id, `<local scope name>/main`, which
+  `LaneId.parse` accepts (it was `main`), and `workspaceIssues` is there.
+- `mini-status --json` always has `compWithIssues` (empty without `--show-issues`), and with `--show-issues` lists
+  every component with issues the pattern matches, not only the new and modified ones.
+- `templates --json` has an env template's `installMissingDependencies` when the template sets it.
 - A workspace on a lane its local scope doesn't have (cloned or pulled through git) fetches the lane from its remote
   before any command runs, as legacy does: `lane merge`, `lane show`, `lane list`, `status`, `snap`, `export`,
   `switch` and `checkout` work on the lane. `lane merge main` stopped with "lane … isn't in the local scope" and

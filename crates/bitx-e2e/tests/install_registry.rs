@@ -62,6 +62,53 @@ fn the_default_works_anonymously() {
     assert!(c.bit_front.heads().iter().all(|r| !r.contains("authorization:")), "{:?}", c.bit_front.heads());
 }
 
+/// bit.cloud's registry answers 404 for a private package asked for without a token: an install that got one with no
+/// token sent says it's not logged in, and how to log in. With the token sent, a 404 is only a 404.
+#[test]
+fn a_bit_registry_404_without_a_token_says_not_logged_in() {
+    let hint = "not logged in to bit.cloud: its private packages answer 404 - run \"bitx login\", or set BIT_CLOUD_TOKEN";
+    let h = Helper::new();
+    let c = Cloud::anonymous(&h);
+    let r = c.install(&h, "install @acme/design.private@1.0.0");
+    assert!(!r.ok && r.out.contains("HTTP 404"), "{}", r.out);
+    assert!(r.out.contains(hint), "{}", r.out);
+    assert_eq!(r.out.matches(hint).count(), 1, "{}", r.out);
+
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    let r = c.install(&h, "install @acme/design.private@1.0.0");
+    assert!(!r.ok && r.out.contains("HTTP 404"), "{}", r.out);
+    assert!(!r.out.contains("not logged in"), "{}", r.out);
+}
+
+/// bitx imports the legacy CLI's config once; a legacy login after that (bitx's own config has no token, nor the
+/// environment) is still bitx's token: read from the legacy CLI's config on every use, its file left as it was.
+#[test]
+fn the_legacy_clis_login_is_the_token_while_bitx_has_none() {
+    let h = Helper::new();
+    let c = Cloud::new(&h);
+    // bitx's and the legacy CLI's global directories under the case's home (no BIT_GLOBALS_DIR: that's one for both)
+    let base = if cfg!(windows) { h.root.join("home/AppData/Local") } else { h.root.join("home/Library/Caches") };
+    std::fs::create_dir_all(base.join("Bitx/config")).unwrap();
+    std::fs::write(base.join("Bitx/config/config.json"), json!({ "user.name": "someone" }).to_string()).unwrap();
+    std::fs::create_dir_all(base.join("Bit/config")).unwrap();
+    let legacy = json!({ "user.token": TOKEN }).to_string();
+    std::fs::write(base.join("Bit/config/config.json"), &legacy).unwrap();
+    let mut cmd = h.command("install @acme/design.button@1.0.0");
+    cmd.envs([("BITX_NPM_REGISTRY_URL", c.npm_front.url.as_str()), ("BITX_BIT_REGISTRY_URL", c.bit_front.url.as_str()), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_NO_KEYCHAIN", "1")])
+        .env_remove("BIT_GLOBALS_DIR")
+        .env_remove("BIT_CONFIG_USER_TOKEN");
+    let out = cmd.output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{text}");
+    assert_eq!(installed_version(&h, "@acme/design.button"), "1.0.0");
+    let bit = c.bit_front.heads();
+    assert!(!bit.is_empty() && bit.iter().all(|r| r.contains(&format!("authorization: bearer {TOKEN}"))), "{bit:?}");
+    assert_eq!(std::fs::read_to_string(base.join("Bit/config/config.json")).unwrap(), legacy, "the legacy CLI's config was written");
+    let own: Value = serde_json::from_str(&std::fs::read_to_string(base.join("Bitx/config/config.json")).unwrap()).unwrap();
+    assert!(own.get("user.token").is_none(), "the legacy token was copied into bitx's config: {own}");
+}
+
 /// npm's registry set explicitly (`registry=https://registry.npmjs.org/` in an .npmrc) is replaced too, as legacy does.
 #[test]
 fn npms_registry_set_in_an_npmrc_is_replaced_too() {

@@ -509,6 +509,69 @@ fn make_targets(ws: &Workspace, repo: &Repository, entries: &[&crate::workspace:
         .collect()
 }
 
+/// Whether `env` (`id` or `id@version`) answers legacy's `environment.getCompiler?.()` - what legacy's MissingDists
+/// asks (compiler's addMissingDistsIssue): Bit's core envs (react, node, aspect, mdx and the envs composed of them)
+/// and the envs built on them (`react.compose(...)`, a class extending a core env) have it; a harmony-style env
+/// (`*.bit-env.js` with `compiler()`) and the empty env don't. An env legacy can't load (not installed, or failing)
+/// leaves its components on teambit.harmony/node, which has one. Memoized per workspace and env for the process.
+pub fn env_has_compiler(ws: &Workspace, env: &str) -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), bool>>> = OnceLock::new();
+    let key = (ws.root.clone(), env.to_string());
+    if let Some(v) = CACHE.get_or_init(Default::default).lock().unwrap().get(&key) {
+        return *v;
+    }
+    let has = env_has_get_compiler(ws, env);
+    CACHE.get_or_init(Default::default).lock().unwrap().insert(key, has);
+    has
+}
+
+/// Core packages whose env class implements getCompiler (2.2.164: react.env, node.env, aspect.env, mdx.env).
+const GET_COMPILER_PACKAGES: [&str; 4] = ["@teambit/react", "@teambit/node", "@teambit/aspect", "@teambit/mdx"];
+
+fn env_has_get_compiler(ws: &Workspace, env: &str) -> bool {
+    let (cid, version) = ComponentId::parse(env);
+    let id = cid.to_string();
+    if id == "teambit.harmony/empty-env" {
+        return false;
+    }
+    // the other core envs: react, node, react-native, aspect, envs' env, core-aspect-env, mdx, readme
+    if id.starts_with("teambit.") && crate::deps::core_aspects::is_core_aspect_id(&id) {
+        return true;
+    }
+    let nm = ws.root.join("node_modules");
+    let (pid, _) = ComponentId::parse_scoped(&id);
+    let pkg = component_package_name(&pid);
+    let version = version.unwrap_or_default();
+    let in_ws = ws.bitmap().ok().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id).map(|e| e.root_dir().to_string()));
+    let dir = match in_ws {
+        Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
+        None => match find_package_version(&nm, &pkg, &version).or_else(|| find_package_version(&nm, &pkg, "")) {
+            Some(d) => d,
+            None => return true,
+        },
+    };
+    if legacy_load_failure(&dir).is_some() {
+        return true;
+    }
+    dir_has_get_compiler(&dir, 0)
+}
+
+/// An env package's env class has getCompiler: its env file defines it (or transforms a core env), or it extends a
+/// class that does; an aspect-style env (a `*.main.runtime.js` provider composing a core env) has it.
+fn dir_has_get_compiler(dir: &Path, depth: usize) -> bool {
+    let Some(main) = env_main_file(dir) else { return true };
+    let Ok(src) = fs::read_to_string(&main) else { return true };
+    if LEGACY_STYLE_MARKERS.iter().any(|m| src.contains(m)) {
+        return true;
+    }
+    match parent_env_package(&src) {
+        Some(parent) if GET_COMPILER_PACKAGES.contains(&parent.as_str()) => true,
+        Some(parent) if depth < 4 => resolve_package(dir, &parent).is_some_and(|d| dir_has_get_compiler(&d, depth + 1)),
+        _ => false,
+    }
+}
+
 /// One compiler profile per env version.
 fn make_profiles(ws: &Workspace, nm: &Path, entries: &[&crate::workspace::BitMapEntry], targets: &[Target]) -> HashMap<(String, String), Profile> {
     let ws_envs: HashMap<String, String> = entries.iter().map(|e| (e.id().to_string(), e.root_dir().to_string())).collect();

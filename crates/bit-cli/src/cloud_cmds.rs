@@ -34,15 +34,16 @@ fn matching(ws: &Workspace, pattern: Option<&str>) -> Result<Vec<ComponentId>> {
 // ---- mini-status ----
 
 /// legacy MiniStatusCmd.json: `{ modified, newComps, compWithIssues }` - the components whose files changed and
-/// the new ones (files alone, as `status --quick`), ids without versions; `compWithIssues` (theirs, with legacy's
-/// issues objects) only with `show_issues`.
+/// the new ones (files alone, as `status --quick`), ids without versions; `compWithIssues` (every matching
+/// component with issues, legacy's issues objects) filled only with `show_issues`.
 pub fn mini_status_json(ws: &Workspace, pattern: Option<&str>, show_issues: bool) -> Result<Value> {
     let (modified, new) = bit_core::status::quick_status(ws)?;
     let only: Option<BTreeSet<ComponentId>> = pattern.map(|p| matching(ws, Some(p)).map(|v| v.into_iter().collect())).transpose()?;
     let keep = |id: &ComponentId| only.as_ref().is_none_or(|o| o.contains(id));
     let ids = |l: &[ComponentId]| l.iter().filter(|i| keep(i)).map(|i| i.to_string()).collect::<Vec<_>>();
     let (modified, new) = (ids(&modified), ids(&new));
-    let mut out = json!({ "modified": modified, "newComps": new });
+    // legacy: `compWithIssues` is always there, empty without `show_issues`
+    let mut out = json!({ "modified": modified, "newComps": new, "compWithIssues": [] });
     if show_issues {
         // (status in a child process: its own output stays off this command's stdout)
         let status = crate::ide::run_json(&["status", "--json"])?;
@@ -51,7 +52,13 @@ pub fn mini_status_json(ws: &Workspace, pattern: Option<&str>, show_issues: bool
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|c| c["id"].as_str().is_some_and(|id| wanted.contains(id.split('@').next().unwrap_or(id))))
+            // legacy loads every component the pattern matches (all of them without one), not only new/modified
+            .filter(|c| {
+                c["id"].as_str().is_some_and(|id| {
+                    let id = id.split('@').next().unwrap_or(id);
+                    only.as_ref().is_none_or(|o| o.iter().any(|i| i.to_string() == id))
+                })
+            })
             .map(|c| json!({ "id": c["id"].as_str().map(|i| i.split('@').next().unwrap_or(i)), "issues": c["issues"] }))
             .collect();
         out["compWithIssues"] = Value::Array(issues);

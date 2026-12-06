@@ -314,7 +314,8 @@ fn a_dynamic_import_is_not_a_missing_package() {
     h.write("bar/foo.js", r#"const a = "./b"; import(a); require(a);"#);
     h.bit("add bar -i bar/foo");
     let status = h.status();
-    assert_eq!(len(&status["componentsWithIssues"]), 0, "{status}");
+    // (never compiled: MissingDists only)
+    assert_eq!(all_issues(&status), vec!["MissingDists".to_string()], "{status}");
 }
 
 /// main filename is not index and dists are missing › should not show an issue of missing-packages
@@ -1956,4 +1957,118 @@ fn a_missing_file_with_another_extension_in_the_component_is_not_an_issue() {
     let missing = issue_data(&status, "my-scope/my-env", "MissingDependenciesOnFs").to_string();
     assert!(!missing.contains("format.config"), "{status}");
     assert!(missing.contains("nowhere"), "{status}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// JSON parity with legacy: MissingManuallyConfiguredPackages, MissingDists, currentLaneId, workspaceIssues
+
+/// `comp1`'s .bitmap config set to `config` (the header kept).
+fn set_bitmap_config(h: &Helper, id: &str, config: Value) {
+    let text = h.read(".bitmap");
+    let header = &text[..text.find('{').unwrap()];
+    let mut b = h.bitmap();
+    b[id]["config"] = config;
+    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(&b).unwrap()));
+}
+
+/// The issue object of `kind` on `id` in `status --json`.
+fn issue_obj(status: &Value, id: &str, kind: &str) -> Option<Value> {
+    status["componentsWithIssues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["id"] == id)
+        .flat_map(|c| c["issues"].as_array().cloned().unwrap_or_default())
+        .find(|i| i["type"] == kind)
+}
+
+/// packages the component's config forces (dependency-resolver policy) that aren't installed › legacy's
+/// MissingManuallyConfiguredPackages (apply-overrides' getDependenciesToAddManually): a tag blocker, the packages in
+/// legacy's order (dependencies, then devDependencies), a `+` one too - and not MissingPackagesDependenciesOnFs; snap
+/// blocks on it; `teambit.component/issues` `ignoreIssues` (workspace.jsonc or the component's config) removes it
+#[test]
+fn forced_packages_not_installed_are_missing_manually_configured() {
+    let h = Helper::new();
+    // (the case's workspace ignores the issue, as legacy's e2e workspaces: not here)
+    let ws_text = h.read("workspace.jsonc");
+    let mut ws: Value = serde_json::from_str(&strip_jsonc(&ws_text)).unwrap();
+    ws.as_object_mut().unwrap().remove("teambit.component/issues");
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&ws).unwrap());
+    h.populate(1);
+    let policy = json!({ "policy": { "devDependencies": { "@types/jest": "29.5.14" }, "dependencies": { "is-positive": "+" } } });
+    set_bitmap_config(&h, "comp1", json!({ "teambit.dependencies/dependency-resolver": policy }));
+    let status = h.status();
+    let issue = issue_obj(&status, "my-scope/comp1", "MissingManuallyConfiguredPackages").unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(issue["data"], json!(["is-positive", "@types/jest"]), "{issue}");
+    assert_eq!(issue["isTagBlocker"], true, "{issue}");
+    assert_eq!(issue["description"], "missing packages that were manually set", "{issue}");
+    assert_eq!(issue["solution"], "run \"bit install\"", "{issue}");
+    assert_eq!(issue["dataAsString"], "          is-positive, @types/jest", "{issue}");
+    assert!(!issues_of(&status, "my-scope/comp1").contains(&"MissingPackagesDependenciesOnFs".into()), "{status}");
+    let err = h.fails("snap -m snap");
+    assert!(err.contains("MissingManuallyConfiguredPackages"), "{err}");
+    // ignored by the component's config
+    set_bitmap_config(&h, "comp1", json!({ "teambit.dependencies/dependency-resolver": policy, "teambit.component/issues": { "ignoreIssues": ["MissingManuallyConfiguredPackages"] } }));
+    assert!(!all_issues(&h.status()).contains(&"MissingManuallyConfiguredPackages".into()), "{}", h.status());
+    // ignored by workspace.jsonc
+    set_bitmap_config(&h, "comp1", json!({ "teambit.dependencies/dependency-resolver": policy }));
+    ws["teambit.component/issues"] = json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] });
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&ws).unwrap());
+    assert!(!all_issues(&h.status()).contains(&"MissingManuallyConfiguredPackages".into()), "{}", h.status());
+}
+
+/// a forced package that is installed isn't missing
+#[test]
+fn forced_packages_installed_are_not_missing() {
+    let h = Helper::new();
+    h.populate(1);
+    h.write("node_modules/is-positive/package.json", r#"{ "name": "is-positive", "version": "1.0.0" }"#);
+    h.write("node_modules/is-positive/index.js", "module.exports = 1;");
+    set_bitmap_config(&h, "comp1", json!({ "teambit.dependencies/dependency-resolver": { "policy": { "dependencies": { "is-positive": "1.0.0" } } } }));
+    let status = h.status();
+    assert!(!all_issues(&status).contains(&"MissingManuallyConfiguredPackages".into()), "{status}");
+}
+
+/// a component never compiled, its env (legacy's default, teambit.harmony/node) has a compiler › MissingDists, not a
+/// blocker (legacy's compiler addMissingDistsIssue: no compile record needed); compiled › none
+#[test]
+fn never_compiled_has_missing_dists() {
+    let h = Helper::new();
+    h.populate(1);
+    let status = h.status();
+    let issue = issue_obj(&status, "my-scope/comp1", "MissingDists").unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(issue["isTagBlocker"], false, "{issue}");
+    assert_eq!(issue["data"], true, "{issue}");
+    h.bit("compile");
+    assert!(!all_issues(&h.status()).contains(&"MissingDists".into()), "{}", h.status());
+}
+
+/// a harmony-style env (`*.bit-env.js` with `compiler()`, no getCompiler) › no MissingDists: legacy asks
+/// `environment.getCompiler?.()`, which such an env doesn't answer
+#[test]
+fn harmony_style_env_has_no_missing_dists() {
+    let h = Helper::new();
+    h.write("envs/my-env/my-env.bit-env.js", "class MyEnv {\n  constructor() { this.name = 'my-env'; }\n  compiler() { return { getDistDir: () => 'dist' }; }\n}\nmodule.exports = MyEnv;\nmodule.exports.default = MyEnv;\n");
+    h.write("envs/my-env/index.js", "module.exports = require('./my-env.bit-env');\n");
+    h.bit("add envs/my-env");
+    h.write("comp1/index.js", "module.exports = 1;");
+    h.bit("add comp1");
+    h.bit("env set comp1 my-scope/my-env");
+    h.bit("link");
+    let status = h.status();
+    assert!(!issues_of(&status, "my-scope/comp1").contains(&"MissingDists".into()), "{status}");
+}
+
+/// `currentLaneId` on main: legacy's default lane id, `<the local scope's name>/main` (consumer.getDefaultLaneId), which
+/// `LaneId.parse` accepts; `workspaceIssues` is there, empty
+#[test]
+fn current_lane_id_on_main_is_the_default_lane_id() {
+    let h = Helper::new();
+    h.populate(1);
+    let status = h.status();
+    let scope_json = h.path(".bit/scope.json");
+    let scope_json = if scope_json.exists() { scope_json } else { h.path(".git/bit/scope.json") };
+    let name = serde_json::from_str::<Value>(&fs::read_to_string(&scope_json).unwrap()).unwrap()["name"].as_str().unwrap().to_string();
+    assert_eq!(status["currentLaneId"], format!("{name}/main"), "{status}");
+    assert_eq!(status["workspaceIssues"], json!([]), "{status}");
 }

@@ -183,9 +183,11 @@ fn an_env_compiler_with_its_own_dist_dir_compiles_into_it() {
     assert!(h.read("node_modules/@my-scope/comp1/package.json").contains("\"main\": \"out/extension.js\""));
     let s = h.status();
     assert!(!s.to_string().contains("MissingDists"), "{s}");
+    // its output removed: still no MissingDists - legacy reports it only for an env with getCompiler(), and this
+    // harmony-style env has compiler() (compiler.main.runtime addMissingDistsIssue)
     h.remove("node_modules/@my-scope/comp1/out");
     let s = h.status();
-    assert!(s.to_string().contains("MissingDists"), "{s}");
+    assert!(!s.to_string().contains("MissingDists"), "{s}");
 }
 
 /// An env compiler whose dist dir isn't a directory inside the package (`../out`), in an env bitx can't read (its

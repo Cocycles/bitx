@@ -266,7 +266,22 @@ impl Helper {
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
         let h = Helper { root, ws, owned: true, kept: Default::default() };
         h.bit(&format!("init --bitmap --default-scope {scope}"));
+        h.disable_missing_manually_configured_packages_issue();
         h
+    }
+
+    /// Legacy's e2e workspaces (`reInitWorkspace`) ignore MissingManuallyConfiguredPackages: the default env's forced
+    /// packages (`@types/jest`, `@types/node`) aren't installed in a case's workspace. workspace.jsonc's
+    /// `teambit.component/issues` `ignoreIssues`, as `workspaceJsonc.disableMissingManuallyConfiguredPackagesIssue()`.
+    pub fn disable_missing_manually_configured_packages_issue(&self) {
+        let p = self.ws.join("workspace.jsonc");
+        let Ok(text) = fs::read_to_string(&p) else { return };
+        if text.contains("teambit.component/issues") {
+            return;
+        }
+        let Some(i) = text.find('{') else { return };
+        let entry = "\n  \"teambit.component/issues\": { \"ignoreIssues\": [\"MissingManuallyConfiguredPackages\"] },";
+        fs::write(&p, format!("{}{entry}{}", &text[..=i], &text[i + 1..])).unwrap();
     }
 
     /// A workspace whose default scope is the remote `remote` (a scope directory, created), so exports land there.
@@ -284,6 +299,7 @@ impl Helper {
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(ws.clone());
         let h = Helper { root: self.root.clone(), ws, owned: false, kept: Default::default() };
         h.bit(&format!("init --bitmap --default-scope {default_scope}"));
+        h.disable_missing_manually_configured_packages_issue();
         for e in fs::read_dir(&self.root).unwrap().flatten() {
             let p = e.path();
             if p.join("objects").is_dir() && p.join("scope.json").is_file() && !p.join(".bit").exists() {

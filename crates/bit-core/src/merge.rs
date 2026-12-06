@@ -197,9 +197,7 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
             continue;
         };
         for h in [&local, &target, &common] {
-            if Version::load(&repo, h)?.is_none_or(|v| !v.files().iter().all(|f| repo.has(&f.hash))) {
-                crate::checkout::fetch_version(&repo, remote, &id, h)?;
-            }
+            crate::checkout::ensure_version(&repo, remote, &id, h)?;
         }
         let load = |h: &str| -> Result<Version> { Version::load(&repo, h)?.ok_or_else(|| anyhow!("Version {h} of {id} isn't in the local scope")) };
         let (base, current, other) = (load(&common)?, load(&local)?, load(&target)?);

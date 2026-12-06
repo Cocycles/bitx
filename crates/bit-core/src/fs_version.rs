@@ -897,6 +897,20 @@ pub struct FsIssues {
     pub manually_removed: BTreeMap<String, Vec<String>>,
     /// packages the component's policy added, `name@version` by field (legacy manuallyAddedDependencies)
     pub manually_added: BTreeMap<String, Vec<String>>,
+    /// packages a forced policy entry (env, variants, the component's config) sets that aren't installed: legacy's
+    /// MissingManuallyConfiguredPackages (apply-overrides' getDependenciesToAddManually), a snap blocker
+    /// (in legacy's order: by field - dependencies, devDependencies, peerDependencies - then policy order)
+    pub missing_manual: Vec<String>,
+    /// the missing packages only a forced `+` entry asks for (no file imports them): not missing on the filesystem
+    pub missing_plus_only: BTreeSet<String>,
+}
+
+impl FsIssues {
+    /// The missing packages legacy reports as MissingPackagesDependenciesOnFs: `missing_packages` (which install
+    /// also reads) without the ones only a forced `+` policy entry asks for - those are MissingManuallyConfiguredPackages.
+    pub fn missing_on_fs(&self) -> BTreeSet<String> {
+        self.missing_packages.difference(&self.missing_plus_only).cloned().collect()
+    }
 }
 
 /// The filesystem side. `model` is the Version at the .bitmap version.
@@ -1765,6 +1779,13 @@ pub fn from_filesystem(
     // removals first, as legacy applies manuallyRemovedDependencies before the added ones: a "-" of one lifecycle
     // isn't lost to another lifecycle's entry for the package placed earlier (chai moved from dependencies to peers:
     // `dependencies: { chai: "-" }`, `peerDependencies: { chai: "+" }`)
+    // the forced packages not installed (legacy's missingPackageDependencies): (field, name), ordered below
+    let mut manual_missing: Vec<(u8, String)> = Vec::new();
+    let field_rank = |key: &str| match key {
+        "dependencies" => 0u8,
+        "devDependencies" => 1,
+        _ => 2,
+    };
     for p in policy.iter().filter(|p| p.force && p.version == "-").chain(policy.iter().filter(|p| p.force && p.version != "-")) {
         let key = match p.lifecycle.as_str() {
             "peer" => "peerDependencies",
@@ -1859,16 +1880,26 @@ pub fn from_filesystem(
         } else {
             in_place_src.insert(p.name.clone(), marks);
         }
-        // "+": the version installed for the component (legacy); not installed, it's a missing package
+        // "+": the version installed for the component (legacy); not installed, it's a missing package (install
+        // reads `missing_packages`) and, unless a file imports it (then it's missing on the filesystem), a manually
+        // configured one missing (legacy's MissingManuallyConfiguredPackages)
         let version = if p.version == "+" {
             match ctx.package_json(&comp_dir, &p.name).and_then(|pj| pj["version"].as_str().map(String::from)) {
                 Some(v) => v,
                 None => {
-                    issues.missing_packages.insert(p.name.clone());
+                    if issues.missing_packages.insert(p.name.clone()) {
+                        manual_missing.push((field_rank(key), p.name.clone()));
+                        issues.missing_plus_only.insert(p.name.clone());
+                    }
                     continue;
                 }
             }
         } else {
+            // a forced version of a package that isn't installed: legacy adds it and reports it missing (its
+            // _resolvePackageData finds no package), whether a file imports it or not
+            if ctx.package_json(&comp_dir, &p.name).is_none() {
+                manual_missing.push((field_rank(key), p.name.clone()));
+            }
             p.version.clone()
         };
         if p.source == "config" {
@@ -1883,6 +1914,13 @@ pub fn from_filesystem(
             "dev" => c.dev_packages.insert(p.name.clone(), version),
             _ => c.packages.insert(p.name.clone(), version),
         };
+    }
+
+    manual_missing.sort_by_key(|(rank, _)| *rank);
+    for (_, name) in manual_missing {
+        if !issues.missing_manual.contains(&name) {
+            issues.missing_manual.push(name);
+        }
     }
 
     // ---- recorded order

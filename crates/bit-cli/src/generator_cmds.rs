@@ -48,7 +48,17 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
     prog.finish();
     let list: Vec<TemplateInfo> = r?.into_iter().filter(|t| show_all || !t.hidden).collect();
     if as_json {
-        let out: Vec<_> = list.iter().map(|t| json!({ "aspectId": t.aspect_id, "titlePrefix": t.title, "name": t.name, "description": t.description, "hidden": t.hidden, "env": t.env })).collect();
+        let out: Vec<_> = list
+            .iter()
+            .map(|t| {
+                let mut v = json!({ "aspectId": t.aspect_id, "titlePrefix": t.title, "name": t.name, "description": t.description, "hidden": t.hidden, "env": t.env });
+                // (legacy spreads the template object: the key is there when the template sets it)
+                if let Some(i) = t.install_missing_dependencies {
+                    v["installMissingDependencies"] = json!(i);
+                }
+                v
+            })
+            .collect();
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }

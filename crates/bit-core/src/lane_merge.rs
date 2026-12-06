@@ -356,9 +356,13 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             continue;
         }
         let mut graph = VersionGraph::load(&repo, id)?;
+        // (the merge reads both heads' files; history fetched for an earlier step may have brought a head without them)
+        // (a lane snap may only be on the lane's scope: failing that, what matters is the Version itself)
         for h in [&current_head, other_head] {
-            if Version::load(&repo, h)?.is_none() {
-                crate::checkout::fetch_version(&repo, remote, id, h)?;
+            if let Err(e) = crate::checkout::ensure_version(&repo, remote, id, h) {
+                if Version::load(&repo, h)?.is_none() {
+                    return Err(e);
+                }
             }
         }
         // heads that look unrelated may only lack history the local scope doesn't have (a main version whose
@@ -434,11 +438,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             }
             continue;
         };
-        for h in [&common] {
-            if Version::load(&repo, h)?.is_none_or(|v| !v.files().iter().all(|f| repo.has(&f.hash))) {
-                crate::checkout::fetch_version(&repo, remote, id, h)?;
-            }
-        }
+        crate::checkout::ensure_version(&repo, remote, id, &common)?;
         let load = |h: &str| -> Result<Version> { Version::load(&repo, h)?.ok_or_else(|| anyhow!("Version {h} of {id} isn't in the local scope")) };
         let (base, current, other) = (load(&common)?, load(&current_head)?, load(other_head)?);
         let e = entry.expect("in the workspace");

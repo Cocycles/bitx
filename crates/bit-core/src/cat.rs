@@ -76,10 +76,7 @@ pub fn cat(ws: &Workspace, id_str: &str) -> Result<CatComponent> {
         None => model.head().ok_or_else(|| anyhow!("component \"{id}\" has no versions"))?,
     };
     // a Version (or its files) the local scope lacks: from the component's remote, as legacy imports it
-    let complete = Version::load(&repo, &hash)?.is_some_and(|v| v.files().iter().all(|f| repo.has(&f.hash)));
-    if !complete {
-        crate::checkout::fetch_version(&repo, &crate::remote::Remote::new(), &id, &hash)?;
-    }
+    crate::checkout::ensure_version(&repo, &crate::remote::Remote::new(), &id, &hash)?;
     let v = Version::load(&repo, &hash)?.ok_or_else(|| anyhow!("Version {hash} of {id} isn't in the local scope"))?;
     let mut files = Vec::new();
     for f in v.files() {

@@ -222,3 +222,19 @@ fn legacy_start_and_run_flags_are_accepted() {
     }
 }
 
+
+/// `apply` is git's too: `bitx apply --help` (or `-h`) alone is Bit's apply (Bit Cloud's, from JSON), with its flags;
+/// `bitx git apply --help` stays git's.
+#[test]
+fn apply_help_is_bits_and_git_apply_help_is_gits() {
+    for flag in ["--help", "-h"] {
+        let o = std::process::Command::new(common::bin()).args(["apply", flag]).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(usage(&out, "apply") && out.contains("--file") && out.contains("--skip-dependency-installation") && out.contains("bitx git apply"), "{flag}:\n{out}");
+    }
+    // git's own help (its manual page, or its usage where no manual is installed): never Bit's
+    let o = std::process::Command::new(common::bin()).args(["git", "apply", "-h"]).output().unwrap();
+    let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("git apply") && !out.contains("--skip-dependency-installation"), "{out}");
+}

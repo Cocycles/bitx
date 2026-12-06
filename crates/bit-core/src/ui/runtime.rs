@@ -126,6 +126,28 @@ pub fn generators() -> Result<PathBuf> {
     ensure_project(&project, "the core templates", &generators_ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
 }
 
+/// An env that isn't in a workspace, for its starters (`bitx new <starter> --env <env-id>`, which legacy imports into
+/// its global scope and loads from there): its package installed into ~/.bitx/cache/generator-envs, at `version`, else
+/// the registry's latest (installed again once a day, as legacy imports an env without a version each time).
+pub fn generator_env(id: &str, version: &str) -> Result<PathBuf> {
+    let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0);
+    let key = format!("{}@{}", pkg.trim_start_matches('@').replace('/', "+"), if version.is_empty() { "latest" } else { version });
+    let project = crate::platform::bitx_dir().join("cache").join("generator-envs").join(key);
+    if version.is_empty() {
+        let age = std::fs::metadata(project.join(COMPLETE_MARKER)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a.as_secs() > 24 * 60 * 60) {
+            // (an install that never finished, to ensure_project: made again)
+            let _ = std::fs::write(project.join(INSTALLING_MARKER), "");
+            let _ = std::fs::remove_file(project.join(COMPLETE_MARKER));
+        }
+    }
+    let spec = if version.is_empty() { pkg.clone() } else { format!("{pkg}@{version}") };
+    let what = format!("the env {id}");
+    let ready = |p: &Path| p.join("node_modules").join(&pkg).join("package.json").exists();
+    let announce = || crate::progress::phase(format!("installing {what}"), 0);
+    ensure_project(&project, &what, &ready, &announce, &|tmp| install_project(tmp, std::slice::from_ref(&spec)), &|_| Ok(()))
+}
+
 /// Every package the core templates' project installs (one missing - an interrupted install - would fail every
 /// template listing)
 fn generators_ready(project: &Path) -> bool {

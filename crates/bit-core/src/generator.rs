@@ -29,6 +29,8 @@ pub struct TemplateInfo {
     pub hidden: bool,
     /// the env the components it creates get
     pub env: Option<String>,
+    /// the template's own `installMissingDependencies` (legacy's templates --json has it when the template sets it)
+    pub install_missing_dependencies: Option<bool>,
 }
 
 #[derive(Default)]
@@ -117,16 +119,40 @@ fn sources(ws: &Workspace) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn run_host(mut job: Value) -> Result<Value> {
+/// Bit's core aspects an env's code imports (`@teambit/workspace`, from its tester) resolve from Bit's runtime, as
+/// legacy loads envs inside Bit: an env that can't load without them and no runtime installed yet installs it (once,
+/// into ~/.bitx) and the job runs again.
+fn run_host(job: Value) -> Result<Value> {
+    match run_host_once(job.clone(), crate::ui::runtime::installed_bit_core()) {
+        Err(e) if crate::ui::runtime::installed_bit_core().is_none() && missing_core_aspect(&format!("{e:#}")) => {
+            let nm = crate::ui::runtime::bit_core()?;
+            run_host_once(job, Some(nm))
+        }
+        r => r,
+    }
+}
+
+/// An error loading a module saying one of Bit's core aspects (`@teambit/<name>`, no dot in it) isn't there
+fn missing_core_aspect(err: &str) -> bool {
+    ["Cannot find package '@teambit/", "Cannot find module '@teambit/"].iter().any(|p| {
+        err.match_indices(p).any(|(i, _)| err[i + p.len()..].split(['\'', '/']).next().is_some_and(|n| !n.is_empty() && !n.contains('.')))
+    })
+}
+
+fn run_host_once(mut job: Value, bit_runtime: Option<PathBuf>) -> Result<Value> {
     job["workspaceTemplate"] = WORKSPACE_TEMPLATE.into();
-    if let Some(nm) = crate::ui::runtime::installed_bit_core() {
+    if let Some(nm) = &bit_runtime {
         // requireFrom(dir) resolves from <dir>/package.json: the runtime project's root
-        job["bitRuntime"] = json!(nm.parent().unwrap_or(&nm));
+        job["bitRuntime"] = json!(nm.parent().unwrap_or(nm));
     }
     let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("node wasn't found: templates are the envs' JavaScript and need Node.js"))?;
     let script = std::env::temp_dir().join(format!("bitx-generator-{}.cjs", std::process::id()));
     std::fs::write(&script, HOST)?;
-    let mut child = crate::env_host::node_command(node)
+    let mut cmd = crate::env_host::node_command(node);
+    if let Some(nm) = &bit_runtime {
+        cmd.env("BITX_BIT_RUNTIME_NM", nm);
+    }
+    let mut child = cmd
         .arg(&script)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -158,6 +184,7 @@ fn infos(v: &Value) -> Vec<TemplateInfo> {
             description: t["description"].as_str().unwrap_or_default().to_string(),
             hidden: t["hidden"].as_bool().unwrap_or(false),
             env: t["env"].as_str().map(String::from).or_else(|| t["envId"].as_str().map(String::from)),
+            install_missing_dependencies: t["installMissingDependencies"].as_bool(),
         })
         .collect()
 }
@@ -167,19 +194,26 @@ fn infos(v: &Value) -> Vec<TemplateInfo> {
 pub fn templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<TemplateInfo>> {
     let runtime = crate::ui::runtime::generators()?;
     let Some(ws) = ws else {
+        // (legacy lists every starter here, `--aspect` or not: outside a workspace it has no host to load an env's)
         let v = run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core-starters" }] }))?;
-        return Ok(infos(&v).into_iter().filter(|t| aspect.is_none_or(|a| t.aspect_id == a)).collect());
+        return Ok(infos(&v));
     };
     let from_envs = sources(ws)?;
     if !from_envs.is_empty() {
         let found = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": from_envs }))?);
-        let found: Vec<TemplateInfo> = found.into_iter().filter(|t| aspect.is_none_or(|a| t.aspect_id == a)).collect();
+        let found: Vec<TemplateInfo> = found.into_iter().filter(|t| aspect.is_none_or(|a| aspect_matches(&t.aspect_id, a))).collect();
         if !found.is_empty() {
             return Ok(found);
         }
     }
     let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
-    Ok(core.into_iter().filter(|t| aspect.is_none_or(|a| t.aspect_id == a)).collect())
+    Ok(core.into_iter().filter(|t| aspect.is_none_or(|a| aspect_matches(&t.aspect_id, a))).collect())
+}
+
+/// legacy findTemplateByAspectIdAndName: a template's aspect (an env's id, listed without its version) is the one asked
+/// for with or without a version
+fn aspect_matches(aspect_id: &str, asked: &str) -> bool {
+    aspect_id == asked || split_env(aspect_id).0 == split_env(asked).0
 }
 
 /// `my-org.my-scope/hooks/use-session` → (scope, name); a first segment with a dot is a scope
@@ -279,7 +313,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     let mut info = None;
     if !from_envs.is_empty() {
         let found = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": from_envs }))?);
-        if let Some(t) = found.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| t.aspect_id == a)) {
+        if let Some(t) = found.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| aspect_matches(&t.aspect_id, a))) {
             let src = from_envs.iter().find(|s| s["envId"].as_str().is_some_and(|e| e.split('@').next() == Some(t.aspect_id.as_str()))).cloned();
             source = src.unwrap_or(source);
             info = Some(t);
@@ -287,7 +321,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     }
     if info.is_none() {
         let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
-        info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| t.aspect_id == a));
+        info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| aspect_matches(&t.aspect_id, a)));
     }
     let info = info.ok_or_else(|| anyhow!("template \"{template}\" was not found{}. {BIT} templates lists them", opts.aspect.as_deref().map(|a| format!(" in {a}")).unwrap_or_default()))?;
 
@@ -513,7 +547,30 @@ fn starters_in_workspace(dir: &std::path::Path, aspect: Option<&str>) -> Result<
         bail!("fatal: \"{}\" is not a valid Bit workspace, make sure the path is correct", dir.display());
     }
     let main = crate::defender::env_main(&dir.join("node_modules"), aspect, "").map_err(|why| anyhow!("the aspect {aspect} in {}: {why}", dir.display()))?;
-    Ok(json!({ "kind": "env", "envId": aspect, "envMain": main, "starters": true }))
+    Ok(json!({ "kind": "env", "envId": aspect, "envMain": main, "starters": true, "componentId": installed_component_id(&dir.join("node_modules"), aspect) }))
+}
+
+/// An env's starters from its package on the registry (`bitx new <starter> --env <env-id>[@version]`), installed for
+/// it into ~/.bitx: legacy findWorkspaceTemplateInGlobalScope.
+fn remote_env_starters(aspect: &str) -> Result<Value> {
+    let (id, ver) = split_env(aspect);
+    let project = crate::ui::runtime::generator_env(&id, &ver).with_context(|| format!("loading the env {aspect} for its starters"))?;
+    let nm = project.join("node_modules");
+    let main = crate::defender::env_main(&nm, &id, "").map_err(|why| anyhow!("the env {aspect}: {why}"))?;
+    Ok(json!({ "kind": "env", "envId": aspect, "envMain": main, "starters": true, "componentId": installed_component_id(&nm, &id) }))
+}
+
+/// The component id an installed env's package records (`componentId` in its package.json), with its version: the
+/// id of the aspect component legacy hands the starter (`aspectComponent`)
+fn installed_component_id(nm: &std::path::Path, id: &str) -> Option<String> {
+    let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(id).0);
+    let pj: Value = serde_json::from_slice(&std::fs::read(nm.join(pkg).join("package.json")).ok()?).ok()?;
+    let c = &pj["componentId"];
+    let (scope, name) = (c["scope"].as_str()?, c["name"].as_str()?);
+    Some(match c["version"].as_str().filter(|v| !v.is_empty()) {
+        Some(v) => format!("{scope}/{name}@{v}"),
+        None => format!("{scope}/{name}"),
+    })
 }
 
 pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &NewOptions) -> Result<NewReport> {
@@ -529,7 +586,7 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
         None => json!({ "kind": "core-starters" }),
     };
     let runtime = crate::ui::runtime::generators()?;
-    let job = json!({
+    let mut job = json!({
         "mode": "starter",
         "runtime": runtime,
         "source": source,
@@ -540,7 +597,16 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
         "empty": opts.empty,
         "skipGit": opts.skip_git,
     });
-    let starter = run_host(job)?;
+    // legacy getWorkspaceTemplate: the core aspects' starters, else, with `--aspect`/`--env`, the env's own (imported
+    // into its global scope and loaded there): the env installed for it, its starters() listed
+    let starter = match run_host(job.clone()) {
+        Err(e) if opts.load_from.is_none() && opts.aspect.as_deref().is_some_and(|a| !crate::env_policy::is_core_env(&split_env(a).0)) && format!("{e:#}").contains(&format!("template \"{template}\" was not found")) => {
+            let aspect = opts.aspect.as_deref().unwrap_or_default();
+            job["source"] = remote_env_starters(aspect)?;
+            run_host(job)?
+        }
+        r => r?,
+    };
     let generate = || -> Result<NewReport> {
         std::fs::create_dir_all(&path)?;
         if !opts.skip_git && !path.join(".git").exists() {
@@ -683,5 +749,25 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_core_aspect_is_told_from_a_missing_component_package() {
+        assert!(missing_core_aspect("Cannot find package '@teambit/workspace' imported from /ws/node_modules/x.js"));
+        assert!(missing_core_aspect("Error: Cannot find module '@teambit/react/dist/x'\nRequire stack:"));
+        assert!(!missing_core_aspect("Cannot find package '@teambit/vite.vitest-tester' imported from /x.js"));
+        assert!(!missing_core_aspect("Cannot find package 'react' imported from /x.js"));
+    }
+
+    #[test]
+    fn an_aspect_matches_with_or_without_its_version() {
+        assert!(aspect_matches("bitdev.react/react-env", "bitdev.react/react-env"));
+        assert!(aspect_matches("bitdev.react/react-env", "bitdev.react/react-env@6.0.36"));
+        assert!(!aspect_matches("teambit.react/react", "bitdev.react/react-env"));
     }
 }

@@ -238,6 +238,148 @@ fn templates_installs_a_missing_generator_env_and_skips_one_that_cant_load() {
     assert!(err.contains("Bit received an error loading \"ci.envs/not-a-package\""), "{err}");
 }
 
+/// A generator env as the real ones are (bitdev.react/react-env): its `*.bit-env.js` requires its tester, an ES module
+/// importing one of Bit's core aspects it doesn't declare (`import … from '@teambit/workspace'`, as
+/// @teambit/vite.vitest-tester does). `@ci/envs.esm-env`, the package of `ci.envs/esm-env`, with a template
+/// (`esm-module`) and a starter (`esm-starter`) whose workspace.jsonc names the env from the starter's
+/// `aspectComponent`, as bitdev.react's starters do.
+fn publish_esm_env(reg: &NpmRegistry, h: &Helper) {
+    let tester = Package::new("@ci/envs.esm-tester", "1.0.0").manifest(json!({ "type": "module", "main": "index.js" })).file(
+        "index.js",
+        "import { WorkspaceAspect } from '@teambit/workspace';\nexport const workspaceAspectId = WorkspaceAspect.id;\n",
+    );
+    reg.publish(h, &tester);
+    let env = Package::new("@ci/envs.esm-env", "1.0.0")
+        .manifest(json!({
+            "main": "dist/esm-env.bit-env.js",
+            "dependencies": { "@ci/envs.esm-tester": "1.0.0" },
+            "componentId": { "scope": "ci.envs", "name": "esm-env", "version": "1.0.0" }
+        }))
+        .file(
+            "dist/esm-env.bit-env.js",
+            r#"const { workspaceAspectId } = require('@ci/envs.esm-tester');
+class EsmEnv {
+  constructor() { this.name = 'esm-env'; this.tester = workspaceAspectId; }
+  generators() {
+    return [{
+      name: 'esm-module',
+      description: 'a module, from an env whose tester imports @teambit/workspace',
+      generateFiles: (ctx) => [{ relativePath: 'index.js', content: `export const ${ctx.nameCamelCase} = '${workspaceAspectId}';\n`, isMain: true }],
+    }];
+  }
+  starters() {
+    return [{
+      name: 'esm-starter',
+      description: 'a workspace, from an env whose tester imports @teambit/workspace',
+      generateFiles: ({ name, defaultScope, aspectComponent }) => {
+        if (!aspectComponent) throw new Error('env is required when aspectComponent is not provided');
+        const config = {
+          'teambit.workspace/workspace': { name, defaultScope },
+          'teambit.generator/generator': { envs: [aspectComponent.id.toStringWithoutVersion()] },
+        };
+        return [
+          { relativePath: 'workspace.jsonc', content: JSON.stringify(config, null, 2) + '\n' },
+          { relativePath: 'env-version.txt', content: aspectComponent.id.version },
+        ];
+      },
+    }];
+  }
+}
+module.exports = EsmEnv;
+"#,
+        );
+    reg.publish(h, &env);
+}
+
+/// `init --generator <env>` then `create <its template>`, the env's tester importing `@teambit/workspace`: Bit's core
+/// aspects resolve from Bit's runtime when bitx loads the env (legacy loads envs inside Bit, which has them), also
+/// where the workspace has no link to them (an install made before the runtime was there leaves them pending).
+#[test]
+fn create_from_a_generator_env_importing_bits_core_aspects() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    publish_esm_env(&reg, &h);
+    let dir = h.root.join("esm-ws");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["init", "--default-scope=acme.demo", "--name=esm-ws", "--generator=ci.envs/esm-env"]);
+    assert!(ok, "{out}{err}");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["install"]);
+    assert!(ok, "{out}{err}");
+    // (the workspace's links to the runtime's core aspects not there: only the runtime has @teambit/workspace)
+    let link = dir.join("node_modules/@teambit/workspace");
+    if fs::symlink_metadata(&link).is_ok() {
+        fs::remove_file(&link).or_else(|_| fs::remove_dir_all(&link)).unwrap();
+    }
+    let (ok, _, out, err) = bit_in(&h, &dir, &["templates", "--json"]);
+    assert!(ok && out.contains("\"esm-module\""), "{out}{err}");
+    assert!(!err.contains("Cannot find package"), "{err}");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["create", "esm-module", "my-mod"]);
+    assert!(ok, "{out}{err}");
+    // the template ran with the env loaded: its tester's import resolved to the runtime's WorkspaceAspect
+    assert_eq!(fs::read_to_string(dir.join("demo/my-mod/index.js")).unwrap(), "export const myMod = 'teambit.workspace/workspace';\n");
+    // --aspect names the env with or without its version (legacy findTemplateByAspectIdAndName)
+    for aspect in ["ci.envs/esm-env", "ci.envs/esm-env@1.0.0"] {
+        let name = format!("by-aspect-{}", if aspect.contains('@') { "versioned" } else { "plain" });
+        let (ok, _, out, err) = bit_in(&h, &dir, &["create", "esm-module", &name, "--aspect", aspect]);
+        assert!(ok, "--aspect {aspect}: {out}{err}");
+    }
+    let (ok, _, out, err) = bit_in(&h, &dir, &["templates", "--aspect", "ci.envs/esm-env@1.0.0", "--json"]);
+    assert!(ok && out.contains("\"esm-module\""), "{out}{err}");
+}
+
+/// `new <starter> --env <env-id>` (Bit Cloud's starter workspaces) with an env that isn't one of Bit's core aspects:
+/// legacy imports the env (findWorkspaceTemplateInGlobalScope) and runs its own starter, the env's component as the
+/// starter's `aspectComponent`; with or without a version, `--env` or `--aspect`. `templates --aspect` outside a
+/// workspace lists the core starters, every one of them, as legacy's (no host to load an env from there).
+#[test]
+fn new_with_the_env_of_its_starter() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    publish_esm_env(&reg, &h);
+    for (dir, flag) in [("by-env", "--env=ci.envs/esm-env"), ("by-aspect", "--aspect=ci.envs/esm-env@1.0.0")] {
+        let dir = h.root.join(dir);
+        let (ok, code, out, err) = bit_in(&h, &dir, &["new", "esm-starter", "acme", "--default-scope=acme.demo", flag, "--skip-git", "--current-dir"]);
+        assert!(ok, "{flag}: exit {code}: {out}{err}");
+        let v = ws_config(&dir);
+        assert_eq!(v["teambit.generator/generator"]["envs"], json!(["ci.envs/esm-env"]), "{flag}: {v}");
+        assert_eq!(fs::read_to_string(dir.join("env-version.txt")).unwrap(), "1.0.0", "{flag}");
+        assert_eq!(v["teambit.workspace/workspace"]["defaultScope"], "acme.demo", "{flag}: {v}");
+    }
+    // a starter the env doesn't have: legacy's not found
+    let (ok, _, out, err) = bit_in(&h, &h.root.join("none"), &["new", "no-such-starter", "acme", "--env=ci.envs/esm-env", "--skip-git", "--current-dir"]);
+    assert!(!ok && format!("{out}{err}").contains("template \"no-such-starter\" was not found"), "{out}{err}");
+    let outside = h.root.join("outside");
+    let (ok, _, all, err) = bit_in(&h, &outside, &["templates", "--json"]);
+    assert!(ok, "{all}{err}");
+    let (ok, _, filtered, err) = bit_in(&h, &outside, &["templates", "--aspect", "bitdev.react/react-env", "--json"]);
+    assert!(ok, "{filtered}{err}");
+    let names = |s: &str| -> Vec<String> { serde_json::from_str::<Value>(s).unwrap().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+    assert!(names(&all).contains(&"react".to_string()), "{all}");
+    assert_eq!(names(&filtered), names(&all));
+}
+
+/// The two commands Bit Cloud runs first in a new workspace, with the real React env (bitdev.react/react-env, from
+/// bit.cloud): `init --generator` then `create react-app`, and `new react --env`. Legacy 2.2.164 creates both
+/// (the app at acme/acme-website on bitdev.react/react-env; the starter's six components).
+#[test]
+#[ignore = "needs: bit.cloud (bitdev.react/react-env and its packages): run with BITX_BIT_CLOUD=on and --ignored"]
+fn platform_create_and_new_with_the_real_react_env() {
+    let h = Helper::new();
+    let blank = h.root.join("blank");
+    let (ok, _, out, err) = bit_in(&h, &blank, &["init", "--default-scope=teambit.acme", "--name=acme", "--generator=bitdev.react/react-env"]);
+    assert!(ok, "{out}{err}");
+    let (ok, code, out, err) = bit_in(&h, &blank, &["create", "react-app", "acme-website", "--scope", "teambit.acme"]);
+    assert!(ok, "exit {code}: {out}{err}");
+    let bitmap: Value = serde_json::from_str(&fs::read_to_string(blank.join(".bitmap")).unwrap().lines().filter(|l| !l.trim_start().starts_with("//") && !l.trim_start().starts_with("/*") && !l.trim_start().starts_with('*')).collect::<Vec<_>>().join("\n")).unwrap();
+    assert_eq!(bitmap["acme-website"]["rootDir"], "acme/acme-website", "{bitmap}");
+    assert_eq!(bitmap["acme-website"]["config"]["teambit.envs/envs"]["env"], "bitdev.react/react-env", "{bitmap}");
+    let starter = h.root.join("starter");
+    let (ok, code, out, err) = bit_in(&h, &starter, &["new", "react", "acme", "--default-scope=teambit.acme", "--env=bitdev.react/react-env", "--skip-git", "--current-dir"]);
+    assert!(ok, "exit {code}: {out}{err}");
+    let bitmap = fs::read_to_string(starter.join(".bitmap")).unwrap();
+    assert_eq!(bitmap.matches("\"rootDir\"").count(), 6, "{bitmap}");
+    assert_eq!(ws_config(&starter)["teambit.generator/generator"]["envs"], json!(["bitdev.react/react-env", "bitdev.node/node-env"]));
+}
+
 #[test]
 fn platform_new_invocation_parses_as_legacys() {
     let h = Helper::new();
@@ -330,4 +472,43 @@ fn test_json_passing_nothing_to_test_and_summary() {
     let out = h.command("test comp2 --json").output().unwrap();
     assert!(out.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), json!([]));
+}
+
+/// `templates --json` has an env template's `installMissingDependencies` when the template sets it (legacy spreads the
+/// env's template object into each entry), and no such key when it doesn't
+#[test]
+fn templates_json_has_install_missing_dependencies() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&["@ci"]);
+    let env = Package::new("@ci/envs.gen-env", "1.0.0")
+        .manifest(json!({ "main": "dist/gen-env.bit-env.js", "componentId": { "scope": "ci.envs", "name": "gen-env", "version": "1.0.0" } }))
+        .file(
+            "dist/gen-env.bit-env.js",
+            r#"const files = (ctx) => [{ relativePath: 'index.js', content: 'module.exports = 1;\n', isMain: true }];
+class GenEnv {
+  constructor() { this.name = 'gen-env'; }
+  generators() {
+    return [
+      { name: 'with-install', description: 'installs', installMissingDependencies: true, generateFiles: files },
+      { name: 'without-install', description: 'leaves them', installMissingDependencies: false, generateFiles: files },
+      { name: 'unset', description: 'says nothing', generateFiles: files },
+    ];
+  }
+}
+module.exports = GenEnv;
+"#,
+        );
+    reg.publish(&h, &env);
+    let dir = h.root.join("gen-ws");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["init", "--default-scope=acme.demo", "--name=gen-ws", "--generator=ci.envs/gen-env"]);
+    assert!(ok, "{out}{err}");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["install"]);
+    assert!(ok, "{out}{err}");
+    let (ok, _, out, err) = bit_in(&h, &dir, &["templates", "--json"]);
+    assert!(ok, "{out}{err}");
+    let list: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}{err}"));
+    let of = |name: &str| list.as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(of("with-install")["installMissingDependencies"], true, "{list}");
+    assert_eq!(of("without-install")["installMissingDependencies"], false, "{list}");
+    assert!(of("unset").get("installMissingDependencies").is_none(), "{list}");
 }

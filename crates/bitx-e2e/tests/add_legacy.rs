@@ -643,8 +643,8 @@ fn root_has_no_compiler_or_link_issues() {
     let h = root_env_ws();
     let status = h.status();
     assert!(!issues_of(&status, "ws-root").contains(&"MissingDists".to_string()));
-    // (legacy also asserts comp1 reports MissingDists: bitx reports it only for a component compiled before, and
-    // `bit add` links comp1, so a regular component has neither warning here)
+    // a regular component, never compiled, does (its env has a compiler)
+    assert!(issues_of(&status, "comp1").contains(&"MissingDists".to_string()), "{status}");
     assert!(!issues_of(&status, "ws-root").contains(&"MissingLinksFromNodeModulesToSrc".to_string()));
 }
 
@@ -781,9 +781,11 @@ fn clone_on_a_lane() {
     assert_eq!(bm["ws-root"]["version"], c.root_lane.as_str());
     assert_eq!(bm["comp2"]["version"], c.comp2_main.as_str());
     let status = c.h.status();
-    for key in ["newComponents", "modifiedComponents", "stagedComponents", "componentsWithIssues", "outdatedComponents"] {
+    for key in ["newComponents", "modifiedComponents", "stagedComponents", "outdatedComponents"] {
         assert_eq!(len(&status[key]), 0, "{key}: {status}");
     }
+    // (uncompiled: MissingDists only)
+    assert!(issues_but_dists(&status).is_empty(), "{status}");
 }
 
 /// cloning a workspace as it is on a lane › with a version on the root id, which pins the root files only › should
@@ -804,4 +806,10 @@ fn clone_on_a_lane_with_a_pinned_root_version() {
     assert_eq!(bm["comp1"]["version"], c.comp1_lane.as_str());
     assert_eq!(bm["comp2"]["version"], c.comp2_main.as_str());
     assert_eq!(bm["_bit_lane"]["id"], json!({ "name": "dev", "scope": REMOTE }));
+}
+
+/// `componentsWithIssues` without MissingDists (not a blocker): a case's components are never compiled, which legacy's
+/// e2e workspaces are
+fn issues_but_dists(status: &Value) -> Vec<Value> {
+    status["componentsWithIssues"].as_array().into_iter().flatten().filter(|c| c["issues"].as_array().is_some_and(|i| i.iter().any(|i| i["type"] != "MissingDists"))).cloned().collect()
 }

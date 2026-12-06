@@ -21,7 +21,7 @@ pub fn list(json_out: bool) -> Result<()> {
             .iter()
             .map(|a| {
                 json!({
-                    "name": a.name, "id": format!("{}@{}", a.id, a.version), "type": a.app_type,
+                    "name": a.name, "id": if a.version.is_empty() { a.id.to_string() } else { format!("{}@{}", a.id, a.version) }, "type": a.app_type,
                     "env": a.env, "rootDir": a.root_dir, "file": a.file, "port": a.port,
                 })
             })

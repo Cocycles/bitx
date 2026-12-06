@@ -33,6 +33,19 @@ fn live_status() -> bool {
     }
 }
 
+/// legacy's default lane id (consumer.getDefaultLaneId: `LaneId.from('main', scope.name)`): the local scope's
+/// scope.json name, then `/main`; a bare `main` when there's no name (LaneId.toString without a scope).
+fn default_lane_id(ws: &Workspace) -> String {
+    let name = bit_core::repo::Repository::open(&ws.scope_path)
+        .ok()
+        .and_then(|r| r.scope_json().ok().flatten())
+        .and_then(|sj| sj["name"].as_str().filter(|n| !n.is_empty()).map(String::from));
+    match name {
+        Some(n) => format!("{n}/main"),
+        None => "main".into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classic: bool, updates: bool, strict: bool, fail_on_error: bool, quick: bool) -> Result<()> {
     if quick {
@@ -146,10 +159,14 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             "softTaggedComponents": ids(&|s| s.soft_tagged),
             "snappedComponents": c.iter().filter_map(|s| s.snapped_head.as_ref().map(|h| format!("{}@{h}", s.id))).collect::<Vec<_>>(),
             "localOnly": ids(&|s| s.local_only),
-            "currentLaneId": lane.clone().unwrap_or_else(|| "main".into()),
+            // legacy: on main, the default lane id `<local scope name>/main` (consumer.getDefaultLaneId)
+            "currentLaneId": lane.clone().unwrap_or_else(|| default_lane_id(&ws)),
             "pendingUpdateDependents": report.pending_update_dependents.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
             "pendingUpdatesFromMain": report.updates_from_main.iter().flatten().map(|u| json!({"id": u.id.to_string(), "divergeData": {"snapsOnSourceOnly": refs(&u.lane_snaps), "snapsOnTargetOnly": refs(&u.main_snaps), "commonSnapBeforeDiverge": u.common, "err": u.error.as_ref().map(|e| json!({"name": if e == bit_core::lane_merge::NO_COMMON_SNAP { e.as_str() } else { "Error" }, "message": e}))}})).collect::<Vec<_>>(),
             "updatesFromForked": forked_updates.iter().flatten().map(|u| json!({"id": u.id.to_string(), "divergeData": {"snapsOnSourceOnly": refs(&u.lane_snaps), "snapsOnTargetOnly": refs(&u.main_snaps), "commonSnapBeforeDiverge": u.common, "err": u.error.as_ref().map(|e| json!({"name": if e == bit_core::lane_merge::NO_COMMON_SNAP { e.as_str() } else { "Error" }, "message": e}))}})).collect::<Vec<_>>(),
+            // legacy's workspace issues: workspace.jsonc config-merge conflicts and aspects that failed to load (as
+            // messages); bitx has neither (no config-merge file for the workspace, no aspect loading)
+            "workspaceIssues": Vec::<String>::new(),
             "circularDependencies": report.circular.iter().map(|cy| cy.iter().map(|i| i.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "allowedCycles": report.allowed_cycles.iter().map(|cy| cy.iter().map(|i| i.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "modifiedDetails": c.iter().filter(|s| s.is_modified()).map(|s| {
@@ -801,12 +818,14 @@ pub fn debug_component(id: &str) -> Result<()> {
 }
 
 /// legacy's MissingPackagesDependenciesOnFs data: per file that imports them (in import order), `{ filePath, isDevFile,
-/// missingPackages }`; a missing package no file imports (a `+` policy entry not installed) goes with the first file.
+/// missingPackages }`; a missing package no file imports goes with the first file (a `+` policy entry not installed
+/// is MissingManuallyConfiguredPackages instead).
 fn missing_packages_by_file(issues: &bit_core::fs_version::FsIssues) -> Vec<serde_json::Value> {
     let mut files: Vec<(String, bool, Vec<String>)> = Vec::new();
     let mut placed = std::collections::BTreeSet::new();
+    let missing = issues.missing_on_fs();
     for (file, spec, class) in &issues.trace {
-        let Some(pkg) = issues.missing_packages.iter().find(|p| spec == *p || spec.starts_with(&format!("{p}/"))) else { continue };
+        let Some(pkg) = missing.iter().find(|p| spec == *p || spec.starts_with(&format!("{p}/"))) else { continue };
         let at = match files.iter().position(|(f, _, _)| f == file) {
             Some(i) => i,
             None => {
@@ -819,7 +838,7 @@ fn missing_packages_by_file(issues: &bit_core::fs_version::FsIssues) -> Vec<serd
         }
         placed.insert(pkg.clone());
     }
-    let rest: Vec<String> = issues.missing_packages.iter().filter(|p| !placed.contains(*p)).cloned().collect();
+    let rest: Vec<String> = missing.iter().filter(|p| !placed.contains(*p)).cloned().collect();
     if !rest.is_empty() {
         match files.first_mut() {
             Some(first) => first.2.extend(rest),
