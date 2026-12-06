@@ -290,7 +290,7 @@ fn mixed_graph() -> (Helper, Run) {
     add_ext_to_variant(&h, "comp3", &format!("{R}/{env}"), json!({}));
     add_ext_to_variant(&h, "comp4", "teambit.harmony/node", json!({}));
     h.bit("compile");
-    let run = h.run("build");
+    let run = h.run("build --dir build");
     (h, run)
 }
 

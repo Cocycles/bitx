@@ -1129,7 +1129,7 @@ pub fn verify() -> Result<()> {
     crate::remote_cmds::build(&[], None, true, None, None, true, false)?;
     section(&st, "🧪 Tests");
     // every component's tests, like legacy's pipeline (not only the changed ones)
-    crate::remote_cmds::test(&[], true, None)?;
+    crate::remote_cmds::test(&[], true, None, &Default::default())?;
     println!("\n {} {}  {}", st.green("✓"), st.bold("verified"), st.dim(&crate::progress_view::duration(started.elapsed())));
     Ok(())
 }

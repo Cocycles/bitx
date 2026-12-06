@@ -139,18 +139,18 @@ fn preview_ws() -> Helper {
 #[test]
 fn a_second_build_reuses_the_preview_bundles_byte_for_byte() {
     let h = preview_ws();
-    let first = h.bit("build");
+    let first = h.bit("build --dir build");
     assert!(first.contains("GeneratePreview") && reused(&first, "GeneratePreview").is_none(), "{first}");
     let cold = [preview_output(&h, "comp1"), preview_output(&h, "comp2")];
 
-    let second = h.bit("build");
+    let second = h.bit("build --dir build");
     assert_eq!(reused(&second, "GeneratePreview").as_deref(), Some(&*format!("bitx: GeneratePreview reused its cached results for 2 of 2 components (teambit.harmony/node)")), "{second}");
     let warm = [preview_output(&h, "comp1"), preview_output(&h, "comp2")];
     assert_eq!(warm, cold, "the reused bundles are the files the first build wrote");
 
     // and what an uncached build writes, up to legacy's own build-to-build variance (its link-file timestamp and the
     // module ids webpack derives from it)
-    let uncached = h.run_with("build", NO_CACHE);
+    let uncached = h.run_with("build --dir build", NO_CACHE);
     assert!(uncached.ok && reused(&uncached.out, "GeneratePreview").is_none(), "{}", uncached.out);
     for (i, c) in ["comp1", "comp2"].iter().enumerate() {
         assert_eq!(without_build_variance(&preview_output(&h, c)), without_build_variance(&cold[i]), "{c}");
@@ -160,23 +160,23 @@ fn a_second_build_reuses_the_preview_bundles_byte_for_byte() {
 #[test]
 fn changing_a_file_invalidates_the_envs_preview_bundles() {
     let h = preview_ws();
-    h.bit("build");
+    h.bit("build --dir build");
     let bundle = |c: &str| preview_output(&h, c).into_iter().filter(|(k, _)| k.starts_with("artifacts/")).map(|(_, v)| String::from_utf8_lossy(&v).to_string()).collect::<String>();
     // a component's bundle depends on the others compiled with it (the exports the bundler mangles, its chunks): one
     // component changing bundles the env's components again, as an uncached build does
     h.write("comp1/index.js", "const comp2 = require('@cache-scope/comp2');\nmodule.exports = () => 'comp1 changed and ' + comp2();\n");
-    let out = h.bit("build");
+    let out = h.bit("build --dir build");
     assert!(reused(&out, "GeneratePreview").is_none(), "{out}");
     assert!(bundle("comp1").contains("comp1 changed"), "comp1's bundle was made from its new code");
     let rebuilt = [preview_output(&h, "comp1"), preview_output(&h, "comp2")];
     // and those bundles are what the next build reuses
-    let again = h.bit("build");
+    let again = h.bit("build --dir build");
     assert!(reused(&again, "GeneratePreview").is_some_and(|l| l.contains("2 of 2")), "{again}");
     assert_eq!([preview_output(&h, "comp1"), preview_output(&h, "comp2")], rebuilt);
 
     // a dependency changing (its dist is an input of its dependents' bundles) does too
     h.write("comp2/index.js", "module.exports = () => 'comp2 changed';\n");
-    let out = h.bit("build");
+    let out = h.bit("build --dir build");
     assert!(reused(&out, "GeneratePreview").is_none(), "{out}");
     assert!(bundle("comp1").contains("comp2 changed") && bundle("comp2").contains("comp2 changed"));
 }
@@ -292,13 +292,13 @@ fn lint_runs(h: &Helper) -> Vec<String> {
 #[test]
 fn a_build_lints_only_the_components_that_changed_and_reports_what_an_uncached_lint_does() {
     let h = lint_build_ws();
-    let first = h.run("build");
+    let first = h.run("build --dir build");
     assert_eq!(lint_runs(&h), [format!("{R}/comp1,{R}/comp2")], "{}", first.out);
     let cold = lint_reports(&h);
     assert_eq!(cold["comp1"]["warnings"], json!([format!("{R}/comp1: 0 error(s), 1 warning(s)")]), "{cold:?}");
 
     // nothing changed: the linter doesn't run, the task gives every component the same result
-    let second = h.run("build");
+    let second = h.run("build --dir build");
     assert_eq!(lint_runs(&h).len(), 1, "the linter ran again: {}", second.out);
     assert!(reused(&second.out, "StandInLint").is_some_and(|l| l.contains("2 of 2")), "{}", second.out);
     assert_eq!(lint_reports(&h), cold);
@@ -306,11 +306,11 @@ fn a_build_lints_only_the_components_that_changed_and_reports_what_an_uncached_l
     // comp2 gets a lint error: only comp2 is linted, and comp1's cached warning becomes an error of the task, as the
     // run's totals now have an error - as an uncached build reports it
     h.write("comp2/index.js", "// LINT_ERROR\nmodule.exports = () => 'comp2';\n");
-    let third = h.run("build");
+    let third = h.run("build --dir build");
     assert_eq!(lint_runs(&h).last().map(String::as_str), Some(&*format!("{R}/comp2")), "{}", third.out);
     let cached = lint_reports(&h);
     assert_eq!(cached["comp1"]["errors"], json!([format!("{R}/comp1: 0 error(s), 1 warning(s)")]), "{cached:?}");
-    let uncached = h.run_with("build", NO_CACHE);
+    let uncached = h.run_with("build --dir build", NO_CACHE);
     assert_eq!(lint_runs(&h).last().map(String::as_str), Some(&*format!("{R}/comp1,{R}/comp2")), "{}", uncached.out);
     assert_eq!(lint_reports(&h), cached, "the cached build's lint results are an uncached build's");
     assert_eq!(third.ok, uncached.ok);
@@ -367,11 +367,11 @@ fn lints_cached_results_are_an_uncached_lints_including_after_an_edit() {
 #[test]
 fn clear_cache_drops_the_task_cache() {
     let h = preview_ws();
-    h.bit("build");
+    h.bit("build --dir build");
     let tasks = h.root.join("home/.bitx/cache/tasks");
     assert!(fs::read_dir(&tasks).is_ok_and(|mut d| d.next().is_some()), "the build cached its preview bundles");
     h.bit("clear-cache");
     assert!(fs::read_dir(&tasks).map(|d| d.count()).unwrap_or(0) == 0, "clear-cache left the task cache");
-    let out = h.bit("build");
+    let out = h.bit("build --dir build");
     assert!(reused(&out, "GeneratePreview").is_none(), "{out}");
 }

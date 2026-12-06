@@ -6,15 +6,77 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `checkout` and `revert` fetch the files of a version the local scope lacks, instead of failing on them; `graph` no
+  longer walks into components outside the workspace.
+- `create`, `templates` and `new` load a generator env whose code imports Bit's core aspects without declaring them
+  (bitdev.react/react-env's tester imports `@teambit/workspace`): they resolve from Bit's runtime, for `require` and ES
+  module imports alike, as `start` and the env host load envs. When the runtime isn't installed yet, the first env
+  that needs it installs it. `create react-app` right after `init --generator=bitdev.react/react-env` failed with
+  `Cannot find package '@teambit/workspace'`.
+- `new <starter> --env <env-id>` (or `--aspect`) runs the env's own starter when Bit's core aspects don't have it, as
+  legacy does: the env is installed for it (into ~/.bitx, at the given version or the latest) and its starters get
+  the env's component as `aspectComponent`. It said `template "react" was not found`.
+- `create --aspect` and `templates --aspect` take the env's id with or without a version, as legacy does, and
+  `templates --aspect` outside a workspace lists every starter, as legacy's does.
+- `bitx apply --help` (or `-h`) alone shows Bit's apply help - its flags, and its usage as `bitx apply` - instead
+  of git's `git apply` manual. `bitx git apply --help`, `apply <patch>` and git's flags stay git's.
+- An install that gets a 404 (or 400) from bit.cloud's registry (node-registry.bit.cloud, or the configured bit
+  registry) without a token sent says why: `not logged in to bit.cloud: its private packages answer 404 - run
+  "bitx login", or set BIT_CLOUD_TOKEN`.
+- The legacy CLI's login is used whenever bitx has no token of its own (no BIT_CLOUD_TOKEN or
+  BIT_CONFIG_USER_TOKEN, none in bitx's config or the OS credential store): its config's `user.token` is read on
+  every use, not only at the first-run import - with the credential store on too. The legacy CLI's files are only
+  read.
+- Two flaky tests: a `bitx start` e2e case whose picked port another process took before bitx bound it now tries
+  another port, and the runtime pruning unit tests wait out a dropped lock still held for a few ms by a process
+  another test thread was spawning.
+- `app list --json` ids are legacy's: a new component's id without a trailing `@` (`acme.demo/apps/hello`, not
+  `acme.demo/apps/hello@`), a tagged one's `id@version`.
+- `status --json` reports `MissingManuallyConfiguredPackages` as legacy does: packages a forced policy entry (the
+  env's, variants', or the component's config) sets that aren't installed, a `+` one too, in legacy's order, as a tag
+  blocker - `snap` and `tag` stop on it. A `+` entry no file imports is no longer `MissingPackagesDependenciesOnFs`.
+- `status --json` reports `MissingDists` whenever the component's env has a compiler (legacy's `getCompiler`: Bit's
+  core envs and the envs built on them, not a harmony-style `*.bit-env.js` env) and its package has no dist, as legacy
+  does - not only for components compiled before. Not a blocker.
+- Issues the workspace or a component ignores (`teambit.component/issues` `ignoreIssues`) are left out of `status`
+  and don't block `snap`/`tag`, as legacy's.
+- `status --json`'s `currentLaneId` on main is legacy's default lane id, `<local scope name>/main`, which
+  `LaneId.parse` accepts (it was `main`), and `workspaceIssues` is there.
+- `mini-status --json` always has `compWithIssues` (empty without `--show-issues`), and with `--show-issues` lists
+  every component with issues the pattern matches, not only the new and modified ones.
+- `templates --json` has an env template's `installMissingDependencies` when the template sets it.
+- A workspace on a lane its local scope doesn't have (cloned or pulled through git) fetches the lane from its remote
+  before any command runs, as legacy does: `lane merge`, `lane show`, `lane list`, `status`, `snap`, `export`,
+  `switch` and `checkout` work on the lane. `lane merge main` stopped with "lane … isn't in the local scope" and
+  `lane list` showed only main. A lane .bitmap says was exported that its remote doesn't have fails the command.
+- Snap and tag stopped by component issues list each component with its issues under it, a count and the first few
+  names instead of every package, and say what fixes them (`bitx install --add-missing-deps` for missing packages
+  and a failed env, the issue's own fix otherwise, `bitx status` for the full list). It was one line per component
+  with every missing package on it.
+- `lane merge` where a package of workspace.jsonc's policy is both updated (components that merged it cleanly) and
+  conflicted (components that didn't) completes, with the conflict against the updated version, as legacy does. It
+  stopped with "unable to find the dependency … in the workspace.jsonc" after writing part of the merge. The
+  conflict markers are git merge-file's, as legacy's (close conflicts in one block), and conflicts that can't be
+  written leave the updates in place and are listed in the merge's output instead of stopping it.
+- `lane merge` and `merge` no longer write a configuration conflict for a component aspect whose version moved on
+  the other side (an aspect that's a component of another scope, at `0.0.43` on the lane and `0.0.53` on main): its
+  new version is merged in, as legacy does. Each such aspect was a `"-"` / `{}` conflict in the merge-conflict file,
+  and legacy's file format puts no commas between those blocks, so the resolved entry was invalid JSON.
+- `lane merge` and `merge` take a component's side of the config merge from the component as the workspace loads
+  it, as legacy does: its aspects and dependency data as `bitx show` builds them now (a dependency of the workspace
+  policy at its installed version), not the Version's. A component dependency whose package isn't installed comes
+  from the Version after all the others, and a component that's both a dependency and an aspect at one version is
+  listed once, as legacy lists them - so without node_modules an aspect that's also imported is compared at the
+  aspect's version. A merge could conflict where legacy updates workspace.jsonc, or the other way around.
+- A merge-conflict entry that isn't valid JSON fails status, snap and install as legacy does, and the error now
+  points at the file's line and column and says what to change (`add a comma at the end of line 7 …`). It said
+  only "its JSON is invalid".
+
 ### Added
 
-- A download mirror for the release assets, served at https://get.bit.dev once it's set up: each release's archives,
-  installers and SHA256SUMS uploaded to a Google Cloud Storage bucket at GitHub's layout (write-once, keyless through
-  Workload Identity Federation), with `latest`, `install.sh` and `install.ps1` at its root. The installers read a
-  mirror's `latest` file when there's no GitHub redirect. Until the mirror is configured, releases are unchanged.
-- `bitx scope update <owner>.<name>` (`--display-name`, `--description`, `--visibility public|private`, `--json`):
-  changes a bit.cloud scope's settings through the mutation its settings page uses, for scope admins; a non-admin is
-  told who can. Settings the scope already has send nothing (exit 0).
+
 - `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
   `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
   repository builds). The component is written as the repository writes its others and where it keeps them,
@@ -33,15 +95,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
   bitx in CI before it exports.
 
-### Fixed
-
-- `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
-  unknown argument.
-- `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
-  the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
-  (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.
-
 ### Changed
+
 
 - `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`) and writes them
   into the manifests, so a release pull request shows its numbers. `tag` settles a soft tag whose version is already
@@ -55,6 +110,51 @@ version this file doesn't describe, and the section becomes the GitHub release's
   bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
 - `test` and `ci verify` run the repository's own test command when its root manifest declares one
   (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml).
+
+## [0.1.0-alpha.17] - 2026-12-06
+
+### Added
+
+- `_merge-lane main <lane>` (Bit Cloud's "update from main") merges diverged components without conflicts, as
+  legacy does from a bare scope: a merge snap of each (its files 3-way merged, the merged config and dependencies,
+  dependencies on lane components at the lane's versions, `merge <source>` as the message, the lane's and main's
+  heads as parents), and the lane's components depending on them snapped along (`bump dependencies versions`). The
+  `--json` output lists them in `snappedIds` and `autoSnappedIds`, `--push` exports them with the lane, and
+  `--build` builds them natively as `sign` does; a failed build keeps none of them (legacy's `mergeSnapError`, and
+  nothing is exported). A merge where an aspect's data changed on both sides, which legacy calculates again by
+  loading the aspects, is still refused.
+- A download mirror for the release assets, served at https://get.bit.dev once it's set up: each release's archives,
+  installers and SHA256SUMS uploaded to a Google Cloud Storage bucket at GitHub's layout (write-once, keyless through
+  Workload Identity Federation), with `latest`, `install.sh` and `install.ps1` at its root. The installers read a
+  mirror's `latest` file when there's no GitHub redirect. Until the mirror is configured, releases are unchanged.
+- `bitx scope update <owner>.<name>` (`--display-name`, `--description`, `--visibility public|private`, `--json`):
+  changes a bit.cloud scope's settings through the mutation its settings page uses, for scope admins; a non-admin is
+  told who can. Settings the scope already has send nothing (exit 0).
+- `init` takes the rest of legacy's flags: `-n/--name` (the workspace's name in workspace.jsonc), `--generator`
+  (comma-separated env ids, written to `teambit.generator/generator` `envs` as legacy writes them),
+  `-d/--default-directory`, `--reset-scope` and `--reset-lane-new`. `--name` or `--generator` make a `.bitmap`
+  workspace, as legacy's, also in a directory whose package.json declares packages: Bit Cloud's workspace creation
+  runs `bit init --default-scope=… --name=… --generator=…`.
+- `test --json` prints legacy's results: per env `{ data: { components: [{ componentId, results: { testFiles, success,
+  start, … }, errors }], errors } }`, the testers' output silenced, `[]` with nothing to test, exit code 1 when a test
+  fails; `--summary` (with `--json`, legacy's totals object), `-e/--env` and `--scope` too. `--watch`, `--debug`,
+  `--coverage` and `--update-snapshot` are accepted (the tests run once, as usual).
+- `install` installs the envs workspace.jsonc lists for the generator (`teambit.generator/generator` `envs`), as
+  legacy adds them to the root policy; `templates` and `create` install a missing one first.
+- `bitx _merge-lane <source-lane> [<target-lane>]` (legacy's private bare-scope merge, what Bit Cloud's change
+  requests run): merges a lane into main (squashed, unless `--no-squash`) or into another lane, or main into a lane,
+  from a bare scope, as legacy's mergeFromScope does - the source must be up to date with the target, `--pattern`
+  (with `--include-deps`), `--title` / `--title-base64`, `--keep-readme`, the target lane's history entry, and
+  `--push` to the components' scopes (or the lane's) with legacy's `lane-merge` origin. `--json` prints legacy's
+  object (`mergedNow`, `mergedPreviously`, `unmerged`, `conflicts`, `exportResult`, ...) and `{ "code": 1, "error" }`
+  on failure. Conflicts are reported without exporting; diverged components that would need a merge snap made from
+  the scope are refused for now.
+
+### Changed
+
+- `build` writes its output outside the workspace in a .bitmap workspace, beside the workspace's capsules in the cache
+  (as legacy builds in its capsules), instead of a `build/` folder that showed in git, in searches and to tools
+  scanning the workspace. The run prints where; `--dir build` keeps the old place.
 - `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
   1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
   cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,
@@ -65,6 +165,34 @@ version this file doesn't describe, and the section becomes the GitHub release's
   lives in `node_modules/.cache/bitx/preview` instead of a new file per run in the system's temp dir, and the env
   host's script no longer stays in the temp dir when a signal ends `start`. `BITX_PREVIEW_PREWARM=0` turns the early
   start off; `BITX_PREVIEW_CACHE=0` still turns the cache off.
+
+### Fixed
+
+- `test` without ids tests the new and modified components and their workspace dependents, as legacy does: a change
+  in a component is tested where other components use it too. It tested only the changed components.
+- `lane switch` from main with components waiting to be exported refuses with legacy's message, before its other
+  checks, as legacy does.
+- `run` no longer crashes a second after the app starts where there's no browser to open (a container without
+  `xdg-open`): the failed open was an unhandled error event. The app keeps running, as with legacy.
+- `start --use-source`, `--use-root-modules` and `--show-internal-urls`, and `run --skip-watch`: legacy's flags are
+  accepted (Bit Cloud's workspaces run `bit start -p 3000 --use-source`); bitx's UI needs none of them.
+- `templates` and `create` no longer fail when a generator env can't load: legacy's warning, and the other envs'
+  templates (else the core ones) are listed.
+- `new --agent` takes no value, as legacy's (AGENTS.md).
+- `bit -v` prints the version, as in legacy (and as `--version`, `-V` and `version` do); it was refused as an
+  unknown argument.
+- Ripple CI builds of manifest-mode workspaces no longer fail publishing to npm. A version recorded its package.json
+  name as `packageJson.name` in its pkg config, and Bit's publish task sends any component with that set to an
+  external registry, so a package named the way Bit Cloud names it (`@owner/scope.name`) failed with `ENEEDAUTH`
+  against npmjs.org and blocked the components after it. A snap now leaves out a name Bit derives from the id
+  anyway; the workspace still names and links the package by it. A package with a name of its own records it and
+  is published as before. Versions already exported keep theirs until their next snap.
+- `upgrade` of a copy the installer put in from a mirror without GitHub's `releases/latest` redirect (get.bit.dev):
+  the latest version is read from the mirror's `latest` file, and the installer comes from the version's own files
+  (`download/v<version>/`), which every mirror has, instead of a `latest/download` path it doesn't.
+- `status --json` issues have legacy's fields: `description`, `solution`, `isTagBlocker`, `data` and `dataAsString`
+  (they had `isBlocker`). Tools that check `isTagBlocker`, as Bit Cloud does before a release, read every issue as
+  non-blocking: a component with missing packages, e.g. one `apply -x` had just created, didn't stop the release.
 
 ## [0.1.0-alpha.16] - 2026-12-03
 
@@ -774,7 +902,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.16...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.17...HEAD
+[0.1.0-alpha.17]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.16...v0.1.0-alpha.17
 [0.1.0-alpha.16]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.15...v0.1.0-alpha.16
 [0.1.0-alpha.15]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.14...v0.1.0-alpha.15
 [0.1.0-alpha.14]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.13...v0.1.0-alpha.14

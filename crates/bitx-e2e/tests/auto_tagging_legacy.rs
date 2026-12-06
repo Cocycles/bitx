@@ -226,9 +226,11 @@ fn direct_and_indirect() -> (Helper, Helper) {
     h.bit("link");
     // as an intermediate step, make sure the re-link done by import didn't break anything
     let s = h.status();
-    for key in ["newComponents", "modifiedComponents", "stagedComponents", "componentsWithIssues", "autoTagPendingComponents"] {
+    for key in ["newComponents", "modifiedComponents", "stagedComponents", "autoTagPendingComponents"] {
         assert!(s[key].as_array().is_none_or(|a| a.is_empty()), "{key}: {s}");
     }
+    // (import -x compiles nothing: MissingDists only)
+    assert!(issues_but_dists(&s).is_empty(), "{s}");
     let dir = h.bitmap()["bar/c"]["rootDir"].as_str().unwrap_or("remote-scope/bar/c").to_string();
     h.write(&format!("{dir}/c.js"), "console.log(\"I am C v2\")");
     (a, h)
@@ -255,4 +257,10 @@ fn direct_and_indirect_dependent_is_bumped_once() {
     let mut versions: Vec<&String> = comp["versions"].as_object().unwrap().keys().collect();
     versions.sort();
     assert_eq!(versions, vec!["0.0.1", "0.0.2"]);
+}
+
+/// `componentsWithIssues` without MissingDists (not a blocker): a case's components are never compiled, which legacy's
+/// e2e workspaces are
+fn issues_but_dists(status: &Value) -> Vec<Value> {
+    status["componentsWithIssues"].as_array().into_iter().flatten().filter(|c| c["issues"].as_array().is_some_and(|i| i.iter().any(|i| i["type"] != "MissingDists"))).cloned().collect()
 }

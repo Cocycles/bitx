@@ -115,6 +115,11 @@ async function main() {
     release: false,
   };
   const tests = await tester.test(testerContext);
+  // `bitx test --json`: the tester's own Tests, as legacy's test --json prints them (componentId as a string)
+  if (process.env.BITX_TEST_LEGACY_JSON) {
+    const components = ((tests && tests.components) || []).map((c) => ({ ...c, componentId: String(c.componentId) }));
+    require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components }));
+  }
   process.exit(failed(tests) ? 1 : 0);
 }
 

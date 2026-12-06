@@ -76,6 +76,9 @@ pub struct ComponentStatus {
     pub duplicate_package: Option<String>,
     /// non-blocking issues
     pub warnings: Vec<&'static str>,
+    /// issue types the config ignores: workspace.jsonc's and the component's `teambit.component/issues`
+    /// `ignoreIssues` (legacy's removeIgnoredIssuesFromComponents)
+    pub ignored_issues: Vec<String>,
     /// imports of other workspace components its manifest doesn't declare (crates, Python projects, Java modules):
     /// `file -> imported name (component)`
     pub undeclared_imports: Vec<String>,
@@ -139,8 +142,9 @@ impl ComponentStatus {
     /// Blocking issues, as (type, details).
     pub fn issue_list(&self) -> Vec<(&'static str, Vec<String>)> {
         let mut out = Vec::new();
-        if !self.issues.missing_packages.is_empty() {
-            out.push(("MissingPackagesDependenciesOnFs", self.issues.missing_packages.iter().cloned().collect()));
+        let missing_on_fs = self.issues.missing_on_fs();
+        if !missing_on_fs.is_empty() {
+            out.push(("MissingPackagesDependenciesOnFs", missing_on_fs.into_iter().collect()));
         }
         if !self.issues.relative_to_components.is_empty() {
             // `file -> "import" (component)`, as legacy prints them
@@ -169,6 +173,9 @@ impl ComponentStatus {
         if let Some(main) = &self.issues.main_file_removed {
             out.push(("MainFileRemoved", vec![main.clone()]));
         }
+        if !self.issues.missing_manual.is_empty() {
+            out.push(("MissingManuallyConfiguredPackages", self.issues.missing_manual.iter().cloned().collect()));
+        }
         if !self.circular_with.is_empty() {
             out.push(("CircularDependencies", self.circular_with.clone()));
         }
@@ -184,6 +191,8 @@ impl ComponentStatus {
         if !self.issues.untracked.is_empty() {
             out.push(("UntrackedDependencies", self.issues.untracked.iter().map(|(f, v)| format!("{f} -> {}", v.join(", "))).collect()));
         }
+        // the issues the workspace or the component's config ignores (teambit.component/issues `ignoreIssues`)
+        out.retain(|(t, _)| !self.ignored_issues.iter().any(|i| i == t));
         out
     }
 }
@@ -267,13 +276,19 @@ impl StatusReport {
 }
 
 pub fn status(ws: &Workspace) -> Result<StatusReport> {
-    status_with(ws, false)
+    status_with(ws, false, false)
 }
 
 /// Status as install plans from it: package versions come from bit.lock first, node_modules only for what
 /// it doesn't record, so the plan depends on the sources and the lock, not on what a previous install left.
 pub fn status_for_install(ws: &Workspace) -> Result<StatusReport> {
-    status_with(ws, true)
+    status_with(ws, true, false)
+}
+
+/// Manifest mode: the components' dependencies as their imports and envs say, their package.json dependency fields
+/// left out (see `WorkspaceContext::derive_manifest_deps`) - what `bitx deps fix` compares them with
+pub fn status_derived_deps(ws: &Workspace) -> Result<StatusReport> {
+    status_with(ws, true, true)
 }
 
 /// `.bitmap` out of sync with the scope (legacy syncs it): an entry without a version whose component the scope
@@ -391,7 +406,7 @@ fn remote_has_tag(id: &ComponentId, version: &str) -> Result<bool> {
     Ok(fetched.iter().filter(|f| f.object.kind == crate::object::ObjectType::Component).filter_map(|f| f.object.json_value().ok()).any(|c| c["versions"][version].is_string()))
 }
 
-fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
+fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> Result<StatusReport> {
     // external package manager mode leaves the root component to the other package manager (legacy refuses both)
     if let Some(cfg) = ws.config()? {
         let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -418,7 +433,8 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
         _ => None,
     };
 
-    let cache = if ws.scope_path.is_dir() {
+    // (the derived run's results aren't status's: not from, nor into, its cache)
+    let cache = if ws.scope_path.is_dir() && !derive_manifest_deps {
         StatCache::load(ws.scope_path.join("cache").join("nbit").join("stat-cache"))
     } else {
         StatCache::disabled()
@@ -430,6 +446,7 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
     if ws.scope_path.is_dir() {
         ctx.scan_cache = crate::deps::ScanCache::load(ws.scope_path.join("cache").join("nbit").join("scan-cache.json"));
     }
+    ctx.derive_manifest_deps = derive_manifest_deps;
     let unmerged: HashSet<ComponentId> = repo.as_ref().map(read_unmerged).transpose()?.unwrap_or_default();
     lap("setup");
 
@@ -655,6 +672,19 @@ fn status_with(ws: &Workspace, lock_first: bool) -> Result<StatusReport> {
                 if c.issues.ordered.components.iter().any(|d| deprecated.contains(&d.id) || outside.contains(&(d.id.clone(), d.version.clone()))) {
                     c.warnings.push("DeprecatedDependencies");
                 }
+            }
+        }
+    }
+    // legacy's removeIgnoredIssuesFromComponents: issues workspace.jsonc or the component's config ignores
+    {
+        let list = |v: &serde_json::Value| v["ignoreIssues"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
+        let global = ws.config().ok().flatten().map(|c| list(&c["teambit.component/issues"])).unwrap_or_default();
+        for c in components.iter_mut() {
+            let own = c.issues.extensions.iter().find(|(id, _, _)| id == "teambit.component/issues").map(|(_, cfg, _)| list(cfg)).unwrap_or_default();
+            c.ignored_issues = global.iter().chain(own.iter()).cloned().collect();
+            if !c.ignored_issues.is_empty() {
+                let ignored = c.ignored_issues.clone();
+                c.warnings.retain(|w| !ignored.iter().any(|i| i == w));
             }
         }
     }
@@ -965,17 +995,10 @@ fn component_status(
             // the missing-packages issue; a root link Bit's layout would make isn't one.
             let linked_by_package_manager = ws.is_manifest_mode();
             let pkg_dir = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&st.id));
-            let pkg = crate::deps::detect::component_package_name(&st.id);
-            // compiled before (bitx's compile record has it): its dist went missing; never compiled isn't an issue yet
-            let compiled_before = std::fs::read_to_string(ws.root.join("node_modules").join(".bitx-compile.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .is_some_and(|v| v.get(&pkg).is_some());
-            if !pkg_dir.exists() {
-                if !linked_by_package_manager {
-                    st.warnings.push("MissingLinksFromNodeModulesToSrc");
-                }
-            } else if compiled_before && !has_compiled_output(&pkg_dir, &files) {
+            if !pkg_dir.exists() && !linked_by_package_manager {
+                st.warnings.push("MissingLinksFromNodeModulesToSrc");
+            }
+            if missing_dists(ws, &st.issues.env, &pkg_dir, &files, linked_by_package_manager) {
                 st.warnings.push("MissingDists");
             }
         }
@@ -1031,21 +1054,23 @@ fn component_status(
             .chain(fs_c.extension_dependencies.iter())
             .map(|d| ctx.parse_id(d).0)
             .collect();
-        st.env_not_loaded = st.issues.env.clone().and_then(|env| env_not_loaded(ctx, &env, &dir));
+        // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
+        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
+        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
     // a crate or a Python project is never linked into node_modules)
     let pkg_dir = ws.root.join("node_modules").join(package_name_of(&version, &st.id));
     let own_toolchain = crate::toolchain::Toolchain::of(&ws.root, &dir).is_some();
     if own_toolchain || entry.root_dir() == crate::workspace::files::WORKSPACE_ROOT_DIR {
-    } else if !pkg_dir.exists() {
+    } else {
         // (manifest mode: see the new component's case)
-        if !ws.is_manifest_mode() {
+        if !pkg_dir.exists() && !ws.is_manifest_mode() {
             st.warnings.push("MissingLinksFromNodeModulesToSrc");
         }
-    } else if !has_compiled_output(&pkg_dir, &on_disk) && compiled_before(ws, &package_name_of(&version, &st.id)) {
-        // (like a new component: a dist that went missing; never compiled - a clone or import -x - isn't an issue yet)
-        st.warnings.push("MissingDists");
+        if missing_dists(ws, &st.issues.env, &pkg_dir, &on_disk, ws.is_manifest_mode()) {
+            st.warnings.push("MissingDists");
+        }
     }
     if !st.issues.import_from_directory.is_empty() {
         st.warnings.push("ImportFromDirectory");
@@ -1226,6 +1251,22 @@ pub fn quick_status(ws: &Workspace) -> Result<(Vec<ComponentId>, Vec<ComponentId
     Ok((modified, new))
 }
 
+/// Legacy's MissingDists (compiler's addMissingDistsIssue, not a blocker): the component's env has a compiler and its
+/// package in node_modules has no dist - also when the package isn't linked at all (legacy checks
+/// `node_modules/<pkg>/<distDir>` either way). Manifest mode (no legacy counterpart): the repo's package manager links
+/// the packages and their own scripts may build them, so only a dist bitx compiled before and that went missing counts.
+fn missing_dists(ws: &Workspace, env: &Option<String>, pkg_dir: &std::path::Path, files: &[crate::workspace::files::ComponentFile], manifest: bool) -> bool {
+    if pkg_dir.exists() && has_compiled_output(pkg_dir, files) {
+        return false;
+    }
+    if manifest {
+        let pkg = pkg_dir.strip_prefix(ws.root.join("node_modules")).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        return pkg_dir.exists() && compiled_before(ws, &pkg);
+    }
+    // (no env configured: legacy's default, teambit.harmony/node, compiles)
+    env.as_deref().is_none_or(|e| crate::compile::env_has_compiler(ws, e))
+}
+
 /// Whether bitx's compile record has the package: compiled before, so a missing dist went missing.
 fn compiled_before(ws: &Workspace, pkg: &str) -> bool {
     // (read per call: a long-running server's status sees compiles as they happen)
@@ -1253,4 +1294,49 @@ fn has_pinned_dependency(entry: &crate::workspace::BitMapEntry, version: &Versio
             v.as_str().or(v["version"].as_str()).is_some_and(|v| v != "-" && v != "+")
         })
     })
+}
+
+/// Legacy's description and solution of its issue classes (@teambit/component-issues), as its status --json prints
+/// them; None for the issues bitx alone reports.
+pub fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
+    Some(match t {
+        "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install --add-missing-deps\" to fix both issues"),
+        "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
+        "UntrackedDependencies" => ("untracked file dependencies", "use \"bit add <file>\" to track untracked files as components"),
+        "ResolveErrors" => ("error found while resolving the file dependencies", "see the log for the full error"),
+        "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
+        "ParseErrors" => ("error found while parsing the file", "edit the file and fix the parsing error"),
+        "MissingDists" => ("missing dists", "run \"bit compile\""),
+        "MissingDependenciesOnFs" => ("non-existing dependency files", "make sure all files exists on your workspace"),
+        "ImportNonMainFiles" => ("importing non-main files", "the dependency should expose its API from the main file"),
+        "MultipleEnvs" => ("multiple envs", "set the desired env by running \"bit env set <component> <env>\", if it doesn't work, run \"bit aspect unset <component> <unwanted-env-id>\". to keep troubleshooting run \"bit aspect list <component-id>\""),
+        "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to source", "run \"bit link\""),
+        "CircularDependencies" => ("circular dependencies", "run `bit deps circular` to get the component-ids participating in the circular"),
+        "DuplicateComponentAndPackage" => ("tracked component added as a package", "either remove the package from the workspace.jsonc (bit uninstall) or remove the component (bit remove)"),
+        "MergeConfigHasConflict" => ("merge-conflict file has unresolved conflicts", "edit the merge-conflict file in the workspace root and resolve the conflicts"),
+        "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
+        "RemovedDependencies" | "RemovedEnv" | "DeprecatedDependencies" | "PinnedDependencies" | "SelfReference" => issue_text(t),
+        "ImportFromDirectory" => ("relative import from a directory", "change the import statement to a specific file"),
+        _ => return None,
+    })
+}
+
+/// bitx's description and solution of an issue (status's text); legacy's own text is [`legacy_issue_text`].
+pub fn issue_text(t: &str) -> (&'static str, &'static str) {
+    match t {
+        "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
+        "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
+        "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
+        "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),
+        "SelfReference" => ("a component has an import statement that points to itself", "edit the file and change the import statement to a relative path"),
+        "PinnedDependencies" => ("dependencies on workspace components with a version set by config (\"bit deps set\", variants or env), not the workspace version", crate::cmds!("to use the workspace version, remove the version from the config, e.g. \"{BIT} deps unset <component> <package>\"")),
+        "DeprecatedDependencies" => ("dependencies used in the code were deprecated", "replace them with alternative dependencies. or remove them if not needed anymore"),
+        "MergeConfigHasConflict" => ("components with conflicts in the merged config", "resolve the conflicts in the merge-conflict file at the workspace root, then snap"),
+        "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
+        "MissingDists" => ("missing dists", "run \"bit compile\""),
+        "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
+        "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),
+        "RemovedEnv" => ("the env of this component is deleted", "use \"bit env set/replace\" to set a new env or a different version of this env. to undo the delete, run \"bit recover\""),
+        _ => ("issue", ""),
+    }
 }

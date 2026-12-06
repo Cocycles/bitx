@@ -100,24 +100,41 @@ fn dechunk(mut body: &str) -> String {
     out
 }
 
-/// `bitx start` on a free port; returns once its GraphQL API answers.
+/// `bitx start` on a free port; returns once its GraphQL API answers. The port is free when picked, but another
+/// process (a parallel test, a dev server binding port 0) may take it before bitx binds it: bitx then exits saying
+/// it's in use, and another port is tried.
 fn start(h: &Helper) -> Start {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let log = h.root.join(format!("start-{port}.log"));
-    let child = Command::new(bin())
-        .current_dir(&h.ws)
-        .args(["start", "--port", &port.to_string(), "--no-browser", "--skip-compilation"])
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
-        .env("CI", "1")
-        .env("BITX_BIT_CLOUD", "off")
-        .env_remove("BITX_DEBUG")
-        .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
-        .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
-        .spawn()
-        .unwrap();
-    let s = Start { child, port, log };
-    s.wait_for(60, "the UI to answer", |s| s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string());
-    s
+    for attempt in 1..=5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let log = h.root.join(format!("start-{port}.log"));
+        let child = Command::new(bin())
+            .current_dir(&h.ws)
+            .args(["start", "--port", &port.to_string(), "--no-browser", "--skip-compilation"])
+            .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+            .env("CI", "1")
+            .env("BITX_BIT_CLOUD", "off")
+            .env_remove("BITX_DEBUG")
+            .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+            .stderr(Stdio::from(std::fs::File::options().append(true).open(&log).unwrap()))
+            .spawn()
+            .unwrap();
+        let mut s = Start { child, port, log };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if s.graphql("{ workspace { name } }")["data"]["workspace"]["name"].is_string() {
+                return s;
+            }
+            if s.child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let taken = s.child.try_wait().ok().flatten().is_some() && s.console().contains(&format!("port {port} is in use"));
+        if !taken || attempt == 5 {
+            panic!("the UI didn't answer (bitx start exited, or 60s passed)\nconsole:\n{}", s.console());
+        }
+    }
+    unreachable!()
 }
 
 /// Stand-ins for the prebuilt UI (@teambit/ui) and preview runtime (@teambit/preview) at bitx's pinned versions.

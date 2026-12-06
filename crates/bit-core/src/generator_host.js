@@ -11,6 +11,48 @@ const path = require('path');
 
 const logger = new Proxy({}, { get: () => () => logger });
 
+// Bit's core aspects (`@teambit/workspace`, `@teambit/react`: no dot in the name, unlike components such as
+// `@teambit/vite.vitest-tester`) that an env's code imports without declaring them - its tester, its templates: legacy
+// loads envs inside Bit, which always has them. Not found from the env - a pnpm install gives each package only what
+// it declares - they resolve from Bit's installed runtime (BITX_BIT_RUNTIME_NM), as the env host and the preview host
+// do: for require and for ES-module imports (an env's ESM files) alike.
+if (process.env.BITX_BIT_RUNTIME_NM) {
+  const Module = require('module');
+  const { pathToFileURL } = require('url');
+  const runtimeParent = path.join(process.env.BITX_BIT_RUNTIME_NM, '..', 'package.json');
+  const runtimeRequire = createRequire(runtimeParent);
+  const core = /^@teambit\/[^/.]+(\/.*)?$/;
+  const resolveFilename = Module._resolveFilename;
+  Module._resolveFilename = function (request, parent, isMain, options) {
+    try {
+      return resolveFilename.call(this, request, parent, isMain, options);
+    } catch (e) {
+      if (e && e.code === 'MODULE_NOT_FOUND' && core.test(request)) {
+        try { return runtimeRequire.resolve(request); } catch {}
+      }
+      throw e;
+    }
+  };
+  const parentURL = pathToFileURL(runtimeParent).href;
+  const missing = (e) => e && (e.code === 'ERR_MODULE_NOT_FOUND' || e.code === 'MODULE_NOT_FOUND');
+  if (typeof Module.registerHooks === 'function') {
+    // (synchronous hooks, Node 22.15+: they also reach an ES module loaded with require)
+    Module.registerHooks({
+      resolve(spec, ctx, next) {
+        try {
+          return next(spec, ctx);
+        } catch (e) {
+          if (missing(e) && core.test(spec)) return next(spec, { ...ctx, parentURL });
+          throw e;
+        }
+      },
+    });
+  } else if (typeof Module.register === 'function') {
+    const src = `const core = ${core}; export async function resolve(s, c, n) { try { return await n(s, c); } catch (e) { if (e && e.code === 'ERR_MODULE_NOT_FOUND' && core.test(s)) return n(s, { ...c, parentURL: ${JSON.stringify(parentURL)} }); throw e; } }`;
+    Module.register('data:text/javascript,' + encodeURIComponent(src));
+  }
+}
+
 // legacy's TemplateList / StarterList (@teambit/generator): handlers that take the env context and compute the list
 class TemplateList {
   constructor(name, templates, context) {
@@ -180,6 +222,13 @@ function templatesOf(job, src) {
   return envTemplates(src, src.starters);
 }
 
+// legacy findTemplateByAspectIdAndName: the aspect asked for, with or without a version, as the template's aspect is
+// listed (an env's id without its version)
+function aspectMatches(id, aspect) {
+  const noVersion = (s) => String(s).split('@')[0];
+  return !aspect || id === aspect || noVersion(id) === noVersion(aspect);
+}
+
 function describe(t) {
   return {
     aspectId: t.aspectId,
@@ -189,11 +238,14 @@ function describe(t) {
     hidden: Boolean(t.template.hidden),
     env: t.template.env,
     envId: t.envId,
+    // legacy spreads an env's template object (templates --json has the key when it's set); core templates go
+    // through getTemplateDescriptor, which leaves it out
+    installMissingDependencies: t.envId ? t.template.installMissingDependencies : undefined,
   };
 }
 
 async function generate(job) {
-  const found = templatesOf(job, job.source).filter((t) => t.template.name === job.template && (!job.aspect || t.aspectId === job.aspect));
+  const found = templatesOf(job, job.source).filter((t) => t.template.name === job.template && aspectMatches(t.aspectId, job.aspect));
   if (!found.length) throw new Error(`template "${job.template}" was not found`);
   const { template, aspectId } = found[0];
   if (typeof template.promptOptions === 'function' && (template.promptOptions() || []).length) {
@@ -238,10 +290,16 @@ async function generate(job) {
 
 // `bit new`: the starter's files and the components it forks, imports and creates (legacy WorkspaceGenerator)
 async function starter(job) {
-  const found = templatesOf(job, job.source).filter((t) => t.template.name === job.template && (!job.aspect || t.aspectId === job.aspect));
+  const found = templatesOf(job, job.source).filter((t) => t.template.name === job.template && aspectMatches(t.aspectId, job.aspect));
   if (!found.length) throw new Error(`template "${job.template}" was not found`);
   const { template } = found[0];
-  const ctx = { name: job.name, defaultScope: job.defaultScope, empty: Boolean(job.empty), skipGit: Boolean(job.skipGit), template };
+  // legacy's workspace context: the env's component when the starter is an env's (its starters read its id)
+  let aspectComponent;
+  if (job.source.kind === 'env') {
+    const { ComponentID } = requireFrom(job.runtime, '@teambit/component-id');
+    aspectComponent = { id: ComponentID.fromString(job.source.componentId || job.source.envId) };
+  }
+  const ctx = { name: job.name, defaultScope: job.defaultScope, empty: Boolean(job.empty), aspectComponent, template, skipGit: Boolean(job.skipGit) };
   const files = await template.generateFiles(ctx);
   const list = (f) => (typeof template[f] === 'function' ? template[f](ctx) || [] : []);
   return {

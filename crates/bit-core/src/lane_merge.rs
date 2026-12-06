@@ -200,6 +200,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     };
 
     let ctx = crate::merge::MergeContext::new(&bitmap, if other_id.is_some() { &other_heads } else { &[] });
+    let ws_load = crate::merge::WorkspaceLoad::new(ws, &bitmap)?;
     let status = crate::status::status(ws)?;
     let unmerged = Unmerged::load(&repo)?;
     let mut failures: Vec<String> = Vec::new();
@@ -356,9 +357,13 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             continue;
         }
         let mut graph = VersionGraph::load(&repo, id)?;
+        // (the merge reads both heads' files; history fetched for an earlier step may have brought a head without them)
+        // (a lane snap may only be on the lane's scope: failing that, what matters is the Version itself)
         for h in [&current_head, other_head] {
-            if Version::load(&repo, h)?.is_none() {
-                crate::checkout::fetch_version(&repo, remote, id, h)?;
+            if let Err(e) = crate::checkout::ensure_version(&repo, remote, id, h) {
+                if Version::load(&repo, h)?.is_none() {
+                    return Err(e);
+                }
             }
         }
         // heads that look unrelated may only lack history the local scope doesn't have (a main version whose
@@ -434,17 +439,14 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             }
             continue;
         };
-        for h in [&common] {
-            if Version::load(&repo, h)?.is_none_or(|v| !v.files().iter().all(|f| repo.has(&f.hash))) {
-                crate::checkout::fetch_version(&repo, remote, id, h)?;
-            }
-        }
+        crate::checkout::ensure_version(&repo, remote, id, &common)?;
         let load = |h: &str| -> Result<Version> { Version::load(&repo, h)?.ok_or_else(|| anyhow!("Version {h} of {id} isn't in the local scope")) };
         let (base, current, other) = (load(&common)?, load(&current_head)?, load(other_head)?);
         let e = entry.expect("in the workspace");
         let labels = (format!("{} ({current_name})", e.version()), format!("{other_head} ({other_name})"));
         let lane_key = other_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (id.scope.clone(), "main".into()));
-        plans.push(crate::merge::plan_merge(&repo, id, e.root_dir(), &labels, other_head, lane_key, &base, &current, &other, opts.strategy, &ctx)?);
+        let loaded = ws_load.current(&repo, e);
+        plans.push(crate::merge::plan_merge(&repo, id, e.root_dir(), &labels, other_head, lane_key, &base, &current, &other, opts.strategy, &ctx, loaded.as_ref())?);
     }
     if !failures.is_empty() {
         bail!("unable to proceed due to the following failures:\n{}", failures.join("\n"));
@@ -472,7 +474,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     let co_opts = crate::checkout::Options { to: crate::checkout::To::Head, patterns: vec![], all: true, strategy: crate::checkout::Strategy::None, workspace_only: false };
     for (id, current_head, other_head, common, target_only) in &fast_forward {
         if should_squash {
-            if let Some(obj) = squash_version(&repo, id, other_head, common.as_deref(), *target_only, current_id.is_some(), &other_lane_json, &who, &date)? {
+            if let Some(obj) = squash_version(&repo, id, other_head, common.as_deref(), *target_only, current_id.is_some(), &other_lane_json, &who, &date, None)? {
                 let (vh_hash, mut vh) = crate::export::load_version_history(&repo, id)?;
                 crate::export::add_to_version_history(&mut vh, other_head, &obj.json_value()?)?;
                 txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
@@ -498,7 +500,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     if !new_comps.is_empty() {
         for (id, h) in &new_comps {
             if should_squash {
-                if let Some(obj) = squash_version(&repo, id, h, None, usize::MAX, current_id.is_some(), &other_lane_json, &who, &date)? {
+                if let Some(obj) = squash_version(&repo, id, h, None, usize::MAX, current_id.is_some(), &other_lane_json, &who, &date, None)? {
                     let (vh_hash, mut vh) = crate::export::load_version_history(&repo, id)?;
                     crate::export::add_to_version_history(&mut vh, h, &obj.json_value()?)?;
                     txn.replace_object(RawObject::json(ObjectType::VersionHistory, vh_hash, &vh)?);
@@ -696,7 +698,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
 /// lane, main's head; else none), the original parents kept in `squashed`, a log entry in `modified`.
 /// The Version's hash doesn't cover parents, so it's rewritten in place. None: nothing to squash.
 #[allow(clippy::too_many_arguments)]
-fn squash_version(
+pub(crate) fn squash_version(
     repo: &Repository,
     id: &ComponentId,
     head: &str,
@@ -706,6 +708,7 @@ fn squash_version(
     other_lane: &Value,
     who: &crate::lane::Identity,
     date: &str,
+    replace_message: Option<&str>,
 ) -> Result<Option<RawObject>> {
     let Some(v) = Version::load(repo, head)? else { return Ok(None) };
     let parents: Vec<Value> = v.value["parents"].as_array().cloned().unwrap_or_default();
@@ -734,6 +737,25 @@ fn squash_version(
     if let Some(m) = modified.as_array_mut() {
         m.push(Value::Object(log));
     }
+    // legacy setSquashed's replaceMessage: a second modification entry keeps the original message
+    if let Some(msg) = replace_message {
+        let original = value["log"]["message"].as_str().filter(|m| !m.is_empty()).unwrap_or("<empty>").to_string();
+        if let Some(m) = value["modified"].as_array_mut() {
+            m.push(json!({ "date": crate::lane::now_ms(), "message": format!("squashing: replacing the original log.message, which was: \"{original}\"") }));
+        }
+        value["log"]["message"] = json!(msg);
+    }
+    // the Version as legacy writes one it loaded (Version.parse + toObject): a dependency keeps its id and relative
+    // paths only, the fields in toObject's order
+    for k in ["dependencies", "devDependencies"] {
+        for d in value[k].as_array_mut().into_iter().flatten() {
+            if let Some(o) = d.as_object_mut() {
+                o.shift_remove("packageName");
+                o.shift_remove("versionRange");
+            }
+        }
+    }
+    let value = crate::snap::reorder_version(value);
     Ok(Some(RawObject::json(ObjectType::Version, head.to_string(), &value)?))
 }
 
@@ -990,7 +1012,7 @@ pub fn updates_from_forked(ws: &Workspace, remote: &crate::remote::Remote) -> Re
 }
 
 /// A lane's components in the Lane object's order (legacy keeps it).
-fn lane_components(repo: &Repository, lane: &Lane) -> Result<Vec<(ComponentId, String)>> {
+pub(crate) fn lane_components(repo: &Repository, lane: &Lane) -> Result<Vec<(ComponentId, String)>> {
     let v = repo.load_required(&lane.hash)?.json_value()?;
     Ok(v["components"]
         .as_array()
@@ -1073,7 +1095,7 @@ fn lane_deps_outside_pattern(
 
 /// Whether `version` of `id` was made on the lane whose head is `lane_head` rather than on main (legacy
 /// Scope.isIdOnLane).
-fn is_id_on_lane(repo: &Repository, id: &ComponentId, version: &str, lane_head: &str) -> Result<bool> {
+pub(crate) fn is_id_on_lane(repo: &Repository, id: &ComponentId, version: &str, lane_head: &str) -> Result<bool> {
     let Some(main_head) = ModelComponent::load(repo, id)?.and_then(|m| m.head()) else { return Ok(true) };
     if main_head == version || !crate::hash::is_hash(version) {
         return Ok(false);

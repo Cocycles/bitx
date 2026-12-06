@@ -498,7 +498,7 @@ fn remove_a_component_whose_dependency_shares_file_content() {
     assert!(in_bitmap(&b, "comp2"));
     let s = b.status();
     assert!(s["invalidComponents"].as_array().unwrap().is_empty(), "{s}");
-    assert!(!s.to_string().contains("\"isBlocker\":true"), "{s}");
+    assert!(!s.to_string().contains("\"isTagBlocker\":true"), "{s}");
 }
 
 /// suite.rs `removing_from_workspace_when_it_had_dependents_previously_in_old_tags`.

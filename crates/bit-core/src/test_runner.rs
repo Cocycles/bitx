@@ -56,6 +56,12 @@ pub struct Group {
 /// (`unmodified`: every component); arguments are component patterns (ids, names, `scope/*`, `scope/**`)
 /// or spec file paths (only those files run). Components without spec files are left out.
 pub fn plan(ws: &Workspace, args: &[String], unmodified: bool) -> Result<Vec<Group>> {
+    Ok(plan_selected(ws, args, unmodified)?.0)
+}
+
+/// [`plan`], and every component the arguments select - those without spec files too (legacy's components to test,
+/// what `test --json --summary` counts).
+pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Result<(Vec<Group>, Vec<ComponentId>)> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| ws.root.clone());
     let (file_args, pattern_args): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| cwd.join(a).is_file());
     if !file_args.is_empty() && !pattern_args.is_empty() {
@@ -89,8 +95,21 @@ pub fn plan(ws: &Workspace, args: &[String], unmodified: bool) -> Result<Vec<Gro
         patterns.is_empty() || patterns.iter().any(|p| crate::models::matches_pattern(id, p) || id.to_string() == *p || id.name == *p)
     };
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
-    for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified())) {
+    let mut selected: Vec<ComponentId> = Vec::new();
+    // by default the new and modified components and their workspace dependents, transitively (legacy's
+    // getComponentsByUserInput with includeDependents: a change is tested where it's used too)
+    let dependents: std::collections::BTreeSet<ComponentId> = if changed {
+        let seeds: Vec<ComponentId> = report.components.iter().filter(|st| st.is_new || st.is_modified()).map(|st| st.id.clone()).collect();
+        crate::impact::workspace_dependents(&report, &seeds).into_keys().collect()
+    } else {
+        Default::default()
+    };
+    for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified() || dependents.contains(&st.id))) {
         let Some(entry) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
+        // (spec files given by path: only their components, as legacy's getComponentsByTestFiles)
+        if files.is_empty() || given.iter().any(|(_, _, owner)| owner == entry.root_dir()) {
+            selected.push(st.id.clone());
+        }
         let dir = ws.root.join(entry.root_dir());
         let version = repo.as_ref().and_then(|r| {
             let m = crate::models::ModelComponent::load(r, &st.id).ok().flatten()?;
@@ -164,12 +183,27 @@ pub fn plan(ws: &Workspace, args: &[String], unmodified: bool) -> Result<Vec<Gro
         };
         groups.entry(key).or_insert_with(|| Group { label, runner, components: Vec::new() }).components.push(comp);
     }
-    Ok(groups.into_values().collect())
+    Ok((groups.into_values().collect(), selected))
 }
 
 thread_local! {
     /// set by `run_captured`: the testers' output goes here instead of the terminal
     static CAPTURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// PATH for a package's script, as npm runs one: node_modules/.bin of its folder and every folder above it up to the
+/// workspace root (a nested package reaches its parents' tools), then the PATH it was given
+pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
+    let mut bins = Vec::new();
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        bins.push(d.join("node_modules").join(".bin"));
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        at = d.parent();
+    }
+    Ok(std::env::join_paths(bins.into_iter().chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()))?)
 }
 
 /// A tester's run: streamed to the terminal, or kept for `run_captured`.
@@ -213,7 +247,9 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             std::fs::write(&script, include_str!("vitest_run.mjs"))?;
             // the vitest package: <dir>/<bin>
             let vitest_dir = bin.ancestors().find(|d| d.join("package.json").is_file()).map(|d| d.to_path_buf()).unwrap_or_else(|| bin.clone());
-            exec(crate::env_host::node_command(&node()?).arg(&script).arg(&vitest_dir).arg(config).arg(&ws.root).args(specs).current_dir(&ws.root))?
+            let mut cmd = crate::env_host::node_command(&node()?);
+            legacy_json_env(ws, group, &mut cmd)?;
+            exec(cmd.arg(&script).arg(&vitest_dir).arg(config).arg(&ws.root).args(specs).current_dir(&ws.root))?
         }
         Runner::Jest { jest, config, snapshot_resolver } => {
             // the source spec files, like legacy's TesterService (patterns resolved in the component dirs),
@@ -245,6 +281,7 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             if let Some(results) = results {
                 cmd.env("BITX_TEST_RESULTS", results);
             }
+            legacy_json_env(ws, group, &mut cmd)?;
             exec(&mut cmd)?
         }
         Runner::Mocha { mocha, register, config, babel_config } => {
@@ -254,11 +291,13 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             let components: Vec<Value> = group
                 .components
                 .iter()
-                .map(|c| serde_json::json!({ "id": c.id.to_string(), "specs": c.specs.iter().map(|s| ws.root.join(s).to_string_lossy().to_string()).collect::<Vec<_>>() }))
+                .map(|c| serde_json::json!({ "id": c.id.to_string(), "componentDir": ws.root.join(&c.root_dir).to_string_lossy(), "specs": c.specs.iter().map(|s| ws.root.join(s).to_string_lossy().to_string()).collect::<Vec<_>>() }))
                 .collect();
             let opt = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let mut cmd = crate::env_host::node_command(&node()?);
+            legacy_json_env(ws, group, &mut cmd)?;
             exec(
-                crate::env_host::node_command(&node()?)
+                cmd
                 .arg(&script)
                 .arg(mocha)
                 .arg(register)
@@ -272,14 +311,9 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
         Runner::Script(script) => {
             let c = &group.components[0];
             let dir = ws.root.join(&c.root_dir);
-            // npm semantics: the package's and the workspace's node_modules/.bin on PATH
-            let path = std::env::join_paths(
-                [dir.join("node_modules").join(".bin"), ws.root.join("node_modules").join(".bin")]
-                    .into_iter()
-                    .chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()),
-            )?;
             let mut cmd = crate::platform::shell(script);
-            exec(cmd.current_dir(&dir).env("PATH", path))?
+            // no terminal input: a tester that watches when it has one (vitest) runs once and exits
+            exec(cmd.current_dir(&dir).env("PATH", script_path(&ws.root, &dir)?).stdin(std::process::Stdio::null()))?
         }
         Runner::EnvTester { env_id, env_version, env_main } => {
             let script = crate::platform::bitx_dir().join("env-tester-run.cjs");
@@ -302,11 +336,42 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
                 cmd.env("BITX_BIT_RUNTIME_NM", nm);
             }
+            legacy_json_env(ws, group, &mut cmd)?;
             exec(cmd.arg(&script).env("BITX_ENV_TESTER", job.to_string()).current_dir(&ws.root))?
         }
         Runner::Unsupported(_) => return Ok(true),
     };
     Ok(status.success())
+}
+
+thread_local! {
+    /// set by `run_legacy_json`: where the tester writes legacy's Tests for `bitx test --json`
+    static LEGACY_JSON: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The tester's env for `test --json` (see [`run_legacy_json`]): the file to write legacy's Tests to, and the
+/// components with their spec files (absolute).
+fn legacy_json_env(ws: &Workspace, group: &Group, cmd: &mut Command) -> Result<()> {
+    let Some(file) = LEGACY_JSON.with(|f| f.borrow().clone()) else { return Ok(()) };
+    let components: Vec<Value> =
+        group.components.iter().map(|c| serde_json::json!({ "id": c.id.to_string(), "componentDir": ws.root.join(&c.root_dir).to_string_lossy(), "specs": c.specs.iter().map(|s| ws.root.join(s).to_string_lossy().to_string()).collect::<Vec<_>>() })).collect();
+    cmd.env("BITX_TEST_LEGACY_JSON", file).env("BITX_TEST_COMPONENTS", serde_json::to_string(&components)?);
+    Ok(())
+}
+
+/// `run` for `bitx test --json`: the tester's output kept (legacy silences it), and its results as legacy's Tests
+/// (`{ components: [{ componentId, results: { testFiles, success, start, … }, errors }] }`) when the tester reports
+/// them (Jest, Mocha, an env's own tester; else None): (passed, Tests, output).
+pub fn run_legacy_json(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<(bool, Option<Value>, String)> {
+    let file = std::env::temp_dir().join(format!("bitx-test-legacy-{}-{}.json", std::process::id(), group.label.replace(['/', '@', ':', ' '], "_")));
+    let _ = std::fs::remove_file(&file);
+    LEGACY_JSON.with(|f| *f.borrow_mut() = Some(file.clone()));
+    let r = run_captured(ws, group, results);
+    LEGACY_JSON.with(|f| *f.borrow_mut() = None);
+    let tests = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let _ = std::fs::remove_file(&file);
+    let (ok, output) = r?;
+    Ok((ok, tests, output))
 }
 
 /// One spec file's results as the tester reported them (legacy's TestsFiles): what `bitx test --junit` writes.

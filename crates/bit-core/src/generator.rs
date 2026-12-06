@@ -29,6 +29,8 @@ pub struct TemplateInfo {
     pub hidden: bool,
     /// the env the components it creates get
     pub env: Option<String>,
+    /// the template's own `installMissingDependencies` (legacy's templates --json has it when the template sets it)
+    pub install_missing_dependencies: Option<bool>,
 }
 
 #[derive(Default)]
@@ -57,38 +59,100 @@ pub struct CreateReport {
     pub created: Vec<Created>,
     /// packages the template asks to install
     pub dependencies: Vec<String>,
+    /// a single-package repo made a workspace for its new component: the manifest that now lists `packages/*`
+    pub workspace_declared: Option<String>,
 }
 
-/// where the templates come from: the envs configured for the generator, else the core aspects'
-fn sources(ws: &Workspace) -> Result<Vec<Value>> {
-    let cfg = ws.config()?.unwrap_or(Value::Null);
-    let envs: Vec<String> = cfg["teambit.generator/generator"]["envs"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
+/// The envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`), as written.
+pub fn configured_envs(config: Option<&Value>) -> Vec<String> {
+    config
+        .map(|c| c["teambit.generator/generator"]["envs"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(|s| s.trim().to_string())).filter(|e| !e.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// `id@version` → (id, version); no version: "".
+fn split_env(env: &str) -> (String, String) {
+    match env.rsplit_once('@').filter(|(i, _)| !i.is_empty()) {
+        Some((i, v)) => (i.to_string(), v.to_string()),
+        None => (env.to_string(), String::new()),
+    }
+}
+
+/// A generator env's main file in node_modules: its version, else another installed one (templates only).
+fn generator_env_main(ws: &Workspace, env: &str) -> std::result::Result<PathBuf, String> {
     let nm = ws.root.join("node_modules");
+    let (id, ver) = split_env(env);
+    crate::defender::env_main(&nm, &id, &ver).or_else(|why| crate::defender::env_main(&nm, &id, "").map_err(|_| why))
+}
+
+/// The configured generator envs that aren't in node_modules yet (not core envs, nor the workspace's own
+/// components): what `bitx install` installs, as legacy's addConfiguredGeneratorEnvsToWorkspacePolicy does.
+pub fn missing_envs(ws: &Workspace) -> Vec<String> {
+    let config = ws.config().ok().flatten();
+    let own: Vec<ComponentId> = ws.bitmap().map(|b| b.entries.iter().map(|e| e.id()).collect()).unwrap_or_default();
+    configured_envs(config.as_ref())
+        .into_iter()
+        .filter(|env| {
+            let (id, _) = split_env(env);
+            !crate::env_policy::is_core_env(&id) && !own.iter().any(|o| o.to_string() == id || format!("{}/{}", o.scope, o.name) == id) && !ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&id).0)).exists()
+        })
+        .collect()
+}
+
+/// where the templates come from: the envs configured for the generator, else the core aspects'. An env that can't be
+/// loaded is left out with legacy's warning (its aspect loader's best effort: the other envs' templates, else the
+/// core ones, are listed), never the whole command failing.
+fn sources(ws: &Workspace) -> Result<Vec<Value>> {
+    let cfg = ws.config()?;
     let mut out = Vec::new();
-    for env in envs {
-        let (id, ver) = match env.split_once('@') {
-            Some((i, v)) => (i.to_string(), v.to_string()),
-            None => (env.clone(), String::new()),
-        };
-        // templates only: another installed version of the env serves when this one isn't installed
-        let main = crate::defender::env_main(&nm, &id, &ver)
-            .or_else(|_| crate::defender::env_main(&nm, &id, ""))
-            .map_err(|why| anyhow!("the generator env {env}: {why}"))?;
-        out.push(json!({ "kind": "env", "envId": env, "envMain": main }));
+    for env in configured_envs(cfg.as_ref()) {
+        // (a core env's templates are the core aspects' own, below)
+        if crate::env_policy::is_core_env(&split_env(&env).0) {
+            continue;
+        }
+        match generator_env_main(ws, &env) {
+            Ok(main) => out.push(json!({ "kind": "env", "envId": env, "envMain": main })),
+            // (legacy UNABLE_TO_LOAD_EXTENSION, printed once)
+            Err(why) => eprintln!("error: Bit received an error loading \"{env}\", due to the error \"{why}\", please use the '--log=error' flag for the full error."),
+        }
     }
     Ok(out)
 }
 
-fn run_host(mut job: Value) -> Result<Value> {
+/// Bit's core aspects an env's code imports (`@teambit/workspace`, from its tester) resolve from Bit's runtime, as
+/// legacy loads envs inside Bit: an env that can't load without them and no runtime installed yet installs it (once,
+/// into ~/.bitx) and the job runs again.
+fn run_host(job: Value) -> Result<Value> {
+    match run_host_once(job.clone(), crate::ui::runtime::installed_bit_core()) {
+        Err(e) if crate::ui::runtime::installed_bit_core().is_none() && missing_core_aspect(&format!("{e:#}")) => {
+            let nm = crate::ui::runtime::bit_core()?;
+            run_host_once(job, Some(nm))
+        }
+        r => r,
+    }
+}
+
+/// An error loading a module saying one of Bit's core aspects (`@teambit/<name>`, no dot in it) isn't there
+fn missing_core_aspect(err: &str) -> bool {
+    ["Cannot find package '@teambit/", "Cannot find module '@teambit/"].iter().any(|p| {
+        err.match_indices(p).any(|(i, _)| err[i + p.len()..].split(['\'', '/']).next().is_some_and(|n| !n.is_empty() && !n.contains('.')))
+    })
+}
+
+fn run_host_once(mut job: Value, bit_runtime: Option<PathBuf>) -> Result<Value> {
     job["workspaceTemplate"] = WORKSPACE_TEMPLATE.into();
-    if let Some(nm) = crate::ui::runtime::installed_bit_core() {
+    if let Some(nm) = &bit_runtime {
         // requireFrom(dir) resolves from <dir>/package.json: the runtime project's root
-        job["bitRuntime"] = json!(nm.parent().unwrap_or(&nm));
+        job["bitRuntime"] = json!(nm.parent().unwrap_or(nm));
     }
     let node = crate::env_host::node_binary().ok_or_else(|| anyhow!("node wasn't found: templates are the envs' JavaScript and need Node.js"))?;
     let script = std::env::temp_dir().join(format!("bitx-generator-{}.cjs", std::process::id()));
     std::fs::write(&script, HOST)?;
-    let mut child = crate::env_host::node_command(node)
+    let mut cmd = crate::env_host::node_command(node);
+    if let Some(nm) = &bit_runtime {
+        cmd.env("BITX_BIT_RUNTIME_NM", nm);
+    }
+    let mut child = cmd
         .arg(&script)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -120,6 +184,7 @@ fn infos(v: &Value) -> Vec<TemplateInfo> {
             description: t["description"].as_str().unwrap_or_default().to_string(),
             hidden: t["hidden"].as_bool().unwrap_or(false),
             env: t["env"].as_str().map(String::from).or_else(|| t["envId"].as_str().map(String::from)),
+            install_missing_dependencies: t["installMissingDependencies"].as_bool(),
         })
         .collect()
 }
@@ -161,19 +226,26 @@ pub fn templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<Tem
 fn js_templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<TemplateInfo>> {
     let runtime = crate::ui::runtime::generators()?;
     let Some(ws) = ws else {
+        // (legacy lists every starter here, `--aspect` or not: outside a workspace it has no host to load an env's)
         let v = run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core-starters" }] }))?;
-        return Ok(infos(&v).into_iter().filter(|t| aspect.is_none_or(|a| t.aspect_id == a)).collect());
+        return Ok(infos(&v));
     };
     let from_envs = sources(ws)?;
     if !from_envs.is_empty() {
         let found = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": from_envs }))?);
-        let found: Vec<TemplateInfo> = found.into_iter().filter(|t| aspect.is_none_or(|a| t.aspect_id == a)).collect();
+        let found: Vec<TemplateInfo> = found.into_iter().filter(|t| aspect.is_none_or(|a| aspect_matches(&t.aspect_id, a))).collect();
         if !found.is_empty() {
             return Ok(found);
         }
     }
     let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
-    Ok(core.into_iter().filter(|t| aspect.is_none_or(|a| t.aspect_id == a)).collect())
+    Ok(core.into_iter().filter(|t| aspect.is_none_or(|a| aspect_matches(&t.aspect_id, a))).collect())
+}
+
+/// legacy findTemplateByAspectIdAndName: a template's aspect (an env's id, listed without its version) is the one asked
+/// for with or without a version
+fn aspect_matches(aspect_id: &str, asked: &str) -> bool {
+    aspect_id == asked || split_env(aspect_id).0 == split_env(asked).0
 }
 
 /// `my-org.my-scope/hooks/use-session` → (scope, name); a first segment with a dot is a scope
@@ -212,6 +284,11 @@ fn env_for_config(ws: &Workspace, env: &str, remote: &crate::remote::Remote) -> 
         }
     }
     let (id, _) = ComponentId::parse(&bare);
+    // the version installed at the root (a generator env `bitx install` installed: the latest when it ran)
+    let pkg = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&ComponentId::parse_scoped(&bare).0)).join("package.json");
+    if let Some(v) = std::fs::read(&pkg).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|pj| pj["componentId"]["version"].as_str().or(pj["version"].as_str()).map(String::from)) {
+        return Ok(format!("{bare}@{v}"));
+    }
     let repo = crate::repo::Repository::open(&ws.scope_path)?;
     let opts = json!({ "type": "component", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false, "includeVersionHistory": false, "ignoreMissingHead": true });
     let fetched = remote.fetch(&id.scope, &[id.to_string()], opts).with_context(|| format!("getting the env {bare}"))?;
@@ -226,6 +303,33 @@ fn in_workspace(ws: &Workspace, id: &str) -> Result<bool> {
 }
 
 /// `bitx create <template> <names…>`: each component from the template, tracked with its env
+/// Makes a single-package repo a workspace listing `packages/*`, the way its package manager declares one: pnpm's
+/// pnpm-workspace.yaml (a pnpm repo: its lockfile or `packageManager`), else package.json `workspaces` (npm, Yarn,
+/// Bun). The root package.json keeps everything else. Returns the file written.
+fn declare_packages_workspace(root: &std::path::Path) -> Result<String> {
+    let pj_path = root.join("package.json");
+    let src = std::fs::read_to_string(&pj_path).unwrap_or_default();
+    let mut pj: Value = serde_json::from_str(&src).unwrap_or_else(|_| serde_json::json!({}));
+    let pnpm = root.join("pnpm-lock.yaml").is_file() || pj["packageManager"].as_str().is_some_and(|p| p.starts_with("pnpm@"));
+    if pnpm {
+        let path = root.join("pnpm-workspace.yaml");
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let body = if existing.trim().is_empty() {
+            "packages:\n  - 'packages/*'\n".to_string()
+        } else if existing.lines().any(|l| l.trim_end() == "packages:") {
+            existing.replacen("packages:\n", "packages:\n  - 'packages/*'\n", 1)
+        } else {
+            format!("packages:\n  - 'packages/*'\n{existing}")
+        };
+        std::fs::write(&path, body)?;
+        return Ok("pnpm-workspace.yaml".into());
+    }
+    let indent = src.lines().nth(1).map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| *n > 0).unwrap_or(2);
+    pj["workspaces"] = serde_json::json!(["packages/*"]);
+    std::fs::write(&pj_path, format!("{}\n", crate::json::stringify_indent(&pj, indent)?))?;
+    Ok("package.json".into())
+}
+
 pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOptions) -> Result<CreateReport> {
     if names.is_empty() {
         bail!("name the component(s) to create");
@@ -245,7 +349,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     let mut info = None;
     if !from_envs.is_empty() {
         let found = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": from_envs }))?);
-        if let Some(t) = found.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| t.aspect_id == a)) {
+        if let Some(t) = found.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| aspect_matches(&t.aspect_id, a))) {
             let src = from_envs.iter().find(|s| s["envId"].as_str().is_some_and(|e| e.split('@').next() == Some(t.aspect_id.as_str()))).cloned();
             source = src.unwrap_or(source);
             info = Some(t);
@@ -253,13 +357,14 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     }
     if info.is_none() {
         let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
-        info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| t.aspect_id == a));
+        info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| aspect_matches(&t.aspect_id, a)));
     }
     let info = info.ok_or_else(|| anyhow!("template \"{template}\" was not found{}. {BIT} templates lists them", opts.aspect.as_deref().map(|a| format!(" in {a}")).unwrap_or_default()))?;
 
     // the ids and where they go
     let default_scope = ws.default_scope()?;
     let mut planned: Vec<(ComponentId, String)> = Vec::new();
+    let mut workspace_declared: Option<String> = None;
     for raw in names {
         let (scope, name) = split_scope(raw);
         let scope = scope.or_else(|| opts.scope.clone()).or_else(|| default_scope.clone()).ok_or_else(|| anyhow!("failed finding defaultScope: pass --scope"))?;
@@ -277,6 +382,15 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         } else {
             None
         };
+        // a manifest repo whose manifests list no package folder (a single-package repo: an app, a library): the new
+        // component goes under packages/, which the repo's own manifest is made to list - its package manager installs
+        // it as it does any workspace package, and the root package stays a component
+        let manifest_dir = manifest_dir.or_else(|| {
+            (ws.is_manifest_mode() && opts.path.is_none()).then(|| format!("packages/{}", id.name.rsplit('/').next().unwrap_or(&id.name)))
+        });
+        if ws.is_manifest_mode() && opts.path.is_none() && workspace_declared.is_none() && crate::workspace::manifest::new_component_dir(&ws.root, ws.config()?.as_ref(), "x").is_none() {
+            workspace_declared = Some(declare_packages_workspace(&ws.root)?);
+        }
         let dir = match manifest_dir {
             Some(d) => d,
             None => component_path(ws, &id, opts.path.as_deref(), names.len())?,
@@ -326,8 +440,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
             let added = crate::add::add(ws, &crate::add::AddOptions { paths: vec![dir.clone()], cwd: ws.root.clone(), id: Some(id.name.clone()), main, scope: Some(id.scope.clone()), ..Default::default() })?;
             let root_dir = added.first().map(|a| a.root_dir.clone()).unwrap_or_else(|| dir.clone());
             // manifest mode: components are packages, so it gets its own package.json (its package name, main
-            // file, its name when the directory doesn't say it, what the template depends on) - install adds
-            // the versions of what it imports
+            // file, its name when the directory doesn't say it) - install writes its dependencies
             if ws.is_manifest_mode() && !base.join("package.json").exists() {
                 let mut pj = Map::new();
                 pj.insert("name".into(), crate::deps::detect::component_package_name(id).into());
@@ -342,19 +455,8 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
                 if crate::workspace::manifest::package_to_id(&pkg, ws_default) != Some((id.scope.clone(), id.name.clone())) {
                     pj.insert("bit".into(), json!({ "name": id.name, "scope": id.scope }));
                 }
-                let deps: Map<String, Value> = tpl["dependencies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| d.as_str())
-                    .map(|d| match d.rsplit_once('@').filter(|(n, _)| !n.is_empty()) {
-                        Some((n, v)) => (n.to_string(), Value::String(v.to_string())),
-                        None => (d.to_string(), Value::String("*".into())),
-                    })
-                    .collect();
-                if !deps.is_empty() {
-                    pj.insert("dependencies".into(), Value::Object(deps));
-                }
+                // (no dependency fields: the install that follows writes them from what the files import and what
+                // the env says - React the env's peer, a test library a dev dependency; see manifest_deps)
                 std::fs::write(base.join("package.json"), format!("{}\n", serde_json::to_string_pretty(&Value::Object(pj))?))?;
             }
 
@@ -420,7 +522,7 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         return Err(e);
     }
     let dependencies = tpl["dependencies"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect();
-    Ok(CreateReport { created, dependencies })
+    Ok(CreateReport { created, dependencies, workspace_declared })
 }
 
 /// `bitx create` from a core env's template: each component's files written as the repository writes its others,
@@ -545,7 +647,30 @@ fn starters_in_workspace(dir: &std::path::Path, aspect: Option<&str>) -> Result<
         bail!("fatal: \"{}\" is not a valid Bit workspace, make sure the path is correct", dir.display());
     }
     let main = crate::defender::env_main(&dir.join("node_modules"), aspect, "").map_err(|why| anyhow!("the aspect {aspect} in {}: {why}", dir.display()))?;
-    Ok(json!({ "kind": "env", "envId": aspect, "envMain": main, "starters": true }))
+    Ok(json!({ "kind": "env", "envId": aspect, "envMain": main, "starters": true, "componentId": installed_component_id(&dir.join("node_modules"), aspect) }))
+}
+
+/// An env's starters from its package on the registry (`bitx new <starter> --env <env-id>[@version]`), installed for
+/// it into ~/.bitx: legacy findWorkspaceTemplateInGlobalScope.
+fn remote_env_starters(aspect: &str) -> Result<Value> {
+    let (id, ver) = split_env(aspect);
+    let project = crate::ui::runtime::generator_env(&id, &ver).with_context(|| format!("loading the env {aspect} for its starters"))?;
+    let nm = project.join("node_modules");
+    let main = crate::defender::env_main(&nm, &id, "").map_err(|why| anyhow!("the env {aspect}: {why}"))?;
+    Ok(json!({ "kind": "env", "envId": aspect, "envMain": main, "starters": true, "componentId": installed_component_id(&nm, &id) }))
+}
+
+/// The component id an installed env's package records (`componentId` in its package.json), with its version: the
+/// id of the aspect component legacy hands the starter (`aspectComponent`)
+fn installed_component_id(nm: &std::path::Path, id: &str) -> Option<String> {
+    let pkg = crate::deps::detect::component_package_name(&ComponentId::parse_scoped(id).0);
+    let pj: Value = serde_json::from_slice(&std::fs::read(nm.join(pkg).join("package.json")).ok()?).ok()?;
+    let c = &pj["componentId"];
+    let (scope, name) = (c["scope"].as_str()?, c["name"].as_str()?);
+    Some(match c["version"].as_str().filter(|v| !v.is_empty()) {
+        Some(v) => format!("{scope}/{name}@{v}"),
+        None => format!("{scope}/{name}"),
+    })
 }
 
 pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &NewOptions) -> Result<NewReport> {
@@ -561,7 +686,7 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
         None => json!({ "kind": "core-starters" }),
     };
     let runtime = crate::ui::runtime::generators()?;
-    let job = json!({
+    let mut job = json!({
         "mode": "starter",
         "runtime": runtime,
         "source": source,
@@ -572,7 +697,16 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
         "empty": opts.empty,
         "skipGit": opts.skip_git,
     });
-    let starter = run_host(job)?;
+    // legacy getWorkspaceTemplate: the core aspects' starters, else, with `--aspect`/`--env`, the env's own (imported
+    // into its global scope and loaded there): the env installed for it, its starters() listed
+    let starter = match run_host(job.clone()) {
+        Err(e) if opts.load_from.is_none() && opts.aspect.as_deref().is_some_and(|a| !crate::env_policy::is_core_env(&split_env(a).0)) && format!("{e:#}").contains(&format!("template \"{template}\" was not found")) => {
+            let aspect = opts.aspect.as_deref().unwrap_or_default();
+            job["source"] = remote_env_starters(aspect)?;
+            run_host(job)?
+        }
+        r => r?,
+    };
     let generate = || -> Result<NewReport> {
         std::fs::create_dir_all(&path)?;
         if !opts.skip_git && !path.join(".git").exists() {
@@ -715,5 +849,25 @@ pub fn new_workspace(cwd: &std::path::Path, template: &str, name: &str, opts: &N
             }
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_core_aspect_is_told_from_a_missing_component_package() {
+        assert!(missing_core_aspect("Cannot find package '@teambit/workspace' imported from /ws/node_modules/x.js"));
+        assert!(missing_core_aspect("Error: Cannot find module '@teambit/react/dist/x'\nRequire stack:"));
+        assert!(!missing_core_aspect("Cannot find package '@teambit/vite.vitest-tester' imported from /x.js"));
+        assert!(!missing_core_aspect("Cannot find package 'react' imported from /x.js"));
+    }
+
+    #[test]
+    fn an_aspect_matches_with_or_without_its_version() {
+        assert!(aspect_matches("bitdev.react/react-env", "bitdev.react/react-env"));
+        assert!(aspect_matches("bitdev.react/react-env", "bitdev.react/react-env@6.0.36"));
+        assert!(!aspect_matches("teambit.react/react", "bitdev.react/react-env"));
     }
 }

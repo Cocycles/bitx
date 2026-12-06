@@ -284,7 +284,7 @@ fn component_peer_via_policy() -> (Helper, Run) {
     add_policy(&h, json!({"peerDependencies": {format!("@{R}/comp2"): "*"}}));
     add_to_dr(&h, "rootComponents", json!(true));
     h.bit("install");
-    let build = h.run("build");
+    let build = h.run("build --dir build");
     (h, build)
 }
 
@@ -333,7 +333,7 @@ fn plus_peer_snapped() -> (Helper, Run) {
     h.populate_in(R, 2);
     h.bit(&format!("deps set comp1 @{R}/comp2@+ --peer"));
     h.bit("snap");
-    let build = h.run("build");
+    let build = h.run("build --dir build");
     (h, build)
 }
 

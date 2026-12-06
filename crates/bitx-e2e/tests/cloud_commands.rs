@@ -101,6 +101,44 @@ fn apply_writes_the_entries_into_the_workspace_as_cloud_workspaces_run_it() {
     assert!(strings(&status["modifiedComponents"]).contains(&"my-scope/comp2".to_string()), "{status}");
 }
 
+/// cloud-workspaces' WorkspaceStatus after `apply --file <f> --json -x --restart-vscode-servers` created a new component
+/// whose package isn't installed: `status --json`'s issues are legacy's objects (IssuesList.toObjectIncludeDataAsString)
+/// - `canTag()` and `listBlockingIssues()` keep the components with an issue whose `isTagBlocker` is truthy, so
+/// without the flag under legacy's name the release went ahead where legacy stops it.
+#[test]
+fn apply_x_then_status_json_has_legacys_blocking_issues() {
+    let h = tagged_pair();
+    let file = write_entries(
+        &h,
+        ".apply-new",
+        json!([{ "componentId": "my-scope/ui/card", "isNew": true, "mainFile": "index.js", "message": "new card",
+                 "files": [{ "path": "index.js", "content": base64("const chunk = require('lodash.chunk');\nmodule.exports = () => chunk([1, 2, 3], 2);\n") }] }]),
+    );
+    let (v, _) = stdout_json(&h, &format!("apply --file {file} --json -x --restart-vscode-servers"));
+    assert_eq!(strings(&v["newIds"]), vec!["my-scope/ui/card"], "{v}");
+    let (status, _, _) = split(&h, "status --json");
+    let status: Value = serde_json::from_str(&status).unwrap_or_else(|e| panic!("{e}: {status}"));
+    let card = status["componentsWithIssues"].as_array().unwrap().iter().find(|c| c["id"] == "my-scope/ui/card").unwrap_or_else(|| panic!("{status}"));
+    let missing = card["issues"].as_array().unwrap().iter().find(|i| i["type"] == "MissingPackagesDependenciesOnFs").unwrap_or_else(|| panic!("{card}"));
+    assert_eq!(
+        missing,
+        &json!({
+            "type": "MissingPackagesDependenciesOnFs",
+            "description": "missing packages or links from node_modules to the source",
+            "solution": "run \"bit install --add-missing-deps\" to fix both issues",
+            "isTagBlocker": true,
+            "data": [{ "filePath": "index.js", "isDevFile": false, "missingPackages": ["lodash.chunk"] }],
+            "dataAsString": "          index.js -> lodash.chunk"
+        })
+    );
+    // every issue carries legacy's fields; the WorkspaceStatus check: some component has a tag-blocking issue
+    for c in status["componentsWithIssues"].as_array().unwrap() {
+        for i in c["issues"].as_array().unwrap() {
+            assert!(i["isTagBlocker"].is_boolean() && i["description"].is_string() && i["solution"].is_string() && i["dataAsString"].is_string(), "{i}");
+        }
+    }
+}
+
 /// `--snap` (createApplyCommand's `snap` option): the components get snaps (an entry's message), and snappedIds are
 /// `id@hash`; `--stream`: one line, with `"end": true`.
 #[test]
@@ -156,7 +194,7 @@ fn apply_with_gits_arguments_runs_git() {
 
 /// serverless-workspace.ts `parseBitStatus`: `bit mini-status --json`, then `modifiedComponents: status.modifiedComponents
 /// || status.modified, newComponents: status.newComponents || status.newComps` - legacy's `{ modified, newComps }`,
-/// ids without versions, `compWithIssues` only with --show-issues; `ms` and a pattern too.
+/// ids without versions, `compWithIssues` always (empty without --show-issues, as legacy's); `ms` and a pattern too.
 #[test]
 fn mini_status_json_is_legacys_shape() {
     let h = tagged_pair();
@@ -166,12 +204,15 @@ fn mini_status_json_is_legacys_shape() {
     let (v, err) = stdout_json(&h, "mini-status --json");
     assert_eq!(strings(&v["modified"]), vec!["my-scope/comp2"], "{v}");
     assert_eq!(strings(&v["newComps"]), vec!["my-scope/comp3"], "{v}");
-    assert!(v.get("compWithIssues").is_none(), "{v}");
+    assert_eq!(v["compWithIssues"], json!([]), "{v}");
     assert!(err.trim().is_empty(), "{err}");
     let (only, _) = stdout_json(&h, "ms comp3 --json");
-    assert_eq!(only, json!({ "modified": [], "newComps": ["my-scope/comp3"] }));
+    assert_eq!(only, json!({ "modified": [], "newComps": ["my-scope/comp3"], "compWithIssues": [] }));
     let (issues, _) = stdout_json(&h, "mini-status --json --show-issues -c");
     assert!(issues["compWithIssues"].is_array(), "{issues}");
+    // every component with issues, not only the new and modified ones (legacy loads them all): comp1 is neither
+    let with: Vec<&str> = issues["compWithIssues"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+    assert!(with.contains(&"my-scope/comp1"), "{issues}");
     let text = h.bit("mini-status");
     assert!(text.contains("modified components (files only):\nmy-scope/comp2") && text.contains("new components:\nmy-scope/comp3"), "{text}");
 }

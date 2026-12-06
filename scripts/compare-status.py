@@ -34,5 +34,5 @@ for lk, nk in pairs:
         for x in sorted(b - a)[:5]: print(f"      only new:    {x}")
 lane_a = legacy.get('currentLaneId', '')
 lane_b = new.get('currentLaneId', '')
-print(f"  {'currentLaneId':<26} {'SAME' if lane_a.endswith('/main') and lane_b == 'main' or lane_a == lane_b else 'DIFF'} ({lane_a} vs {lane_b})")
+print(f"  {'currentLaneId':<26} {'SAME' if lane_a == lane_b else 'DIFF'} ({lane_a} vs {lane_b})")
 sys.exit(0 if ok else 1)

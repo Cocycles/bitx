@@ -581,6 +581,7 @@ fn dependency_summary(s: &ComponentStatus) -> String {
 pub(crate) fn issue_name(t: &str) -> &'static str {
     match t {
         "MissingPackagesDependenciesOnFs" => "missing packages",
+        "MissingManuallyConfiguredPackages" => "configured packages not installed",
         "RelativeComponentsAuthored" => "relative import into",
         "UndeclaredDependencies" => "imports undeclared in its manifest",
         "SelfReference" => "imports itself",

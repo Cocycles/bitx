@@ -93,7 +93,9 @@ jobs:
           "$BITX" init --default-scope e2e.ci
           "$BITX" status
           "$BITX" install                 # resolves uuid, records it, links node_modules (junctions on Windows)
-          grep -q '"uuid"' packages/hello/package.json
+          grep -q '"uuid' bit.lock        # recorded in bit.lock...
+          # ...and not written into packages/hello/package.json: without dependency fields, Bit manages them
+          if grep -q '"dependencies"' packages/hello/package.json; then echo "install wrote into a Bit-managed package.json"; exit 1; fi
           "$BITX" install --frozen        # the lock is complete now
           "$BITX" compile                 # SWC for the TS package, cargo for the crate
           test -n "$(find node_modules -path '*hello/dist/index.js' | head -1)"   # compiled output exists

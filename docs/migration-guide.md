@@ -79,7 +79,7 @@ Run these from the workspace root. You don't need `bitx init`.
 ```sh
 bitx install        # node_modules, bit.lock (commit it), and Bit's runtime if the envs need it
 bitx status         # compare with the legacy status (--classic uses legacy's layout)
-bitx build          # into build/ (add it to .gitignore)
+bitx build          # outside the workspace (it prints where; --dir build for a folder in it)
 bitx test
 bitx validate       # check-types, lint and test
 ```

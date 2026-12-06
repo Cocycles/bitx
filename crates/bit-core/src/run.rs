@@ -30,7 +30,8 @@ pub fn prepare(ws: &Workspace, name: Option<&str>, compile: bool) -> Result<Prep
             many => bail!("several apps, pick one: {}", many.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")),
         },
     };
-    let compile = if compile { Some(crate::compile::compile(ws, &[], false)?) } else { None };
+    // (an app its own dev script runs builds itself)
+    let compile = if compile && app.script.is_none() { Some(crate::compile::compile(ws, &[], false)?) } else { None };
     Ok(Prepared { app, compile })
 }
 
@@ -83,11 +84,8 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
 fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>) -> Result<i32> {
     let dir = ws.root.join(&app.root_dir);
     let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&std::fs::read_to_string(dir.join("package.json"))?))?;
-    let path = std::env::join_paths(
-        [dir.join("node_modules").join(".bin"), ws.root.join("node_modules").join(".bin")]
-            .into_iter()
-            .chain(std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default()),
-    )?;
+    // (node_modules/.bin of its folder and every one above it up to the root, as npm runs a script)
+    let path = crate::test_runner::script_path(&ws.root, &dir)?;
     let pre = format!("pre{script}");
     let steps: Vec<(&str, &str)> = [(pre.as_str(), pj["scripts"][&pre].as_str()), (script, pj["scripts"][script].as_str())]
         .into_iter()

@@ -289,3 +289,19 @@ fn a_stopped_run_leaves_no_script_behind() {
     }
     assert!(tmp.join(format!("bitx-run-{}.cjs", std::process::id())).exists(), "a live process's script was removed");
 }
+
+/// `app list --json` ids as legacy's (listAppsIdsAndNames: the component id's toString): no version - and no trailing
+/// `@` - for a new component, `id@version` once tagged
+#[test]
+fn app_list_json_ids_are_legacys() {
+    let h = Helper::new();
+    h.write("site/site.bit-app.js", "const { FrameworkApp } = require('./framework-app');\nmodule.exports = FrameworkApp.from({\n  appName: 'storefront',\n  entry: './site.app-root'\n});\n");
+    h.write("site/framework-app.js", "module.exports = { FrameworkApp: { from: (o) => o } };\n");
+    h.write("site/site.app-root.js", "module.exports = 1;\n");
+    h.write("site/index.js", "module.exports = 1;\n");
+    h.bit("add site");
+    let ids = |h: &Helper| -> Vec<String> { h.json("app list").as_array().unwrap().iter().filter_map(|a| a["id"].as_str().map(String::from)).collect() };
+    assert_eq!(ids(&h), vec!["my-scope/site"]);
+    h.bit("tag -m first");
+    assert_eq!(ids(&h), vec!["my-scope/site@0.0.1"]);
+}

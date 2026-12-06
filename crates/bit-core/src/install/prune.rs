@@ -520,6 +520,22 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// `prune_runtime`, again while one of `held` (projects whose lock this test held and dropped) is left - for at
+    /// most 10 s, into the same report. A flock belongs to the open file, not the descriptor, and a process another
+    /// test thread spawns at that moment gets a copy of every descriptor until its exec closes them (close-on-exec):
+    /// for a few ms after the drop the lock can still be held, by that half-started child. An install's lock in
+    /// another process - what pruning looks for - has no such window: only a lock held in the pruning process itself.
+    fn prune_runtime_once_released(rt: &Path, current: &[String], opts: &PruneOptions, r: &mut PruneReport, held: &[&Path]) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            prune_runtime(rt, current, opts, r);
+            if held.iter().all(|p| !p.exists()) || std::time::Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("bitx-prune-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&d).unwrap();
@@ -648,7 +664,7 @@ mod tests {
         // `bitx store prune`: every earlier generation, recent or not
         drop(busy_lock);
         let mut r = PruneReport::default();
-        prune_runtime(&rt, &current, &PruneOptions { max_age: 30 * DAY, runtime_grace: Duration::ZERO, dry_run: false }, &mut r);
+        prune_runtime_once_released(&rt, &current, &PruneOptions { max_age: 30 * DAY, runtime_grace: Duration::ZERO, dry_run: false }, &mut r, &[&busy]);
         assert_eq!(r.runtime_projects, vec!["bit-2.3.0".to_string()]);
         assert!(!busy.exists(), "no longer held: an interrupted install's leftover");
         assert!(foreign.exists());
@@ -668,8 +684,9 @@ mod tests {
         fs::create_dir_all(rt.join("bit-2.0.0")).unwrap();
         fs::write(rt.join("bit-2.0.0/bit.lock"), serde_json::json!({ "x": { "integrity": "sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=" } }).to_string()).unwrap();
         let live = runtime_packages(&rt, &["bit-2.2.164".to_string()]);
-        assert_eq!(live.len(), 1);
+        // (the store pins this machine's registry cache knows are in it too: only what the locks decide is asserted)
         assert!(live.contains(&Path::new("sha512").join("00").join("0".repeat(126))));
+        assert!(!live.iter().any(|p| p.starts_with("sha1")), "a runtime that isn't current kept its packages: {live:?}");
         fs::remove_dir_all(&rt).unwrap();
     }
 
@@ -734,7 +751,7 @@ mod tests {
         user.kill().unwrap();
         user.wait().unwrap();
         let mut r = PruneReport::default();
-        prune_runtime(&rt, &current, &PruneOptions { max_age: DAY, runtime_grace: Duration::ZERO, dry_run: false }, &mut r);
+        prune_runtime_once_released(&rt, &current, &PruneOptions { max_age: DAY, runtime_grace: Duration::ZERO, dry_run: false }, &mut r, &[&rt.join("generators-2.2.163")]);
         r.runtime_projects.sort();
         assert_eq!(r.runtime_projects, vec!["default-preview-1.0.10", "generators-2.2.163"]);
         assert!(!rt.join("default-preview-1.0.10").exists());

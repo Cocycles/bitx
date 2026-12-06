@@ -246,6 +246,76 @@ pub fn deps_remove(pattern: &str, packages: &[String], dev: bool, peer: bool, on
     Ok(())
 }
 
+pub fn deps_fix(pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<()> {
+    let st = Style::detect();
+    let ws = workspace()?;
+    let fixed = bit_core::deps_cmd::fix(&ws, pattern, dry_run, prune)?;
+    let managed: Vec<_> = fixed.iter().filter(|f| f.bit_managed).collect();
+    let fixed: Vec<_> = fixed.iter().filter(|f| !f.bit_managed).collect();
+    let skipped: Vec<_> = fixed.iter().filter(|f| f.env_missing.is_some()).collect();
+    let changed: Vec<_> = fixed.iter().filter(|f| !f.changes.is_empty()).collect();
+    let unused: Vec<_> = fixed.iter().filter(|f| !f.unused.is_empty()).collect();
+    for f in &changed {
+        let n = f.changes.len();
+        println!(" {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&format!("· {n} change{}", if n == 1 { "" } else { "s" })));
+        for c in &f.changes {
+            let line = bit_core::workspace::manifest_deps::describe(c);
+            match line.chars().next() {
+                Some('+') => println!("   {}", st.green(&line)),
+                Some('−') => println!("   {}", st.red(&line)),
+                _ => println!("   {}", st.yellow(&line)),
+            }
+        }
+    }
+    if !unused.is_empty() {
+        if !changed.is_empty() {
+            println!();
+        }
+        println!(" {} {}", st.yellow("!"), st.dim("dependencies nothing imports (kept: a polyfill or a CLI may need one) · --prune removes them"));
+        for f in &unused {
+            println!("   {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&f.unused.join(", ")));
+        }
+    }
+    let peers: Vec<_> = fixed.iter().filter(|f| !f.peer_expected.is_empty()).collect();
+    if !peers.is_empty() {
+        println!("\n {} {}", st.yellow("!"), st.dim("dependencies the env expects as peers (kept: moving one changes what your consumers install)"));
+        for f in &peers {
+            println!("   {} {}", st.bold(&format!("{}/package.json", f.dir)), st.dim(&f.peer_expected.join(", ")));
+        }
+    }
+    if !skipped.is_empty() {
+        let dirs: Vec<&str> = skipped.iter().map(|f| f.dir.as_str()).collect();
+        let shown = if dirs.len() > 3 { format!("{} and {} more", dirs[..3].join(", "), dirs.len() - 3) } else { dirs.join(", ") };
+        println!("\n {} {}", st.dim("·"), st.dim(&format!("{shown}: env not installed yet, so its peer rules aren't applied · bitx install adds them")));
+    }
+    if !managed.is_empty() {
+        let dirs: Vec<&str> = managed.iter().map(|f| f.dir.as_str()).collect();
+        let shown = if dirs.len() > 3 { format!("{} and {} more", dirs[..3].join(", "), dirs.len() - 3) } else { dirs.join(", ") };
+        println!("\n {} {}", st.dim("·"), st.dim(&format!("{shown}: no dependency fields, so Bit manages them (from the imports) - nothing to fix")));
+    }
+    if changed.is_empty() {
+        if unused.is_empty() && peers.is_empty() && managed.is_empty() {
+            println!(" {} {}", st.green("✓"), st.dim("package.json dependencies match the imports and envs - nothing to fix"));
+        }
+        return Ok(());
+    }
+    if dry_run {
+        println!("\n {} {}", st.dim("·"), st.dim("nothing written (--dry-run) · bitx deps fix writes them"));
+    } else {
+        // the repo's own lockfile, when it keeps one: its package manager updates it (CI's frozen install fails on a
+        // package.json the lockfile doesn't match)
+        let root = ws.root.clone();
+        let own = [("pnpm-lock.yaml", "pnpm install"), ("yarn.lock", "yarn install"), ("package-lock.json", "npm install"), ("bun.lock", "bun install"), ("bun.lockb", "bun install")]
+            .into_iter()
+            .find(|(f, _)| root.join(f).is_file());
+        match own {
+            Some((file, cmd)) => println!("\n {} {}   {}", st.dim("next ›"), cmd, st.dim(&format!("(updates {file} for the changed package.json files)"))),
+            None => println!("\n {} {}", st.dim("next ›"), "bitx install   (installs what changed)"),
+        }
+    }
+    Ok(())
+}
+
 pub fn deps_reset(pattern: &str, eject: bool) -> Result<()> {
     let st = Style::detect();
     let ws = workspace()?;
@@ -708,11 +778,14 @@ pub(crate) fn print_workspace_deps(st: &Style, d: &bit_core::config_merge::Works
     for (name, (from, to)) in &d.updates {
         println!(" {} {} {}", st.green("↑"), st.bold(name), st.dim(&format!("{from} → {to} in workspace.jsonc (the merged version)")));
     }
-    for (name, (ours, theirs)) in &d.conflicts {
+    for (name, (ours, theirs)) in d.conflicts.iter().filter(|_| d.conflict_write_error.is_none()) {
         println!(" {} {} {}", st.yellow("!"), st.bold(name), st.dim(&format!("workspace.jsonc conflict: ours {ours}, theirs {theirs} - resolve it in the file")));
     }
     for (name, why) in &d.unchanged {
         println!(" {} {} {}", st.dim("·"), name, st.dim(&format!("workspace.jsonc not updated: {why}")));
+    }
+    if let Some(e) = &d.conflict_write_error {
+        println!(" {} {}", st.red("✗"), st.red(e));
     }
 }
 

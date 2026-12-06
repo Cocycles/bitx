@@ -216,6 +216,9 @@ pub struct WorkspaceContext {
     pub merge_configs: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>>,
     /// the imports found in the files before, by content (`status` sets it): an unchanged file isn't parsed again
     pub scan_cache: Option<crate::deps::ScanCache>,
+    /// manifest mode: a component's dependencies as its imports and its env say, the package.json's dependency fields
+    /// left out (its `bit` field's exceptions kept) - what `bitx deps fix` compares the package.json with
+    pub derive_manifest_deps: bool,
 }
 
 impl WorkspaceContext {
@@ -334,6 +337,7 @@ impl WorkspaceContext {
             aspect_configs: workspace_config.and_then(|c| c.as_object().cloned()).unwrap_or_default(),
             merge_configs: load_merge_configs(root),
             scan_cache: None,
+            derive_manifest_deps: false,
         }
     }
 
@@ -523,10 +527,17 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
         }
     }
     let mut conflicts: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> = HashMap::new();
-    if let Ok(src) = std::fs::read_to_string(root.join("merge-conflict")) {
+    let path = root.join("merge-conflict");
+    if let Ok(src) = std::fs::read_to_string(&path) {
         let divider = "-".repeat(80);
-        let kept: Vec<&str> = src.split('\n').filter(|l| *l != divider && !l.starts_with('#')).collect();
-        for item in kept.join("\n").split("[*]") {
+        // the kept lines with their line numbers in the file (for pointing at an invalid line)
+        let kept: Vec<(usize, &str)> = src.split('\n').enumerate().filter(|(_, l)| *l != divider && !l.starts_with('#')).map(|(i, l)| (i + 1, l)).collect();
+        let joined = kept.iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
+        let mut offset = 0;
+        for item in joined.split("[*]") {
+            // the item's first line within the kept lines
+            let first_line = joined[..offset].matches('\n').count();
+            offset += item.len() + "[*]".len();
             let mut lines = item.split('\n');
             let id = lines.next().unwrap_or_default().trim();
             if id.is_empty() {
@@ -537,9 +548,10 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
             let parsed = match serde_json::from_str::<Value>(&body) {
                 Ok(Value::Object(m)) => Ok(m),
                 _ if body.contains("<<<<<<<") || body.contains(">>>>>>>") => {
-                    Err(format!("{} has unresolved configuration conflicts for {id}: resolve them, then snap", root.join("merge-conflict").display()))
+                    Err(format!("{} has unresolved configuration conflicts for {id}: resolve them, then snap", path.display()))
                 }
-                _ => Err(format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid")),
+                Ok(_) => Err(format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid ({} must hold an object for it)", path.display())),
+                Err(e) => Err(invalid_entry_message(&path, id, &body, &e, |body_line| kept.get(first_line + body_line).map(|(n, _)| *n))),
             };
             // (the id always has its scope here, a dotless one - a scope directory - included)
             let cid = match ComponentId::parse(id).0 {
@@ -567,6 +579,29 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
         out.insert(id, Ok(m));
     }
     out
+}
+
+/// The error for a merge-conflict entry that isn't valid JSON (legacy fails the same way, with JSON.parse's message):
+/// the file's line, and what to change there. Legacy's generateMergeConflictFile writes no comma between whole-aspect
+/// conflicts whose sides fit on one line (`"id": "-"` / `"id": {}`), so keeping one side of each leaves the entries
+/// without commas - the usual cause.
+fn invalid_entry_message(path: &Path, id: &str, body: &str, e: &serde_json::Error, file_line: impl Fn(usize) -> Option<usize>) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let msg = e.to_string();
+    let msg = msg.split(" at line ").next().unwrap_or(&msg).to_string();
+    let at = |body_line: usize| file_line(body_line).map(|n| format!("{}:{n}", path.display())).unwrap_or_else(|| path.display().to_string());
+    let hint = if msg.starts_with("expected `,` or `}`") || msg.starts_with("expected `,` or `]`") {
+        // the comma belongs at the end of the last non-blank line before the error
+        match (1..e.line()).rev().find(|l| lines.get(l - 1).is_some_and(|s| !s.trim().is_empty())) {
+            Some(prev) => format!("add a comma at the end of line {} (`{}`): the entries of an object need commas between them", file_line(prev).map(|n| n.to_string()).unwrap_or_else(|| "?".into()), lines[prev - 1].trim()),
+            None => "add the missing comma between the entries".to_string(),
+        }
+    } else if msg.starts_with("trailing comma") {
+        "remove the comma after the last entry of the object".to_string()
+    } else {
+        format!("fix the JSON at that line (`{}`)", lines.get(e.line().saturating_sub(1)).map(|s| s.trim()).unwrap_or_default())
+    };
+    format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid at {}:{} ({msg}) - {hint}", at(e.line()), e.column())
 }
 
 /// lodash mergeWith(target, src) concatenating arrays
@@ -847,6 +882,10 @@ pub struct OrderedDeps {
     /// the Version's `overrides` entries (lifecycle key, package) in the order the policy sets them
     /// (legacy toLegacyDepsOverrides: an object filled in policy order)
     pub overrides: Vec<(String, String)>,
+    /// the packages the component's files import (runtime and dev files) - not ones only a policy adds
+    pub imported: BTreeSet<String>,
+    /// the packages its runtime (non-dev) files import
+    pub imported_runtime: BTreeSet<String>,
 }
 
 /// Issues found while building the filesystem side.
@@ -889,6 +928,20 @@ pub struct FsIssues {
     pub manually_removed: BTreeMap<String, Vec<String>>,
     /// packages the component's policy added, `name@version` by field (legacy manuallyAddedDependencies)
     pub manually_added: BTreeMap<String, Vec<String>>,
+    /// packages a forced policy entry (env, variants, the component's config) sets that aren't installed: legacy's
+    /// MissingManuallyConfiguredPackages (apply-overrides' getDependenciesToAddManually), a snap blocker
+    /// (in legacy's order: by field - dependencies, devDependencies, peerDependencies - then policy order)
+    pub missing_manual: Vec<String>,
+    /// the missing packages only a forced `+` entry asks for (no file imports them): not missing on the filesystem
+    pub missing_plus_only: BTreeSet<String>,
+}
+
+impl FsIssues {
+    /// The missing packages legacy reports as MissingPackagesDependenciesOnFs: `missing_packages` (which install
+    /// also reads) without the ones only a forced `+` policy entry asks for - those are MissingManuallyConfiguredPackages.
+    pub fn missing_on_fs(&self) -> BTreeSet<String> {
+        self.missing_packages.difference(&self.missing_plus_only).cloned().collect()
+    }
 }
 
 /// The filesystem side. `model` is the Version at the .bitmap version.
@@ -1151,12 +1204,28 @@ pub fn from_filesystem(
             force_first: false,
         })
         .collect();
-    // manifest mode (no .bitmap): the component's own package.json declares its dependencies
+    // manifest mode (no .bitmap): the component's own package.json declares its dependencies - the user's, as npm reads
+    // them. (`derive_manifest_deps`: left out, so the imports and the env's policy - its peers, dev dependencies,
+    // what's hidden - decide them as a .bitmap component's: what `bitx deps fix` brings the package.json to)
     if !ctx.root.join(crate::workspace::BITMAP).exists() {
         if let Some(pj) = std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+            // the exceptions (legacy's component policy, written by `bitx deps set/remove`): a version forces a
+            // package in, "-" leaves a detected one out - first, so they win over the fields below
+            for (key, lifecycle) in [("devDependencies", "dev"), ("dependencies", "runtime"), ("peerDependencies", "peer")] {
+                for (name, ver) in pj["bit"][key].as_object().into_iter().flatten() {
+                    let version = ver.as_str().map(String::from).or_else(|| ver["version"].as_str().map(String::from)).unwrap_or_default();
+                    if version.is_empty() || policy.iter().any(|p| p.name == *name) {
+                        continue;
+                    }
+                    policy.push(PolicyEntry::new(name, &version, lifecycle, true, "config"));
+                }
+            }
             for (key, lifecycle) in [("devDependencies", "dev"), ("dependencies", "runtime"), ("optionalDependencies", "runtime"), ("peerDependencies", "peer")] {
                 for (name, ver) in pj[key].as_object().into_iter().flatten() {
                     if policy.iter().any(|p| p.name == *name) {
+                        continue;
+                    }
+                    if ctx.derive_manifest_deps {
                         continue;
                     }
                     policy.push(PolicyEntry {
@@ -1208,6 +1277,36 @@ pub fn from_filesystem(
         let mut groups = stored_dev_pattern_groups(model);
         crate::env_aspects::apply_env_jsonc_patterns(&mut groups, &named, env);
         dev_groups = groups.into_iter().map(|(_, p)| p).collect();
+    }
+    // manifest mode, a component never snapped (no recorded patterns): its env's - a core env's standard ones (tests,
+    // compositions, docs), an installed env package's env.jsonc `patterns` - so a spec's imports are dev dependencies
+    if dev_groups.is_empty() && !ctx.root.join(crate::workspace::BITMAP).exists() {
+        if let Some(env) = env_id.as_deref() {
+            let patterns = if crate::env_policy::is_core_env(env) {
+                Some(["**/*.spec.*", "**/*.test.*", "**/*.composition.*", "**/*.compositions.*", "**/*.docs.*"].iter().map(|s| s.to_string()).collect())
+            } else {
+                let version = issues.env.as_deref().and_then(|e| e.rsplit_once('@')).map(|(_, v)| v.to_string()).unwrap_or_default();
+                ctx.installed_package_at(&comp_dir, &component_package_name(&ctx.parse_id(env).0), &version).and_then(|d| crate::env_policy::env_jsonc_patterns(&d)).filter(|p| !p.is_empty())
+            };
+            if let Some(p) = patterns {
+                dev_groups.push(p);
+            }
+        }
+    }
+    if !ctx.root.join(crate::workspace::BITMAP).exists() {
+        // manifest mode (tagged or not): what an npm package doesn't ship - benchmarks, test and e2e dirs, scripts,
+        // stories, build configs (vite.config.ts, tailwind.config.js): their imports are dev dependencies
+        dev_groups.push(
+            [
+                "**/*.test.*", "**/*.spec.*", "**/*.bench.*", "**/*.stories.*", "**/*.story.*", "**/*.config.*", "**/*.test-d.*", "**/*.spec-d.*",
+                "**/test-setup.*", "**/setup-tests.*", "**/setupTests.*", "**/vitest.setup.*", "**/jest.setup.*",
+                "**/__tests__/**", "**/__test__/**", "**/__mocks__/**", "**/__fixtures__/**", "**/__testfixtures__/**", "**/fixtures/**",
+                "**/test/**", "**/tests/**", "**/e2e/**", "**/bench/**", "**/benchmarks/**", "**/scripts/**", "**/stories/**",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        );
     }
     let dev = dev_globs_groups(&dev_groups);
     let stored = stored_policy(model);
@@ -1299,7 +1398,25 @@ pub fn from_filesystem(
     let core_env_component = crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_some();
     let mut walk: Vec<_> = if entry.is_workspace_root() || core_env_component { Vec::new() } else { files.iter().collect() };
     walk.sort_by(|a, b| a.relative_path.matches('/').count().cmp(&b.relative_path.matches('/').count()).then_with(|| a.relative_path.cmp(&b.relative_path)));
+    // manifest mode: a file in a folder with its own package.json (a project template create-vite ships, a test
+    // fixture package) belongs to that package - its imports aren't this one's dependencies
+    let manifest_mode = !ctx.root.join(crate::workspace::BITMAP).exists();
+    let mut nested_dirs: HashMap<String, bool> = HashMap::new();
+    let mut in_nested_package = |rel: &str| -> bool {
+        let mut dir = rel.rsplit_once('/').map(|(d, _)| d.to_string());
+        while let Some(d) = dir {
+            let hit = *nested_dirs.entry(d.clone()).or_insert_with(|| comp_dir.join(&d).join("package.json").is_file());
+            if hit {
+                return true;
+            }
+            dir = d.rsplit_once('/').map(|(p, _)| p.to_string());
+        }
+        false
+    };
     for f in walk {
+        if manifest_mode && in_nested_package(&f.relative_path) {
+            continue;
+        }
         let cached = ctx.scan_cache.as_ref().zip(file_hashes.get(&f.relative_path).filter(|h| !h.is_empty()));
         let specs = match cached {
             Some((cache, hash)) => cache.scan(&f.relative_path, &f.abs, hash),
@@ -1318,7 +1435,14 @@ pub fn from_filesystem(
         let mut file_relative: BTreeSet<ComponentId> = BTreeSet::new();
         let mut file_pkgs: Vec<String> = Vec::new();
         for spec in specs {
-            let class = classify(ctx, &id, &comp_dir, &known_packages, &file_dir, &spec);
+            // manifest mode: `~x` is a bundler alias in a script (Node never resolves it) - only a stylesheet's `~pkg`
+            // names a package; and Yarn PnP's virtual `pnpapi` is never installed
+            let style = [".css", ".scss", ".sass", ".less", ".styl"].iter().any(|e| f.relative_path.ends_with(e));
+            let class = if !ctx.root.join(crate::workspace::BITMAP).exists() && ((spec.starts_with('~') && !style) || spec == "pnpapi") {
+                Import::Ignored
+            } else {
+                classify(ctx, &id, &comp_dir, &known_packages, &file_dir, &spec)
+            };
             issues.trace.push((f.relative_path.clone(), spec.clone(), format!("{}{class:?}", if is_dev { "dev " } else { "" })));
             match class {
                 // within the component, an import of a directory (`.`, `x/..`): resolved, but legacy flags it
@@ -1343,7 +1467,17 @@ pub fn from_filesystem(
                     // core aspects aren't component dependencies to legacy's check
                     let core = is_core_aspect_id(&other.to_string()) || crate::env_policy::is_core_env(&other.to_string()) || pkg == "@teambit/harmony";
                     if let Some(nm) = (!core).then(|| non_main_import(ctx, f.abs.parent().unwrap_or(&comp_dir), &pkg, &spec)).flatten() {
-                        issues.import_non_main.entry(f.relative_path.clone()).or_default().push(nm);
+                        // manifest mode: a deep import (`@repo/test-utils/ref-stability`) is how npm workspaces share
+                        // files - fine as long as Node resolves it: no `exports` map, or one that exposes the subpath
+                        let manifest = !ctx.root.join(crate::workspace::BITMAP).exists();
+                        let sub = spec.strip_prefix(pkg.as_str()).unwrap_or("").trim_start_matches('/');
+                        let allowed = manifest
+                            && ctx.package_dir(f.abs.parent().unwrap_or(&comp_dir), &pkg).is_some_and(|d| {
+                                std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|pj| exports_allow(&pj["exports"], sub))
+                            });
+                        if !allowed {
+                            issues.import_non_main.entry(f.relative_path.clone()).or_default().push(nm);
+                        }
                     }
                     // a component outside the workspace is used through its installed package: not installed, it's
                     // missing (legacy's "missing packages or links from node_modules to the source")
@@ -1676,6 +1810,13 @@ pub fn from_filesystem(
     // removals first, as legacy applies manuallyRemovedDependencies before the added ones: a "-" of one lifecycle
     // isn't lost to another lifecycle's entry for the package placed earlier (chai moved from dependencies to peers:
     // `dependencies: { chai: "-" }`, `peerDependencies: { chai: "+" }`)
+    // the forced packages not installed (legacy's missingPackageDependencies): (field, name), ordered below
+    let mut manual_missing: Vec<(u8, String)> = Vec::new();
+    let field_rank = |key: &str| match key {
+        "dependencies" => 0u8,
+        "devDependencies" => 1,
+        _ => 2,
+    };
     for p in policy.iter().filter(|p| p.force && p.version == "-").chain(policy.iter().filter(|p| p.force && p.version != "-")) {
         let key = match p.lifecycle.as_str() {
             "peer" => "peerDependencies",
@@ -1770,16 +1911,26 @@ pub fn from_filesystem(
         } else {
             in_place_src.insert(p.name.clone(), marks);
         }
-        // "+": the version installed for the component (legacy); not installed, it's a missing package
+        // "+": the version installed for the component (legacy); not installed, it's a missing package (install
+        // reads `missing_packages`) and, unless a file imports it (then it's missing on the filesystem), a manually
+        // configured one missing (legacy's MissingManuallyConfiguredPackages)
         let version = if p.version == "+" {
             match ctx.package_json(&comp_dir, &p.name).and_then(|pj| pj["version"].as_str().map(String::from)) {
                 Some(v) => v,
                 None => {
-                    issues.missing_packages.insert(p.name.clone());
+                    if issues.missing_packages.insert(p.name.clone()) {
+                        manual_missing.push((field_rank(key), p.name.clone()));
+                        issues.missing_plus_only.insert(p.name.clone());
+                    }
                     continue;
                 }
             }
         } else {
+            // a forced version of a package that isn't installed: legacy adds it and reports it missing (its
+            // _resolvePackageData finds no package), whether a file imports it or not
+            if ctx.package_json(&comp_dir, &p.name).is_none() {
+                manual_missing.push((field_rank(key), p.name.clone()));
+            }
             p.version.clone()
         };
         if p.source == "config" {
@@ -1794,6 +1945,13 @@ pub fn from_filesystem(
             "dev" => c.dev_packages.insert(p.name.clone(), version),
             _ => c.packages.insert(p.name.clone(), version),
         };
+    }
+
+    manual_missing.sort_by_key(|(rank, _)| *rank);
+    for (_, name) in manual_missing {
+        if !issues.missing_manual.contains(&name) {
+            issues.missing_manual.push(name);
+        }
     }
 
     // ---- recorded order
@@ -1830,6 +1988,8 @@ pub fn from_filesystem(
     }
     let touched_names: Vec<&String> = touched.iter().map(|t| &t.0).collect();
     let pkg_order: Vec<String> = pkg_order_rt.iter().chain(pkg_order_dev.iter()).cloned().collect();
+    issues.ordered.imported = pkg_order.iter().cloned().collect();
+    issues.ordered.imported_runtime = pkg_order_rt.iter().cloned().collect();
     for (lifecycle, map) in [("runtime", &c.packages), ("dev", &c.dev_packages), ("peer", &c.peer_packages)] {
         let pkg_order: &Vec<String> = match lifecycle {
             "runtime" => &pkg_order_rt,
@@ -1905,6 +2065,24 @@ fn non_main_import(ctx: &WorkspaceContext, from_dir: &std::path::Path, pkg: &str
     found
 }
 
+/// Node resolves `<pkg>/<sub>` through the package's `exports`: no map at all (every file reachable), or one with
+/// `./<sub>`, a pattern matching it (`./*`, `./utils/*`) or a folder mapping (`./utils/`)
+fn exports_allow(exports: &Value, sub: &str) -> bool {
+    let Value::Object(map) = exports else { return exports.is_null() };
+    if !map.keys().any(|k| k.starts_with('.')) {
+        return false;
+    }
+    let want = format!("./{sub}");
+    let stems: Vec<String> = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"].iter().filter_map(|e| want.strip_suffix(e).map(String::from)).collect();
+    map.iter().filter(|(_, v)| !v.is_null()).any(|(k, _)| {
+        let hit = |w: &str| match k.split_once('*') {
+            Some((pre, suf)) => w.len() >= pre.len() + suf.len() && w.starts_with(pre) && w.ends_with(suf),
+            None => k == w || (k.ends_with('/') && w.starts_with(k.as_str())),
+        };
+        hit(&want) || stems.iter().any(|s| hit(s))
+    })
+}
+
 /// The file `<pkg>/<sub>` resolves to in the installed package at `dir`, when it isn't the package's main.
 fn non_main_file(dir: &std::path::Path, pkg: &str, sub: &str) -> Option<String> {
     let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
@@ -1963,6 +2141,102 @@ fn has_file_by_stem(files: &[ComponentFile], root_dir: &str, file_dir: &str, spe
 
 /// Whether a relative import resolves to a file, the way Node and bundlers look: the path itself, with a source
 /// extension, or a directory's index file.
+/// A name npm could publish (`lodash`, `@scope/pkg`; legacy names may have capitals): what can't be one - a
+/// framework's alias (`$app`, `$lib`, `@/x`) - is never a package to install
+fn npm_name_valid(name: &str) -> bool {
+    let part = |p: &str| !p.is_empty() && !p.starts_with(['.', '_']) && p.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c));
+    match name.strip_prefix('@') {
+        Some(rest) => rest.split_once('/').is_some_and(|(scope, n)| part(scope) && part(n)),
+        None => part(name),
+    }
+}
+
+/// A component's tsconfig.json / jsconfig.json import aliases (`compilerOptions.baseUrl` and `paths`, through
+/// relative `extends`), from the nearest config at or above the component's dir within the workspace
+mod ts_alias {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    #[derive(Default, Clone)]
+    struct Aliases {
+        /// where bare imports resolve first (`baseUrl`)
+        base_url: Option<PathBuf>,
+        /// `paths` patterns (`@/*`) and their targets, made absolute
+        paths: Vec<(String, Vec<PathBuf>)>,
+    }
+
+    static CACHE: Mutex<Option<HashMap<PathBuf, Aliases>>> = Mutex::new(None);
+
+    /// One config's options merged over what it extends (a relative `extends` only: a package's config sets no
+    /// workspace aliases); `baseUrl` and `paths` resolve against the config that sets them
+    fn read(file: &Path, depth: usize) -> Aliases {
+        let Some(v) = std::fs::read_to_string(file).ok().and_then(|s| crate::env_policy::parse_env_jsonc(&s)) else { return Aliases::default() };
+        let dir = file.parent().unwrap_or(Path::new("."));
+        let mut out = match v["extends"].as_str() {
+            Some(e) if depth < 5 && e.starts_with('.') => {
+                let p = dir.join(e);
+                read(&if p.extension().is_some() { p } else { p.with_extension("json") }, depth + 1)
+            }
+            _ => Aliases::default(),
+        };
+        let opts = &v["compilerOptions"];
+        if let Some(b) = opts["baseUrl"].as_str() {
+            out.base_url = Some(dir.join(b));
+        }
+        if let Some(paths) = opts["paths"].as_object() {
+            let base = out.base_url.clone().unwrap_or_else(|| dir.to_path_buf());
+            out.paths = paths
+                .iter()
+                .map(|(k, t)| (k.clone(), t.as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| base.join(t)).collect()))
+                .collect();
+        }
+        out
+    }
+
+    fn aliases(root: &Path, comp_dir: &Path) -> Aliases {
+        let mut cache = CACHE.lock().unwrap();
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if let Some(a) = cache.get(comp_dir) {
+            return a.clone();
+        }
+        let mut dir = Some(comp_dir);
+        let mut found = Aliases::default();
+        while let Some(d) = dir {
+            if let Some(f) = ["tsconfig.json", "jsconfig.json"].iter().map(|n| d.join(n)).find(|f| f.is_file()) {
+                found = read(&f, 0);
+                break;
+            }
+            if d == root {
+                break;
+            }
+            dir = d.parent().filter(|p| p.starts_with(root));
+        }
+        cache.insert(comp_dir.to_path_buf(), found.clone());
+        found
+    }
+
+    /// `spec` resolves to a file through the aliases
+    pub fn resolves(root: &Path, comp_dir: &Path, spec: &str) -> bool {
+        let a = aliases(root, comp_dir);
+        let exists = |p: &Path| super::relative_target_exists(p) || p.is_dir();
+        for (pattern, targets) in &a.paths {
+            let hit = match pattern.split_once('*') {
+                Some((pre, suf)) => spec.len() >= pre.len() + suf.len() && spec.starts_with(pre) && spec.ends_with(suf),
+                None => spec == pattern,
+            };
+            if !hit {
+                continue;
+            }
+            let star = pattern.split_once('*').map(|(pre, suf)| &spec[pre.len()..spec.len() - suf.len()]).unwrap_or("");
+            if targets.iter().any(|t| exists(Path::new(&t.to_string_lossy().replacen('*', star, 1)))) {
+                return true;
+            }
+        }
+        a.base_url.is_some_and(|b| exists(&b.join(spec)))
+    }
+}
+
 fn relative_target_exists(p: &Path) -> bool {
     const EXTS: &[&str] = &["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "json", "d.ts", "css", "scss", "sass", "less", "mdx", "md", "node", "vue", "svelte", "astro"];
     if p.is_file() {
@@ -2012,6 +2286,12 @@ fn classify(
         };
     }
     if spec.contains(':') || spec.starts_with('/') || spec.starts_with('#') {
+        return Import::Ignored;
+    }
+    // manifest mode: an import the component's tsconfig / jsconfig maps to its own files (`baseUrl: "src"` with
+    // `components/nav`, `paths: { "@/*": ["./src/*"] }`) is a file of it, not a package - TypeScript and the bundlers
+    // resolve it there before node_modules. (A .bitmap workspace keeps legacy's reading: a missing package.)
+    if !ctx.root.join(crate::workspace::BITMAP).exists() && (ts_alias::resolves(&ctx.root, comp_dir, spec) || !npm_name_valid(package_name(spec.strip_prefix('~').unwrap_or(spec)))) {
         return Import::Ignored;
     }
     let spec = spec.strip_prefix('~').unwrap_or(spec);
@@ -2108,6 +2388,28 @@ fn relative_to(from: &str, to: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_deep_import_node_resolves_is_allowed() {
+        use serde_json::json;
+        // no exports map: every file reachable
+        assert!(exports_allow(&Value::Null, "ref-stability.tsx"));
+        // a map exposing it: exactly, by a pattern, by a folder, or by its extensionless name
+        assert!(exports_allow(&json!({ ".": "./index.ts", "./ref-stability.tsx": "./ref-stability.tsx" }), "ref-stability.tsx"));
+        assert!(exports_allow(&json!({ ".": "./index.ts", "./*": "./src/*" }), "ref-stability.tsx"));
+        assert!(exports_allow(&json!({ "./utils/": "./utils/" }), "utils/x.js"));
+        assert!(exports_allow(&json!({ "./ref-stability": "./ref-stability.tsx" }), "ref-stability.tsx"));
+        // a map that doesn't: Node refuses it (ERR_PACKAGE_PATH_NOT_EXPORTED)
+        assert!(!exports_allow(&json!({ ".": "./index.ts" }), "ref-stability.tsx"));
+        assert!(!exports_allow(&json!({ "import": "./index.mjs" }), "x.js"));
+        assert!(!exports_allow(&json!("./index.js"), "x.js"));
+    }
+
+    #[test]
+    fn npm_names() {
+        assert!(npm_name_valid("lodash") && npm_name_valid("@scope/pkg") && npm_name_valid("JSONStream"));
+        assert!(!npm_name_valid("$app") && !npm_name_valid("@/components") && !npm_name_valid("_private") && !npm_name_valid("@scope"));
+    }
+
+    #[test]
     fn relative_to_component_dir() {
         assert_eq!(super::relative_to("review/ui/x", "node_modules/@a/b"), "../../../node_modules/@a/b");
         assert_eq!(super::relative_to("review/ui/x", "review/ui/x/node_modules/@a/b"), "node_modules/@a/b");
@@ -2195,5 +2497,20 @@ mod merge_conflict_tests {
         let (id, v) = m.iter().next().unwrap();
         assert_eq!(id.scope, "remote-scope");
         assert!(v.as_ref().is_err_and(|e| e.contains("unresolved configuration conflicts")), "{v:?}");
+    }
+
+    /// whole-aspect conflicts resolved by keeping one side: legacy writes them without commas between them, and
+    /// JSON.parse rejects the result - the error names the file's line missing the comma
+    #[test]
+    fn missing_comma_points_at_the_line() {
+        let d = std::env::temp_dir().join(format!("mc-comma-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let div = "-".repeat(80);
+        std::fs::write(d.join("merge-conflict"), format!("# Resolve\n\n{div}\n[*] remote-scope/comp1\n{div}\n{{\n  \"remote-scope/a@0.0.2\": {{}}\n  \"remote-scope/b@0.0.3\": {{}}\n}}")).unwrap();
+        let m = super::load_merge_configs(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        let e = m.values().next().unwrap().as_ref().unwrap_err();
+        assert!(e.contains("merge-conflict:8:3"), "{e}");
+        assert!(e.contains("add a comma at the end of line 7 (`\"remote-scope/a@0.0.2\": {}`)"), "{e}");
     }
 }

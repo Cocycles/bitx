@@ -353,8 +353,11 @@ fn print_workspace_deps(st: &Style, deps: &Option<bit_core::config_merge::Worksp
     for (name, (from, to)) in &d.updates {
         println!("   {} workspace.jsonc  {name} {}", st.cyan("⇡"), st.dim(&format!("{from} → {to}")));
     }
-    for (name, (ours, theirs)) in &d.conflicts {
+    for (name, (ours, theirs)) in d.conflicts.iter().filter(|_| d.conflict_write_error.is_none()) {
         println!("   {} workspace.jsonc  {name} {}", st.yellow("!"), st.dim(&format!("conflict: yours {ours} · theirs {theirs} (markers written: resolve them)")));
+    }
+    if let Some(e) = &d.conflict_write_error {
+        println!("   {} {}", st.red("✗"), st.red(e));
     }
 }
 
@@ -1068,7 +1071,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         println!("   {} {}", label(if packages.is_empty() { "packages" } else { "" }), cleanup.join(" · "));
     }
     for a in &r.added {
-        println!("   {} {} {a}", label("added"), st.green("+"));
+        // a manifest dependency change carries its own sign (`+ react … (peer)`, `− lodash`, `~ clsx a → b`)
+        match a.chars().next() {
+            Some('+') => println!("   {} {}", label("package.json"), st.green(a)),
+            Some('−') => println!("   {} {}", label("package.json"), st.red(a)),
+            Some('~') => println!("   {} {}", label("package.json"), st.yellow(a)),
+            _ => println!("   {} {} {a}", label("added"), st.green("+")),
+        }
     }
     if !r.undeclared.is_empty() {
         let n = r.undeclared.len();
@@ -1419,11 +1428,150 @@ pub fn lane_create(name: &str, scope: Option<&str>, alias: Option<&str>) -> Resu
     Ok(())
 }
 
-pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) -> Result<()> {
+/// `bitx test`'s legacy flags beyond the patterns.
+#[derive(Default)]
+pub struct TestOptions {
+    pub json: bool,
+    /// only the final headline (with --json: the summary object)
+    pub summary: bool,
+    /// only the components on this env (legacy --env)
+    pub env: Option<String>,
+}
+
+/// The test groups the --env flag keeps: an env group whose env is the given id (with or without its version).
+fn env_filter(groups: Vec<bit_core::test_runner::Group>, env: Option<&str>) -> Vec<bit_core::test_runner::Group> {
+    let Some(env) = env else { return groups };
+    let bare = |s: &str| s.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i.to_string()).unwrap_or_else(|| s.to_string());
+    groups.into_iter().filter(|g| g.label == env || bare(&g.label) == bare(env)).collect()
+}
+
+/// `bitx test --json` (legacy TestCmd.json): the testers' output silenced, and per env run legacy's
+/// `{ data: { components: [{ componentId, results, errors }], errors } }` (`[]` with nothing to test); with --summary
+/// the aggregated totals instead. Exit code 1 when a test failed, as legacy's.
+pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
+    use serde_json::{json, Value};
+    let ws = Workspace::find(&std::env::current_dir()?)?;
+    let (groups, selected) = bit_core::test_runner::plan_selected(&ws, args, unmodified)?;
+    let groups = env_filter(groups, opts.env.as_deref());
+    if groups.is_empty() && (selected.is_empty() || !opts.summary) {
+        println!("[]");
+        return Ok(());
+    }
+    if groups.iter().any(|g| matches!(g.runner, bit_core::test_runner::Runner::Jest { .. })) {
+        // (compile errors are the run's: legacy's json shows only the results)
+        let _ = bit_core::compile::compile(&ws, &[], false);
+    }
+    let mut failed = false;
+    let mut out: Vec<Value> = Vec::new();
+    // (summary: per env, its components and the error that kept it from running)
+    let mut env_errors: Vec<Value> = Vec::new();
+    let mut affected: Vec<String> = Vec::new();
+    let mut file_results: Vec<bit_core::test_runner::FileResult> = Vec::new();
+    let results_file = std::env::temp_dir().join(format!("bitx-test-results-{}.json", std::process::id()));
+    for g in &groups {
+        let ids: Vec<String> = g.components.iter().map(|c| c.id.to_string()).collect();
+        if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
+            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": why } }));
+            env_errors.push(json!({ "envId": g.label, "message": why }));
+            affected.extend(ids);
+            continue;
+        }
+        let _ = std::fs::remove_file(&results_file);
+        let ran = bit_core::test_runner::run_legacy_json(&ws, g, junit.is_some().then_some(results_file.as_path()));
+        if junit.is_some() {
+            file_results.extend(std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default());
+            let _ = std::fs::remove_file(&results_file);
+        }
+        match ran {
+            Ok((ok, tests, output)) => {
+                failed |= !ok;
+                let components: Vec<Value> = match tests {
+                    Some(t) => t["components"].as_array().cloned().unwrap_or_default(),
+                    // a runner without per-test results (a package's test script, a core env's): each component with
+                    // its pass/fail as one result
+                    None => g
+                        .components
+                        .iter()
+                        .map(|c| {
+                            let errors = if ok { json!([]) } else { json!([{ "message": output.trim() }]) };
+                            json!({ "componentId": c.id.to_string(), "results": { "testFiles": [], "success": ok }, "errors": errors })
+                        })
+                        .collect(),
+                };
+                let errors: Vec<Value> = components.iter().flat_map(|c| c["errors"].as_array().cloned().unwrap_or_default()).collect();
+                out.push(json!({ "data": { "components": components, "errors": errors } }));
+            }
+            Err(e) => {
+                failed = true;
+                out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": format!("{e:#}") } }));
+                env_errors.push(json!({ "envId": g.label, "message": format!("{e:#}") }));
+                affected.extend(ids);
+            }
+        }
+    }
+    if let Some(path) = junit {
+        std::fs::write(path, bit_core::test_runner::junit_xml(&groups, &file_results, &ws.root))?;
+    }
+    if opts.summary {
+        // legacy aggregateTestResults: a component with test files or errors is tested
+        let mut with_tests: Vec<Value> = Vec::new();
+        for c in out.iter().flat_map(|e| e["data"]["components"].as_array().cloned().unwrap_or_default()) {
+            let files = c["results"]["testFiles"].as_array().cloned().unwrap_or_default();
+            let errs = c["errors"].as_array().map(|a| a.len()).unwrap_or(0);
+            if files.is_empty() && errs == 0 {
+                continue;
+            }
+            let sum = |k: &str| files.iter().map(|f| f[k].as_u64().unwrap_or(0)).sum::<u64>();
+            let has_error = errs > 0 || files.iter().any(|f| !f["error"].is_null());
+            let id = c["componentId"].as_str().unwrap_or_default();
+            let id = id.rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i).unwrap_or(id);
+            with_tests.push(json!({ "id": id, "passed": sum("pass"), "failed": sum("failed"), "pending": sum("pending"), "hasError": has_error }));
+        }
+        let tested: std::collections::HashSet<String> = with_tests.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
+        let strip = |id: &bit_core::models::ComponentId| id.to_string().rsplit_once('@').filter(|(i, _)| !i.is_empty()).map(|(i, _)| i.to_string()).unwrap_or_else(|| id.to_string());
+        let mut without: Vec<String> = Vec::new();
+        let mut by_env_error: Vec<String> = Vec::new();
+        for id in selected.iter().map(strip) {
+            if tested.contains(&id) {
+                continue;
+            }
+            if affected.iter().any(|a| a.rsplit_once('@').map(|(i, _)| i).unwrap_or(a) == id) {
+                by_env_error.push(id);
+            } else {
+                without.push(id);
+            }
+        }
+        let total = |k: &str| with_tests.iter().map(|c| c[k].as_u64().unwrap_or(0)).sum::<u64>();
+        let summary = json!({
+            "totals": {
+                "totalComponents": selected.len(),
+                "tested": with_tests.len(),
+                "withoutTests": without.len(),
+                "affectedByEnvError": by_env_error.len(),
+                "testsPassed": total("passed"),
+                "testsFailed": total("failed"),
+                "testsPending": total("pending"),
+            },
+            "componentsWithTests": with_tests,
+            "componentsWithoutTests": without,
+            "componentsAffectedByEnvError": by_env_error,
+            "envErrors": env_errors,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let started = Instant::now();
-    let groups = bit_core::test_runner::plan(&ws, args, unmodified)?;
+    let groups = env_filter(bit_core::test_runner::plan(&ws, args, unmodified)?, opts.env.as_deref());
     if groups.is_empty() {
         if args.is_empty() && !unmodified {
             println!(" {} no new or modified components with tests  {}", st.dim("·"), st.dim(bit_core::cmds!("({BIT} test -u tests every component)")));
@@ -1452,11 +1600,13 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) 
         if ci && !matches!(g.runner, bit_core::test_runner::Runner::Unsupported(_)) {
             bit_core::ci_format::group(&format!("{} · {n} component{} · {specs} spec file{}", g.label, if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" }));
         }
-        match &g.runner {
-            bit_core::test_runner::Runner::Unsupported(why) => {
-                results.push((g.label.clone(), n, None, why.clone()));
-                continue;
-            }
+        if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
+            results.push((g.label.clone(), n, None, why.clone()));
+            continue;
+        }
+        // (--summary: no tester output, only the headline after)
+        if !opts.summary { match &g.runner {
+            bit_core::test_runner::Runner::Unsupported(_) => {}
             bit_core::test_runner::Runner::Vitest { .. } => {
                 println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(&format!("vitest · {n} component{} · {specs} spec file{}", if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" })));
             }
@@ -1476,9 +1626,10 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>) 
             bit_core::test_runner::Runner::EnvTester { .. } => {
                 println!("\n {} {}  {}", st.cyan("▸"), st.bold(&g.label), st.dim(&format!("the env's own tester · {n} component{} · {specs} spec file{}", if n == 1 { "" } else { "s" }, if specs == 1 { "" } else { "s" })));
             }
-        }
+        } }
         let _ = std::fs::remove_file(&results_file);
-        let ok = bit_core::test_runner::run(&ws, g, (junit.is_some() || ci).then_some(results_file.as_path()))?;
+        let results_at = (junit.is_some() || ci).then_some(results_file.as_path());
+        let ok = if opts.summary { bit_core::test_runner::run_captured(&ws, g, results_at)?.0 } else { bit_core::test_runner::run(&ws, g, results_at)? };
         if junit.is_some() || ci {
             let read = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default();
             if ci {
@@ -2273,6 +2424,77 @@ pub fn tag_from_scope(data: &str, opts: &bit_core::from_scope::TagFromScopeOptio
     Ok(())
 }
 
+/// `bitx _merge-lane <from> [to]` (legacy's private MergeLaneFromScopeCmd, what Bit Cloud's change requests run):
+/// `--json` prints legacy's `data` (`mergedNow`, `mergedPreviously`, ...) or, when the merge fails, `{ code: 1,
+/// error }` with exit code 1 - only that JSON on stdout. Without it, legacy's report.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<String>, title: Option<String>, title_base64: Option<String>, push: bool, build: bool, partial: bool, keep_readme: bool, no_squash: bool, include_deps: bool, json: bool) -> Result<()> {
+    use base64::Engine;
+    if include_deps && pattern.is_none() {
+        anyhow::bail!("\"--include-deps\" flag is relevant only for --pattern flag");
+    }
+    // (legacy's report checks it; its --json handler goes on and fails merging main into main)
+    if !json && from == "main" && to.is_none() {
+        anyhow::bail!("to merge from the main lane, specify the target lane");
+    }
+    let decoded = match title_base64 {
+        Some(t) => Some(String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(t.trim()).map_err(|e| anyhow::anyhow!("--title-base64: {e}"))?).into_owned()),
+        None => None,
+    };
+    // legacy's --json handler doesn't pass the title on (the report does)
+    let snap_message = if json { None } else { decoded.or(title) };
+    // (nor --build)
+    let build = build && !json;
+    let opts = bit_core::merge_lane_scope::MergeFromScopeOptions { from: from.to_string(), to: to.map(String::from), pattern, push, keep_readme, no_squash, include_deps, snap_message, build, partial };
+    let run = || -> Result<bit_core::merge_lane_scope::MergeFromScopeResult> {
+        let scope = std::env::current_dir()?;
+        bit_core::merge_lane_scope::merge_from_scope(&scope, &Remote::new(), &opts)
+    };
+    if json {
+        use std::io::Write;
+        let (value, code) = match run() {
+            Ok(r) => (r.to_json(), 0),
+            Err(e) => (bit_core::merge_lane_scope::error_json(&format!("{e:#}")), 1),
+        };
+        // legacy: JSON.stringify(data, null, 2), nothing after it
+        let mut out = std::io::stdout().lock();
+        out.write_all(bit_core::json::stringify_indent(&value, 2)?.as_bytes())?;
+        out.flush()?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    let r = run()?;
+    let st = Style::detect();
+    let to_name = to.unwrap_or("main");
+    let mut blocks: Vec<String> = Vec::new();
+    if !r.merged_now.is_empty() {
+        blocks.push(format!("{}\n{}", st.green(&format!("successfully merged {} components from {from} to {to_name}", r.merged_now.len())), r.merged_now.join("\n")));
+    }
+    if !r.snapped_ids.is_empty() {
+        blocks.push(format!("{}{}", st.bold(&format!("the following {} components were snapped\n", r.snapped_ids.len())), r.snapped_ids.join("\n")));
+    }
+    if !r.auto_snapped_ids.is_empty() {
+        blocks.push(format!("{}{}", st.bold(&format!("the following {} components were auto snapped\n", r.auto_snapped_ids.len())), r.auto_snapped_ids.join("\n")));
+    }
+    if !r.unmerged.is_empty() {
+        blocks.push(format!("{}\n{}", st.bold(&format!("the following {} components were not merged", r.unmerged.len())), r.unmerged.iter().map(|(id, reason)| format!("{id} ({reason})")).collect::<Vec<_>>().join("\n")));
+    }
+    if !r.conflicts.is_empty() {
+        let list: Vec<String> = r.conflicts.iter().map(|c| format!("{} (files: {}) (config: {})", c.id, if c.files.is_empty() { "N/A".to_string() } else { c.files.join(", ") }, c.config)).collect();
+        blocks.push(format!("{}\n{}", st.bold(&format!("the following {} components have conflicts, the merge was not completed", r.conflicts.len())), list.join("\n")));
+    }
+    if let Some(e) = &r.merge_snap_error {
+        blocks.push(format!("{}\n{}", st.bold("the following error was thrown while snapping the components:"), st.red(e)));
+    }
+    if let Some(e) = r.export.as_ref().filter(|e| !e.exported.is_empty()) {
+        blocks.push(format!("{}\n{}", st.bold(&format!("successfully exported {} components", e.exported.len())), e.exported.join("\n")));
+    }
+    println!("{}", blocks.join("\n\n"));
+    Ok(())
+}
+
 fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
     if let Some(p) = path {
         std::fs::write(p, serde_json::to_string(&serde_json::json!({ "exitCode": code }))?)?;
@@ -2324,7 +2546,11 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     // crates, Python projects, Java modules: each built on its own by its core env (wheel, jar, cargo build)
     let core_env = |e: &bit_core::workspace::BitMapEntry| bit_core::core_envs::for_dir(&ws.root, &ws.root.join(e.root_dir()));
     let (core, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = selected.iter().copied().partition(|e| core_env(e).is_some());
-    let out = dir.unwrap_or_else(|| ws.root.join("build"));
+    // (manifest mode: a repo's own build/ folder is often its output or source - the env pipeline's goes with the
+    // other tools' caches)
+    // outside the workspace's own files, as legacy builds in its capsules (a build/ there showed in git, in searches and
+    // to tools scanning the workspace); `--dir build` puts it where it was
+    let out = dir.unwrap_or_else(|| if ws.is_manifest_mode() { ws.root.join("node_modules").join(".cache").join("bitx").join("build") } else { bit_core::build_pipeline::capsules_root(&ws).join("build") });
     let started = Instant::now();
     let mut failed = 0;
     let mut header_printed = false;
@@ -2347,6 +2573,86 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
         };
         // (one isolated build: what CI and Ripple build, reusing what the repository compiled)
         env.build(&ws, &dirs, &out, &mut report)?;
+    }
+    // manifest mode: a package with its own build script builds with it, as its repo does (then its own test script,
+    // unless --skip-tests); the rest through their envs
+    let (scripted, js): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
+        js.into_iter().partition(|e| bit_core::package_script::script(&ws.root.join(e.root_dir()), "build").is_some())
+    } else {
+        (Vec::new(), js)
+    };
+    // a package that isn't published and has no build script - the repo's own tooling (a build helper, test utils) -
+    // has nothing to build, as `pnpm -r build` skips it; a published one without a script builds through its env
+    let (js, unbuilt): (Vec<&bit_core::workspace::BitMapEntry>, Vec<&bit_core::workspace::BitMapEntry>) = if ws.is_manifest_mode() {
+        js.into_iter().partition(|e| {
+            std::fs::read(ws.root.join(e.root_dir()).join("package.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_none_or(|pj| bit_core::workspace::manifest::publishes(&pj))
+        })
+    } else {
+        (js, Vec::new())
+    };
+    if !unbuilt.is_empty() {
+        let names: Vec<&str> = unbuilt.iter().map(|e| e.root_dir()).collect();
+        let shown = if names.len() > 4 { format!("{} and {} more", names[..4].join(", "), names.len() - 4) } else { names.join(", ") };
+        println!(" {} {}", st.dim("·"), st.dim(&format!("nothing to build in {shown}: not published, no build script")));
+    }
+    if !scripted.is_empty() {
+        let n = scripted.len();
+        println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{n} package{} with its own build script, run as npm runs it", if n == 1 { "" } else { "s" })));
+        let dirs: Vec<PathBuf> = scripted.iter().map(|e| ws.root.join(e.root_dir())).collect();
+        let jobs = bit_core::package_script::jobs();
+        let root = ws.root.clone();
+        // each package: its build, then its test unless --skip-tests (a failed build skips its test); several at once
+        let run_package = |dir: &std::path::Path| -> Vec<(&'static str, String, Result<bit_core::package_script::ScriptRun>)> {
+            let mut out = Vec::new();
+            let mut steps = vec!["build"];
+            if !skip_tests && bit_core::package_script::script(dir, "test").is_some() {
+                steps.push("test");
+            }
+            for step in steps {
+                let line = bit_core::package_script::script(dir, step).unwrap_or_default();
+                let r = bit_core::package_script::run(&root, dir, step);
+                let ok = r.as_ref().is_ok_and(|r| r.ok);
+                out.push((step, line, r));
+                if !ok {
+                    break;
+                }
+            }
+            out
+        };
+        let prog = crate::progress_view::Progress::start(&format!("build · {jobs} at once"));
+        bit_core::progress::phase("package scripts", dirs.len());
+        // what passed shows as it finishes (above the live line); what failed, with its output, after
+        let mut lines: Vec<String> = Vec::new();
+        bit_core::package_script::run_parallel(&dirs, jobs, run_package, |dir, results| {
+            let rel = dir.strip_prefix(&ws.root).unwrap_or(dir).display().to_string();
+            let rel = if rel.is_empty() { ".".to_string() } else { rel };
+            bit_core::progress::tick();
+            for (step, line, r) in results {
+                match r {
+                    Ok(r) if r.ok => bit_core::progress::step(format!("{rel:<32} {step}: {line}"), Some(r.took)),
+                    Ok(r) => {
+                        lines.push(format!("   {} {:<32} {}", st.red("✖"), rel, st.dim(&format!("{step}: {line} · {:.1}s", r.took.as_secs_f64()))));
+                        {
+                            let out: Vec<&str> = r.output.lines().collect();
+                            for l in &out[out.len().saturating_sub(30)..] {
+                                lines.push(format!("     {}", st.dim(l)));
+                            }
+                            if !(loose && step == "test") {
+                                failed += 1;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        lines.push(format!("   {} {:<32} {}", st.red("✖"), rel, st.dim(&format!("{step}: {e:#}"))));
+                        failed += 1;
+                    }
+                }
+            }
+        });
+        prog.finish();
+        for l in lines {
+            println!("{l}");
+        }
     }
     if !js.is_empty() {
         header();
@@ -2402,8 +2708,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
             anyhow::bail!("{}", bit_core::local_build::condense_for_terminal(&msg));
         }
-        // (no core env components: the pipeline's summary is the build's)
-        if core.is_empty() {
+        // (no core env components, no package built by its own script: the pipeline's summary is the build's)
+        if core.is_empty() && scripted.is_empty() {
             if !compact {
                 println!(" {} {}", st.green("✓"), summary);
             }
@@ -2412,7 +2718,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     }
     println!(" {} {}", if failed == 0 { st.green("✓") } else { st.red("✖") }, st.dim(&crate::progress_view::duration(started.elapsed())));
     if failed > 0 {
-        anyhow::bail!("{failed} component(s) failed to build on their own");
+        anyhow::bail!("{failed} component(s) failed to build");
     }
     Ok(())
 }

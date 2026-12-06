@@ -1,0 +1,192 @@
+//! A package's own npm script (`build`, `test`), run as `npm run <name>` runs it: its `pre<name>` and `post<name>`
+//! around it, in the package's folder, with node_modules/.bin of that folder and the ones above it on PATH, and npm's
+//! lifecycle variables set. Manifest mode builds a package with the script its repo already uses (tsup, tsdx, vite,
+//! tsc …) instead of a Bit env's compiler: a repo adopting Bit keeps building exactly as it did.
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde_json::Value;
+
+/// The package.json's script `name`, when it has one
+pub fn script(dir: &Path, name: &str) -> Option<String> {
+    let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+    pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
+}
+
+/// One script run: whether it passed, its output (stdout then stderr, per step), how long it took
+pub struct ScriptRun {
+    pub ok: bool,
+    pub output: String,
+    pub took: Duration,
+}
+
+/// Runs `pre<name>`, `<name>` and `post<name>` (those the package has) in `dir`, stopping at the first that fails.
+/// No terminal input: a tool that watches when it has one (vitest) runs once.
+pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
+    let started = Instant::now();
+    let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let path = crate::test_runner::script_path(root, dir)?;
+    let mut output = String::new();
+    let mut ok = true;
+    for step in [format!("pre{name}"), name.to_string(), format!("post{name}")] {
+        let Some(line) = pj["scripts"][&step].as_str().filter(|s| !s.trim().is_empty()) else { continue };
+        output.push_str(&format!("> {step}: {line}\n"));
+        let mut cmd = crate::platform::shell(line);
+        cmd.current_dir(dir)
+            .env("PATH", &path)
+            .env("npm_lifecycle_event", &step)
+            .env("npm_lifecycle_script", line)
+            .env("npm_package_name", pj["name"].as_str().unwrap_or(""))
+            .env("npm_package_version", pj["version"].as_str().unwrap_or(""))
+            .env("npm_package_json", dir.join("package.json"))
+            .stdin(std::process::Stdio::null());
+        let out = cmd.output()?;
+        output.push_str(&String::from_utf8_lossy(&out.stdout));
+        output.push_str(&String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() {
+            ok = false;
+            break;
+        }
+    }
+    Ok(ScriptRun { ok, output, took: started.elapsed() })
+}
+
+/// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any
+/// dependency field)
+fn workspace_deps(dirs: &[std::path::PathBuf]) -> Vec<Vec<usize>> {
+    let read = |d: &std::path::PathBuf| std::fs::read(d.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    let pjs: Vec<Value> = dirs.iter().map(read).collect();
+    let names: Vec<Option<&str>> = pjs.iter().map(|p| p["name"].as_str()).collect();
+    pjs.iter()
+        .enumerate()
+        .map(|(i, pj)| {
+            let mut d: Vec<usize> = Vec::new();
+            for f in ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"] {
+                for k in pj[f].as_object().into_iter().flat_map(|o| o.keys()) {
+                    if let Some(j) = names.iter().position(|n| *n == Some(k.as_str())).filter(|j| *j != i && !d.contains(j)) {
+                        d.push(j);
+                    }
+                }
+            }
+            d
+        })
+        .collect()
+}
+
+/// How many package scripts run at once: `BITX_BUILD_JOBS`, else 4 (pnpm's workspace concurrency), at most the CPUs
+pub fn jobs() -> usize {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    std::env::var("BITX_BUILD_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or_else(|| 4.min(cpus))
+}
+
+/// Runs `work` for each of `dirs`, up to `jobs` at once, a package starting once the workspace packages it depends on
+/// are done (a failure doesn't hold back the others: their own build reports what's missing); `done` gets each result
+/// as it finishes, in this thread
+pub fn run_parallel<T: Send>(dirs: &[std::path::PathBuf], jobs: usize, work: impl Fn(&std::path::Path) -> T + Sync, mut done: impl FnMut(&std::path::Path, T)) {
+    let deps = workspace_deps(dirs);
+    let n = dirs.len();
+    let mut finished = vec![false; n];
+    let mut started = vec![false; n];
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, T)>();
+    std::thread::scope(|scope| {
+        let mut running = 0usize;
+        let mut finished_count = 0usize;
+        while finished_count < n {
+            // what's ready - all its dependencies finished; a cycle: the first one left
+            let mut ready: Vec<usize> = (0..n).filter(|i| !started[*i] && deps[*i].iter().all(|j| finished[*j])).collect();
+            if ready.is_empty() && running == 0 {
+                ready = (0..n).filter(|i| !started[*i]).take(1).collect();
+            }
+            for i in ready {
+                if running >= jobs.max(1) {
+                    break;
+                }
+                started[i] = true;
+                running += 1;
+                let tx = tx.clone();
+                let dir = &dirs[i];
+                let work = &work;
+                scope.spawn(move || {
+                    let r = work(dir);
+                    let _ = tx.send((i, r));
+                });
+            }
+            let Ok((i, r)) = rx.recv() else { break };
+            running -= 1;
+            finished[i] = true;
+            finished_count += 1;
+            done(&dirs[i], r);
+        }
+    });
+}
+
+/// `dirs` (package folders) ordered so a package comes after the workspace packages it depends on (by package.json
+/// name, in any dependency field) - a cycle keeps the remaining ones in the order given
+pub fn dependency_order(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let deps = workspace_deps(dirs);
+    let mut done = vec![false; dirs.len()];
+    let mut out = Vec::new();
+    while out.len() < dirs.len() {
+        let ready: Vec<usize> = (0..dirs.len()).filter(|i| !done[*i] && deps[*i].iter().all(|j| done[*j])).collect();
+        // a cycle: the first one left goes next
+        let next = if ready.is_empty() { (0..dirs.len()).filter(|i| !done[*i]).take(1).collect() } else { ready };
+        for i in next {
+            done[i] = true;
+            out.push(dirs[i].clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_package_comes_after_its_workspace_dependencies() {
+        let tmp = std::env::temp_dir().join(format!("bitx-pkg-order-{}", std::process::id()));
+        let w = |d: &str, pj: &str| {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+            std::fs::write(tmp.join(d).join("package.json"), pj).unwrap();
+        };
+        w("app", r#"{ "name": "app", "dependencies": { "ui": "workspace:*", "react": "^19" } }"#);
+        w("ui", r#"{ "name": "ui", "dependencies": { "core": "workspace:*" } }"#);
+        w("core", r#"{ "name": "core" }"#);
+        let order = dependency_order(&[tmp.join("app"), tmp.join("ui"), tmp.join("core")]);
+        let names: Vec<String> = order.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["core", "ui", "app"]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parallel_runs_respect_the_dependency_order() {
+        let tmp = std::env::temp_dir().join(format!("bitx-pkg-par-{}", std::process::id()));
+        let w = |d: &str, pj: &str| {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+            std::fs::write(tmp.join(d).join("package.json"), pj).unwrap();
+        };
+        w("app", r#"{ "name": "app", "dependencies": { "ui": "workspace:*" } }"#);
+        w("ui", r#"{ "name": "ui", "dependencies": { "core": "workspace:*" } }"#);
+        w("core", r#"{ "name": "core" }"#);
+        w("other", r#"{ "name": "other" }"#);
+        let dirs = [tmp.join("app"), tmp.join("ui"), tmp.join("core"), tmp.join("other")];
+        let mut order = Vec::new();
+        run_parallel(&dirs, 4, |d| { std::thread::sleep(std::time::Duration::from_millis(20)); d.file_name().unwrap().to_string_lossy().into_owned() }, |_, name| order.push(name));
+        let pos = |n: &str| order.iter().position(|x| x == n).unwrap();
+        assert!(pos("core") < pos("ui") && pos("ui") < pos("app"), "{order:?}");
+        assert_eq!(order.len(), 4);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_and_post_scripts_run_around_it_and_a_failure_stops() {
+        let tmp = std::env::temp_dir().join(format!("bitx-pkg-script-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{ "name": "p", "scripts": { "prebuild": "echo one", "build": "echo two && exit 3", "postbuild": "echo three" } }"#).unwrap();
+        let r = run(&tmp, &tmp, "build").unwrap();
+        assert!(!r.ok);
+        assert!(r.output.contains("one") && r.output.contains("two") && !r.output.contains("three\n"), "{}", r.output);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

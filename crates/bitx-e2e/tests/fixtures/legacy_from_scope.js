@@ -4,6 +4,9 @@
 // APIs they call, which legacy still ships - without the build: the Versions as legacy records them before it.
 //   node legacy_from_scope.js update-dependencies <bare-scope> '<json>' [--tag] [--lane <id>]
 //   node legacy_from_scope.js tag <bare-scope> '<json>' [<release type>]
+//   node legacy_from_scope.js merge-lane <bare-scope> <from-lane> <to-lane> [--pattern <p>] [--no-squash] [--include-deps]
+//     [--title <t>]: `_merge-lane`'s mergeFromScope (merge-lanes.main.runtime.ts before #9658) on MergeLanesMain.mergeLane,
+//     without the push; prints its `--json` data (or `{ code: 1, error }`)
 const path = require('path');
 const BIT = path.join(process.env.BITX_LEGACY_BIT, 'node_modules/@teambit');
 const req = (m) => require(path.join(BIT, m));
@@ -112,11 +115,60 @@ async function tagFromScope(harmony, data, release) {
   return results.taggedComponents.map((c) => ({ id: c.id.toStringWithoutVersion(), version: c.version }));
 }
 
+async function mergeLaneFromScope(harmony, fromLane, toLane, flags) {
+  const mergeLanes = harmony.get('teambit.lanes/merge-lanes');
+  const lanes = harmony.get('teambit.lanes/lanes');
+  const scope = harmony.get('teambit.scope/scope');
+  const { LaneId, DEFAULT_LANE } = req('lane-id');
+  const { compIsAlreadyMergedMsg } = req('merging');
+  const flag = (name) => {
+    const i = flags.indexOf(name);
+    return i >= 0 ? flags[i + 1] : undefined;
+  };
+  const options = {
+    pattern: flag('--pattern'),
+    noSquash: flags.includes('--no-squash'),
+    includeDeps: flags.includes('--include-deps'),
+    keepReadme: flags.includes('--keep-readme'),
+    snapMessage: flag('--title'),
+  };
+  try {
+    const fromLaneId = await lanes.parseLaneId(fromLane);
+    const toLaneId = toLane === DEFAULT_LANE ? lanes.getDefaultLaneId() : LaneId.parse(toLane);
+    Object.assign(options, {
+      mergeStrategy: 'manual',
+      excludeNonLaneComps: true,
+      skipDependencyInstallation: true,
+      shouldIncludeUpdateDependents: toLaneId.isDefault(),
+      throwIfNotUpToDate: !fromLaneId.isDefault(),
+      fetchCurrent: true,
+    });
+    scope.legacyScope.setCurrentLaneId(toLaneId);
+    const { mergeResults, conflicts, mergedSuccessfullyIds } = await mergeLanes.mergeLane(fromLaneId, toLaneId, options);
+    const { mergeSnapResults, failedComponents } = mergeResults;
+    return {
+      mergedNow: mergedSuccessfullyIds.map((id) => id.toString()),
+      mergedPreviously: (failedComponents || []).filter((c) => c.unchangedMessage === compIsAlreadyMergedMsg).map((c) => c.id.toString()),
+      exportResult: { exported: [] },
+      unmerged: (failedComponents || []).map((c) => ({ id: c.id.toString(), reason: c.unchangedMessage })),
+      conflicts: conflicts.map(({ id, ...rest }) => ({ id: id.toString(), ...rest })),
+      snappedIds: (mergeSnapResults?.snappedComponents || []).map((c) => c.id.toString()),
+      autoSnappedIds: (mergeSnapResults?.autoSnappedResults || []).map((c) => c.component.id.toString()),
+      exportedIds: [],
+    };
+  } catch (err) {
+    return { code: 1, error: err.message };
+  }
+}
+
 (async () => {
   const [mode, scopeDir, data, ...rest] = process.argv.slice(2);
   process.chdir(scopeDir);
   const harmony = await req('bit').loadBit(scopeDir);
-  const out = mode === 'tag' ? await tagFromScope(harmony, data, rest[0]) : await updateDependencies(harmony, data, rest);
+  let out;
+  if (mode === 'tag') out = await tagFromScope(harmony, data, rest[0]);
+  else if (mode === 'merge-lane') out = await mergeLaneFromScope(harmony, data, rest[0], rest.slice(1));
+  else out = await updateDependencies(harmony, data, rest);
   console.log('LEGACY-RESULT ' + JSON.stringify(out));
   process.exit(0);
 })().catch((e) => {

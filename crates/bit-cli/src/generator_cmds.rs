@@ -22,15 +22,43 @@ fn friendly(aspect_id: &str) -> String {
     last.split('-').filter(|p| !p.is_empty()).map(|p| p[..1].to_uppercase() + &p[1..]).collect::<Vec<_>>().join(" ")
 }
 
+/// The configured generator envs not installed yet, installed first (legacy loads them for templates and create,
+/// importing what the workspace lacks); best effort - an env that still can't load is left out with a warning.
+fn ensure_generator_envs(ws: &Workspace) {
+    let missing = bit_core::generator::missing_envs(ws);
+    if missing.is_empty() {
+        return;
+    }
+    let prog = crate::progress_view::Progress::start(&format!("installing the generator env{} {}", if missing.len() == 1 { "" } else { "s" }, missing.join(", ")));
+    let r = bit_core::install::install(ws, &bit_core::remote::Remote::new(), false, false, false, false);
+    prog.finish();
+    if let Err(e) = r {
+        eprintln!(" · installing the generator envs failed: {e:#}");
+    }
+}
+
 pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?).ok();
     let st = Style::detect();
+    if let Some(ws) = ws.as_ref() {
+        ensure_generator_envs(ws);
+    }
     let prog = crate::progress_view::Progress::start("templates");
     let r = bit_core::generator::templates(ws.as_ref(), aspect);
     prog.finish();
     let list: Vec<TemplateInfo> = r?.into_iter().filter(|t| show_all || !t.hidden).collect();
     if as_json {
-        let out: Vec<_> = list.iter().map(|t| json!({ "aspectId": t.aspect_id, "titlePrefix": t.title, "name": t.name, "description": t.description, "hidden": t.hidden, "env": t.env })).collect();
+        let out: Vec<_> = list
+            .iter()
+            .map(|t| {
+                let mut v = json!({ "aspectId": t.aspect_id, "titlePrefix": t.title, "name": t.name, "description": t.description, "hidden": t.hidden, "env": t.env });
+                // (legacy spreads the template object: the key is there when the template sets it)
+                if let Some(i) = t.install_missing_dependencies {
+                    v["installMissingDependencies"] = json!(i);
+                }
+                v
+            })
+            .collect();
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -69,6 +97,7 @@ pub fn templates(aspect: Option<&str>, show_all: bool, as_json: bool) -> Result<
 pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
+    ensure_generator_envs(&ws);
     let prog = crate::progress_view::Progress::start("create");
     let r = bit_core::generator::create(&ws, template, names, &opts);
     prog.finish();
@@ -84,6 +113,9 @@ pub fn create(template: &str, names: &[String], opts: CreateOptions) -> Result<(
             None => println!("     {} {}", label("env"), st.dim("the workspace's default")),
         }
         println!("     {} {}", label("package"), c.package);
+    }
+    if let Some(file) = &r.workspace_declared {
+        println!("\n   {} {}", st.dim("·"), st.dim(&format!("the repo is a workspace now: {file} lists packages/* (your package manager installs it too; the root package stays a component)")));
     }
     println!();
     // a core env's component (Python, Rust, Java): nothing to link or install for it - its own tool builds it

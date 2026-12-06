@@ -468,6 +468,7 @@ fn two_unrelated_lanes() -> TwoLanes {
     fs::remove_dir_all(&a.ws).unwrap();
     fs::create_dir_all(&a.ws).unwrap();
     a.bit(&format!("init --bitmap --default-scope {R}"));
+    a.disable_missing_manually_configured_packages_issue();
     a.remote(R);
     a.bit("lane create lane-b");
     populate(&a, 1, "lane-b");

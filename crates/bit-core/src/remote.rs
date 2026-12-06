@@ -83,18 +83,19 @@ impl GlobalConfig {
         self.login_token().map(|t| (t, TokenSource::Login))
     }
 
-    /// The token `bitx login` saved (the config file's `user.token`, the OS store, the legacy CLI's) - never the
-    /// environment's.
+    /// The token `bitx login` saved (the config file's `user.token`, the OS store), else the legacy CLI's login -
+    /// never the environment's.
     pub fn login_token(&self) -> Option<String> {
-        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from).or_else(crate::keychain::token).or_else(|| {
-            // the store off (it's opt-in: see keychain.rs) after an import moved the token into it: the legacy CLI's
-            // copy, which the import leaves - no store read, no keychain prompt
-            if crate::keychain::enabled() {
-                return None;
-            }
-            let legacy = Self::legacy_dir().join("config").join("config.json");
-            std::fs::read(legacy).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["user.token"].as_str().map(String::from)).filter(|t| !t.is_empty())
-        })
+        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from).or_else(crate::keychain::token).or_else(Self::legacy_token)
+    }
+
+    /// The legacy CLI's login: `user.token` in its config file, read on every use while bitx has no token of its own
+    /// (the config was imported once, before that login perhaps; or the store is off after the import moved the
+    /// token into it). Read only: the legacy CLI's files are never written. (`BIT_GLOBALS_DIR`: one directory for
+    /// both, the file bitx's own config already read.)
+    fn legacy_token() -> Option<String> {
+        let legacy = Self::legacy_dir().join("config").join("config.json");
+        std::fs::read(legacy).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v[TOKEN_KEY].as_str().map(String::from)).filter(|t| !t.is_empty())
     }
 
     /// Every key and value in the file (as the legacy CLI stores them, all strings).

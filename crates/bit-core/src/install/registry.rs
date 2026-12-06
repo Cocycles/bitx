@@ -290,6 +290,35 @@ fn retry_after_note<B>(resp: &ureq::http::Response<B>) -> String {
     resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()).map(|s| format!(" (retry after {s} s)")).unwrap_or_default()
 }
 
+/// Why bit.cloud's registry answered 404 (or 400) to a request without a token: its private packages answer so to
+/// anyone not logged in.
+fn not_logged_in_hint() -> String {
+    format!("not logged in to bit.cloud: its private packages answer 404 - run \"{BIT} login\", or set BIT_CLOUD_TOKEN")
+}
+
+/// Whether `url` is on bit.cloud's registry (node-registry.bit.cloud, or the configured bit registry).
+fn on_bit_registry(url: &str) -> bool {
+    [bit_registry(), BIT_REGISTRY.to_string()].iter().any(|b| url.strip_prefix(b.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+/// `{url} responded with HTTP {status}`, with [`not_logged_in_hint`] when it's bit.cloud's registry answering 404 or
+/// 400 to a request that carried no token (`sent_auth`: an Authorization header went with it).
+fn status_error<B>(url: &str, resp: &ureq::http::Response<B>, sent_auth: bool) -> anyhow::Error {
+    let code = resp.status().as_u16();
+    let hint = if !sent_auth && (code == 404 || code == 400) && on_bit_registry(url) { format!("; {}", not_logged_in_hint()) } else { String::new() };
+    anyhow!("{url} responded with HTTP {}{}{hint}", resp.status(), retry_after_note(resp))
+}
+
+/// [`not_logged_in_hint`] once, at the end, in an error that joined several requests' failures.
+fn hint_once(e: anyhow::Error) -> anyhow::Error {
+    let msg = format!("{e:#}");
+    let hint = format!("; {}", not_logged_in_hint());
+    if msg.matches(hint.as_str()).count() < 2 {
+        return e;
+    }
+    anyhow!("{}{hint}", msg.replace(hint.as_str(), ""))
+}
+
 /// One message for an install whose failures are (nearly) all connections to one host that failed below HTTP - a
 /// network that blocks the host, with hundreds of packages each listing the same error: the host, how many packages,
 /// and the registry and proxy settings bitx uses with where each came from. None when the failures are anything else.
@@ -423,6 +452,19 @@ impl Downloader {
         integrity: &str,
         accept_published: bool,
     ) -> Result<(usize, Option<String>)> {
+        self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
+    }
+
+    /// [`Self::fetch_into_store`]'s download, each fallback registry's failure joined to the first's.
+    fn fetch_into_store_from_any(
+        &self,
+        regs: &Registries,
+        store: &Store,
+        name: &str,
+        version: &str,
+        integrity: &str,
+        accept_published: bool,
+    ) -> Result<(usize, Option<String>)> {
         // a file remote's component: the tarball its scope stores, never downloaded
         if let Some(packed) = regs.scope_packages().tarball(name, version)? {
             verify(&packed.bytes, integrity)?;
@@ -454,6 +496,17 @@ impl Downloader {
             }
             r => r,
         };
+        // a tarball not at the conventional name: the registry keeps a version's key normalized but its file as
+        // published (esprima-fb's `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) -
+        // the packument's dist.tarball says where, on the same registry
+        let not_found = |e: &anyhow::Error| format!("{e:#}").contains("HTTP 404");
+        let first = match first {
+            Err(e) if not_found(&e) => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != regs.tarball_url(name, version)) {
+                Some(url) => self.fetch_from(regs, store, &registry, &url, integrity).map_err(|t| anyhow!("{e:#}; {url}: {t:#}")),
+                None => Err(e),
+            },
+            r => r,
+        };
         match first {
             Ok(n) => Ok((n, None)),
             // a recorded integrity no registry serves (recorded from a mirror): the registry's published
@@ -478,6 +531,14 @@ impl Downloader {
         }
     }
 
+/// A version's `dist.tarball` from its packument, when it's on `registry` itself (never another host: the token
+    /// sent is that registry's)
+    fn dist_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Option<String> {
+        let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+        let v = self.get_json(regs, registry, &url).ok()?;
+        v["versions"][version]["dist"]["tarball"].as_str().filter(|t| t.starts_with(registry)).map(String::from)
+    }
+
     fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {
         let url = url.to_string();
         let registry = registry.to_string();
@@ -493,8 +554,9 @@ impl Downloader {
                 return Err(anyhow!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why)));
             }
             let mut req = self.agent(&url).get(&url).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION")));
-            if let Some(h) = regs.auth_header(&url, &registry) {
-                req = req.header("Authorization", &h);
+            let auth = regs.auth_header(&url, &registry);
+            if let Some(h) = &auth {
+                req = req.header("Authorization", h);
             }
             let call = req.call();
             regs.note_connection(&url, call.is_err());
@@ -512,7 +574,7 @@ impl Downloader {
                     return Ok(bytes.len());
                 }
                 Ok(resp) => {
-                    let e = anyhow!("{url} responded with HTTP {}{}", resp.status(), retry_after_note(&resp));
+                    let e = status_error(&url, &resp, auth.is_some());
                     // (a 404, a refused token: the same answer next time)
                     if !transient(&format!("{e:#}")) {
                         return Err(e);
@@ -564,7 +626,7 @@ impl Downloader {
         }
         let mut resp = req.call().with_context(|| format!("fetching {url}"))?;
         if !resp.status().is_success() {
-            bail!("{url} responded with HTTP {}{}", resp.status(), retry_after_note(&resp));
+            return Err(status_error(url, &resp, auth.is_some()));
         }
         let reader = std::io::BufReader::new(resp.body_mut().with_config().limit(256 * 1024 * 1024).reader());
         let slim: SlimPackument = serde_json::from_reader(reader).with_context(|| format!("reading {url}"))?;
@@ -578,7 +640,7 @@ impl Downloader {
         }
         let mut resp = req.call().with_context(|| format!("fetching {url}"))?;
         if !resp.status().is_success() {
-            bail!("{url} responded with HTTP {}{}", resp.status(), retry_after_note(&resp));
+            return Err(status_error(url, &resp, auth.is_some()));
         }
         Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
     }
@@ -590,12 +652,13 @@ impl Downloader {
     /// GET registry JSON with an explicit `accept` (full metadata carries publish times).
     pub fn get_json_as(&self, regs: &Registries, registry: &str, url: &str, accept: &str) -> Result<serde_json::Value> {
         let mut req = self.agent(url).get(url).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION"))).header("accept", accept);
-        if let Some(h) = regs.auth_header(url, registry) {
-            req = req.header("Authorization", &h);
+        let auth = regs.auth_header(url, registry);
+        if let Some(h) = &auth {
+            req = req.header("Authorization", h);
         }
         let mut resp = req.call().with_context(|| format!("fetching {url}"))?;
         if !resp.status().is_success() {
-            bail!("{url} responded with HTTP {}{}", resp.status(), retry_after_note(&resp));
+            return Err(status_error(url, &resp, auth.is_some()));
         }
         Ok(resp.body_mut().with_config().limit(256 * 1024 * 1024).read_json()?)
     }

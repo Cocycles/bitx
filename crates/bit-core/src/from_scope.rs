@@ -178,7 +178,7 @@ pub struct FromScopeReport {
     pub published: Vec<String>,
 }
 
-fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
+pub(crate) fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
     if !crate::sign::is_bare_scope(scope_dir) {
         bail!("{msg}");
     }
@@ -186,13 +186,13 @@ fn require_bare_scope(scope_dir: &Path, msg: &str) -> Result<()> {
 }
 
 /// A workspace whose local scope is the bare scope, for the imports and the export (removed after).
-struct TempWs {
-    ws: crate::workspace::Workspace,
+pub(crate) struct TempWs {
+    pub(crate) ws: crate::workspace::Workspace,
     dir: PathBuf,
 }
 
 impl TempWs {
-    fn new(scope_dir: &Path, kind: &str) -> Result<Self> {
+    pub(crate) fn new(scope_dir: &Path, kind: &str) -> Result<Self> {
         let dir = scope_dir.join("tmp").join(format!("{kind}-{}", uuid::Uuid::new_v4().simple()));
         let ws = crate::sign::build_workspace(scope_dir, &dir)?;
         Ok(Self { ws, dir })
@@ -205,7 +205,7 @@ impl Drop for TempWs {
     }
 }
 
-fn scope_name(repo: &Repository) -> String {
+pub(crate) fn scope_name(repo: &Repository) -> String {
     repo.scope_json().ok().flatten().and_then(|s| s["name"].as_str().map(String::from)).unwrap_or_default()
 }
 
@@ -265,7 +265,7 @@ fn version_or_release(v: &str) -> Result<(String, Option<String>)> {
 /// versions, as legacy's updateDependenciesVersionsOfComponent changes them: the dependency entries (with the package
 /// name the dependency-resolver data has for them), the aspects' ids, and the dependency-resolver data's component
 /// entries. Returns the dependencies it changed (`scope/name@version`).
-fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(ComponentId, String)]) -> Result<Vec<String>> {
+pub(crate) fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(ComponentId, String)]) -> Result<Vec<String>> {
     let find = |scope: &str, name: &str| updated.iter().find(|(u, _)| u.scope == scope && u.name == name).map(|(_, ver)| ver.clone());
     let key = |o: &Value| (o["scope"].as_str().unwrap_or_default().to_string(), o["name"].as_str().unwrap_or_default().to_string());
     let dr_packages: Vec<((String, String), String)> = v["extensions"]
@@ -322,24 +322,24 @@ fn apply_dep_versions(v: &mut Value, id: &ComponentId, updated: &[(ComponentId, 
 }
 
 /// A new Version being made from `base`.
-struct Planned {
-    id: ComponentId,
-    model: ModelComponent,
-    base_hash: String,
-    base: Version,
+pub(crate) struct Planned {
+    pub(crate) id: ComponentId,
+    pub(crate) model: ModelComponent,
+    pub(crate) base_hash: String,
+    pub(crate) base: Version,
     /// the tag, else the snap's hash
-    name: String,
-    tag: Option<String>,
-    hash: String,
-    value: Value,
-    changed: Vec<String>,
+    pub(crate) name: String,
+    pub(crate) tag: Option<String>,
+    pub(crate) hash: String,
+    pub(crate) value: Value,
+    pub(crate) changed: Vec<String>,
     /// the parent recorded (legacy addVersion)
-    parent: String,
+    pub(crate) parent: String,
 }
 
 /// The Version's fields a new version gets (legacy Version.fromComponent + addVersion; the same `bitx snap` sets).
 /// `batch_id`: a VersionMaker run's (`_tag`); update-dependencies saves its versions without one.
-fn new_version_fields(v: &mut Value, id: &ComponentId, log: Map<String, Value>, parent: &str, lane: Option<(&LaneId, &str)>, batch_id: Option<&str>) {
+pub(crate) fn new_version_fields(v: &mut Value, id: &ComponentId, log: Map<String, Value>, parent: &str, lane: Option<(&LaneId, &str)>, batch_id: Option<&str>) {
     let o = v.as_object_mut().expect("a Version is an object");
     o.insert("log".into(), Value::Object(log));
     o.insert("parents".into(), json!([parent]));
@@ -362,7 +362,7 @@ fn new_version_fields(v: &mut Value, id: &ComponentId, log: Map<String, Value>, 
     }
 }
 
-fn log_entry(message: &str, date: &str, username: Option<&str>, email: Option<&str>) -> Map<String, Value> {
+pub(crate) fn log_entry(message: &str, date: &str, username: Option<&str>, email: Option<&str>) -> Map<String, Value> {
     let mut log = Map::new();
     log.insert("message".into(), message.into());
     log.insert("date".into(), date.into());
@@ -377,7 +377,7 @@ fn log_entry(message: &str, date: &str, username: Option<&str>, email: Option<&s
 
 /// What the run changed in the scope, to put back when its build fails (legacy persists nothing then).
 #[derive(Default)]
-struct Undo {
+pub(crate) struct Undo {
     /// (hash, its previous compressed bytes, none: it didn't exist)
     objects: Vec<(String, Option<Vec<u8>>)>,
 }
@@ -390,7 +390,7 @@ impl Undo {
         Ok(())
     }
 
-    fn apply(&self, repo: &Repository) {
+    pub(crate) fn apply(&self, repo: &Repository) {
         for (hash, bytes) in &self.objects {
             match bytes {
                 Some(b) => {
@@ -406,7 +406,7 @@ impl Undo {
 
 /// Writes the planned Versions (with their edges) and moves the heads: the Component's on main, the Lane's on a lane
 /// (a hidden updateDependent stays hidden - legacy addVersion keeps the entry's bucket).
-fn write_versions(repo: &Repository, planned: &[Planned], edges: Vec<RawObject>, lane: Option<&Lane>, detach_head: bool, undo: &mut Undo) -> Result<()> {
+pub(crate) fn write_versions(repo: &Repository, planned: &[Planned], edges: Vec<RawObject>, lane: Option<&Lane>, detach_head: bool, undo: &mut Undo) -> Result<()> {
     let mut txn = Transaction::new();
     for p in planned {
         undo.remember(repo, &p.hash)?;
@@ -473,7 +473,7 @@ fn write_versions(repo: &Repository, planned: &[Planned], edges: Vec<RawObject>,
 }
 
 /// A LaneHistory entry (legacy updateLaneHistory: the lane's components and hidden dependents now, keyed by a new id).
-fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &LaneId, message: &str) -> Result<()> {
+pub(crate) fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &LaneId, message: &str) -> Result<()> {
     let lane = Lane::load(repo, lane_id)?.ok_or_else(|| anyhow!("the lane {lane_id} vanished"))?;
     let lv = repo.load_required(&lane.hash)?.json_value()?;
     let hist_hash = sha1_hex(format!("{}:LaneHistory", lane.hash).as_bytes());
@@ -504,7 +504,7 @@ fn add_lane_history(repo: &Repository, scope_dir: &Path, lane_id: &LaneId, messa
 
 /// The new versions built natively, as sign builds (each env's own tools, never Bit's runtime): the Versions get the
 /// build's data and status (no `modified` entry: they were made by this run).
-fn build(scope_dir: &Path, remote: &Remote, planned: &[Planned], partial: bool) -> Result<crate::sign::SignReport> {
+pub(crate) fn build(scope_dir: &Path, remote: &Remote, planned: &[Planned], partial: bool) -> Result<crate::sign::SignReport> {
     let ids: Vec<String> = planned.iter().map(|p| format!("{}@{}", p.id, p.hash)).collect();
     let opts = crate::sign::SignOptions { original_scope: true, save_locally: true, partial, no_modified_log: true, ..Default::default() };
     crate::sign::sign(scope_dir, remote, &ids, &opts)?.ok_or_else(|| anyhow!("nothing was built"))
@@ -672,7 +672,7 @@ pub fn update_dependencies(scope_dir: &Path, remote: &Remote, items: &[DepUpdate
     Ok(out)
 }
 
-fn flatten(repo: &Repository, planned: &mut [Planned]) -> Result<Vec<RawObject>> {
+pub(crate) fn flatten(repo: &Repository, planned: &mut [Planned]) -> Result<Vec<RawObject>> {
     let mut items: Vec<crate::snap::ScopeVersion<'_>> = planned.iter_mut().map(|p| crate::snap::ScopeVersion { id: &p.id, name: &p.name, value: &mut p.value, parent: Some(&p.base) }).collect();
     crate::snap::flatten_scope_versions(repo, &mut items)
 }

@@ -243,6 +243,16 @@ enum Cmd {
         /// default scope for new components
         #[arg(long)]
         default_scope: Option<String>,
+        /// the workspace's name in workspace.jsonc (default: the directory's name); a .bitmap workspace, as legacy's
+        #[arg(short = 'n', long, value_name = "WORKSPACE-NAME")]
+        name: Option<String>,
+        /// env ids for `bitx create`'s templates, comma-separated: workspace.jsonc's teambit.generator/generator envs;
+        /// a .bitmap workspace, as legacy's
+        #[arg(long, value_name = "ENV-ID")]
+        generator: Option<String>,
+        /// the directory pattern components are imported and created into (defaultDirectory: `{scope}/{name}`)
+        #[arg(short = 'd', long, value_name = "DEFAULT-DIRECTORY")]
+        default_directory: Option<String>,
         /// write a legacy .bitmap (teams mixing bit and bitx) instead of discovering components from manifests
         #[arg(long)]
         bitmap: bool,
@@ -262,6 +272,12 @@ enum Cmd {
         /// reset .bitmap as if the components were newly added and remove all model data (objects)
         #[arg(long)]
         reset_new: bool,
+        /// as --reset-new, only for the components that exist on lanes only (main's are kept)
+        #[arg(long)]
+        reset_lane_new: bool,
+        /// remove the local scope (.bit or .git/bit): tags and snaps not exported are lost; the workspace is kept
+        #[arg(long)]
+        reset_scope: bool,
         /// another package manager installs; bitx links and compiles after it (a postinstall script)
         #[arg(long)]
         external_package_manager: bool,
@@ -429,6 +445,14 @@ enum Cmd {
         native: bool,
         #[arg(short, long, hide = true)]
         verbose: bool,
+        // (legacy's: load aspects from source / root node_modules, list the internal URLs; bitx's UI needs none -
+        // Bit Cloud's workspaces run `bit start -p 3000 --use-source`)
+        #[arg(long, hide = true)]
+        use_source: bool,
+        #[arg(long, hide = true)]
+        use_root_modules: bool,
+        #[arg(long, hide = true)]
+        show_internal_urls: bool,
     },
     /// The bit.cloud user this machine is logged in as
     Whoami,
@@ -1076,6 +1100,33 @@ enum Cmd {
         /// write the results as JUnit XML into this file
         #[arg(long, value_name = "FILEPATH")]
         junit: Option<PathBuf>,
+        /// the results as JSON, legacy's shape: per env `{ data: { components, errors } }` (--summary: the totals)
+        #[arg(short = 'j', long)]
+        json: bool,
+        /// no tester output, only the final pass/fail headline (with --json: the summary object)
+        #[arg(long)]
+        summary: bool,
+        /// test only the components assigned this env
+        #[arg(short = 'e', long, value_name = "ID")]
+        env: Option<String>,
+        /// DEPRECATED (use the pattern: "scopeName/**"): the scope to test
+        #[arg(short = 's', long, value_name = "SCOPE-NAME", hide = true)]
+        scope: Option<String>,
+        /// list the components that have no tests (legacy's; bitx leaves them out)
+        #[arg(long, hide = true)]
+        verbose: bool,
+        /// legacy's watch mode (not in bitx: the tests run once)
+        #[arg(short = 'w', long, hide = true)]
+        watch: bool,
+        /// legacy's debug mode (not in bitx: the tests run as usual)
+        #[arg(short = 'd', long, hide = true)]
+        debug: bool,
+        /// legacy's code coverage (not in bitx yet: the tests run without it)
+        #[arg(long, hide = true)]
+        coverage: bool,
+        /// re-record failing snapshots (not in bitx yet: the tests run as usual)
+        #[arg(long, hide = true)]
+        update_snapshot: bool,
         /// accepted before the components, as agents write it (`test -c "<ids>"`): the patterns follow
         #[arg(short = 'c', long = "components", hide = true)]
         _components: bool,
@@ -1205,7 +1256,7 @@ enum Cmd {
         #[arg(short, long)]
         current_dir: bool,
         /// the AI agent instructions file: claude, cursor, copilot (default AGENTS.md)
-        #[arg(long)]
+        #[arg(long, value_name = "TYPE", num_args = 0..=1, default_missing_value = "")]
         agent: Option<String>,
         /// load the starter from the --aspect of the workspace at this path
         #[arg(long, value_name = "WORKSPACE-PATH")]
@@ -1651,6 +1702,51 @@ enum Cmd {
         #[arg(long, value_name = "PATH")]
         save_exit_code_file: Option<PathBuf>,
     },
+    /// Merge a remote lane into another lane or main via a bare-scope (not workspace)
+    ///
+    /// Native (legacy's private `_merge-lane`, what Bit Cloud's change requests run). To merge from a workspace, use
+    /// "lane merge". The lane must be up-to-date with the other lane; diverged components that need a merge snap
+    /// aren't merged from a bare scope yet.
+    #[command(name = "_merge-lane", hide = true)]
+    MergeLaneFromScope {
+        /// lane-id to merge from or "main"
+        from_lane: String,
+        /// lane-id to merge to. default is "main"
+        to_lane: Option<String>,
+        /// partially merge the lane with the specified component-pattern
+        #[arg(long)]
+        pattern: Option<String>,
+        /// if provided, it replaces the original message with this title and append squashed snaps messages
+        #[arg(long)]
+        title: Option<String>,
+        /// same as --title flag but the title is base64 encoded
+        #[arg(long)]
+        title_base64: Option<String>,
+        /// export the updated objects to the original scopes once done
+        #[arg(long)]
+        push: bool,
+        /// in case of snap during the merge, run the build-pipeline (similar to bit snap --build)
+        #[arg(long)]
+        build: bool,
+        /// skip deleting the lane readme component after merging
+        #[arg(long)]
+        keep_readme: bool,
+        /// relevant for merging lanes into main, which by default squash.
+        #[arg(long)]
+        no_squash: bool,
+        /// relevant for "--pattern". merge also dependencies of the given components
+        #[arg(long)]
+        include_deps: bool,
+        /// helpful when last merge failed during export. do not skip components that seemed to be merged
+        #[arg(long)]
+        re_merge: bool,
+        /// (tests, benchmarks) with --build: build what bitx runs natively, the build recorded as failed instead of failing
+        #[arg(long, hide = true)]
+        partial: bool,
+        /// output as json format
+        #[arg(short, long)]
+        json: bool,
+    },
     /// Complete the build of snapped or tagged components, from a bare scope
     ///
     /// Native; what Ripple CI runs.
@@ -1734,10 +1830,12 @@ enum Cmd {
         verbose: bool,
     },
     /// Build each component on its own, the way CI builds it, into the build directory
+    ///
+    /// Manifest mode: a package with its own build script builds with it (and its test script), as npm runs them.
     Build {
         /// components to build (default: the new and modified ones, their dependents and dependencies)
         ids: Vec<String>,
-        /// build directory (default: build/)
+        /// build directory (default: outside the workspace, beside its capsules in the cache; the run says where)
         #[arg(long)]
         dir: Option<PathBuf>,
         /// include unmodified components (by default, only new and modified components are built)
@@ -1781,6 +1879,9 @@ enum Cmd {
         args: Option<String>,
         #[arg(short, long, hide = true)]
         verbose: bool,
+        /// (legacy's: don't watch; bitx watches only with --watch)
+        #[arg(long, hide = true)]
+        skip_watch: bool,
     },
     /// The components that depend on a component, directly or not
     ///
@@ -2394,6 +2495,20 @@ enum DepsCmd {
         #[arg(short, long)]
         peer: bool,
     },
+    /// Manifest mode: bring components' package.json dependencies to what their imports and envs say - missing ones
+    /// added, misplaced ones moved (the env's peers, test-only imports as dev), versions aligned; unused runtime
+    /// dependencies listed (removed with --prune)
+    Fix {
+        /// components to fix (ids, names or patterns); all when omitted
+        pattern: Option<String>,
+        /// show the changes without writing them
+        #[arg(long)]
+        dry_run: bool,
+        /// also remove the runtime dependencies nothing imports (devDependencies are never removed: scripts and config
+        /// files use tooling the code doesn't import)
+        #[arg(long)]
+        prune: bool,
+    },
     /// Reset components' dependency policy to the defaults
     Reset { pattern: String },
     /// Write the dependency policy set elsewhere (variants, earlier versions) into .bitmap
@@ -2707,6 +2822,9 @@ impl Cli {
             crate::remote_cmds::wait_for_background_refresh();
         }
         if self.command.loads_workspace() {
+            if !matches!(self.command, Cmd::MiniStatus { .. } | Cmd::Doctor { .. }) {
+                import_current_lane_if_missing()?;
+            }
             bitmap_auto_sync();
         }
         // --json: the import itself, its output on stderr, then legacy's JSON of what it did
@@ -2837,7 +2955,7 @@ impl Cli {
             #[cfg(feature = "dev-tools")]
             Cmd::DebugRebuild { pattern, details, json } => crate::component_cmds::debug_rebuild(pattern.as_deref(), details, json),
             Cmd::New { template, name, aspect, default_scope, skip_git, empty, current_dir, agent, load_from } => {
-                crate::generator_cmds::new(&template, &name, bit_core::generator::NewOptions { aspect, default_scope, skip_git, empty, current_dir, agent, load_from })
+                crate::generator_cmds::new(&template, &name, bit_core::generator::NewOptions { aspect, default_scope, skip_git, empty, current_dir, agent: agent.filter(|a| !a.is_empty()), load_from })
             }
             #[cfg(feature = "dev-tools")]
             Cmd::ImporterCheck { ids, lanes, jobs } => crate::importer_cmds::importer_check(&ids, &lanes, jobs),
@@ -2961,6 +3079,9 @@ impl Cli {
                 let opts = bit_core::from_scope::UpdateDepsOptions { tag, simulation, push, message, username, email, lane, skip_new_scope_validation, partial };
                 crate::remote_cmds::update_dependencies(&data, &opts, save_exit_code_file.as_deref())
             }
+            Cmd::MergeLaneFromScope { from_lane, to_lane, pattern, title, title_base64, push, build, keep_readme, no_squash, include_deps, re_merge: _, partial, json } => {
+                crate::remote_cmds::merge_lane_from_scope(&from_lane, to_lane.as_deref(), pattern, title, title_base64, push, build, partial, keep_readme, no_squash, include_deps, json)
+            }
             Cmd::TagFromScope { data, push, rebuild_artifacts, ignore_last_pkg_json, override_head, detach_head, ignore_newest_version, message, ver, increment, prerelease_id, patch, minor, major, pre_release, increment_by, partial, save_exit_code_file } => {
                 let release = if pre_release.is_some() {
                     Some("prerelease".to_string())
@@ -3031,6 +3152,7 @@ impl Cli {
                     ask_create_scope: crate::export_view::create_scope_question(),
                     resend: Vec::new(),
                     origin: None,
+                    only: None,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
@@ -3051,9 +3173,46 @@ impl Cli {
                 println!("   next › in a workspace: {BIT} remote add file://{}", dir.canonical().unwrap_or(dir.clone()).display());
                 Ok(())
             }
-            Cmd::Init { dir, default_scope, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, no_package_json, force, skip_interactive, agent, mcp, .. } => crate::remote_cmds::init(
+            Cmd::Init {
                 dir,
-                bit_core::workspace::init::InitOptions { default_scope, name: None, bitmap, manifest, standalone, reset, reset_hard, reset_new, external_package_manager, force, no_package_json },
+                default_scope,
+                name,
+                generator,
+                default_directory,
+                bitmap,
+                manifest,
+                standalone,
+                reset,
+                reset_hard,
+                reset_new,
+                reset_lane_new,
+                reset_scope,
+                external_package_manager,
+                no_package_json,
+                force,
+                skip_interactive,
+                agent,
+                mcp,
+                ..
+            } => crate::remote_cmds::init(
+                dir,
+                bit_core::workspace::init::InitOptions {
+                    default_scope,
+                    name,
+                    generator: generator.map(|g| g.split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()),
+                    default_directory,
+                    bitmap,
+                    manifest,
+                    standalone,
+                    reset,
+                    reset_hard,
+                    reset_new,
+                    reset_lane_new,
+                    reset_scope,
+                    external_package_manager,
+                    force,
+                    no_package_json,
+                },
                 crate::agents_view::InitAgentFlags { agent, mcp, skip_interactive },
             ),
             Cmd::Mcp { cmd: None } => {
@@ -3190,6 +3349,7 @@ impl Cli {
                 DepsCmd::Set { pattern, packages, dev, peer, optional } => crate::component_cmds::deps_set(&pattern, &packages, dev, peer, optional),
                 DepsCmd::Remove { pattern, packages, dev, peer } => crate::component_cmds::deps_remove(&pattern, &packages, dev, peer, false),
                 DepsCmd::Unset { pattern, packages, dev, peer } => crate::component_cmds::deps_remove(&pattern, &packages, dev, peer, true),
+                DepsCmd::Fix { pattern, dry_run, prune } => crate::component_cmds::deps_fix(pattern.as_deref(), dry_run, prune),
                 DepsCmd::Reset { pattern } => crate::component_cmds::deps_reset(&pattern, false),
                 DepsCmd::Eject { pattern } => crate::component_cmds::deps_reset(&pattern, true),
                 DepsCmd::SetPeer { id, range } => crate::component_cmds::deps_peer(&id, range.as_deref(), false),
@@ -3469,7 +3629,30 @@ impl Cli {
             }
             Cmd::Store(StoreCmd::Prune { max_age_days, dry_run, json, .. }) => crate::system_cmds::store_prune(max_age_days, dry_run, json),
             Cmd::Store(StoreCmd::InstallRuntime { version, json }) => crate::system_cmds::store_install_runtime(version.as_deref(), json),
-            Cmd::Test { args, unmodified, all, junit, .. } => warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::test(&args, unmodified || all, junit.as_deref())),
+            Cmd::Test { args, unmodified, all, junit, json, summary, env, scope, watch, debug, coverage, update_snapshot, .. } => {
+                for (on, flag) in [(watch, "--watch"), (debug, "--debug"), (coverage, "--coverage"), (update_snapshot, "--update-snapshot")] {
+                    if on {
+                        eprintln!(" · {BIT} test {flag} isn't in bitx yet: the tests run once, as usual");
+                    }
+                }
+                if all {
+                    eprintln!(" · --all is deprecated, use --unmodified instead");
+                }
+                // (legacy: --scope prefixes the patterns, `scopeName/**` without any)
+                let args = match scope.as_deref() {
+                    Some(s) => {
+                        eprintln!(" · --scope is deprecated, use the pattern argument instead. e.g. \"scopeName/**\" for the entire scope");
+                        vec![format!("{s}/{}", if args.is_empty() { "**".to_string() } else { args.join(", ") })]
+                    }
+                    None => args,
+                };
+                let opts = crate::remote_cmds::TestOptions { json, summary, env };
+                if json {
+                    crate::remote_cmds::test_json(&args, unmodified || all, junit.as_deref(), &opts)
+                } else {
+                    warn_dangling_global_bit_links().and_then(|_| crate::remote_cmds::test(&args, unmodified || all, junit.as_deref(), &opts))
+                }
+            }
             Cmd::Ide { endpoint, body } => crate::ide::run(&endpoint, body),
             Cmd::External(args) => passthrough(args),
         }
@@ -3579,6 +3762,19 @@ fn scope_update(scope: &str, display_name: Option<String>, description: Option<S
             println!("   {label}: {} → {after}", st.dim(&before));
         }
     }
+    Ok(())
+}
+
+/// The current lane fetched when .bitmap names one the local scope lacks (legacy importCurrentLaneIfMissing, on
+/// the start of every command that loads aspects - not mini-status or doctor). Outside a workspace: nothing.
+fn import_current_lane_if_missing() -> Result<()> {
+    let Ok(cwd) = std::env::current_dir() else { return Ok(()) };
+    // on main (most runs): nothing to check, and nothing parsed to find out
+    if bit_core::workspace::Workspace::peek(&cwd).is_none_or(|p| p.lane.is_none()) {
+        return Ok(());
+    }
+    let Ok(ws) = bit_core::workspace::Workspace::find(&cwd) else { return Ok(()) };
+    bit_core::lane::import_current_lane_if_missing(&ws, &bit_core::remote::Remote::new())?;
     Ok(())
 }
 

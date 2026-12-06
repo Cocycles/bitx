@@ -785,6 +785,42 @@ pub fn fetch_lane_into_scope(repo: &Repository, remote: &crate::remote::Remote, 
     Ok(repo.remote_lane_heads(&id.scope, &id.name)?.len())
 }
 
+/// The current lane .bitmap names, fetched when the local scope doesn't have it (legacy
+/// Workspace.importCurrentLaneIfMissing, which every command that loads the workspace runs on start - its
+/// cli.registerOnStart): a .bitmap from git, or a local scope that lost the lane. The Lane object from its scope, then
+/// the lane's components at their lane heads with their histories, so the command runs on the lane as if it had been
+/// there all along. Returns the lane when it was fetched. A lane .bitmap says was
+/// exported must be on its remote: failing to get it fails the command (legacy throws); one never exported may be a
+/// local lane whose object is gone, so the command goes on (legacy getCurrentRemoteLane warns).
+pub fn import_current_lane_if_missing(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Option<LaneId>> {
+    let bitmap = ws.bitmap()?;
+    let Some(id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok(None) };
+    let repo = Repository::open(&ws.scope_path)?;
+    if Lane::load(&repo, &id)?.is_some() {
+        return Ok(None);
+    }
+    let exported = bitmap.lane.as_ref().is_some_and(|l| l["exported"] == true);
+    crate::progress::log(&format!("current lane {id} is missing, importing it"));
+    let fetched = match crate::import::fetch_lane(&repo, remote, &id, false, true) {
+        Ok(f) => f,
+        Err(e) if exported => return Err(e.context(format!("the current lane {id} isn't in the local scope and fetching it from {} failed", id.scope))),
+        Err(e) => {
+            crate::progress::log(&format!("unable to get lane's data from a remote due to an error:\n{e:#}"));
+            return Ok(None);
+        }
+    };
+    crate::import::register_lane(&repo, &id, &fetched.hash, &fetched.components)?;
+    let (path, content) = crate::checkout::remote_lane_refs(&repo, &id, &fetched.components)?;
+    std::fs::write(path, content)?;
+    // the rest legacy's import brings along (importWithoutDeps with the histories): the components' histories and
+    // dependency graphs. (Not the main versions of the workspace's other components: a snap asks for `import` when
+    // one it depends on is missing, as legacy's does.)
+    if !fetched.pending.is_empty() {
+        crate::import::fetch_objects_into(&repo, remote, &id.scope, Some(&id.to_string()), &fetched.pending)?;
+    }
+    Ok(Some(id))
+}
+
 /// The lanes with remote refs in the local scope (`refs/remotes/<scope>/<lane>`, main aside), sorted.
 fn remote_tracked_lanes(repo: &Repository) -> Vec<LaneId> {
     let names = |dir: &Path| -> Vec<String> {

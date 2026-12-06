@@ -33,6 +33,19 @@ fn live_status() -> bool {
     }
 }
 
+/// legacy's default lane id (consumer.getDefaultLaneId: `LaneId.from('main', scope.name)`): the local scope's
+/// scope.json name, then `/main`; a bare `main` when there's no name (LaneId.toString without a scope).
+fn default_lane_id(ws: &Workspace) -> String {
+    let name = bit_core::repo::Repository::open(&ws.scope_path)
+        .ok()
+        .and_then(|r| r.scope_json().ok().flatten())
+        .and_then(|sj| sj["name"].as_str().filter(|n| !n.is_empty()).map(String::from));
+    match name {
+        Some(n) => format!("{n}/main"),
+        None => "main".into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classic: bool, updates: bool, strict: bool, fail_on_error: bool, quick: bool) -> Result<()> {
     if quick {
@@ -126,9 +139,13 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                     } else {
                         json!(d)
                     };
-                    json!({"type": t, "data": data, "isBlocker": true})
+                    issue_json(t, data, true)
                 })
-                    .chain(s.warnings.iter().map(|t| json!({"type": t, "isBlocker": false})))
+                    .chain(s.warnings.iter().map(|t| {
+                        // (legacy: ImportFromDirectory's data is file -> imports; the link/dist warnings' is `true`)
+                        let data = if *t == "ImportFromDirectory" { json!(s.issues.import_from_directory) } else { json!(true) };
+                        issue_json(t, data, false)
+                    }))
                     .collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "importPendingComponents": ids(&|s| s.import_pending),
@@ -142,10 +159,14 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             "softTaggedComponents": ids(&|s| s.soft_tagged),
             "snappedComponents": c.iter().filter_map(|s| s.snapped_head.as_ref().map(|h| format!("{}@{h}", s.id))).collect::<Vec<_>>(),
             "localOnly": ids(&|s| s.local_only),
-            "currentLaneId": lane.clone().unwrap_or_else(|| "main".into()),
+            // legacy: on main, the default lane id `<local scope name>/main` (consumer.getDefaultLaneId)
+            "currentLaneId": lane.clone().unwrap_or_else(|| default_lane_id(&ws)),
             "pendingUpdateDependents": report.pending_update_dependents.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
             "pendingUpdatesFromMain": report.updates_from_main.iter().flatten().map(|u| json!({"id": u.id.to_string(), "divergeData": {"snapsOnSourceOnly": refs(&u.lane_snaps), "snapsOnTargetOnly": refs(&u.main_snaps), "commonSnapBeforeDiverge": u.common, "err": u.error.as_ref().map(|e| json!({"name": if e == bit_core::lane_merge::NO_COMMON_SNAP { e.as_str() } else { "Error" }, "message": e}))}})).collect::<Vec<_>>(),
             "updatesFromForked": forked_updates.iter().flatten().map(|u| json!({"id": u.id.to_string(), "divergeData": {"snapsOnSourceOnly": refs(&u.lane_snaps), "snapsOnTargetOnly": refs(&u.main_snaps), "commonSnapBeforeDiverge": u.common, "err": u.error.as_ref().map(|e| json!({"name": if e == bit_core::lane_merge::NO_COMMON_SNAP { e.as_str() } else { "Error" }, "message": e}))}})).collect::<Vec<_>>(),
+            // legacy's workspace issues: workspace.jsonc config-merge conflicts and aspects that failed to load (as
+            // messages); bitx has neither (no config-merge file for the workspace, no aspect loading)
+            "workspaceIssues": Vec::<String>::new(),
             "circularDependencies": report.circular.iter().map(|cy| cy.iter().map(|i| i.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "allowedCycles": report.allowed_cycles.iter().map(|cy| cy.iter().map(|i| i.to_string()).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "modifiedDetails": c.iter().filter(|s| s.is_modified()).map(|s| {
@@ -400,6 +421,8 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     exit_for_issues(fail)
 }
 
+pub(crate) use bit_core::status::{issue_text, legacy_issue_text};
+
 fn invalid_label(s: &ComponentStatus) -> &'static str {
     if s.missing_dir {
         "component files were deleted (use \"bit remove [component_id]\") or moved (use \"bit move <old-dir> <new-dir>\"). to restore use \"bit checkout reset [component_id]\""
@@ -412,23 +435,37 @@ fn invalid_label(s: &ComponentStatus) -> &'static str {
     }
 }
 
-pub(crate) fn issue_text(t: &str) -> (&'static str, &'static str) {
-    match t {
-        "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
-        "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
-        "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),
-        "SelfReference" => ("a component has an import statement that points to itself", "edit the file and change the import statement to a relative path"),
-        "PinnedDependencies" => ("dependencies on workspace components with a version set by config (\"bit deps set\", variants or env), not the workspace version", bit_core::cmds!("to use the workspace version, remove the version from the config, e.g. \"{BIT} deps unset <component> <package>\"")),
-        "DeprecatedDependencies" => ("dependencies used in the code were deprecated", "replace them with alternative dependencies. or remove them if not needed anymore"),
-        "MergeConfigHasConflict" => ("components with conflicts in the merged config", "resolve the conflicts in the merge-conflict file at the workspace root, then snap"),
-        "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
-        "MissingDists" => ("missing dists", "run \"bit compile\""),
-        "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
-        "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),
-        "RemovedEnv" => ("the env of this component is deleted", "use \"bit env set/replace\" to set a new env or a different version of this env. to undo the delete, run \"bit recover\""),
-        _ => ("issue", ""),
+/// An issue in status --json, in legacy's shape (IssuesList.toObjectIncludeDataAsString): type, description, solution,
+/// isTagBlocker, data, dataAsString. Bit Cloud's WorkspaceStatus decides whether the workspace can be tagged by
+/// `issue.isTagBlocker` (canTag, listBlockingIssues), so the flag must be there under legacy's name.
+fn issue_json(t: &str, data: serde_json::Value, blocker: bool) -> serde_json::Value {
+    let (description, solution) = legacy_issue_text(t).unwrap_or_else(|| issue_text(t));
+    json!({ "type": t, "description": description, "solution": solution, "isTagBlocker": blocker, "data": data, "dataAsString": issue_data_string(t, &data) })
+}
+
+/// Legacy's dataAsString: each issue's dataToString, `ISSUE_FORMAT_SPACE` (10 spaces) indented.
+fn issue_data_string(t: &str, data: &serde_json::Value) -> String {
+    const SPACE: &str = "          ";
+    let join = |v: &serde_json::Value| match v {
+        serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match (t, data) {
+        ("MissingPackagesDependenciesOnFs", serde_json::Value::Array(files)) => {
+            files.iter().map(|f| format!("{SPACE}{} -> {}", f["filePath"].as_str().unwrap_or_default(), join(&f["missingPackages"]))).collect::<Vec<_>>().join("\n")
+        }
+        ("MissingManuallyConfiguredPackages" | "MultipleEnvs" | "RemovedDependencies" | "DeprecatedDependencies" | "PinnedDependencies" | "DuplicateComponentAndPackage" | "NonLoadedEnv" | "RemovedEnv", d) => {
+            format!("{SPACE}{}", join(d))
+        }
+        // (bitx keeps these lists as `file -> imports` lines already)
+        (_, serde_json::Value::Array(lines)) => lines.iter().map(|l| format!("{SPACE}{}", join(l))).collect::<Vec<_>>().join("\n"),
+        // legacy's default: each key of the data object, `key -> value`
+        (_, serde_json::Value::Object(m)) => m.iter().map(|(k, v)| format!("{SPACE}{k} -> {}", join(v))).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
     }
 }
+
 
 /// A component's history as `log` reads it: its versions newest first by date.
 pub(crate) struct LogData {
@@ -781,12 +818,14 @@ pub fn debug_component(id: &str) -> Result<()> {
 }
 
 /// legacy's MissingPackagesDependenciesOnFs data: per file that imports them (in import order), `{ filePath, isDevFile,
-/// missingPackages }`; a missing package no file imports (a `+` policy entry not installed) goes with the first file.
+/// missingPackages }`; a missing package no file imports goes with the first file (a `+` policy entry not installed
+/// is MissingManuallyConfiguredPackages instead).
 fn missing_packages_by_file(issues: &bit_core::fs_version::FsIssues) -> Vec<serde_json::Value> {
     let mut files: Vec<(String, bool, Vec<String>)> = Vec::new();
     let mut placed = std::collections::BTreeSet::new();
+    let missing = issues.missing_on_fs();
     for (file, spec, class) in &issues.trace {
-        let Some(pkg) = issues.missing_packages.iter().find(|p| spec == *p || spec.starts_with(&format!("{p}/"))) else { continue };
+        let Some(pkg) = missing.iter().find(|p| spec == *p || spec.starts_with(&format!("{p}/"))) else { continue };
         let at = match files.iter().position(|(f, _, _)| f == file) {
             Some(i) => i,
             None => {
@@ -799,7 +838,7 @@ fn missing_packages_by_file(issues: &bit_core::fs_version::FsIssues) -> Vec<serd
         }
         placed.insert(pkg.clone());
     }
-    let rest: Vec<String> = issues.missing_packages.iter().filter(|p| !placed.contains(*p)).cloned().collect();
+    let rest: Vec<String> = missing.iter().filter(|p| !placed.contains(*p)).cloned().collect();
     if !rest.is_empty() {
         match files.first_mut() {
             Some(first) => first.2.extend(rest),

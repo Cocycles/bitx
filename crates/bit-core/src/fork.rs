@@ -165,9 +165,7 @@ pub fn fork(ws: &Workspace, remote: &crate::remote::Remote, source: &str, target
                 Some(v) => m.resolve(v).ok_or_else(|| anyhow!("{id} has no version {v}"))?,
                 None => m.head().ok_or_else(|| anyhow!("{id} has no versions on main"))?,
             };
-            if Version::load(&repo, &hash)?.is_none_or(|v| !v.files().iter().all(|f| repo.has(&f.hash))) {
-                crate::checkout::fetch_version(&repo, remote, &id, &hash)?;
-            }
+            crate::checkout::ensure_version(&repo, remote, &id, &hash)?;
             let v = Version::load(&repo, &hash)?.ok_or_else(|| anyhow!("{} didn't return {id}@{hash}", id.scope))?;
             let mut files = Vec::new();
             for f in v.files() {

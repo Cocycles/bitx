@@ -57,7 +57,7 @@ fn a_component_pinning_another_version_than_the_root_builds_with_its_own() {
     assert_eq!(version_at(&h, "comp2/node_modules/@ci/lib"), "2.0.0");
     let pkg = component_package_dir(&h, "comp2");
     assert_eq!(version_at(&h, &format!("{pkg}/node_modules/@ci/lib")), "2.0.0");
-    let out = h.run("build");
+    let out = h.run("build --dir build");
     assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS2339"), "{}", out.out);
     let pj: Value = serde_json::from_str(&h.read("build/comp2/package.json")).unwrap();
     assert_eq!(pj["dependencies"]["@ci/lib"], "2.0.0", "{pj}");
@@ -82,7 +82,7 @@ fn a_stale_root_types_link_leaks_neither_into_the_build_nor_past_the_next_instal
     h.write(&format!("{stub}/package.json"), "{ \"name\": \"@types/stub\", \"version\": \"1.0.0\" }\n");
     fs::create_dir_all(h.path("node_modules/@types")).unwrap();
     symlink("../.pnpm/@types+stub@1.0.0/node_modules/@types/stub", h.path("node_modules/@types/stub")).unwrap();
-    let out = h.run("build");
+    let out = h.run("build --dir build");
     assert!(out.ok && !out.out.contains("TS2688"), "{}", out.out);
     // what isn't the install's own link stays: a directory, a link out of the store
     h.write("node_modules/@types/own/index.d.ts", "export {};\n");
@@ -98,7 +98,7 @@ fn a_stale_root_types_link_leaks_neither_into_the_build_nor_past_the_next_instal
     // the install linked every @types package there): it's in the hidden hoist, and the build passes
     assert!(fs::symlink_metadata(h.path("node_modules/@types/ci-stub")).is_err());
     assert!(h.path("node_modules/.pnpm/node_modules/@types/ci-stub/package.json").exists());
-    let again = h.run("build");
+    let again = h.run("build --dir build");
     assert!(again.ok && !again.out.contains("TS2688"), "{}", again.out);
 }
 
@@ -162,7 +162,7 @@ fn strict_app_on(lib: &str) -> Helper {
 #[test]
 fn a_strict_dependent_checks_a_non_strict_dependency_through_its_declarations() {
     let h = strict_app_on("export function label(name?: string): string {\n  const value: string = name === undefined ? null : name;\n  return value;\n}\n");
-    let out = h.run("build app lib");
+    let out = h.run("build --dir build app lib");
     assert!(out.ok && !out.out.contains("TS2322"), "{}", out.out);
     assert!(h.path("build/lib/dist/index.d.ts").exists() && h.path("build/app/dist/index.d.ts").exists());
     let pj: Value = serde_json::from_str(&h.read("build/lib/package.json")).unwrap();
@@ -174,7 +174,7 @@ fn a_strict_dependent_checks_a_non_strict_dependency_through_its_declarations() 
 #[test]
 fn a_dependent_of_a_dependency_whose_compile_failed_is_not_compiled() {
     let h = strict_app_on("export function label(name: string): string {\n  const value: number = name;\n  return String(value);\n}\n");
-    let out = h.run("build app lib");
+    let out = h.run("build --dir build app lib");
     assert!(!out.ok, "{}", out.out);
     assert_eq!(out.out.matches("TS2322").count(), 1, "{}", out.out);
     assert!(out.out.contains(&format!("not compiled: its dependency {R}/lib failed to compile")), "{}", out.out);
@@ -187,7 +187,7 @@ fn a_dependent_of_a_dependency_whose_compile_failed_is_not_compiled() {
 #[test]
 fn a_dependent_reaching_a_workspace_aspect_through_a_package_checks_its_declarations() {
     let h = through_a_package("export function label(name?: string): string {\n  const value: string = name === undefined ? null : name;\n  return value;\n}\n");
-    let out = h.run("build app lib");
+    let out = h.run("build --dir build app lib");
     assert!(out.ok && !out.out.contains("TS2322"), "{}", out.out);
 }
 
@@ -198,7 +198,7 @@ fn a_dependent_reaching_a_failed_workspace_aspect_through_a_package_names_it() {
     let h = through_a_package("export function label(name: string): string {\n  const value: number = name;\n  return String(value);\n}\n");
     // (the build host's account of each compile task's diagnostics - where TypeScript put each one and where it went -
     // is in the output a failure prints; its lines, `bitx-diagnostics: …`, aren't the build's own)
-    let run = h.run_with("build app lib", &[("BITX_DEBUG_DIAGNOSTICS", "1")]);
+    let run = h.run_with("build --dir build app lib", &[("BITX_DEBUG_DIAGNOSTICS", "1")]);
     let shown: String = run.out.lines().filter(|l| !l.starts_with("bitx-diagnostics: ")).map(|l| format!("{l}\n")).collect();
     let out = Run { out: shown, ok: run.ok };
     assert!(!out.ok, "{}", run.out);

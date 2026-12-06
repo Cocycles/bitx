@@ -60,25 +60,22 @@ pub fn switch(ws: &Workspace, remote: &Remote, opts: &SwitchOptions) -> Result<S
     let bitmap = ws.bitmap()?;
     let current = bitmap.lane_id().and_then(|l| LaneId::parse(&l));
     let target = crate::lanes::resolve(&repo, &opts.lane)?;
+    // on main with staged components, legacy refuses first (throwForStagedComponents, before any other check), its text
+    if current.is_none() {
+        let staged = crate::export::staged(&repo, &bitmap, None)?;
+        if !staged.is_empty() {
+            bail!(
+                "unable to switch/create a new lane, please export or reset the following components first: {}",
+                staged.iter().map(|s| s.id.to_string()).collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
     if opts.pattern.is_some() && bitmap.entries.iter().any(|e| e.root_dir() != ".") {
         bail!("--pattern only works when the workspace is empty");
     }
     if target == current {
         let name = target.as_ref().map(|l| l.to_string()).unwrap_or_else(|| "main".into());
         bail!("already checked out to \"{name}\". to be up to date with the remote lane, run \"{BIT} checkout head\"");
-    }
-    // on main, local snaps would be left behind (and lost from sight): export or reset them first
-    if current.is_none() {
-        let staged = crate::export::staged(&repo, &bitmap, None)?;
-        if !staged.is_empty() {
-            bail!(
-                "{} component{} on main {} local snaps or tags that aren't exported ({}): export them first, or {BIT} reset",
-                staged.len(),
-                if staged.len() == 1 { "" } else { "s" },
-                if staged.len() == 1 { "has" } else { "have" },
-                staged.iter().take(3).map(|s| s.id.to_string()).collect::<Vec<_>>().join(", ")
-            );
-        }
     }
     let checkout_opts = Options { to: To::Head, patterns: Vec::new(), all: true, strategy: opts.strategy, workspace_only: opts.workspace_only };
     let local = match &target {

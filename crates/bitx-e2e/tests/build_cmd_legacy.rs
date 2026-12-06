@@ -106,7 +106,7 @@ fn built(h: &Helper) -> Vec<String> {
 
 fn build(h: &Helper, args: &str) -> Vec<String> {
     let _ = fs::remove_dir_all(h.path("build"));
-    h.bit(&format!("build {args}"));
+    h.bit(&format!("build --dir build {args}"));
     built(h)
 }
 
@@ -126,7 +126,7 @@ fn fake_component_package(h: &Helper, name: &str, version: &str) {
 fn mdx_dependency_of_a_react_env_build_does_not_copy_the_mdx() {
     let h = Helper::new_with_scope(R);
     h.bit("create mdx my-mdx --env teambit.mdx/mdx");
-    h.bit("build --tasks teambit.compilation/compiler");
+    h.bit("build --dir build --tasks teambit.compilation/compiler");
     assert!(h.path("build/my-mdx/dist").is_dir());
     assert!(!h.path("build/my-mdx/dist/my-mdx.mdx").exists());
 }
@@ -224,7 +224,7 @@ fn build_indicates_a_task_on_a_dependency() {
     h.bit("env set comp2 teambit.react/react");
     h.bit("env set comp3 teambit.harmony/node");
     h.bit("tag");
-    let out = h.bit("build");
+    let out = h.bit("build --dir build");
     assert!(out.contains("[dependency] (node)"), "{out}");
 }
 
@@ -237,7 +237,7 @@ fn build_loose_with_a_failing_test() {
     let h = Helper::new_with_scope(R);
     h.populate_in(R, 1);
     h.write("comp1/comp1.spec.ts", "describe('test', () => { it('should fail', () => { expect(true).toBe(false); }); });");
-    let out = h.bit("build --loose");
+    let out = h.bit("build --dir build --loose");
     assert!(out.contains("should fail"), "{out}");
 }
 
@@ -351,7 +351,7 @@ fn build_with_a_glob_pattern() {
 #[test]
 fn build_with_nothing_matching() {
     let h = two_independent();
-    let out = h.bit("build \"other/**\"");
+    let out = h.bit("build --dir build \"other/**\"");
     assert!(out.contains("no components match"), "{out}");
     assert!(built(&h).is_empty());
     let err = h.fails("build nope");

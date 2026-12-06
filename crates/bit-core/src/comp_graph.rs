@@ -226,23 +226,36 @@ impl DepsGraph {
             }
             return Ok(g);
         }
-        g.walk(ws, &repo, remote, vec![(root_id, entry.version().to_string())])?;
+        g.walk(ws, &repo, remote, vec![(root_id, entry.version().to_string())], false)?;
         Ok(g)
     }
 
     /// The graph of every workspace component (legacy `getGraphIds()` with no ids): their current dependencies,
     /// and what those depend on. `root` is empty.
     pub fn build_workspace(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Self> {
+        Self::workspace_graph(ws, remote, false)
+    }
+
+    /// The workspace components and their current dependencies, without walking what's outside the workspace
+    /// (fetching and reading the graphs those snaps recorded): the edges to outside components are kept, their
+    /// own edges aren't. For the views of the workspace components only (`bitx graph` without
+    /// `--include-dependencies`).
+    pub fn build_workspace_local(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Self> {
+        Self::workspace_graph(ws, remote, true)
+    }
+
+    fn workspace_graph(ws: &Workspace, remote: &crate::remote::Remote, local_only: bool) -> Result<Self> {
         let repo = Repository::open(&ws.scope_path)?;
         let seeds: Vec<(ComponentId, String)> = ws.bitmap()?.entries.iter().map(|e| (e.id(), e.version().to_string())).collect();
         let mut g = DepsGraph { root: String::new(), nodes: BTreeSet::new(), edges: BTreeMap::new() };
-        g.walk(ws, &repo, remote, seeds)?;
+        g.walk(ws, &repo, remote, seeds, local_only)?;
         Ok(g)
     }
 
     /// Breadth-first from `seeds`: workspace components by their current dependencies, the rest by the graph their
-    /// snap recorded (or, without one, their direct dependencies). Every visited component is a node.
-    fn walk(&mut self, ws: &Workspace, repo: &Repository, remote: &crate::remote::Remote, seeds: Vec<(ComponentId, String)>) -> Result<()> {
+    /// snap recorded (or, without one, their direct dependencies). Every visited component is a node. `local_only`:
+    /// components outside the workspace aren't walked.
+    fn walk(&mut self, ws: &Workspace, repo: &Repository, remote: &crate::remote::Remote, seeds: Vec<(ComponentId, String)>, local_only: bool) -> Result<()> {
         let g = self;
         let status = crate::status::status(ws)?;
         let bitmap = ws.bitmap()?;
@@ -253,7 +266,7 @@ impl DepsGraph {
         let mut prefetched: HashSet<String> = HashSet::new();
         while let Some((id, ver)) = queue.pop_front() {
             let key = id_ver(&id, &ver);
-            if !done.insert(key.clone()) {
+            if !done.insert(key.clone()) || local_only && !ws_ids.contains_key(&id) {
                 continue;
             }
             // the queued components outside the workspace: their objects fetched together, not one by one

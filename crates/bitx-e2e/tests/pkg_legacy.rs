@@ -110,7 +110,7 @@ fn user_config() -> Helper {
     two_components(&h);
     add_to_variant(&h, "bar", "teambit.pkg/pkg", json!({ "packageJson": { "some-key": "some-val" } }));
     h.bit("install");
-    h.bit("build");
+    h.bit("build --dir build");
     h
 }
 
@@ -137,7 +137,7 @@ fn user_config_after_import_is_in_the_configured_components_package_json() {
     let h2 = h.another_workspace("ws2", R);
     h2.bit(&format!("import {R}/bar/foo"));
     // (an imported, unmodified component isn't in `build`'s default selection: named, like legacy's capsule of it)
-    h2.bit("build bar/foo");
+    h2.bit("build --dir build bar/foo");
     assert_eq!(built_package_json(&h2, "bar.foo")["some-key"], "some-val");
 }
 
@@ -154,7 +154,7 @@ fn extension_config() -> Helper {
     h.bit("install");
     h.bit("compile");
     // legacy creates the two components' capsules only (createCapsuleHarmony bar/foo, utils/is-type)
-    h.bit("build bar/foo utils/is-type");
+    h.bit("build --dir build bar/foo utils/is-type");
     h
 }
 
