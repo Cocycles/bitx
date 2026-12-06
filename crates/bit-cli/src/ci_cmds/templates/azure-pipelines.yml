@@ -75,7 +75,7 @@ jobs:
     if [ "$BUILD_REASON" != "PullRequest" ]; then git checkout -B "${BUILD_SOURCEBRANCH#refs/heads/}"; fi
     cd "$WORKSPACE_DIR"
     # --wait: the "bitx" status waits for the Ripple CI build and fails with it
-    bitx ci run --wait
+    bitx ci run --wait{{release-flags}}
   displayName: bitx ci run
   env:
     WORKSPACE_DIR: {{working-directory}}

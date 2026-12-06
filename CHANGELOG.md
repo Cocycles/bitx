@@ -6,6 +6,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.18] - 2026-12-06
+
 ### Fixed
 
 - `checkout` and `revert` fetch the files of a version the local scope lacks, instead of failing on them; `graph` no
@@ -83,14 +85,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
 - `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
   `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
-- **Release pull request** (`ci run --release-mode pr`, manifest mode's default): a merge to the default branch tags
-  nothing and pushes nothing to it. CI keeps one pull request from `bitx/release` (`teambit.git/ci.releaseBranch`)
-  with the next versions - each component's bump from its API change since its last release, its dependents
-  patched - written in `bit.lock` and the manifests, and a table of them with their API changes; every merge
-  regenerates it. Merging it tags exactly those versions, builds with `--build` and exports. Nothing is left to
-  release: an open one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `--release-mode on-merge` (and
-  `teambit.git/ci.release`) keeps legacy's tag, export and commit-back on every merge - a `.bitmap` workspace's
-  default.
+- **Release pull request** (`ci run --release-mode pr`, or `teambit.git/ci.release: "pr"`; manifest mode only): a
+  merge to the default branch tags nothing and pushes nothing to it. CI keeps one pull request from `bitx/release`
+  (`teambit.git/ci.releaseBranch`, never the default branch) with the next versions - each component's bump from its
+  API change since its last release, its dependents patched - written in `bit.lock` and the manifests, and a table
+  of them with their API changes; every merge regenerates it (pushed `--force-with-lease`). Merging it tags exactly
+  those versions, builds with `--build`, exports and archives the merged lane. Nothing is left to release: an open
+  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `bitx ci init` writes `--release-mode pr` into a
+  manifest-mode workspace's CI file (GitHub: allow Actions to create pull requests); a CI file written before keeps
+  releasing on merge, as does every `.bitmap` workspace. The CI templates are version 3: `ci init` upgrades an
+  unedited earlier block, and `ci init --check` reports it as outdated.
 - `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
   request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
   bitx in CI before it exports.
@@ -98,18 +102,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 ### Changed
 
 
-- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`) and writes them
-  into the manifests, so a release pull request shows its numbers. `tag` settles a soft tag whose version is already
-  released (the lock wasn't committed back after its release), instead of tagging it again.
-- `ci run --build` builds once: its verify step only checks the status, and the build pipeline before the export
-  builds and tests what the run exports. It built everything twice before.
+- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`, with
+  `--increment-by`) and writes them into the manifests, so a release pull request shows its numbers. In manifest mode
+  `tag` settles a soft tag whose version is already released (the lock wasn't committed back after its release)
+  instead of tagging it again; a `.bitmap` workspace's soft tags are legacy's.
+- `ci run --build` in manifest mode builds once: its verify step only checks the status, and the build pipeline
+  before the export builds and tests what the run exports (it built everything twice before). With `--skip-tests`,
+  in a `.bitmap` workspace, or when the run snaps nothing, verify builds and tests as before.
 - `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
   out from their versions) and build it once, with the repository's feature set and target directory: its compiled
   dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
   unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
   bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
 - `test` and `ci verify` run the repository's own test command when its root manifest declares one
-  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml).
+  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml) and every component of
+  that language is tested; `bitx test <id>`, or the changed components and their dependents, run their own tests.
 
 ## [0.1.0-alpha.17] - 2026-12-06
 
@@ -902,7 +909,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.17...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...HEAD
+[0.1.0-alpha.18]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.17...v0.1.0-alpha.18
 [0.1.0-alpha.17]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.16...v0.1.0-alpha.17
 [0.1.0-alpha.16]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.15...v0.1.0-alpha.16
 [0.1.0-alpha.15]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.14...v0.1.0-alpha.15

@@ -251,7 +251,7 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path)?;
     let mut settled = Vec::new();
-    for e in bitmap.entries.iter_mut() {
+    for e in bitmap.entries.iter_mut().filter(|e| !e.is_new()) {
         let Some(next) = e.next_version().and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from) else { continue };
         let id = e.id();
         let released = ModelComponent::load(&repo, &id).ok().flatten().is_some_and(|m| m.tags().iter().any(|(t, _)| *t == next));
@@ -324,7 +324,8 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
     }
     // a soft tag a release PR's CI already released (the lock isn't committed back): settled first, so it isn't
     // tagged a second time
-    if let Ok(settled) = settle_soft_tags(ws, Some(&crate::remote::Remote::new())) {
+    // (manifest mode: a release pull request's soft tags. A .bitmap workspace's soft tags are legacy's: never settled)
+    if let Ok(settled) = if ws.is_manifest_mode() { settle_soft_tags(ws, Some(&crate::remote::Remote::new())) } else { Ok(Vec::new()) } {
         for (id, v) in settled {
             crate::progress::log(&format!("tag: {id}@{v} is already released: its soft tag is settled"));
         }
@@ -340,6 +341,7 @@ pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) 
     let pending: Vec<String> = bitmap
         .entries
         .iter()
+        .filter(|e| !e.is_new())
         .filter_map(|e| Some((e.id(), e.next_version()?["version"].as_str().filter(|v| Semver::parse(v).is_some())?.to_string())))
         .filter(|(id, v)| !id.scope.is_empty() && !ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| m.tags().iter().any(|(t, _)| t == v)))
         .map(|(id, _)| id.to_string())
@@ -580,7 +582,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             // manifest mode: the exact version, as the tag would make it (a release PR shows the numbers, and the
             // manifests carry them); bitmap mode records the release type, as legacy does
             let version = if ws.is_manifest_mode() && Semver::parse(&version).is_none() {
-                version_to_add(ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), &s.id, &version, None, 1, o.pre_id.as_deref(), bases.get(&s.id))?
+                version_to_add(ModelComponent::load(&repo, &s.id).ok().flatten().as_ref(), &s.id, &version, None, o.increment_by, o.pre_id.as_deref(), bases.get(&s.id))?
             } else {
                 version
             };

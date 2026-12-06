@@ -216,6 +216,8 @@ struct Context {
     token: TokenNames,
     /// the GitHub repository (`owner/name`) of the origin remote, for `gh secret set -R`
     github_repo: Option<String>,
+    /// a manifest-mode workspace: its merges release through a release pull request (`--release-mode pr`)
+    release_pr: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -297,6 +299,7 @@ pub fn init(opts: InitOptions) -> Result<()> {
         // an existing setup's names (this provider's file first, then any Bit CI --migrate replaces): its secret stays
         token: std::fs::read_to_string(repo_root.join(provider.rel())).ok().and_then(|t| token_names_in(&t)).or_else(|| files.iter().filter(|f| f.provider == provider).find_map(|f| token_names_in(&f.text))).unwrap_or_default(),
         github_repo: origin.as_deref().and_then(remote_host).filter(|(h, _)| h == "github.com" || h.split(['.', '-']).any(|l| l == "github")).map(|(_, r)| r).filter(|r| r.matches('/').count() == 1),
+        release_pr: ws.is_manifest_mode(),
     };
     let rel = provider.rel();
     let path = repo_root.join(rel);
@@ -596,6 +599,7 @@ fn render(template: &str, ctx: &Context) -> String {
         .replace("{{workspace-prefix}}", &prefix)
         .replace("{{token-env}}", &ctx.token.env)
         .replace("{{token-secret}}", &ctx.token.secret)
+        .replace("{{release-flags}}", if ctx.release_pr { " --release-mode pr" } else { "" })
 }
 
 /// A YAML scalar: plain when it's a simple path, else single-quoted.
@@ -679,18 +683,18 @@ mod tests {
     #[test]
     fn renders_lf_from_a_crlf_checkout() {
         let crlf = GITHUB_TEMPLATE.replace("\r\n", "\n").replace('\n', "\r\n");
-        let out = render(&crlf, &Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None });
+        let out = render(&crlf, &Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false });
         assert!(!out.contains('\r') && out.contains("working-directory: .\n"));
     }
 
     #[test]
     fn renders_the_branch_and_the_workspace_directory() {
-        let at_root = render(GITHUB_TEMPLATE, &Context { default_branch: "trunk".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None });
+        let at_root = render(GITHUB_TEMPLATE, &Context { default_branch: "trunk".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false });
         assert!(at_root.contains("working-directory: .\n") && at_root.contains("hashFiles('bit.lock')") && at_root.contains("pushed to trunk"), "{at_root}");
         assert!(!at_root.contains("{{d") && !at_root.contains("{{w"), "{at_root}");
-        let nested = render(GITHUB_TEMPLATE, &Context { default_branch: "main".into(), guessed: false, ws_dir: Some("packages/my ws".into()), token: TokenNames::default(), github_repo: None });
+        let nested = render(GITHUB_TEMPLATE, &Context { default_branch: "main".into(), guessed: false, ws_dir: Some("packages/my ws".into()), token: TokenNames::default(), github_repo: None, release_pr: false });
         assert!(nested.contains("working-directory: 'packages/my ws'\n") && nested.contains("hashFiles('packages/my ws/bit.lock')"), "{nested}");
-        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: Some("apps/web".into()), token: TokenNames::default(), github_repo: None };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: Some("apps/web".into()), token: TokenNames::default(), github_repo: None, release_pr: false };
         let gitlab = parts(Provider::GitLab, &ctx).main;
         assert!(gitlab.contains("    WORKSPACE_DIR: apps/web\n") && gitlab.contains("files: ['apps/web/bit.lock']") && !gitlab.contains("{{") && !gitlab.contains("#@"), "{gitlab}");
         for p in [Provider::Azure, Provider::Bitbucket] {
@@ -702,7 +706,7 @@ mod tests {
     /// Every provider's new file, and the file a rerun makes of it, is the same valid YAML.
     #[test]
     fn new_files_are_valid_yaml_and_stable() {
-        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false };
         for p in Provider::ALL {
             let first = compose(p, None, &ctx, false).unwrap();
             valid_yaml(p.rel(), &first.text).unwrap();
@@ -717,13 +721,13 @@ mod tests {
     /// an edit (the caller asks for --force).
     #[test]
     fn an_old_untouched_block_is_upgraded() {
-        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None };
+        let ctx = Context { default_branch: "main".into(), guessed: false, ws_dir: None, token: TokenNames::default(), github_repo: None, release_pr: false };
         let old_job = "bit:\n  script: [bitx ci run]\n";
         let old = format!("test:\n  script: [make]\n{}", managed::render(old_job, 0, "\n").replace(&format!("template v{TEMPLATE_VERSION})"), "template v0)"));
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v2) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v3) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

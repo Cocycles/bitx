@@ -2026,6 +2026,11 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
 
     sum.phase("status");
     verify_status(st, opts.strict)?;
+    // (manifest mode: a soft tag already released - the lock not committed back after it - settled first, so what
+    // `--persist` finds below is what's still to tag)
+    if ws()?.is_manifest_mode() {
+        bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
+    }
     let w = ws()?;
     let soft_tagged = bit_core::status::status(&w)?.components.iter().any(|c| c.soft_tagged);
 

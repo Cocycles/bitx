@@ -1,24 +1,27 @@
-//! `bitx ci run`'s release pull request (`--release-mode pr`, manifest mode's default): a merge to the default branch
-//! doesn't tag. CI keeps one pull request, from the branch `bitx/release` (`teambit.git/ci.releaseBranch`), whose
-//! commit is `bitx tag --soft` on the default branch's head: the next versions - each component's bump from its API
-//! change since its last release, its dependents patched - written in `bit.lock` (`nextVersion`) and where the
-//! packages declare their versions (Cargo.toml, pyproject.toml, package.json, pom.xml), and listed in its
+//! `bitx ci run`'s release pull request (`--release-mode pr`, or `teambit.git/ci.release: "pr"`; manifest mode only -
+//! `bitx ci init` writes the flag into a manifest-mode workspace's CI file): a merge to the default branch doesn't
+//! tag. CI keeps one pull request, from the branch `bitx/release` (`teambit.git/ci.releaseBranch`, never the default
+//! branch), whose commit is `bitx tag --soft` on the default branch's head: the next versions - each component's bump
+//! from its API change since its last release, its dependents patched - written in `bit.lock` (`nextVersion`) and
+//! where the packages declare their versions (Cargo.toml, pyproject.toml, package.json, pom.xml), and listed in its
 //! description. Every merge regenerates it from the new head, so it never conflicts and is never stale.
 //!
 //! Merging it is the release: the run on the default branch finds the soft tags, tags exactly those versions
-//! (`tag --persist`), builds with `--build` and exports. Nothing is pushed to the default branch: the files already
-//! say the released versions. `bit.lock` keeps their `nextVersion` until the next release pull request, which
-//! carries them settled (a soft tag whose version the scope has is a released one: bit_core::snap::settle_soft_tags,
-//! which `bitx tag` runs too, so a tag after pulling never tags a released version again).
+//! (`tag --persist`), builds with `--build` and exports; the merged pull request's lane is archived (its change
+//! request closed) as on a merge that releases. Nothing is pushed to the default branch: the files already say the
+//! released versions. `bit.lock` keeps their `nextVersion` until the next release pull request, which carries them
+//! settled (a soft tag whose version the scope has is a released one: bit_core::snap::settle_soft_tags, which `bitx
+//! tag` runs too in manifest mode, so a tag after pulling never tags a released version again).
 //!
-//! `--release-mode on-merge` (a `.bitmap` workspace's default) is legacy's `ci merge`: tag, export and commit the
-//! versions back on every merge.
+//! Without the flag (the default, and always in a `.bitmap` workspace) a merge is legacy's `ci merge`: tag, export
+//! and commit the versions back on every merge - a CI file written before the release pull request keeps that.
 //!
 //! The release pull request's own runs only verify (no lane). GitHub starts no workflow for a push made with the job's
 //! GITHUB_TOKEN: for its checks to run, check the repository out with a token that can (a GitHub App's or a fine-grained
 //! one with contents and pull requests write).
 
 use anyhow::{anyhow, bail, Result};
+use bit_core::heads::LaneId;
 
 use super::*;
 
@@ -44,25 +47,25 @@ pub fn parse_release_mode(s: &str) -> std::result::Result<ReleaseMode, String> {
     }
 }
 
-/// `--release-mode`, else workspace.jsonc's `teambit.git/ci.release`, else by the workspace's mode: manifest mode's
-/// release pull request, a `.bitmap` workspace's commit-back (legacy's).
-pub(super) fn mode(ws: &Workspace, flag: Option<ReleaseMode>) -> ReleaseMode {
-    if let Some(m) = flag {
-        return m;
+/// `--release-mode`, else workspace.jsonc's `teambit.git/ci.release`, else on-merge: the release pull request is opted
+/// into (`bitx ci init` writes `--release-mode pr` into a manifest-mode workspace's CI file), so a CI file written
+/// before it keeps releasing on merge. Only manifest mode takes it: a `.bitmap` workspace's soft tags record release
+/// types, not versions, so a release pull request couldn't name them or settle after its release.
+pub(super) fn mode(ws: &Workspace, flag: Option<ReleaseMode>) -> Result<ReleaseMode> {
+    let asked = flag.or_else(|| ci_config(ws)["release"].as_str().and_then(|s| parse_release_mode(s).ok())).unwrap_or(ReleaseMode::OnMerge);
+    if asked == ReleaseMode::Pr && !ws.is_manifest_mode() {
+        bail!("the release pull request (--release-mode pr, teambit.git/ci.release) needs a manifest-mode workspace (bit.lock); a .bitmap workspace releases on merge");
     }
-    if let Some(m) = ci_config(ws)["release"].as_str().and_then(|s| parse_release_mode(s).ok()) {
-        return m;
-    }
-    if ws.is_manifest_mode() {
-        ReleaseMode::Pr
-    } else {
-        ReleaseMode::OnMerge
-    }
+    Ok(asked)
 }
 
-/// The release pull request's branch.
-pub(super) fn branch(ws: &Workspace) -> String {
-    ci_config(ws)["releaseBranch"].as_str().map(str::trim).filter(|b| valid_branch(b)).unwrap_or(DEFAULT_BRANCH).to_string()
+/// The release pull request's branch - never the default branch (CI pushes over it).
+pub(super) fn branch(ws: &Workspace, default: &str) -> Result<String> {
+    let b = ci_config(ws)["releaseBranch"].as_str().map(str::trim).filter(|b| valid_branch(b)).unwrap_or(DEFAULT_BRANCH).to_string();
+    if b == default || b == "main" || b == "master" {
+        bail!("teambit.git/ci.releaseBranch \"{b}\" is a default branch: the release pull request's branch is one CI owns and pushes over (bitx/release by default)");
+    }
+    Ok(b)
 }
 
 /// A push to the default branch in release-PR mode: the release when the head carries soft tags (the release pull
@@ -75,7 +78,9 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     let git_ctx = git_context(st, GitEvent::Merge, false);
     sum.set_git(git_ctx.clone());
     let w = ws()?;
-    let release_branch = branch(&w);
+    let release_branch = branch(&w, default)?;
+    let initial_sha = git(&["rev-parse", "HEAD"])?;
+    let current_lane = w.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l));
     *guard = Some(Rollback::capture(&w)?);
     let guard = guard.as_mut().expect("captured above");
 
@@ -86,7 +91,8 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     if !continued.is_empty() {
         note(st, &format!("{} package(s) continue the versions released to their scope", continued.len()));
     }
-    let settled = bit_core::snap::settle_soft_tags(&w, Some(&Remote::new()))?;
+    // (a dry run writes nothing, bit.lock included)
+    let settled = if opts.dry_run { Vec::new() } else { bit_core::snap::settle_soft_tags(&w, Some(&Remote::new()))? };
     if !settled.is_empty() {
         note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
     }
@@ -94,26 +100,40 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     sum.phase("status");
     verify_status(st, false)?;
     let soft: Vec<String> = bit_core::status::status(&ws()?)?.components.iter().filter(|c| c.soft_tagged).map(|c| c.id.to_string()).collect();
+    let mut released: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if !soft.is_empty() {
         sum.action = Some("merge");
-        release(st, opts, sum, guard, git_ctx.as_ref(), &soft)?;
+        released = release(st, opts, sum, guard, git_ctx.as_ref(), &soft)?;
     }
 
     sum.phase("release PR");
     refresh(st, opts, sum, &release_branch, default)?;
+
+    // the merged pull request's lane, as a merge on release does: its change request closed, the lane archived
+    if !opts.dry_run {
+        sum.phase("lane cleanup");
+        let lane = merged_lane(st, current_lane.as_ref(), opts.lane.as_deref(), &initial_sha);
+        if let (true, Some(l)) = (opts.change_request, &lane) {
+            sum.phase("change request");
+            super::run::close_merged_change_request(st, sum, l)?;
+            sum.phase("archive");
+            section(st, "🧹 Archiving the Lane");
+        }
+        lane_cleanup(st, lane, &released);
+    }
     println!("\n {} {}  {}", st.green("✓"), st.bold("done"), st.dim(&crate::progress_view::duration(started.elapsed())));
     Ok(())
 }
 
 /// The soft-tagged versions tagged as they are (`tag --persist`), built with `--build`, exported. No commit back.
-fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut Rollback, git_ctx: Option<&GitContext>, soft: &[String]) -> Result<()> {
+fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut Rollback, git_ctx: Option<&GitContext>, soft: &[String]) -> Result<std::collections::HashMap<String, String>> {
     section(st, "📦 Release");
     note(st, &format!("{} soft-tagged component(s): the release pull request merged", soft.len()));
     let message = commit_message("HEAD").unwrap_or_else(|| "release".into());
     if opts.dry_run {
         println!(" {} dry-run: would tag {} and export", st.yellow("◌"), soft.join(", "));
         sum.status = "dry-run";
-        return Ok(());
+        return Ok(Default::default());
     }
     let w = ws()?;
     let tag_opts = bit_core::snap::TagOpts { persist: true, ..bit_core::snap::TagOpts::default() };
@@ -130,7 +150,7 @@ fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut 
         println!("   {} {}@{}", st.cyan("◆"), s.id, s.tag.as_deref().unwrap_or(&s.hash));
     }
     if tagged.snapped.is_empty() {
-        return Ok(());
+        return Ok(Default::default());
     }
     let versions: Vec<(bit_core::models::ComponentId, String)> = tagged.snapped.iter().map(|s| (s.id.clone(), s.hash.clone())).collect();
     build_in_ci(st, sum, &versions, opts.build.resolve(&[]), bit_core::build_pipeline::Deploy::Tag)?;
@@ -139,7 +159,7 @@ fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut 
         bail!("{msg}");
     }
     note(st, "nothing pushed to the default branch: its files already carry the released versions");
-    Ok(())
+    Ok(tagged.snapped.iter().map(|s| (s.id.to_string(), s.hash.clone())).collect())
 }
 
 /// One planned release: the component, its version now, the next, and why.
@@ -158,7 +178,12 @@ fn refresh(st: &Style, opts: &super::RunOptions, sum: &mut Summary, release_bran
     // the bump of each component from its API change since its last release (the commit messages' keywords are
     // per merge, and a release spans merges)
     sum.record_api(&w, true);
-    let releases: std::collections::HashMap<String, String> = sum.api.iter().map(|(id, (bump, _))| (id.clone(), if *bump == "major" { "major" } else if matches!(*bump, "minor" | "review") { "minor" } else { "patch" }.to_string())).collect();
+    // the API couldn't be worked out: no release pull request with guessed versions (a breaking change as a patch) -
+    // as a merge on release stops
+    if let Some(why) = sum.impact.as_ref().and_then(|i| i.types.as_ref()).and_then(|t| t.api_error.clone()) {
+        bail!("API not checked: {why}\n  the release pull request bumps each component by its API change and couldn't work it out: fix the cause, then rerun");
+    }
+    let releases: std::collections::HashMap<String, String> = sum.api.iter().map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
     let pending: Vec<String> = bit_core::status::status(&w)?.components.iter().filter(|c| c.is_new || c.is_modified() || c.snapped_head.is_some()).map(|c| c.id.to_string()).collect();
     if pending.is_empty() {
         note(st, "nothing to release since the last versions");
@@ -235,7 +260,12 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
     git(&add)?;
     let subject = title(&planned);
     git(&["-c", "user.name=Bit CI", "-c", "user.email=bit-ci[bot]@bit.cloud", "commit", "-q", "--no-verify", "-m", &subject])?;
-    git(&["push", "-q", "--force", "origin", &format!("HEAD:refs/heads/{release_branch}")]).map_err(|e| anyhow!("pushing the release branch {release_branch}: {e:#} (the job's token needs contents: write)"))?;
+    // (over the branch's head as this job fetched it - a push someone else made since isn't overwritten)
+    let lease = match git(&["ls-remote", "origin", &format!("refs/heads/{release_branch}")]) {
+        Ok(l) => format!("--force-with-lease=refs/heads/{release_branch}:{}", l.split_whitespace().next().unwrap_or("")),
+        Err(_) => format!("--force-with-lease=refs/heads/{release_branch}:"),
+    };
+    git(&["push", "-q", &lease, "origin", &format!("HEAD:refs/heads/{release_branch}")]).map_err(|e| anyhow!("pushing the release branch {release_branch}: {e:#} (the job's token needs contents: write)"))?;
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("{release_branch}: {}", subject)), st.dim(&format!("{} file(s)", paths.len())));
     Ok(planned)
 }

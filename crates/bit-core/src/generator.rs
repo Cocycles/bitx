@@ -219,7 +219,11 @@ pub fn templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<Tem
             list.extend(core);
             Ok(list)
         }
-        Err(_) if !core.is_empty() => Ok(core),
+        // (the core envs' templates still listed - said why the JavaScript ones aren't)
+        Err(e) if !core.is_empty() => {
+            eprintln!(" ⚠ the JavaScript envs' templates aren't listed: {}", format!("{e:#}").lines().next().unwrap_or_default());
+            Ok(core)
+        }
         Err(e) => Err(e),
     }
 }

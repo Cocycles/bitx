@@ -405,7 +405,7 @@ impl CoreEnv for Python {
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
         // (the repository's own test command, when its root pyproject.toml declares one)
-        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python) {
+        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Python).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Python, components)) {
             return run_repo_command(&ws.root, &cmd);
         }
         let python = crate::python::pytest(&ws.root)?;
@@ -784,7 +784,7 @@ impl CoreEnv for Cargo {
     }
     fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
         // (the repository's own test command, when its root Cargo.toml declares one: run as its CI runs it)
-        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo) {
+        if let Some(cmd) = repo_test_command(&ws.root, crate::toolchain::Toolchain::Cargo).filter(|_| all_selected(ws, crate::toolchain::Toolchain::Cargo, components)) {
             return run_repo_command(&ws.root, &cmd);
         }
         // one `cargo test` of the crates, in the Cargo workspace
@@ -814,22 +814,25 @@ impl CoreEnv for Cargo {
         for (_, krate) in &laid.targets {
             let (ok, secs) = if all_ok { (true, all_secs) } else { timed(|| cargo(&["build", "--quiet", "-p", krate.as_str()]))? };
             let mut how = "cargo build";
-            let mut ok = ok;
             if ok && laid.unpackable(krate).is_none() {
+                // (a crate that builds but doesn't package - a license-file or readme outside its folder - is built:
+                // its .crate is what's missing, said so)
                 let packaged = cargo(&["package", "--quiet", "--no-verify", "--allow-dirty", "--exclude-lockfile", "-p", krate.as_str()])?;
-                if packaged {
-                    let dest = out.join(krate);
-                    std::fs::create_dir_all(&dest)?;
-                    for e in std::fs::read_dir(target.join("package")).into_iter().flatten().flatten() {
-                        let n = e.file_name().to_string_lossy().to_string();
-                        if n.starts_with(&format!("{krate}-")) && n.ends_with(".crate") {
-                            std::fs::copy(e.path(), dest.join(&n))?;
-                        }
+                // exactly this crate's package at this version - target/package is shared with the repository's own
+                // packaging (other crates, earlier versions)
+                let version = std::fs::read_to_string(laid.dir.join(krate).join("Cargo.toml"))
+                    .ok()
+                    .and_then(|s| s.parse::<toml::Table>().ok())
+                    .and_then(|t| t.get("package")?.get("version")?.as_str().map(String::from));
+                let file = version.map(|v| target.join("package").join(format!("{krate}-{v}.crate"))).filter(|f| f.is_file());
+                match (packaged, file) {
+                    (true, Some(f)) => {
+                        let dest = out.join(krate);
+                        std::fs::create_dir_all(&dest)?;
+                        std::fs::copy(&f, dest.join(f.file_name().unwrap_or_default()))?;
+                        how = "cargo build + package";
                     }
-                    how = "cargo build + package";
-                } else {
-                    ok = false;
-                    how = "cargo package";
+                    _ => how = "cargo build (not packaged: cargo package failed)",
                 }
             }
             done(Built { name: krate.clone(), ok, how, secs });
@@ -891,6 +894,20 @@ pub fn repo_test_command(root: &Path, t: crate::toolchain::Toolchain) -> Option<
         crate::toolchain::Toolchain::Python => read(crate::python::PYPROJECT, &["tool", "bit", "test"]),
         crate::toolchain::Toolchain::Java => None,
     }
+}
+
+/// Whether `components` are every component of toolchain `t` the workspace tests (its repository-wide test command
+/// stands in for them only then: `bitx test <id>`, or changed components and their dependents, test what's asked).
+fn all_selected(ws: &Workspace, t: crate::toolchain::Toolchain, components: &[(String, Vec<String>)]) -> bool {
+    let Ok(bitmap) = ws.bitmap() else { return false };
+    let selected: std::collections::HashSet<String> = components.iter().map(|(d, _)| normalize(d)).collect();
+    bitmap.entries.iter().all(|e| {
+        let dir = ws.root.join(e.root_dir());
+        match for_dir(&ws.root, &dir) {
+            Some(env) if env.toolchain() == t && !env.tests_off(&dir) => selected.contains(&normalize(e.root_dir())),
+            _ => true,
+        }
+    })
 }
 
 /// `cmd` run by the platform's shell in `root`, its output to the terminal.

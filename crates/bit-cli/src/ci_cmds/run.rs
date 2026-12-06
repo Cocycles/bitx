@@ -153,7 +153,7 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     }
     match action {
         // the release pull request's own branch: verified, no lane (its merge releases)
-        Action::UpdateLane { branch, .. } if branch == super::release::branch(&ws()?) && super::release::mode(&ws()?, opts.release_mode) == super::ReleaseMode::Pr => {
+        Action::UpdateLane { branch, .. } if super::release::branch(&ws()?, &default).is_ok_and(|b| b == branch) && super::release::mode(&ws()?, opts.release_mode).is_ok_and(|m| m == super::ReleaseMode::Pr) => {
             sum.status = "no-action";
             sum.set_git(None);
             if !opts.no_verify {
@@ -178,11 +178,18 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
             sum.set_git(None);
             sync_change_request(st, sum, &lane, &pull, det, "edited", opts.dry_run)
         }
-        Action::Merge => match super::release::mode(&ws()?, opts.release_mode) {
+        Action::Merge => match super::release::mode(&ws()?, opts.release_mode)? {
             super::ReleaseMode::Pr => super::release::merged(st, opts, sum, guard, &default),
             super::ReleaseMode::OnMerge => merge_default_branch(st, opts, sum, guard),
         },
         Action::CloseLane { branch, .. } => close_lane(st, opts, &branch, sum),
+        // (the release pull request's branch, deleted after its merge: it never had a lane)
+        Action::DeleteLane { branch } if super::release::branch(&ws()?, &default).is_ok_and(|b| b == branch) => {
+            sum.status = "no-action";
+            sum.set_git(None);
+            println!(" {} {branch} is the release pull request's branch: it has no lane", st.dim("·"));
+            Ok(())
+        }
         Action::DeleteLane { branch } => delete_lane(st, opts, &branch, sum),
         Action::Nothing { reason } => {
             sum.status = "no-action";
@@ -192,6 +199,13 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
             Ok(())
         }
     }
+}
+
+/// Whether `--build` (or force_local_build) stands in for verify's build and tests: in manifest mode, with its tests
+/// (`--skip-tests` would test nothing), when the pipeline runs on what's snapped.
+fn pipeline_verifies(opts: &RunOptions) -> bool {
+    let b = opts.build.resolve(&[]);
+    b.build && !b.skip_tests && ws().is_ok_and(|w| w.is_manifest_mode())
 }
 
 /// `--lane`, else the branch's lane (`<defaultScope>/<branch>`).
@@ -220,9 +234,9 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     let target = mirror_target(st, branch, pull, default);
     if opts.no_verify {
         note(st, "skipping ci verify (--no-verify)");
-    } else if opts.build.resolve(&[]).build {
-        // --build: the build pipeline builds and tests what the lane gets before its export - verify's own build
-        // would be the same work twice
+    } else if pipeline_verifies(opts) {
+        // --build in manifest mode: the build pipeline builds and tests what the lane gets before its export -
+        // verify's own build would be the same work twice (when nothing is snapped, verify runs after all: below)
         sum.phase("verify");
         verify_status(st, false)?;
         note(st, "--build: the build pipeline runs on the lane's versions before the export (verify checks the status only)");
@@ -236,6 +250,11 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     let recreate_hash = if opts.change_request && !opts.dry_run && pull.is_some() && target.is_some() { archived_lane_hash(st, &lane, pr_action) } else { None };
     let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, mirror: target, recreate_hash, ..PrOptions::default() };
     run_pr(st, &pr_opts, sum, guard)?;
+    // (nothing snapped - a rerun, a push with nothing new - so no build pipeline ran: verify as without --build)
+    if !opts.no_verify && pipeline_verifies(opts) && sum.local_build.is_none() {
+        sum.phase("verify");
+        verify()?;
+    }
     if let Some(p) = pull.filter(|_| opts.change_request) {
         sum.phase("change request");
         let action = if pr_action == "push" { "opened" } else { pr_action };

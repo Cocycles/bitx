@@ -1905,7 +1905,7 @@ fn manifest_mode_releases_through_a_release_pull_request() {
     let gh = GitHubApi::start();
     let run = |what: &str| {
         let sha = git(&h, &["rev-parse", "HEAD"]);
-        let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install", &[("GITHUB_SHA", sha.as_str())]);
+        let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
         assert!(r.ok, "{what}:\n{}", r.out);
         eprintln!("==== {what}\n{}", r.out);
         // each CI job starts from a clean checkout of the pushed commit
@@ -2008,4 +2008,28 @@ fn no_export_posts_the_pull_requests_report_and_exports_nothing() {
     assert_eq!(gh.checks().len(), 1, "{}", r.out);
     assert_ne!(gh.checks()[0]["conclusion"], "failure", "{:?}", gh.checks());
     assert_eq!(cloud.count("getJob") + cloud.count("listJobs"), 0, "Ripple CI isn't asked:\n{}", r.out);
+}
+
+/// The release pull request is manifest mode's: a `.bitmap` workspace asking for it (its soft tags record release
+/// types, not versions) is refused - it releases on merge; and its branch is never the default branch.
+#[test]
+fn the_release_pull_request_refuses_a_bitmap_workspace_and_the_default_branch() {
+    let h = repo(true);
+    change(&h, "direct");
+    git(&h, &["commit", "-q", "-am", "fix: straight to main"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(!r.ok && r.out.contains("needs a manifest-mode workspace"), "{}", r.out);
+    assert!(gh.pulls().is_empty(), "{}", r.out);
+    let m = manifest_repo();
+    let ws = m.read("workspace.jsonc");
+    m.write("workspace.jsonc", &ws.replacen("{", "{\n  \"teambit.git/ci\": { \"releaseBranch\": \"main\" },", 1));
+    git(&m, &["commit", "-q", "-am", "chore: the release branch"]);
+    git(&m, &["push", "-q", "origin", "main"]);
+    let sha = git(&m, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&m, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(!r.ok && r.out.contains("is a default branch"), "{}", r.out);
 }

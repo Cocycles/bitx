@@ -47,4 +47,4 @@ bit:
     - if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then git remote set-url origin "https://oauth2:${BIT_CI_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"; fi
     - cd "$WORKSPACE_DIR"
     # --wait: the "bitx" commit status waits for the Ripple CI build and fails with it
-    - bitx ci run --wait
+    - bitx ci run --wait{{release-flags}}

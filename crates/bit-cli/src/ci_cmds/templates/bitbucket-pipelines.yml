@@ -45,4 +45,4 @@ bitx-runtime: ~/.bitx/runtime
       - npm i -g @cocycles/bitx
       - cd {{working-directory}}
       # --wait: the "bitx" build status waits for the Ripple CI build and fails with it
-      - bitx ci run --wait
+      - bitx ci run --wait{{release-flags}}
