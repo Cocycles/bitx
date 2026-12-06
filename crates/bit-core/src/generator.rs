@@ -202,7 +202,7 @@ fn core_templates(aspect: Option<&str>) -> Vec<TemplateInfo> {
                 crate::toolchain::Toolchain::Cargo => "Rust",
                 crate::toolchain::Toolchain::Java => "Java",
             };
-            TemplateInfo { aspect_id: env.clone(), title: Some(title.into()), name: t.name.into(), description: t.description.into(), hidden: false, env: Some(env) }
+            TemplateInfo { aspect_id: env.clone(), title: Some(title.into()), name: t.name.into(), description: t.description.into(), hidden: false, env: Some(env), install_missing_dependencies: None }
         })
         .filter(|t| aspect.is_none_or(|a| t.aspect_id == a))
         .collect()
@@ -586,7 +586,8 @@ fn create_core(ws: &Workspace, t: &crate::core_templates::CoreTemplate, names: &
         let root_dir = added.first().map(|a| a.root_dir.clone()).unwrap_or_else(|| dir.clone());
         created.push(Created { id: id.to_string(), dir: root_dir, files: files.len(), env: Some(env.clone()), env_set_by: "template", package: n.package.clone() });
     }
-    Ok(CreateReport { created, dependencies: Vec::new() })
+    // (a core env's component registers with its language's tool: no npm workspace declared for it)
+    Ok(CreateReport { created, dependencies: Vec::new(), workspace_declared: None })
 }
 
 #[derive(Default)]
