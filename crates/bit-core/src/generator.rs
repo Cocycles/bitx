@@ -212,7 +212,8 @@ pub fn templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<Tem
     // the JavaScript envs' templates (Bit's runtime generators), then the core envs' (bitx's own: listed even when
     // the runtime can't be had)
     let js = js_templates(ws, aspect);
-    let core = core_templates(aspect);
+    // (component templates: in a workspace only - outside one, `templates` lists the starters, as legacy's)
+    let core = if ws.is_some() { core_templates(aspect) } else { Vec::new() };
     match js {
         Ok(mut list) => {
             list.extend(core);
