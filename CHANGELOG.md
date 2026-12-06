@@ -6,6 +6,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- A workspace on a lane its local scope doesn't have (cloned or pulled through git) fetches the lane from its remote
+  before any command runs, as legacy does: `lane merge`, `lane show`, `lane list`, `status`, `snap`, `export`,
+  `switch` and `checkout` work on the lane. `lane merge main` stopped with "lane … isn't in the local scope" and
+  `lane list` showed only main. A lane .bitmap says was exported that its remote doesn't have fails the command.
+- Snap and tag stopped by component issues list each component with its issues under it, a count and the first few
+  names instead of every package, and say what fixes them (`bitx install --add-missing-deps` for missing packages
+  and a failed env, the issue's own fix otherwise, `bitx status` for the full list). It was one line per component
+  with every missing package on it.
+- `lane merge` where a package of workspace.jsonc's policy is both updated (components that merged it cleanly) and
+  conflicted (components that didn't) completes, with the conflict against the updated version, as legacy does. It
+  stopped with "unable to find the dependency … in the workspace.jsonc" after writing part of the merge. The
+  conflict markers are git merge-file's, as legacy's (close conflicts in one block), and conflicts that can't be
+  written leave the updates in place and are listed in the merge's output instead of stopping it.
+
 ## [0.1.0-alpha.17] - 2026-12-06
 
 ### Added

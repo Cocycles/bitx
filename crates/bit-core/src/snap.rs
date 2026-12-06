@@ -496,16 +496,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
 
     // like legacy: components with blocking issues (missing packages, relative imports, …) aren't snapped
     // (but the ones `--ignore-issues` names)
-    let blocked: Vec<String> = order
+    let blocked: Vec<(ComponentId, Vec<(&'static str, Vec<String>)>)> = order
         .iter()
-        .filter(|c| c.issue_list().iter().any(|(t, _)| !ignored(t)))
-        .map(|c| {
-            let issues: Vec<String> = c.issue_list().iter().filter(|(t, _)| !ignored(t)).map(|(t, d)| if d.is_empty() { t.to_string() } else { format!("{t}: {}", d.join(", ")) }).collect();
-            format!("  {} — {}", c.id, issues.join("; "))
-        })
+        .map(|c| (c.id.clone(), c.issue_list().into_iter().filter(|(t, _)| !ignored(t)).collect::<Vec<_>>()))
+        .filter(|(_, issues)| !issues.is_empty())
         .collect();
     if !blocked.is_empty() {
-        bail!("issues found, fix them before snapping (see \"{BIT} status\"):\n{}", blocked.join("\n"));
+        bail!("{}", blocking_issues_message(&blocked));
     }
 
     // --soft: what would be tagged, recorded in .bitmap (`nextVersion`, like legacy's
@@ -3164,4 +3161,59 @@ fn ensure(cond: bool, msg: &str) -> Result<()> {
         bail!("{msg}");
     }
     Ok(())
+}
+
+/// Legacy's ComponentsHaveIssues (builder): each blocked component with its issues under it - an issue's
+/// description, how many items it has and the first few, not every one of them - then what fixes them, from legacy's
+/// issue solutions, once per solution (`bitx status` lists every item).
+pub(crate) fn blocking_issues_message(blocked: &[(ComponentId, Vec<(&'static str, Vec<String>)>)]) -> String {
+    const SHOWN: usize = 3;
+    let cmd = |s: &str| s.replace("\"bit ", &format!("\"{BIT} ")).replace("`bit ", &format!("`{BIT} "));
+    let mut out = String::from("issues found with the following components\n");
+    let mut kinds: Vec<&str> = Vec::new();
+    for (id, issues) in blocked {
+        out.push_str(&format!("\n{id}\n"));
+        for (t, data) in issues {
+            if !kinds.contains(t) {
+                kinds.push(t);
+            }
+            let description = crate::status::legacy_issue_text(t).map(|(d, _)| d).unwrap_or_else(|| crate::status::issue_text(t).0);
+            let description = if description == "issue" { *t } else { description };
+            let noun = match *t {
+                "MissingPackagesDependenciesOnFs" | "MissingManuallyConfiguredPackages" => "packages",
+                "NonLoadedEnv" | "MultipleEnvs" | "RemovedEnv" => "envs",
+                _ => "",
+            };
+            match data.len() {
+                0 => out.push_str(&format!("       {description}\n")),
+                1 => out.push_str(&format!("       {description}:\n          {}\n", data[0])),
+                n => {
+                    let count = if noun.is_empty() { format!("{n}") } else { format!("{n} {noun}") };
+                    let more = if n > SHOWN { format!(" and {} more", n - SHOWN) } else { String::new() };
+                    out.push_str(&format!("       {description} ({count}):\n          {}{more}\n", data.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ")));
+                }
+            }
+        }
+    }
+    // what to do: legacy's solution of each kind of issue, once; `install --add-missing-deps` installs everything
+    // `install` would, so it covers a failed env and manually set packages too
+    let missing_packages = kinds.contains(&"MissingPackagesDependenciesOnFs");
+    let mut fixes: Vec<String> = Vec::new();
+    for t in &kinds {
+        if missing_packages && matches!(*t, "NonLoadedEnv" | "MissingManuallyConfiguredPackages") {
+            continue;
+        }
+        let solution = crate::status::legacy_issue_text(t).map(|(_, s)| s).unwrap_or_else(|| crate::status::issue_text(t).1);
+        let fix = cmd(solution);
+        if !fix.is_empty() && !fixes.contains(&fix) {
+            fixes.push(fix);
+        }
+    }
+    out.push('\n');
+    for f in &fixes {
+        out.push_str(&format!("to fix: {f}\n"));
+    }
+    // the issues' names, which --ignore-issues takes
+    out.push_str(&format!("to see every issue in full, run \"{BIT} status\" (to go on despite them: --ignore-issues \"{}\")", kinds.join(",")));
+    out
 }

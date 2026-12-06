@@ -542,9 +542,12 @@ fn update_policy_after_import(ws: &Workspace, written: &[Version]) -> Result<()>
     let before = src.clone();
     src = without_packages(&src, written)?;
     let cfg = crate::workspace::jsonc::parse(&src)?;
-    let update = crate::config_merge::checkout_policy_update(&cfg, written, false, false);
+    let mut update = crate::config_merge::checkout_policy_update(&cfg, written, false, false);
     if !update.updates.is_empty() || !update.conflicts.is_empty() {
-        src = crate::config_merge::apply_workspace_policy(&src, &update)?;
+        src = crate::config_merge::apply_workspace_policy(&src, &mut update);
+        if let Some(e) = &update.conflict_write_error {
+            eprintln!("{e}");
+        }
     }
     if src != before {
         fs::write(&path, src)?;

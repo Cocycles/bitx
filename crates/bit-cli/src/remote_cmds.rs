@@ -353,8 +353,11 @@ fn print_workspace_deps(st: &Style, deps: &Option<bit_core::config_merge::Worksp
     for (name, (from, to)) in &d.updates {
         println!("   {} workspace.jsonc  {name} {}", st.cyan("⇡"), st.dim(&format!("{from} → {to}")));
     }
-    for (name, (ours, theirs)) in &d.conflicts {
+    for (name, (ours, theirs)) in d.conflicts.iter().filter(|_| d.conflict_write_error.is_none()) {
         println!("   {} workspace.jsonc  {name} {}", st.yellow("!"), st.dim(&format!("conflict: yours {ours} · theirs {theirs} (markers written: resolve them)")));
+    }
+    if let Some(e) = &d.conflict_write_error {
+        println!("   {} {}", st.red("✗"), st.red(e));
     }
 }
 

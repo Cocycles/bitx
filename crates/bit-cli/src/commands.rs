@@ -2822,6 +2822,9 @@ impl Cli {
             crate::remote_cmds::wait_for_background_refresh();
         }
         if self.command.loads_workspace() {
+            if !matches!(self.command, Cmd::MiniStatus { .. } | Cmd::Doctor { .. }) {
+                import_current_lane_if_missing()?;
+            }
             bitmap_auto_sync();
         }
         // --json: the import itself, its output on stderr, then legacy's JSON of what it did
@@ -3759,6 +3762,19 @@ fn scope_update(scope: &str, display_name: Option<String>, description: Option<S
             println!("   {label}: {} → {after}", st.dim(&before));
         }
     }
+    Ok(())
+}
+
+/// The current lane fetched when .bitmap names one the local scope lacks (legacy importCurrentLaneIfMissing, on
+/// the start of every command that loads aspects - not mini-status or doctor). Outside a workspace: nothing.
+fn import_current_lane_if_missing() -> Result<()> {
+    let Ok(cwd) = std::env::current_dir() else { return Ok(()) };
+    // on main (most runs): nothing to check, and nothing parsed to find out
+    if bit_core::workspace::Workspace::peek(&cwd).is_none_or(|p| p.lane.is_none()) {
+        return Ok(());
+    }
+    let Ok(ws) = bit_core::workspace::Workspace::find(&cwd) else { return Ok(()) };
+    bit_core::lane::import_current_lane_if_missing(&ws, &bit_core::remote::Remote::new())?;
     Ok(())
 }
 

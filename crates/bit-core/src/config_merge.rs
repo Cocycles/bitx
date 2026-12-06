@@ -8,7 +8,7 @@
 //! - dependency-resolver merges per dependency, from both the config policy and the data (auto-detected deps), into
 //!   a policy array of `{ name, version, force }` (`force: false`: an auto-detected dependency's version).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -757,6 +757,8 @@ pub struct WorkspaceDepsUpdate {
     pub conflicts: BTreeMap<String, (String, String)>,
     /// package → why it wasn't updated (components want different versions)
     pub unchanged: BTreeMap<String, String>,
+    /// why the conflicts couldn't be written into workspace.jsonc (legacy workspaceConfigConflictWriteError)
+    pub conflict_write_error: Option<String>,
 }
 
 /// Aggregate the merged (non-forced) dependency versions of all merged components and apply the agreed ones to the
@@ -814,6 +816,10 @@ pub(crate) fn update_workspace_policy(results: &mut [ConfigMergeResult], ws_conf
         let s: Vec<String> = per.iter().map(|(v, cs)| format!("{v} (by {})", if cs.len() > 1 { format!("{} and {} more", cs[0], cs.len() - 1) } else { cs[0].clone() })).collect();
         format!("multiple versions found. {}", s.join(", "))
     };
+    // the policy as the updates leave it: legacy sets each update on the policy object before it looks at the
+    // conflicts, so a package that's both (some components merged it cleanly, others conflict) conflicts with its
+    // updated version - the one workspace.jsonc has by then
+    let mut updated: HashMap<(&str, String), String> = HashMap::new();
     for (name, uses) in &non_conflict {
         for field in DEP_FIELDS {
             let Some(current) = policy[field][name].as_str() else { continue };
@@ -825,7 +831,9 @@ pub(crate) fn update_workspace_policy(results: &mut [ConfigMergeResult], ws_conf
             if current == new {
                 continue;
             }
+            crate::progress::log(&format!("update workspace.jsonc: {name} from {current} to {new}. Triggered by: {}", uses.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ")));
             out.updates.insert(name.clone(), (current.to_string(), new.clone()));
+            updated.insert((field, name.clone()), new.clone());
         }
     }
     let mut handled_conflicts: HashSet<String> = HashSet::new();
@@ -836,12 +844,13 @@ pub(crate) fn update_workspace_policy(results: &mut [ConfigMergeResult], ws_conf
         }
         let other = uses[0].1.split("::").nth(2).unwrap_or_default().to_string();
         for field in ["dependencies", "peerDependencies"] {
-            let Some(current) = policy[field][name].as_str() else { continue };
+            let Some(current) = updated.get(&(field, name.clone())).map(String::as_str).or_else(|| policy[field][name].as_str()) else { continue };
             handled_conflicts.insert(name.clone());
             let other_semver = snap_to_semver(&other);
             if satisfies(&other_semver, current) {
                 continue;
             }
+            crate::progress::log(&format!("conflict workspace.jsonc: {name} current: {current}, other: {other_semver}. Triggered by: {}", uses.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(", ")));
             out.conflicts.insert(name.clone(), (current.to_string(), other.clone()));
         }
     }
@@ -968,44 +977,59 @@ pub(crate) fn snap_to_semver(v: &str) -> String {
 }
 
 /// Apply `update` to workspace.jsonc's text: versions replaced in place (comments kept); conflicts as
-/// `<<<<<<< ours` / `>>>>>>> theirs` blocks around the changed lines (legacy writeWorkspaceJsoncWithConflicts).
-pub(crate) fn apply_workspace_policy(src: &str, update: &WorkspaceDepsUpdate) -> Result<String> {
+/// `<<<<<<< ours` / `>>>>>>> theirs` blocks around the changed lines (legacy writeWorkspaceJsoncWithConflicts: the
+/// file with the updates against the same file with each conflicting dependency at the other version, merged by
+/// `git merge-file` over an empty base). Like legacy's writeWorkspaceJsoncWithConflictsGracefully, conflicts that
+/// can't be written leave the file with its updates only, and the reason in `update.conflict_write_error` for the
+/// command's output: the merge itself goes on.
+pub(crate) fn apply_workspace_policy(src: &str, update: &mut WorkspaceDepsUpdate) -> String {
     let mut out = src.to_string();
     for (name, (from, to)) in &update.updates {
-        out = out.replacen(&format!("\"{name}\": \"{from}\""), &format!("\"{name}\": \"{to}\""), 1);
+        let spelled = format!("\"{name}\": \"{from}\"");
+        if out.contains(&spelled) {
+            out = out.replacen(&spelled, &format!("\"{name}\": \"{to}\""), 1);
+            continue;
+        }
+        // spelled otherwise (legacy sets the policy object and writes the whole file): the entry by its JSON path
+        let Ok(cfg) = crate::workspace::jsonc::parse(&out) else { continue };
+        for field in ["dependencies", "peerDependencies", "devDependencies"] {
+            if cfg[DEP_RESOLVER]["policy"][field][name].as_str() == Some(from.as_str()) {
+                if let Ok(set) = crate::workspace::jsonc::set_string(&out, &[DEP_RESOLVER, "policy", field, name], to) {
+                    out = set;
+                }
+            }
+        }
     }
     if update.conflicts.is_empty() {
-        return Ok(out);
+        return out;
     }
-    let mut theirs = out.clone();
-    for (name, (ours, other)) in &update.conflicts {
-        let original = format!("\"{name}\": \"{ours}\"");
+    match conflicts_text(&out, &update.conflicts) {
+        Ok(with_conflicts) => with_conflicts,
+        Err(e) => {
+            let list: Vec<String> = update.conflicts.iter().map(|(name, (ours, theirs))| format!("{name}: ours: {ours}, theirs: {theirs}")).collect();
+            update.conflict_write_error = Some(format!(
+                "unable to write workspace.jsonc with conflicts, due to an error: \"{e}\".\nsee the conflicts below and edit your workspace.jsonc as you see fit.\n{}",
+                list.join("\n")
+            ));
+            out
+        }
+    }
+}
+
+fn conflicts_text(ours: &str, conflicts: &BTreeMap<String, (String, String)>) -> Result<String> {
+    let mut theirs = ours.to_string();
+    for (name, (current, other)) in conflicts {
+        // e.g. "@ci/8oypmb6p-remote.bar.foo": "^0.0.3"
+        let original = format!("\"{name}\": \"{current}\"");
         if !theirs.contains(&original) {
             anyhow::bail!("unable to find the dependency {original} in the workspace.jsonc");
         }
         theirs = theirs.replacen(&original, &format!("\"{name}\": \"{other}\""), 1);
     }
-    // a line diff of ours/theirs, consecutive changed lines grouped into one conflict block
-    let (a, b): (Vec<&str>, Vec<&str>) = (out.split_inclusive('\n').collect(), theirs.split_inclusive('\n').collect());
-    let mut result = String::new();
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] == b[i] {
-            result.push_str(a[i]);
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < a.len() && a[i] != b[i] {
-            i += 1;
-        }
-        result.push_str("<<<<<<< ours\n");
-        a[start..i].iter().for_each(|l| result.push_str(l));
-        result.push_str("=======\n");
-        b[start..i].iter().for_each(|l| result.push_str(l));
-        result.push_str(">>>>>>> theirs\n");
+    match crate::merge::merge_text(b"", ours.as_bytes(), theirs.as_bytes(), "ours", "theirs") {
+        Err(conflicted) => Ok(String::from_utf8_lossy(&conflicted).into_owned()),
+        Ok(_) => anyhow::bail!("unable to generate conflict from the workspace.jsonc file"),
     }
-    Ok(result)
 }
 
 /// After planning a merge's diverged components: workspace.jsonc's policy updated (or left with conflict markers)
@@ -1017,7 +1041,7 @@ pub(crate) fn write_outcome(ws: &crate::workspace::Workspace, results: &mut [Con
         update = update_workspace_policy(results, &cfg);
         if !update.updates.is_empty() || !update.conflicts.is_empty() {
             let src = std::fs::read_to_string(&path)?;
-            std::fs::write(&path, apply_workspace_policy(&src, &update)?)?;
+            std::fs::write(&path, apply_workspace_policy(&src, &mut update))?;
         }
     }
     if let Some(content) = conflict_file(results) {
@@ -1050,4 +1074,66 @@ pub(crate) fn remove_snapped_conflicts(root: &std::path::Path, snapped: &[crate:
     let body: Vec<String> = blocks.iter().map(|(id, c)| format!("{divider}\n[*] {id}\n{divider}\n{c}")).collect();
     std::fs::write(&path, format!("# Resolve configuration conflicts per component and make sure the Component ID remain in place\n\n{}", body.join("\n\n")))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WS: &str = "{\n  \"teambit.dependencies/dependency-resolver\": {\n    \"policy\": {\n      \"dependencies\": {\n        \"a\": \"^1.0.0\",\n        \"b\": \"2.0.0\",\n        \"c\": \"3.0.0\"\n      }\n    }\n  }\n}\n";
+
+    fn update(updates: &[(&str, &str, &str)], conflicts: &[(&str, &str, &str)]) -> WorkspaceDepsUpdate {
+        let map = |l: &[(&str, &str, &str)]| l.iter().map(|(n, a, b)| (n.to_string(), (a.to_string(), b.to_string()))).collect();
+        WorkspaceDepsUpdate { updates: map(updates), conflicts: map(conflicts), ..Default::default() }
+    }
+
+    /// a package updated and conflicted: the conflict is against the updated version (legacy sets the update first)
+    #[test]
+    fn a_conflict_after_an_update_of_the_same_package() {
+        let mut u = update(&[("a", "^1.0.0", "1.0.0")], &[("a", "1.0.0", "0.9.0")]);
+        let out = apply_workspace_policy(WS, &mut u);
+        assert!(u.conflict_write_error.is_none(), "{:?}", u.conflict_write_error);
+        assert!(out.contains("<<<<<<< ours\n        \"a\": \"1.0.0\",\n=======\n        \"a\": \"0.9.0\",\n>>>>>>> theirs\n"), "{out}");
+        assert!(!out.contains("^1.0.0"), "{out}");
+    }
+
+    /// conflicts on lines close together are one block, as git merge-file joins them
+    #[test]
+    fn close_conflicts_are_one_block() {
+        let mut u = update(&[], &[("a", "^1.0.0", "1.1.0"), ("c", "3.0.0", "3.1.0")]);
+        let out = apply_workspace_policy(WS, &mut u);
+        assert_eq!(out.matches("<<<<<<< ours").count(), 1, "{out}");
+        assert!(out.contains("=======\n        \"a\": \"1.1.0\",\n        \"b\": \"2.0.0\",\n        \"c\": \"3.1.0\"\n>>>>>>> theirs"), "{out}");
+    }
+
+    /// a conflict that can't be written: the updates stay, the error says what to resolve (legacy
+    /// writeWorkspaceJsoncWithConflictsGracefully)
+    #[test]
+    fn a_conflict_not_in_the_file_is_reported_not_thrown() {
+        let mut u = update(&[("b", "2.0.0", "2.1.0")], &[("x", "1.0.0", "2.0.0")]);
+        let out = apply_workspace_policy(WS, &mut u);
+        assert!(out.contains("\"b\": \"2.1.0\""), "{out}");
+        assert!(!out.contains("<<<<<<<"), "{out}");
+        let e = u.conflict_write_error.expect("an error");
+        assert!(e.starts_with("unable to write workspace.jsonc with conflicts, due to an error: \"unable to find the dependency \"x\": \"1.0.0\" in the workspace.jsonc\"."), "{e}");
+        assert!(e.ends_with("\nx: ours: 1.0.0, theirs: 2.0.0"), "{e}");
+    }
+
+    /// conflicts that change nothing (the same snap on both sides): no markers to write, reported
+    #[test]
+    fn conflicts_without_a_change_are_reported() {
+        let mut u = update(&[], &[("b", "2.0.0", "2.0.0")]);
+        let out = apply_workspace_policy(WS, &mut u);
+        assert_eq!(out, WS);
+        assert!(u.conflict_write_error.unwrap().contains("unable to generate conflict from the workspace.jsonc file"));
+    }
+
+    /// an update to an entry spelled without the space: set by its JSON path
+    #[test]
+    fn an_update_spelled_otherwise() {
+        let ws = WS.replace("\"b\": \"2.0.0\"", "\"b\":\"2.0.0\"");
+        let mut u = update(&[("b", "2.0.0", "2.1.0")], &[]);
+        let out = apply_workspace_policy(&ws, &mut u);
+        assert!(out.contains("\"b\":\"2.1.0\""), "{out}");
+    }
 }

@@ -831,13 +831,13 @@ pub(crate) fn ensure_resolved(plans: &[Plan], strategy: Strategy) -> Result<()> 
 pub(crate) fn update_workspace_policy(ws: &Workspace, repo: &Repository, plans: &[Plan], report: &mut CheckoutReport) -> Result<()> {
     let Some(cfg) = ws.config()? else { return Ok(()) };
     let versions: Vec<Version> = plans.iter().filter_map(|p| Version::load(repo, &p.to_hash).ok().flatten()).collect();
-    let update = crate::config_merge::checkout_policy_update(&cfg, &versions, report.strategy == Strategy::Ours, report.strategy == Strategy::Theirs);
+    let mut update = crate::config_merge::checkout_policy_update(&cfg, &versions, report.strategy == Strategy::Ours, report.strategy == Strategy::Theirs);
     if update.updates.is_empty() && update.conflicts.is_empty() {
         return Ok(());
     }
     let path = ws.root.join(crate::workspace::WORKSPACE_JSONC);
     let src = fs::read_to_string(&path)?;
-    fs::write(&path, crate::config_merge::apply_workspace_policy(&src, &update)?)?;
+    fs::write(&path, crate::config_merge::apply_workspace_policy(&src, &mut update))?;
     report.workspace_deps = Some(update);
     Ok(())
 }

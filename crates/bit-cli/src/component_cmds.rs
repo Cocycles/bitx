@@ -778,11 +778,14 @@ pub(crate) fn print_workspace_deps(st: &Style, d: &bit_core::config_merge::Works
     for (name, (from, to)) in &d.updates {
         println!(" {} {} {}", st.green("↑"), st.bold(name), st.dim(&format!("{from} → {to} in workspace.jsonc (the merged version)")));
     }
-    for (name, (ours, theirs)) in &d.conflicts {
+    for (name, (ours, theirs)) in d.conflicts.iter().filter(|_| d.conflict_write_error.is_none()) {
         println!(" {} {} {}", st.yellow("!"), st.bold(name), st.dim(&format!("workspace.jsonc conflict: ours {ours}, theirs {theirs} - resolve it in the file")));
     }
     for (name, why) in &d.unchanged {
         println!(" {} {} {}", st.dim("·"), name, st.dim(&format!("workspace.jsonc not updated: {why}")));
+    }
+    if let Some(e) = &d.conflict_write_error {
+        println!(" {} {}", st.red("✗"), st.red(e));
     }
 }
 

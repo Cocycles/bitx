@@ -404,6 +404,8 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     exit_for_issues(fail)
 }
 
+pub(crate) use bit_core::status::{issue_text, legacy_issue_text};
+
 fn invalid_label(s: &ComponentStatus) -> &'static str {
     if s.missing_dir {
         "component files were deleted (use \"bit remove [component_id]\") or moved (use \"bit move <old-dir> <new-dir>\"). to restore use \"bit checkout reset [component_id]\""
@@ -422,31 +424,6 @@ fn invalid_label(s: &ComponentStatus) -> &'static str {
 fn issue_json(t: &str, data: serde_json::Value, blocker: bool) -> serde_json::Value {
     let (description, solution) = legacy_issue_text(t).unwrap_or_else(|| issue_text(t));
     json!({ "type": t, "description": description, "solution": solution, "isTagBlocker": blocker, "data": data, "dataAsString": issue_data_string(t, &data) })
-}
-
-/// Legacy's description and solution of its issue classes (@teambit/component-issues), as its status --json prints
-/// them; None for the issues bitx alone reports.
-fn legacy_issue_text(t: &str) -> Option<(&'static str, &'static str)> {
-    Some(match t {
-        "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install --add-missing-deps\" to fix both issues"),
-        "MissingManuallyConfiguredPackages" => ("missing packages that were manually set", "run \"bit install\""),
-        "UntrackedDependencies" => ("untracked file dependencies", "use \"bit add <file>\" to track untracked files as components"),
-        "ResolveErrors" => ("error found while resolving the file dependencies", "see the log for the full error"),
-        "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
-        "ParseErrors" => ("error found while parsing the file", "edit the file and fix the parsing error"),
-        "MissingDists" => ("missing dists", "run \"bit compile\""),
-        "MissingDependenciesOnFs" => ("non-existing dependency files", "make sure all files exists on your workspace"),
-        "ImportNonMainFiles" => ("importing non-main files", "the dependency should expose its API from the main file"),
-        "MultipleEnvs" => ("multiple envs", "set the desired env by running \"bit env set <component> <env>\", if it doesn't work, run \"bit aspect unset <component> <unwanted-env-id>\". to keep troubleshooting run \"bit aspect list <component-id>\""),
-        "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to source", "run \"bit link\""),
-        "CircularDependencies" => ("circular dependencies", "run `bit deps circular` to get the component-ids participating in the circular"),
-        "DuplicateComponentAndPackage" => ("tracked component added as a package", "either remove the package from the workspace.jsonc (bit uninstall) or remove the component (bit remove)"),
-        "MergeConfigHasConflict" => ("merge-conflict file has unresolved conflicts", "edit the merge-conflict file in the workspace root and resolve the conflicts"),
-        "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
-        "RemovedDependencies" | "RemovedEnv" | "DeprecatedDependencies" | "PinnedDependencies" | "SelfReference" => issue_text(t),
-        "ImportFromDirectory" => ("relative import from a directory", "change the import statement to a specific file"),
-        _ => return None,
-    })
 }
 
 /// Legacy's dataAsString: each issue's dataToString, `ISSUE_FORMAT_SPACE` (10 spaces) indented.
@@ -472,23 +449,6 @@ fn issue_data_string(t: &str, data: &serde_json::Value) -> String {
     }
 }
 
-pub(crate) fn issue_text(t: &str) -> (&'static str, &'static str) {
-    match t {
-        "MissingPackagesDependenciesOnFs" => ("missing packages or links from node_modules to the source", "run \"bit install\" to fix both issues. if it's an external package, make sure it's added as a package dependency"),
-        "RelativeComponentsAuthored" => ("components with relative import statements found", "replace to module paths or use \"bit link --rewire\" to replace"),
-        "UndeclaredDependencies" => ("imports of workspace components the manifest doesn't declare", "add them to the component's manifest (pyproject.toml dependencies, a pom.xml <dependency>, Gradle's project(...)): it works in the workspace and breaks wherever the component is installed on its own"),
-        "SelfReference" => ("a component has an import statement that points to itself", "edit the file and change the import statement to a relative path"),
-        "PinnedDependencies" => ("dependencies on workspace components with a version set by config (\"bit deps set\", variants or env), not the workspace version", bit_core::cmds!("to use the workspace version, remove the version from the config, e.g. \"{BIT} deps unset <component> <package>\"")),
-        "DeprecatedDependencies" => ("dependencies used in the code were deprecated", "replace them with alternative dependencies. or remove them if not needed anymore"),
-        "MergeConfigHasConflict" => ("components with conflicts in the merged config", "resolve the conflicts in the merge-conflict file at the workspace root, then snap"),
-        "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
-        "MissingDists" => ("missing dists", "run \"bit compile\""),
-        "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
-        "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),
-        "RemovedEnv" => ("the env of this component is deleted", "use \"bit env set/replace\" to set a new env or a different version of this env. to undo the delete, run \"bit recover\""),
-        _ => ("issue", ""),
-    }
-}
 
 /// A component's history as `log` reads it: its versions newest first by date.
 pub(crate) struct LogData {
