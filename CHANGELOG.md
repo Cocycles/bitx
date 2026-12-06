@@ -6,6 +6,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+## [0.1.0-alpha.17] - 2026-12-06
+
 ### Added
 
 - `_merge-lane main <lane>` (Bit Cloud's "update from main") merges diverged components without conflicts, as
@@ -16,18 +18,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `--build` builds them natively as `sign` does; a failed build keeps none of them (legacy's `mergeSnapError`, and
   nothing is exported). A merge where an aspect's data changed on both sides, which legacy calculates again by
   loading the aspects, is still refused.
-
-### Fixed
-
-- `test` without ids tests the new and modified components and their workspace dependents, as legacy does: a change
-  in a component is tested where other components use it too. It tested only the changed components.
-- `lane switch` from main with components waiting to be exported refuses with legacy's message, before its other
-  checks, as legacy does.
-
-## [0.1.0-alpha.17] - 2026-12-04
-
-### Added
-
 - A download mirror for the release assets, served at https://get.bit.dev once it's set up: each release's archives,
   installers and SHA256SUMS uploaded to a Google Cloud Storage bucket at GitHub's layout (write-once, keyless through
   Workload Identity Federation), with `latest`, `install.sh` and `install.ps1` at its root. The installers read a
@@ -55,8 +45,28 @@ version this file doesn't describe, and the section becomes the GitHub release's
   on failure. Conflicts are reported without exporting; diverged components that would need a merge snap made from
   the scope are refused for now.
 
+### Changed
+
+- `build` writes its output outside the workspace in a .bitmap workspace, beside the workspace's capsules in the cache
+  (as legacy builds in its capsules), instead of a `build/` folder that showed in git, in searches and to tools
+  scanning the workspace. The run prints where; `--dir build` keeps the old place.
+- `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
+  1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
+  cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,
+  rules, aliases, plugins), the bundler version and bitx's preview host, so a config that builds differently starts a
+  fresh cache. Changed files invalidate their modules as before. Versions left unused for a day are removed. The
+  servers the last start warmed now load their env while `start` compiles and loads the workspace (a process that
+  loaded code `start` then recompiled, such as a workspace env, is replaced by a new one). The preview host script
+  lives in `node_modules/.cache/bitx/preview` instead of a new file per run in the system's temp dir, and the env
+  host's script no longer stays in the temp dir when a signal ends `start`. `BITX_PREVIEW_PREWARM=0` turns the early
+  start off; `BITX_PREVIEW_CACHE=0` still turns the cache off.
+
 ### Fixed
 
+- `test` without ids tests the new and modified components and their workspace dependents, as legacy does: a change
+  in a component is tested where other components use it too. It tested only the changed components.
+- `lane switch` from main with components waiting to be exported refuses with legacy's message, before its other
+  checks, as legacy does.
 - `run` no longer crashes a second after the app starts where there's no browser to open (a container without
   `xdg-open`): the failed open was an unhandled error event. The app keeps running, as with legacy.
 - `start --use-source`, `--use-root-modules` and `--show-internal-urls`, and `run --skip-watch`: legacy's flags are
@@ -78,22 +88,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `status --json` issues have legacy's fields: `description`, `solution`, `isTagBlocker`, `data` and `dataAsString`
   (they had `isBlocker`). Tools that check `isTagBlocker`, as Bit Cloud does before a release, read every issue as
   non-blocking: a component with missing packages, e.g. one `apply -x` had just created, didn't stop the release.
-
-### Changed
-
-- `build` writes its output outside the workspace in a .bitmap workspace, beside the workspace's capsules in the cache
-  (as legacy builds in its capsules), instead of a `build/` folder that showed in git, in searches and to tools
-  scanning the workspace. The run prints where; `--dir build` keeps the old place.
-- `start` shows previews sooner. An rspack env's dev server now really keeps its build cache between starts: rspack
-  1.x reads a persistent cache only from `experiments.cache`, so the cache bitx asked for under `cache` was a memory
-  cache and every start built everything again. The cache's version is a digest of the bundler config (loaders,
-  rules, aliases, plugins), the bundler version and bitx's preview host, so a config that builds differently starts a
-  fresh cache. Changed files invalidate their modules as before. Versions left unused for a day are removed. The
-  servers the last start warmed now load their env while `start` compiles and loads the workspace (a process that
-  loaded code `start` then recompiled, such as a workspace env, is replaced by a new one). The preview host script
-  lives in `node_modules/.cache/bitx/preview` instead of a new file per run in the system's temp dir, and the env
-  host's script no longer stays in the temp dir when a signal ends `start`. `BITX_PREVIEW_PREWARM=0` turns the early
-  start off; `BITX_PREVIEW_CACHE=0` still turns the cache off.
 
 ## [0.1.0-alpha.16] - 2026-12-03
 
