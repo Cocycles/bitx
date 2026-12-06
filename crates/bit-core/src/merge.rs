@@ -111,6 +111,92 @@ impl MergeContext {
     }
 }
 
+/// A workspace component as the workspace loads it, for the current side of its config merge: legacy's
+/// merge-status-provider takes that side from `workspace.get` (its aspects and dependency data as they load now: the
+/// variants' aspects, a workspace policy's dependency at its installed version), not from the Version at the .bitmap
+/// version.
+pub(crate) struct WorkspaceLoad {
+    ctx: crate::fs_version::WorkspaceContext,
+    ignore: crate::workspace::files::WorkspaceIgnore,
+    root_dirs: Vec<String>,
+}
+
+impl WorkspaceLoad {
+    pub(crate) fn new(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap) -> Result<Self> {
+        Ok(Self {
+            ctx: crate::fs_version::WorkspaceContext::new(&ws.root, &bitmap.entries, ws.config()?.as_ref()),
+            ignore: crate::workspace::files::WorkspaceIgnore::new(&ws.root, false)?,
+            root_dirs: bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect(),
+        })
+    }
+
+    /// the component as the workspace loads it (None when it can't be loaded: the caller keeps the Version's side)
+    pub(crate) fn current(&self, repo: &Repository, entry: &crate::workspace::BitMapEntry) -> Option<Version> {
+        let model = ModelComponent::load(repo, &entry.id()).ok().flatten();
+        match crate::show::build_from_workspace(&self.ctx, &self.ignore, &self.root_dirs, entry, Some(repo), model.as_ref()) {
+            Ok(b) => {
+                let mut value = b.value;
+                if let Some(stored) = &b.stored {
+                    missing_from_model(&mut value, stored, &self.ctx.root.join(entry.root_dir()), &self.ctx.root);
+                }
+                Some(Version { hash: String::new(), value })
+            }
+            Err(e) => {
+                crate::progress::log(&format!("merge: loading {} from the workspace for its config merge: {e:#}", entry.id()));
+                None
+            }
+        }
+    }
+}
+
+/// Legacy's dependency list of a loaded component (DependencyListFactory.fromLegacyComponent): the component
+/// dependencies found on the filesystem, then the ones whose packages aren't installed taken from the model - every
+/// entry of the model's dependency-resolver data with such a package name (getMissingDependenciesByComponentFromModel),
+/// appended after all the others - and the list made unique by id (`scope/name@version`, the first kept: a component
+/// that's both a dependency and an aspect at the same version is listed once). So in a workspace without node_modules,
+/// a component aspect's dev entry comes before the runtime entry of the same component, and the config merge, which
+/// looks a dependency up by its id without version, compares that one.
+fn missing_from_model(value: &mut Value, stored: &Version, comp_dir: &std::path::Path, ws_root: &std::path::Path) {
+    const DEP_RESOLVER: &str = "teambit.dependencies/dependency-resolver";
+    let installed = |pkg: &str| {
+        let mut d = Some(comp_dir);
+        while let Some(cur) = d {
+            if cur.join("node_modules").join(pkg).exists() {
+                return true;
+            }
+            if cur == ws_root {
+                break;
+            }
+            d = cur.parent();
+        }
+        false
+    };
+    let data_of = |v: &Value| -> Option<Vec<Value>> {
+        v["extensions"].as_array()?.iter().find(|e| crate::models::ext_id(e).as_deref() == Some(DEP_RESOLVER))?["data"]["dependencies"].as_array().cloned()
+    };
+    let Some(deps) = data_of(value) else { return };
+    let model_deps = data_of(&stored.value).unwrap_or_default();
+    let mut missing: Vec<String> = Vec::new();
+    let mut list: Vec<Value> = Vec::new();
+    for d in deps {
+        let pkg = d["packageName"].as_str().filter(|_| d["__type"] == "component" && d["isExtension"] != true);
+        match pkg {
+            Some(p) if !installed(p) => {
+                if !missing.iter().any(|m| m == p) {
+                    missing.push(p.to_string());
+                }
+            }
+            _ => list.push(d),
+        }
+    }
+    list.extend(model_deps.into_iter().filter(|d| d["packageName"].as_str().is_some_and(|p| missing.iter().any(|m| m == p))));
+    let mut seen: HashSet<String> = HashSet::new();
+    list.retain(|d| d["id"].as_str().is_none_or(|id| seen.insert(id.to_string())));
+    if let Some(dr) = value["extensions"].as_array_mut().and_then(|l| l.iter_mut().find(|e| crate::models::ext_id(e).as_deref() == Some(DEP_RESOLVER))) {
+        dr["data"]["dependencies"] = Value::Array(list);
+    }
+}
+
 pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions) -> Result<MergeReport> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
@@ -121,6 +207,7 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
     };
     let other_lane_comps: Vec<(ComponentId, String)> = lane.as_ref().map(|l| l.components.iter().map(|(i, h)| (i.clone(), h.clone())).collect()).unwrap_or_default();
     let ctx = MergeContext::new(&bitmap, &other_lane_comps);
+    let ws_load = WorkspaceLoad::new(ws, &bitmap)?;
     let refs = RemoteRefs::new(&repo);
     let mut unmerged = Unmerged::load(&repo)?;
     let status = crate::status::status(ws)?;
@@ -204,7 +291,8 @@ pub fn merge(ws: &Workspace, remote: &crate::remote::Remote, opts: &MergeOptions
         let current_version = entry.version().to_string();
         let lane_name = lane_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (id.scope.clone(), "main".into()));
         let labels = (format!("{current_version} (current)"), format!("{target} (incoming)"));
-        plans.push(plan_merge(&repo, &id, entry.root_dir(), &labels, &target, lane_name, &base, &current, &other, opts.strategy, &ctx)?);
+        let loaded = ws_load.current(&repo, entry);
+        plans.push(plan_merge(&repo, &id, entry.root_dir(), &labels, &target, lane_name, &base, &current, &other, opts.strategy, &ctx, loaded.as_ref())?);
     }
     if !failures.is_empty() {
         bail!("unable to merge due to the following failures:\n{}", failures.join("\n"));
@@ -346,6 +434,7 @@ pub(crate) fn plan_merge(
     other: &Version,
     strategy: Option<Strategy>,
     ctx: &MergeContext,
+    current_loaded: Option<&Version>,
 ) -> Result<Plan> {
     let (current_label, other_label) = (current_label.clone(), other_label.clone());
     let files = |v: &Version| -> BTreeMap<String, String> { v.files().into_iter().map(|f| (f.relative_path, f.hash)).collect() };
@@ -434,7 +523,8 @@ pub(crate) fn plan_merge(
         comp_id: id.to_string(),
         workspace_ids: &ctx.workspace_ids,
         other_lane_ids: &ctx.other_lane_ids,
-        current,
+        // legacy merges the config of the component as the workspace loads it
+        current: current_loaded.unwrap_or(current),
         base,
         other,
         current_label,

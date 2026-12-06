@@ -60,6 +60,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   stopped with "unable to find the dependency … in the workspace.jsonc" after writing part of the merge. The
   conflict markers are git merge-file's, as legacy's (close conflicts in one block), and conflicts that can't be
   written leave the updates in place and are listed in the merge's output instead of stopping it.
+- `lane merge` and `merge` no longer write a configuration conflict for a component aspect whose version moved on
+  the other side (an aspect that's a component of another scope, at `0.0.43` on the lane and `0.0.53` on main): its
+  new version is merged in, as legacy does. Each such aspect was a `"-"` / `{}` conflict in the merge-conflict file,
+  and legacy's file format puts no commas between those blocks, so the resolved entry was invalid JSON.
+- `lane merge` and `merge` take a component's side of the config merge from the component as the workspace loads
+  it, as legacy does: its aspects and dependency data as `bitx show` builds them now (a dependency of the workspace
+  policy at its installed version), not the Version's. A component dependency whose package isn't installed comes
+  from the Version after all the others, and a component that's both a dependency and an aspect at one version is
+  listed once, as legacy lists them - so without node_modules an aspect that's also imported is compared at the
+  aspect's version. A merge could conflict where legacy updates workspace.jsonc, or the other way around.
+- A merge-conflict entry that isn't valid JSON fails status, snap and install as legacy does, and the error now
+  points at the file's line and column and says what to change (`add a comma at the end of line 7 …`). It said
+  only "its JSON is invalid".
 
 ## [0.1.0-alpha.17] - 2026-12-06
 

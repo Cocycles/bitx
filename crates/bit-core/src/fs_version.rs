@@ -527,10 +527,17 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
         }
     }
     let mut conflicts: HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> = HashMap::new();
-    if let Ok(src) = std::fs::read_to_string(root.join("merge-conflict")) {
+    let path = root.join("merge-conflict");
+    if let Ok(src) = std::fs::read_to_string(&path) {
         let divider = "-".repeat(80);
-        let kept: Vec<&str> = src.split('\n').filter(|l| *l != divider && !l.starts_with('#')).collect();
-        for item in kept.join("\n").split("[*]") {
+        // the kept lines with their line numbers in the file (for pointing at an invalid line)
+        let kept: Vec<(usize, &str)> = src.split('\n').enumerate().filter(|(_, l)| *l != divider && !l.starts_with('#')).map(|(i, l)| (i + 1, l)).collect();
+        let joined = kept.iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
+        let mut offset = 0;
+        for item in joined.split("[*]") {
+            // the item's first line within the kept lines
+            let first_line = joined[..offset].matches('\n').count();
+            offset += item.len() + "[*]".len();
             let mut lines = item.split('\n');
             let id = lines.next().unwrap_or_default().trim();
             if id.is_empty() {
@@ -541,9 +548,10 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
             let parsed = match serde_json::from_str::<Value>(&body) {
                 Ok(Value::Object(m)) => Ok(m),
                 _ if body.contains("<<<<<<<") || body.contains(">>>>>>>") => {
-                    Err(format!("{} has unresolved configuration conflicts for {id}: resolve them, then snap", root.join("merge-conflict").display()))
+                    Err(format!("{} has unresolved configuration conflicts for {id}: resolve them, then snap", path.display()))
                 }
-                _ => Err(format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid")),
+                Ok(_) => Err(format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid ({} must hold an object for it)", path.display())),
+                Err(e) => Err(invalid_entry_message(&path, id, &body, &e, |body_line| kept.get(first_line + body_line).map(|(n, _)| *n))),
             };
             // (the id always has its scope here, a dotless one - a scope directory - included)
             let cid = match ComponentId::parse(id).0 {
@@ -571,6 +579,29 @@ fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<M
         out.insert(id, Ok(m));
     }
     out
+}
+
+/// The error for a merge-conflict entry that isn't valid JSON (legacy fails the same way, with JSON.parse's message):
+/// the file's line, and what to change there. Legacy's generateMergeConflictFile writes no comma between whole-aspect
+/// conflicts whose sides fit on one line (`"id": "-"` / `"id": {}`), so keeping one side of each leaves the entries
+/// without commas - the usual cause.
+fn invalid_entry_message(path: &Path, id: &str, body: &str, e: &serde_json::Error, file_line: impl Fn(usize) -> Option<usize>) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let msg = e.to_string();
+    let msg = msg.split(" at line ").next().unwrap_or(&msg).to_string();
+    let at = |body_line: usize| file_line(body_line).map(|n| format!("{}:{n}", path.display())).unwrap_or_else(|| path.display().to_string());
+    let hint = if msg.starts_with("expected `,` or `}`") || msg.starts_with("expected `,` or `]`") {
+        // the comma belongs at the end of the last non-blank line before the error
+        match (1..e.line()).rev().find(|l| lines.get(l - 1).is_some_and(|s| !s.trim().is_empty())) {
+            Some(prev) => format!("add a comma at the end of line {} (`{}`): the entries of an object need commas between them", file_line(prev).map(|n| n.to_string()).unwrap_or_else(|| "?".into()), lines[prev - 1].trim()),
+            None => "add the missing comma between the entries".to_string(),
+        }
+    } else if msg.starts_with("trailing comma") {
+        "remove the comma after the last entry of the object".to_string()
+    } else {
+        format!("fix the JSON at that line (`{}`)", lines.get(e.line().saturating_sub(1)).map(|s| s.trim()).unwrap_or_default())
+    };
+    format!("unable to parse the merge-conflict entry for {id}: its JSON is invalid at {}:{} ({msg}) - {hint}", at(e.line()), e.column())
 }
 
 /// lodash mergeWith(target, src) concatenating arrays
@@ -2466,5 +2497,20 @@ mod merge_conflict_tests {
         let (id, v) = m.iter().next().unwrap();
         assert_eq!(id.scope, "remote-scope");
         assert!(v.as_ref().is_err_and(|e| e.contains("unresolved configuration conflicts")), "{v:?}");
+    }
+
+    /// whole-aspect conflicts resolved by keeping one side: legacy writes them without commas between them, and
+    /// JSON.parse rejects the result - the error names the file's line missing the comma
+    #[test]
+    fn missing_comma_points_at_the_line() {
+        let d = std::env::temp_dir().join(format!("mc-comma-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let div = "-".repeat(80);
+        std::fs::write(d.join("merge-conflict"), format!("# Resolve\n\n{div}\n[*] remote-scope/comp1\n{div}\n{{\n  \"remote-scope/a@0.0.2\": {{}}\n  \"remote-scope/b@0.0.3\": {{}}\n}}")).unwrap();
+        let m = super::load_merge_configs(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        let e = m.values().next().unwrap().as_ref().unwrap_err();
+        assert!(e.contains("merge-conflict:8:3"), "{e}");
+        assert!(e.contains("add a comma at the end of line 7 (`\"remote-scope/a@0.0.2\": {}`)"), "{e}");
     }
 }

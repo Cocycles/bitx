@@ -553,7 +553,7 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
             let current_label = format!("{current} ({})", if current_name == other_name { "current" } else { &current_name });
             let other_label = format!("{} ({})", c.other_head, if other_name == current_name { "incoming" } else { &other_name });
             let lane_key = from_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (c.id.scope.clone(), DEFAULT_LANE.into()));
-            let plan = crate::merge::plan_merge(&repo, &c.id, "", &(current_label, other_label), &c.other_head, lane_key, &base, &cur, &oth, Some(crate::merge::Strategy::Manual), &ctx)?;
+            let plan = crate::merge::plan_merge(&repo, &c.id, "", &(current_label, other_label), &c.other_head, lane_key, &base, &cur, &oth, Some(crate::merge::Strategy::Manual), &ctx, None)?;
             conflicts_of.insert(c.id.clone(), (plan.conflicts.clone(), plan.config.has_conflicts()));
             diverged.push(Diverged { id: c.id.clone(), current: current.clone(), other: c.other_head.clone(), base, cur, oth, plan });
         }

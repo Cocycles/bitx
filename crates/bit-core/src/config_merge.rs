@@ -91,12 +91,12 @@ fn exts(v: &Version) -> Vec<Ext<'_>> {
     v.value["extensions"].as_array().into_iter().flatten().filter_map(Ext::of).collect()
 }
 
-/// findExtension(id, ignoreVersion = true)
+/// legacy findExtension(id, ignoreVersion = true): an entry whose id without version equals `id`. The config merger
+/// passes it an aspect's stringId, so a versioned one (`scope/name@0.0.5`) matches nothing - legacy's behavior, which
+/// makes a component aspect at another version on the other side an addition (its config merged in), never a
+/// "removed on one side" conflict.
 fn find<'a, 'b>(list: &'b [Ext<'a>], id: &str) -> Option<&'b Ext<'a>> {
-    let bare = id.split_once('@').filter(|(b, _)| !b.is_empty()).map(|(b, _)| b).unwrap_or(id);
-    // a scoped id's '@' is its first char: "@scope/pkg" isn't versioned
-    let bare = if id.starts_with('@') { id } else { bare };
-    list.iter().find(|e| e.bare == bare)
+    list.iter().find(|e| e.bare == id)
 }
 
 fn same(a: &Value, b: &Value) -> bool {

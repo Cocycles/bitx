@@ -200,6 +200,7 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     };
 
     let ctx = crate::merge::MergeContext::new(&bitmap, if other_id.is_some() { &other_heads } else { &[] });
+    let ws_load = crate::merge::WorkspaceLoad::new(ws, &bitmap)?;
     let status = crate::status::status(ws)?;
     let unmerged = Unmerged::load(&repo)?;
     let mut failures: Vec<String> = Vec::new();
@@ -444,7 +445,8 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
         let e = entry.expect("in the workspace");
         let labels = (format!("{} ({current_name})", e.version()), format!("{other_head} ({other_name})"));
         let lane_key = other_id.as_ref().map(|l| (l.scope.clone(), l.name.clone())).unwrap_or_else(|| (id.scope.clone(), "main".into()));
-        plans.push(crate::merge::plan_merge(&repo, id, e.root_dir(), &labels, other_head, lane_key, &base, &current, &other, opts.strategy, &ctx)?);
+        let loaded = ws_load.current(&repo, e);
+        plans.push(crate::merge::plan_merge(&repo, id, e.root_dir(), &labels, other_head, lane_key, &base, &current, &other, opts.strategy, &ctx, loaded.as_ref())?);
     }
     if !failures.is_empty() {
         bail!("unable to proceed due to the following failures:\n{}", failures.join("\n"));
