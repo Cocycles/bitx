@@ -38,6 +38,11 @@ fn packages() -> Vec<Pkg> {
         Pkg { name: "@pl/peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-dep-b": "^1.0.0" } }) },
         Pkg { name: "pl-major", version: "1.0.0", extra: json!({ "bin": { "pl-major": "index.js" } }) },
         Pkg { name: "pl-major", version: "2.0.0", extra: json!({ "bin": { "pl-major": "index.js" } }) },
+        Pkg { name: "pl-peer-host", version: "1.0.0", extra: json!({}) },
+        Pkg { name: "pl-peer-host", version: "2.0.0", extra: json!({}) },
+        Pkg { name: "pl-peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^1.0.0" } }) },
+        Pkg { name: "pl-peer-user", version: "2.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^2.0.0" } }) },
+        Pkg { name: "pl-peer-any", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
     ]
 }
 
@@ -611,4 +616,37 @@ fn a_packages_own_version_brings_its_own_bin() {
     write("old", "^2.0.0");
     h.bit("install");
     assert!(std::fs::symlink_metadata(h.ws.join("packages/old/node_modules/.bin/pl-major")).is_err());
+}
+
+/// pnpm's per-project peers: a package with its own version of a peer (pl-peer-host 1 beside the root's 2) gets its own
+/// version of a package peering on it (pl-peer-user 1), and the root's version of one it shares (pl-peer-any), built
+/// against its own version - not the root's, two copies of the peer in one program.
+#[test]
+fn a_packages_own_peer_version_reaches_what_peers_on_it() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    for (dir, major) in [("a", "2"), ("b", "2"), ("old", "1")] {
+        let deps = json!({ "pl-peer-host": format!("^{major}.0.0"), "pl-peer-user": format!("^{major}.0.0"), "pl-peer-any": "^1.0.0" });
+        h.write(&format!("packages/{dir}/package.json"), &json!({ "name": format!("@acme/{dir}"), "version": "1.0.0", "main": "index.js", "dependencies": deps }).to_string());
+        h.write(&format!("packages/{dir}/index.js"), "module.exports = [require('pl-peer-host'), require('pl-peer-user'), require('pl-peer-any')];\n");
+    }
+    h.bit("init --manifest");
+    h.bit("install");
+    // the host version a package resolves from inside its own (real) directory
+    let host_seen_by = |dir: &str, pkg: &str| -> String {
+        let real = std::fs::canonicalize(h.ws.join(format!("packages/{dir}/node_modules/{pkg}"))).or_else(|_| std::fs::canonicalize(h.ws.join(format!("node_modules/{pkg}")))).unwrap();
+        let out = std::process::Command::new("node").current_dir(&real).args(["-p", "require('pl-peer-host/package.json').version"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(host_seen_by("old", "pl-peer-user"), "1.0.0", "its own pl-peer-user 1, against its own host 1");
+    assert_eq!(host_seen_by("old", "pl-peer-any"), "1.0.0", "the shared pl-peer-any, against its own host 1");
+    assert_eq!(host_seen_by("a", "pl-peer-user"), "2.0.0");
+    assert_eq!(host_seen_by("a", "pl-peer-any"), "2.0.0", "the root's stays against the root's host");
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
 }

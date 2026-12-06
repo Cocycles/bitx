@@ -480,7 +480,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let state_file = nm_dir.join(".bitx-install.json");
     let fingerprint_inputs = |status_report: &crate::status::StatusReport| -> Result<String> {
         // bump when the plan or layout logic changes: installs made before it are planned again
-        let mut h = String::from("fp27\n");
+        let mut h = String::from("fp28\n");
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
@@ -2457,10 +2457,120 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
 
+    // pnpm's per-project peers for a component's own versions: a component with its own version of a peer (react 18
+    // beside the root's 19) gets the packages in its folder that peer on it - its own next 14, its own react-dom 18, the
+    // root's version of a library it shares - as variants built against its version, laid out as nodes of their own.
+    // Linked from its folder in their place (own_ctx: (component dir, node) → variant); the root's nodes stay as they are.
+    // Without them, next 14 renders with its own React 18 and resolves React 19 inside: two Reacts in one build
+    let mut own_ctx: HashMap<(String, String), String> = HashMap::new();
+    let mut own_ctx_links: Vec<(ComponentId, String, String)> = Vec::new();
+    if !pnpm_mode && !hoisted::enabled(ws.config()?.as_ref()) {
+        let policy_harmony = ws.config()?.is_some_and(|c| harmony_in_policy(&c));
+        let peer_names: HashSet<&String> = recorded_peers.values().flatten().collect();
+        let version_of = |id: &str| parse_node_id(peers::split_node_id(id).0).map(|(_, v)| v);
+        let root_node = |name: &str| root_votes.get(name).and_then(top_vote).map(|(id, _)| id.clone());
+        let mut by_name: HashMap<String, Vec<(crate::semver::Semver, String)>> = HashMap::new();
+        for n in nodes.iter().filter(|n| !foreign.contains(peers::split_node_id(n).0)) {
+            if let Some((name, v)) = parse_node_id(peers::split_node_id(n).0) {
+                if let Some(sv) = crate::semver::Semver::parse(&v) {
+                    by_name.entry(name).or_default().push((sv, n.clone()));
+                }
+            }
+        }
+        let mut new_nodes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for c in &comps {
+            let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
+            let declared: Vec<(String, range::Range)> = st
+                .issues
+                .ordered
+                .packages
+                .iter()
+                .filter(|p| !p.version.is_empty() && p.lifecycle != "peer" && !ws_packages.contains_key(&p.name) && !bit_owns_root(&p.name, policy_harmony))
+                .filter_map(|p| range::Range::parse(&p.version).map(|r| (p.name.clone(), r)))
+                .collect();
+            let satisfies = |r: &range::Range, id: &str| version_of(id).and_then(|v| crate::semver::Semver::parse(&v)).is_some_and(|v| r.satisfies(&v));
+            // its own peer versions: a peer it declares whose root version its range rejects - the newest it allows
+            let mut own: BTreeMap<String, String> = BTreeMap::new();
+            for (name, r) in &declared {
+                if !peer_names.contains(name) || root_node(name).is_none_or(|id| satisfies(r, &id)) {
+                    continue;
+                }
+                let Some((_, node)) = by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)).max_by(|a, b| a.0.cmp(&b.0).then(b.1.len().cmp(&a.1.len()))) else { continue };
+                let node = own_starts.get(peers::split_node_id(node).0).filter(|id| nodes.contains(*id)).cloned().unwrap_or_else(|| node.clone());
+                own.insert(name.clone(), node);
+            }
+            if own.is_empty() {
+                continue;
+            }
+            let own_versions: BTreeMap<String, String> = own.iter().filter_map(|(n, id)| version_of(id).map(|v| (n.clone(), v))).collect();
+            // a node in the component's context: its peers on the component's own versions, its dependencies likewise
+            fn in_context(
+                n: &str,
+                own: &BTreeMap<String, String>,
+                own_versions: &BTreeMap<String, String>,
+                edges: &BTreeMap<String, BTreeSet<String>>,
+                recorded_peers: &HashMap<String, HashSet<String>>,
+                nodes: &BTreeSet<String>,
+                memo: &mut HashMap<String, String>,
+                new_nodes: &mut BTreeMap<String, BTreeSet<String>>,
+            ) -> String {
+                if let Some(v) = memo.get(n) {
+                    return v.clone();
+                }
+                // (a cycle back to a node being decided: that node as it is)
+                memo.insert(n.to_string(), n.to_string());
+                let base = peers::split_node_id(n).0;
+                let peers_of = recorded_peers.get(base);
+                let deps = edges.get(n).cloned().unwrap_or_default();
+                let mut out: BTreeSet<String> = BTreeSet::new();
+                for d in &deps {
+                    let name = parse_node_id(d).map(|(n, _)| n).unwrap_or_default();
+                    let target = match own.get(&name) {
+                        Some(o) if peers_of.is_some_and(|p| p.contains(&name)) => in_context(o, own, own_versions, edges, recorded_peers, nodes, memo, new_nodes),
+                        _ => in_context(d, own, own_versions, edges, recorded_peers, nodes, memo, new_nodes),
+                    };
+                    out.insert(target);
+                }
+                if out == deps {
+                    return n.to_string();
+                }
+                let mut id = peers::canonical_id(n, own_versions);
+                if id == n {
+                    // (only a dependency changed: the component's versions named, as pnpm names a transitive peer)
+                    id = format!("{n}{}", own_versions.iter().map(|(q, v)| format!("({q}@{v})")).collect::<String>());
+                }
+                if !nodes.contains(&id) {
+                    new_nodes.entry(id.clone()).or_insert(out);
+                }
+                memo.insert(n.to_string(), id.clone());
+                id
+            }
+            let mut memo: HashMap<String, String> = HashMap::new();
+            for (name, r) in &declared {
+                let root = root_node(name);
+                for (_, n) in by_name.get(name).into_iter().flatten().filter(|(v, _)| r.satisfies(v)) {
+                    let v = in_context(n, &own, &own_versions, &edges, &recorded_peers, &nodes, &mut memo, &mut new_nodes);
+                    if v != *n {
+                        own_ctx.insert((c.root_dir.to_string(), node_dir(n)), v.clone());
+                        // the root's version, linked from the root: its variant goes in the component's folder
+                        if root.as_deref() == Some(n.as_str()) {
+                            own_ctx_links.push((c.id.clone(), name.clone(), v));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, deps) in new_nodes {
+            nodes.insert(id.clone());
+            nodes.extend(deps.iter().cloned());
+            edges.insert(id, deps);
+        }
+    }
+
     let plan_hash = {
         // bump when the layout logic changes (the hidden hoist, the root's Bit-owned links, unplanned root links pruned,
         // components' own versions in their dirs, and their bins): node_modules is laid out again
-        let mut h = String::from("layout 13\n");
+        let mut h = String::from("layout 14\n");
         // each node with its dependencies: a node whose links changed (an optional peer no longer provided) lays out again
         for n in &nodes {
             h.push_str(n);
@@ -2990,6 +3100,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // the root, where envs, aspects and the packages they use require them without declaring them - not ~3,500
     // packages in the workspace's install, lock and audit (BITX_RUNTIME=full installs it in the workspace)
     let forced_harmony = ws.config()?.is_some_and(|c| harmony_in_policy(&c));
+    // a component's own version in its context (own_ctx): the variant built against its own peers, in the node's place
+    let link_own_version = |ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, target: &Path| -> Result<bool> {
+        let node_path = target.parent().and_then(Path::parent);
+        let variant = node_path.and_then(|p| p.file_name()).and_then(|d| own_ctx.get(&(c.root_dir.to_string(), d.to_string_lossy().to_string())));
+        match (variant, node_path.and_then(Path::parent)) {
+            (Some(v), Some(store)) => link_own_version(ws_root, nm, forced_harmony, c, name, &store.join(node_dir(v)).join("node_modules").join(name)),
+            _ => link_own_version(ws_root, nm, forced_harmony, c, name, target),
+        }
+    };
     // (never for bitx's own installs in ~/.bitx/runtime: every link of Bit's runtime itself resolves into the runtime,
     // and would be taken for a stale one and removed)
     if !is_bitx_tool_install(&ws.root) {
@@ -3302,6 +3421,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         let node = follow(node.clone());
         if nodes.contains(&node) {
             dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(&node)).join("node_modules").join(name))?;
+            nested += 1;
+        }
+    }
+    // the root's versions a component shares, as variants built against its own peers (own_ctx), in its folder
+    for (cid, name, variant) in &own_ctx_links {
+        let Some(c) = comps.iter().find(|c| c.id == *cid) else { continue };
+        if nodes.contains(variant) {
+            dirs_relinked |= link_own_version(&ws.root, &nm, forced_harmony, c, name, &pnpm.join(node_dir(variant)).join("node_modules").join(name))?;
             nested += 1;
         }
     }
