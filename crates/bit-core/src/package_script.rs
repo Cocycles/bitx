@@ -14,6 +14,26 @@ pub fn script(dir: &Path, name: &str) -> Option<String> {
     pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
 }
 
+/// The user agent scripts see: the repo's own package manager (package.json `packageManager`, else its lockfile) with
+/// bitx after it - `pnpm/11.5.2 bitx/0.1.0 darwin arm64`; npm's when the repo has none
+pub fn user_agent(root: &Path) -> String {
+    let pj: Value = std::fs::read(root.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let declared = pj["packageManager"].as_str().and_then(|s| s.split('+').next()).and_then(|s| s.split_once('@')).map(|(n, v)| (n.to_string(), v.to_string()));
+    let (pm, version) = declared.unwrap_or_else(|| {
+        let pm = if root.join("pnpm-lock.yaml").is_file() || root.join("pnpm-workspace.yaml").is_file() {
+            "pnpm"
+        } else if root.join("yarn.lock").is_file() {
+            "yarn"
+        } else if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+            "bun"
+        } else {
+            "npm"
+        };
+        (pm.to_string(), "0.0.0".to_string())
+    });
+    format!("{pm}/{version} bitx/{} {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
+}
+
 /// One script run: whether it passed, its output (stdout then stderr, per step), how long it took
 pub struct ScriptRun {
     pub ok: bool,
@@ -40,6 +60,14 @@ pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
             .env("npm_package_name", pj["name"].as_str().unwrap_or(""))
             .env("npm_package_version", pj["version"].as_str().unwrap_or(""))
             .env("npm_package_json", dir.join("package.json"))
+            // (where npm was run: the workspace's root, which a postinstall tool reads to find the project)
+            .env("INIT_CWD", root)
+            // the repo's own package manager, as it would report itself (`only-allow pnpm` checks it)
+            .env("npm_config_user_agent", user_agent(root))
+            // a script calling pnpm (`pnpm run clean`) doesn't make pnpm install first: node_modules is bitx's, and
+            // pnpm would take it for out of date and lay it out again (rewriting pnpm-lock.yaml)
+            .env("pnpm_config_verify_deps_before_run", "false")
+            .env("npm_config_verify_deps_before_run", "false")
             .stdin(std::process::Stdio::null());
         let out = cmd.output()?;
         output.push_str(&String::from_utf8_lossy(&out.stdout));
@@ -142,6 +170,18 @@ pub fn dependency_order(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_see_the_repos_own_package_manager() {
+        let tmp = std::env::temp_dir().join(format!("bitx-ua-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{ "packageManager": "pnpm@11.5.2+sha512.abc" }"#).unwrap();
+        assert!(user_agent(&tmp).starts_with("pnpm/11.5.2 bitx/"), "{}", user_agent(&tmp));
+        std::fs::write(tmp.join("package.json"), "{}").unwrap();
+        std::fs::write(tmp.join("yarn.lock"), "").unwrap();
+        assert!(user_agent(&tmp).starts_with("yarn/0.0.0 bitx/"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn a_package_comes_after_its_workspace_dependencies() {
