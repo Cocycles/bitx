@@ -40,6 +40,10 @@ pub struct ApiItem {
     /// isn't installed): a member "removed" may be inherited from one of them
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_bases: Vec<String>,
+    /// a class or interface that extends the global `Error` (lib.d.ts), itself or through a base read here: `Error`
+    /// bound nowhere in the file, its resolution not skipped for the budget or the nesting
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", rename = "extendsGlobalError")]
+    pub extends_global_error: bool,
     /// an interface the package's own code implements (`class X implements I`): a required member added to it
     /// breaks implementers, not only code creating its values
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -48,6 +52,10 @@ pub struct ApiItem {
     /// adapter, an options object (`consumer_implemented`): what they must provide is their contract
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub consumer_implemented: bool,
+    /// an interface's const of the same name (`const ZodString: core.$constructor<ZodString>`), as its own item: the
+    /// value side of the name - what `new X(…)` and `X.member` go through - compared as an export of its own
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "mergedConst")]
+    pub merged_const: Option<Box<ApiItem>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -786,8 +794,7 @@ impl Extractor {
             }
             // a class (function, interface, enum) merged with a namespace of the same name (`class X {}` and
             // `namespace X {}`): the class is the API, whichever is declared first
-            Some(&i) if merges_over(&out[i], &item) => out[i] = item,
-            Some(_) => {}
+            Some(&i) => merge_declaration(&mut out[i], item),
         };
         for item in &module.body {
             let ModuleItem::ModuleDecl(decl) = item else { continue };
@@ -931,12 +938,19 @@ impl Extractor {
         for base in extends_of(&item.summary) {
             let mut found = Vec::new();
             // (past the budget, a base isn't read: what it brings is reviewed)
-            let resolved = self.step() && !self.too_deep() && self.resolve_base(path, bindings, &base, class, depth, &mut found);
+            let read = self.step() && !self.too_deep();
+            let resolved = read && self.resolve_base(path, bindings, &base, class, depth, &mut found);
             if !resolved {
+                // (the global `Error`: read, and bound nowhere in the file - an `Error` imported or declared here is
+                // another type)
+                if read && base.trim() == "Error" && !bindings.contains_key("Error") {
+                    item.extends_global_error = true;
+                }
                 item.unresolved_bases.push(base.clone());
             }
             for b in found {
                 item.unresolved_bases.extend(b.unresolved_bases.iter().cloned());
+                item.extends_global_error |= b.extends_global_error;
                 let label = b.name.clone();
                 let has_constructor = item.members.iter().any(|m| m.kind == "constructor");
                 // (by name and staticness, looked up - not searched: a base may bring hundreds of members)
@@ -1345,10 +1359,11 @@ fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, B
                 for i in decl_items(d, file, tags) {
                     let local = i.name.clone();
                     let i = with_overloads(i, &overloads, &local);
-                    if !matches!(out.get(&local), Some(Binding::Item(prev)) if merges_over(&i, prev)) {
-                        if !matches!(out.get(&local), Some(Binding::Item(prev)) if merges_over(&i, prev)) {
-                        out.insert(local.clone(), Binding::Item(i));
-                    }
+                    match out.get_mut(&local) {
+                        Some(Binding::Item(prev)) if merges_over(prev, &i) || merges_over(&i, prev) || (prev.kind == "interface" && matches!(i.kind.as_str(), "variable" | "function")) => merge_declaration(prev, i),
+                        _ => {
+                            out.insert(local.clone(), Binding::Item(i));
+                        }
                     }
                 }
             }
@@ -1357,7 +1372,13 @@ fn local_bindings(module: &Module, file: &str, tags: &Tags) -> HashMap<String, B
                     let local = i.name.clone();
                     let mut i = with_overloads(i, &overloads, &local);
                     i.release = i.release.or_else(|| tag_at(tags, e.span.lo));
-                    out.insert(local.clone(), Binding::Item(i));
+                    // (an interface and the const of its name: the interface is what a base names)
+                    match out.get_mut(&local) {
+                        Some(Binding::Item(prev)) if merges_over(prev, &i) || merges_over(&i, prev) || (prev.kind == "interface" && matches!(i.kind.as_str(), "variable" | "function")) => merge_declaration(prev, i),
+                        _ => {
+                            out.insert(local.clone(), Binding::Item(i));
+                        }
+                    }
                 }
             }
             ModuleItem::ModuleDecl(ModuleDecl::Import(imp)) => {
@@ -1527,9 +1548,65 @@ fn decl_items(decl: &Decl, file: &str, tags: &Tags) -> Vec<ApiItem> {
 }
 
 /// Whether `new`, declared under the same name as `existing`, is the one to keep: a class, function, interface or enum
-/// over the namespace merged with it (TypeScript's declaration merging).
+/// over the namespace merged with it (TypeScript's declaration merging), and an interface or class over a const of
+/// the same name (`interface ZodString extends _ZodString<…>` and `const ZodString: $constructor<ZodString>`): its
+/// members, and what it inherits, are the type's surface - an interface over a function of its name, too.
 fn merges_over(existing: &ApiItem, new: &ApiItem) -> bool {
-    existing.kind == "namespace" && matches!(new.kind.as_str(), "class" | "function" | "interface" | "enum")
+    (existing.kind == "namespace" && matches!(new.kind.as_str(), "class" | "function" | "interface" | "enum"))
+        || (existing.kind == "variable" && matches!(new.kind.as_str(), "class" | "interface"))
+        || (existing.kind == "function" && new.kind == "interface")
+}
+
+/// `new`, declared under the same name as `existing`, merged into it: kept in its place when it `merges_over` it, an
+/// interface's const of the same name kept whole as its `merged_const` either way (`diff` compares it).
+fn merge_declaration(existing: &mut ApiItem, mut new: ApiItem) {
+    if merges_over(existing, &new) {
+        // (the value of the name: a const, or a function declared before the interface)
+        if matches!(existing.kind.as_str(), "variable" | "function") {
+            new.merged_const = Some(Box::new(existing.clone()));
+        }
+        *existing = new;
+    } else if matches!(new.kind.as_str(), "variable" | "function") && existing.kind == "interface" {
+        // (a function declared after the interface of its name is its value as a const is)
+        existing.merged_const = Some(Box::new(new));
+    }
+}
+
+/// The keys of an interface's const (`const Schema: { create(): Schema }`, `const Codes = { OK: 200 }`): (name, kind,
+/// signature) each - from its object initializer's keys, else its written object type's members. Nothing when its
+/// type isn't written as an object (`core.$constructor<X>`): what it has isn't read here.
+fn value_keys(v: &ApiItem) -> Vec<(String, String, String)> {
+    if v.kind != "variable" {
+        return Vec::new();
+    }
+    if !v.members.is_empty() {
+        return v.members.iter().filter(|m| !m.internal).map(|m| (m.name.clone(), if m.kind == "key" { "property".to_string() } else { m.kind.clone() }, m.signature.clone())).collect();
+    }
+    let sig = one_line(&v.signature);
+    let Some(t) = sig.split_once(':').map(|(_, t)| t.trim()).filter(|t| t.starts_with('{')) else { return Vec::new() };
+    let Some(end) = closing(t, 0) else { return Vec::new() };
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for part in split_top(&t[1..end], ';').iter().flat_map(|p| split_top(p, ',')) {
+        let p = part.trim();
+        let mut p = p.strip_prefix("readonly ").unwrap_or(p).trim_start();
+        let word = |p: &str| -> String { p.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect() };
+        let mut name = word(p);
+        // (an accessor: `get size(): number`)
+        if (name == "get" || name == "set") && p[name.len()..].starts_with(' ') && !word(p[name.len()..].trim_start()).is_empty() {
+            p = p[name.len()..].trim_start();
+            name = word(p);
+        }
+        // (a call, construct or index signature isn't a key)
+        let rest = p[name.len()..].trim_start().trim_start_matches('?').trim_start();
+        if name.is_empty() || (name == "new" && (rest.starts_with('(') || rest.starts_with('<'))) {
+            continue;
+        }
+        let kind = if rest.starts_with('(') || rest.starts_with('<') { "method" } else { "property" };
+        if !out.iter().any(|(n, _, _)| *n == name) {
+            out.push((name, kind.to_string(), p.to_string()));
+        }
+    }
+    out
 }
 
 /// Whitespace collapsed: a multi-line signature on one line.
@@ -2419,6 +2496,249 @@ mod tests {
         d.iter().filter(|c| c.verdict == BREAKING).map(|c| format!("{} {}: {}", c.name, c.change, c.reason.clone().unwrap_or_default())).collect()
     }
 
+    /// zod 3 → 4: a class (`class ZodString extends ZodType<…>`, its own `min`) becomes an interface extending a base
+    /// interface that declares `min` (`interface ZodString extends _ZodString<core.$ZodStringInternals<string>>`), each
+    /// interface with a const of its name (`const _ZodString: core.$constructor<_ZodString>`): the base read is the
+    /// interface, not the const - `min` is inherited, not removed; `core` in the base's type arguments isn't a type
+    /// parameter; and the constructor, now the const's, is to review
+    #[test]
+    fn an_interface_inherits_members_from_a_base_interface_merged_with_a_const() {
+        let old = api(&[("index.ts", "export class ZodType<Output = any, Def = any, Input = Output> {\n  constructor(def: Def) {}\n  optional(): this { return this; }\n}\nexport class ZodString extends ZodType<string, StringDef, string> {\n  min(minLength: number, message?: string): this { return this; }\n  max(maxLength: number, message?: string): this { return this; }\n}\nexport class ZodNumber extends ZodType<number, NumberDef, number> {}\ninterface StringDef {}\ninterface NumberDef {}\n")]);
+        let new = api(&[
+            ("index.ts", "import * as core from './core';\nexport interface _ZodType<out Internals extends core.$ZodTypeInternals = core.$ZodTypeInternals> {\n  optional(): this;\n}\nexport interface ZodType<out Output = unknown, out Input = unknown, out Internals extends core.$ZodTypeInternals = core.$ZodTypeInternals> extends _ZodType<Internals> {}\nexport const ZodType: core.$constructor<ZodType> = core.$constructor('ZodType');\nexport interface _ZodString<T extends core.$ZodStringInternals<unknown> = core.$ZodStringInternals<unknown>> extends _ZodType<T> {\n  min(minLength: number, params?: string | core.$ZodCheckMinLengthParams): this;\n  max(maxLength: number, params?: string | core.$ZodCheckMaxLengthParams): this;\n}\nexport const _ZodString: core.$constructor<_ZodString> = core.$constructor('_ZodString');\nexport interface ZodString extends _ZodString<core.$ZodStringInternals<string>> {}\nexport const ZodString: core.$constructor<ZodString> = core.$constructor('ZodString');\nexport interface ZodNumber extends _ZodType<core.$ZodNumberInternals<number>> {}\nexport const ZodNumber: core.$constructor<ZodNumber> = core.$constructor('ZodNumber');\n"),
+            ("core.ts", "export interface $ZodTypeInternals {}\nexport interface $ZodStringInternals<T> {}\nexport interface $ZodNumberInternals<T> {}\nexport interface $ZodCheckMinLengthParams {}\nexport interface $ZodCheckMaxLengthParams {}\nexport type $constructor<T> = { new (def: unknown): T };\nexport function $constructor(name: string): any { return null; }\n"),
+        ]);
+        let string = new.iter().find(|i| i.name == "ZodString").unwrap();
+        assert_eq!(string.kind, "interface", "{string:#?}");
+        assert!(string.merged_const.as_ref().is_some_and(|v| v.signature.contains("$constructor<ZodString>")), "{string:#?}");
+        assert!(string.members.iter().any(|m| m.name == "min" && m.from.as_deref() == Some("_ZodString")), "{:#?}", string.members);
+        assert!(string.members.iter().any(|m| m.name == "optional"), "inherited through the base's base: {:#?}", string.members);
+        let d = diff(&old, &new);
+        // (only the constructor, now the const's type's: breaking for the bump - it can't be read - marked as maybe
+        // still there, for code elsewhere to be reviewed, not broken)
+        assert!(breaking(&d).iter().all(|b| b.contains(".constructor removed") && b.contains(MAY_STILL_BE_THERE)), "nothing removed, no type parameter added: {:#?}", breaking(&d));
+        assert!(!d.iter().any(|c| c.reason.as_deref().is_some_and(|r| r.contains("`core`"))), "{d:#?}");
+        assert!(!d.iter().any(|c| c.name == "ZodString.min" && c.change == "removed"), "{d:#?}");
+        let ctor = d.iter().find(|c| c.name == "ZodType.constructor").expect("the constructor is listed");
+        assert_eq!((ctor.change.as_str(), ctor.verdict.as_str()), ("removed", BREAKING), "{ctor:#?}");
+        assert!(ctor.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE) && ctor.reason.as_deref().unwrap().contains("now an interface and a const"), "{ctor:#?}");
+    }
+
+    /// the type parameters of a declaration are its own `<…>`, not a base's type arguments (namespace-qualified ones
+    /// included), with their variance and `const` modifiers left out of the name
+    #[test]
+    fn type_parameters_are_the_declarations_own() {
+        assert_eq!(type_generics("interface ZodNumber extends _ZodNumber<core.$ZodNumberInternals<number>> {}"), None);
+        assert_eq!(type_generics("class ZodNumber extends ZodType<number, ZodNumberDef, number>"), None);
+        assert_eq!(generics_verdict("class ZodNumber extends ZodType<number, ZodNumberDef, number>", "interface ZodNumber extends _ZodNumber<core.$ZodNumberInternals<number>>"), None);
+        assert_eq!(type_generics("interface ZodType<out Output = unknown, in out Input = unknown, const T>"), Some(vec![("Output".into(), true), ("Input".into(), true), ("T".into(), false)]));
+        assert_eq!(type_generics("pub trait Visitor: Sink<u8>"), None);
+        assert_eq!(type_generics("interface Box<T extends core.X<number> = core.X<number>> extends Base<core.Y>"), Some(vec![("T".into(), true)]));
+        // modifiers, attributes, a space before `<`: still its own
+        assert_eq!(type_generics("pub(crate) struct Slab<T>"), Some(vec![("T".into(), false)]));
+        assert_eq!(type_generics("#[non_exhaustive] pub enum E<'a, T: Clone>"), Some(vec![("'a".into(), false), ("T".into(), false)]));
+        assert_eq!(type_generics("export declare abstract class Box <T = string>"), Some(vec![("T".into(), true)]));
+        assert_eq!(type_generics("const X: Factory<number>"), None);
+        // added without a default, or removed: still breaking
+        assert_eq!(generics_verdict("export interface Box<T> extends Base<core.A>", "export interface Box<T, U> extends Base<core.A>").map(|v| v.0), Some(BREAKING));
+        assert_eq!(generics_verdict("pub struct Slab<T, U>", "pub struct Slab<T>").map(|v| v.0), Some(BREAKING));
+    }
+
+    /// the heads the type-parameter reading walks past: a generator's `*`, an ABI string, a raw identifier, an
+    /// attribute whose string has a `>`; one it can't walk reads as before, and isn't counted as taking none
+    #[test]
+    fn type_parameters_past_generators_abis_raw_names_and_attribute_strings() {
+        assert_eq!(type_generics("export function* gen<T>(items: T[]): Generator<T>"), Some(vec![("T".into(), false)]));
+        assert_eq!(type_generics("pub unsafe extern \"C\" fn call<T>(x: T)"), Some(vec![("T".into(), false)]));
+        assert_eq!(type_generics("pub struct r#type<T>"), Some(vec![("T".into(), false)]));
+        assert_eq!(type_generics("#[doc = \"a > b\"] pub struct S<T, U>"), Some(vec![("T".into(), false), ("U".into(), false)]));
+        assert_eq!(type_param_count("#[doc = \"a > b\"] pub struct S<T, U>"), Some(2));
+        assert_eq!(type_param_count("interface ZodNumber extends _ZodNumber<core.$ZodNumberInternals<number>> {}"), Some(0));
+        assert_eq!(type_param_count("export class Box<A, B, C>"), Some(3));
+        // (a head it can't walk: no count - not "none")
+        assert_eq!(type_param_count("export class ~Box<A>"), None);
+        assert_eq!(type_generics("export class ~Box<A>"), Some(vec![("A".into(), false)]), "read as before");
+    }
+
+    /// a parameter widened (`string` → `string | number`, → `unknown`) breaks no call passing it
+    #[test]
+    fn a_widened_parameter_breaks_no_call() {
+        assert_eq!(args_breaking_from("function f(a: string, b?: string): void", "function f(a: string, b?: string | number): void"), None);
+        assert_eq!(args_breaking_from("function f(a: string, b?: string): void", "function f(a: string, b?: unknown): void"), None);
+        assert_eq!(args_breaking_from("function f(a: string, b?: string | number): void", "function f(a: string, b?: string): void"), Some(2));
+        // a parameter TypeScript names: the calls reaching it
+        assert_eq!(args_reaching_named("function f(cb: (a: A) => void, o?: X): void", "function f(cb: (a: B) => void, o?: X): void", "parameter `cb`: (a: A) => void no longer accepted (now (a: B) => void) (TypeScript)"), Some(0));
+        assert_eq!(args_reaching_named("function f(a: string, o?: X): void", "function f(a: string, o?: Y): void", "parameter 2: X no longer accepted (now Y) (TypeScript)"), Some(2));
+        assert_eq!(args_reaching_named("function f(a: string): R", "function f(a: string): S", "return type: S lacks `x` (TypeScript)"), None);
+        assert_eq!(args_reaching_named("function f<T>(a: T): R", "function f<T extends string>(a: T): R", "type parameter `T`: its constraint narrowed: unknown → string (TypeScript)"), None);
+    }
+
+    /// an interface and a const that became a class: a key of the const's without a static of the class's is removed,
+    /// breaking; one the class has as a static isn't
+    #[test]
+    fn an_interface_and_const_turned_class_keeps_the_consts_keys() {
+        let old = api(&[("index.ts", "export interface Schema { parse(v: unknown): unknown }\nexport const Schema: { create(): Schema; readonly version: string; new (): Schema } = null as any;\n")]);
+        let new = api(&[("index.ts", "export class Schema {\n  static version = '1';\n  parse(v: unknown): unknown { return v; }\n}\n")]);
+        let d = diff(&old, &new);
+        assert_eq!(breaking(&d), vec!["Schema.create removed: method removed".to_string()], "{d:#?}");
+        assert_eq!(bump(&d), "major");
+        let new = api(&[("index.ts", "export class Schema {\n  static version = '1';\n  static create(): Schema { return new Schema(); }\n  parse(v: unknown): unknown { return v; }\n}\n")]);
+        assert!(breaking(&diff(&old, &new)).is_empty(), "{:#?}", diff(&old, &new));
+        // keys of an object const: the same
+        let old = api(&[("index.ts", "export interface Codes { a: 1 }\nexport const Codes = { OK: 200, GONE: 410 };\n")]);
+        let d = diff(&old, &api(&[("index.ts", "export class Codes {\n  static OK = 200;\n  a!: 1;\n}\n")]));
+        assert!(breaking(&d).iter().any(|b| b.starts_with("Codes.GONE removed")), "{d:#?}");
+    }
+
+    /// an interface's const that became a function is compared as the value it is (not "export removed"); a plain
+    /// const that gained an interface of its name lists no member changes, its own keys still compared
+    #[test]
+    fn a_value_beside_an_interface_changing_kind_is_compared_as_the_value() {
+        let d = diff(
+            &api(&[("index.ts", "export interface Schema { parse(v: unknown): unknown }\nexport const Schema: (v: unknown) => Schema = null as any;\n")]),
+            &api(&[("index.ts", "export interface Schema { parse(v: unknown): unknown }\nexport function Schema(v: unknown): Schema { return null as any; }\n")]),
+        );
+        assert!(!d.iter().any(|c| c.change == "removed" && c.name == "Schema"), "{d:#?}");
+        let d = diff(&api(&[("index.ts", "export const Codes = { OK: 200, GONE: 410 };\n")]), &api(&[("index.ts", "export interface Codes { a: 1; b: 2 }\nexport const Codes = { OK: 200, GONE: 410 };\n")]));
+        assert!(d.iter().all(|c| !c.name.starts_with("Codes.")), "{d:#?}");
+        let d = diff(&api(&[("index.ts", "export const Codes = { OK: 200, GONE: 410 };\n")]), &api(&[("index.ts", "export interface Codes { a: 1 }\nexport const Codes = { OK: 200 };\n")]));
+        assert_eq!(bump(&d), "major", "{d:#?}");
+    }
+
+    /// a static `message` removed from a class extending `Error` stays breaking: `Error` has no static of the name
+    #[test]
+    fn a_static_error_member_removed_stays_breaking() {
+        let d = diff(&api(&[("index.ts", "export class E extends Error {\n  static message: string = 'x';\n}\n")]), &api(&[("index.ts", "export class E extends Error {}\n")]));
+        let m = d.iter().find(|c| c.name == "E.message").unwrap();
+        assert!(m.verdict == BREAKING && !m.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+    }
+
+    /// a removed or reordered optional parameter breaks only the calls passing that position; a required one's, every
+    /// call; a parameter made required or added isn't this rule's (the calls passing too few break)
+    #[test]
+    fn the_arguments_a_parameter_change_breaks_from() {
+        assert_eq!(args_breaking_from("function any(params?: RawCreateParams): ZodAny", "function any(): ZodAny"), Some(1));
+        assert_eq!(args_breaking_from("strict(message?: ErrMessage): ZodObject<T>", "strict(): ZodObject<T>"), Some(1));
+        assert_eq!(args_breaking_from("function f(a: string, b?: number, c?: boolean): void", "function f(a: string, c?: boolean): void"), Some(2));
+        assert_eq!(args_breaking_from("function f(a: string): void", "function f(): void"), Some(0));
+        assert_eq!(args_breaking_from("function f(a?: string): void", "function f(a: string): void"), None);
+        assert_eq!(args_breaking_from("function f(): void", "function f(a: string): void"), None);
+        // a parameter's type changed: the calls passing it
+        assert_eq!(args_breaking_from("function f(a: string, b?: number): void", "function f(a: string, b?: string): void"), Some(2));
+        assert_eq!(args_breaking_from("function f(a: string, b?: number): void", "function f(a: number): void"), Some(0));
+        // a callback's type with the same arity (a renamed type parameter) isn't counted
+        assert_eq!(args_breaking_from("create: (getter: () => Inner, params?: P) => ZodLazy<Inner>", "lazy<T>(getter: () => T): ZodLazy<T>"), Some(2));
+        // nor a parameter now typed by the signature's own type parameter (zod's `promise(schema: Inner, params?)` →
+        // `promise<T>(innerType: T)`)
+        assert_eq!(args_breaking_from("create: (schema: Inner, params?: P) => ZodPromise<Inner>", "promise<T extends core.SomeType>(innerType: T): ZodPromise<T>"), Some(2));
+        // a required parameter inserted: the calls passing too few (`required_params`), not this rule
+        assert_eq!(args_breaking_from("create<V>(valueType: V, params?: P): R", "record<K, V>(keyType: K, valueType: V, params?: P): R"), None);
+        // TypeScript's `this:` isn't an argument
+        assert_eq!(args_breaking_from("function f(this: Window, a?: string): void", "function f(this: Window): void"), Some(1));
+        assert_eq!(required_params("function f(this: Window, a: string): void"), Some(1));
+        // made required and shifted: this rule gives the shift; `required_params` the calls passing too few
+        assert_eq!(args_breaking_from("function f(a?: string, b?: number): void", "function f(a: string): void"), Some(2));
+        // an optional parameter inserted before another optional one: calls passing that one now pass it to the new one
+        assert_eq!(args_breaking_from("function f(a: string, b?: number): void", "function f(a: string, x?: boolean, b?: number): void"), Some(2));
+        // renamed in place: the same parameter
+        assert_eq!(args_breaking_from("function f(message?: string): void", "function f(params?: string): void"), None);
+    }
+
+    /// a method's or constructor's overload removed stays breaking for the bump (its calls break); only a true
+    /// overload reduction - the same member, static or not, keeping a public signature of its kind - is marked maybe
+    /// still there, for code elsewhere to be reviewed: a static `foo` removed while an instance `foo` stays, or an
+    /// overload whose sibling is now `@internal`, isn't marked
+    #[test]
+    fn only_a_true_overload_reduction_is_marked() {
+        let d = diff(&api(&[("index.ts", "export class C {\n  static foo(a: string): void {}\n  foo(): void {}\n}\n")]), &api(&[("index.ts", "export class C {\n  foo(): void {}\n}\n")]));
+        assert_eq!(breaking(&d), vec!["C.foo removed: method removed".to_string()], "{d:#?}");
+        let d = diff(&api(&[("index.ts", "export declare class C {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n")]), &api(&[("index.ts", "export declare class C {\n  foo(a: string): void;\n}\n")]));
+        let removed = d.iter().find(|c| c.change == "removed").unwrap();
+        assert!(removed.verdict == BREAKING && removed.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+        let d = diff(&api(&[("index.ts", "export declare class C {\n  constructor(a: string);\n  constructor(a: number);\n}\n")]), &api(&[("index.ts", "export declare class C {\n  constructor(a: string);\n}\n")]));
+        let removed = d.iter().find(|c| c.change == "removed").unwrap();
+        assert!(removed.verdict == BREAKING && removed.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+        // (a function's overload: reviewed, as it was)
+        let d = diff(&api(&[("index.ts", "export function f(a: string): void;\nexport function f(a: number): void;\nexport function f(a: any): void {}\n")]), &api(&[("index.ts", "export function f(a: string): void;\nexport function f(a: any): void {}\n")]));
+        assert!(d.iter().filter(|c| c.change == "removed").all(|c| c.verdict == REVIEW), "{d:#?}");
+        let d = diff(&api(&[("index.ts", "export declare class C {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n")]), &api(&[("index.ts", "export declare class C {\n  /** @internal */\n  foo(a: string): void;\n}\n")]));
+        assert!(d.iter().filter(|c| c.name == "C.foo" && c.change == "removed").all(|c| c.verdict == BREAKING) && d.iter().any(|c| c.name == "C.foo" && c.change == "removed"), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+    }
+
+    /// the const merged with an interface of its name is compared: removed while the interface stays, breaking; its
+    /// signature changed, listed; declared before the interface, the same
+    #[test]
+    fn the_const_merged_with_an_interface_is_compared() {
+        let both = "export interface Schema { parse(v: unknown): unknown }\nexport const Schema: { create(): Schema } = { create: () => null as any };\n";
+        let d = diff(&api(&[("index.ts", both)]), &api(&[("index.ts", "export interface Schema { parse(v: unknown): unknown }\n")]));
+        assert_eq!(breaking(&d), vec!["Schema removed: export removed".to_string()], "{d:#?}");
+        assert_eq!(bump(&d), "major");
+        let first = "export const Schema: { create(): Schema } = { create: () => null as any };\nexport interface Schema { parse(v: unknown): unknown }\n";
+        let d = diff(&api(&[("index.ts", first)]), &api(&[("index.ts", "export const Schema: { make(): Schema } = { make: () => null as any };\nexport interface Schema { parse(v: unknown): unknown }\n")]));
+        assert!(d.iter().any(|c| c.name == "Schema" && c.kind == "variable" && c.change == "changed"), "the const's signature: {d:#?}");
+        // a key of an object const removed
+        let d = diff(&api(&[("index.ts", "export interface Codes { a: 1 }\nexport const Codes = { OK: 200, GONE: 410 };\n")]), &api(&[("index.ts", "export interface Codes { a: 1 }\nexport const Codes = { OK: 200 };\n")]));
+        assert!(!d.is_empty() && bump(&d) != "patch", "{d:#?}");
+    }
+
+    /// a class that became an interface and a const: an instance member removed is removed (a static of its name
+    /// staying doesn't make it one); a static or the constructor the const's written type visibly lacks is removed;
+    /// one it may have stays breaking for the bump, marked maybe still there
+    #[test]
+    fn a_class_turned_interface_and_const_keeps_its_breaks() {
+        let old = api(&[("index.ts", "export class C {\n  constructor(a: string) {}\n  static foo(): C { return null as any; }\n  foo(): void {}\n  static make(): C { return null as any; }\n}\n")]);
+        let new = api(&[("index.ts", "export interface C {}\nexport const C: { foo(): C } = null as any;\n")]);
+        let d = diff(&old, &new);
+        let marked = |c: &&ApiChange| c.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE);
+        // the instance `foo()` and the static `foo(): C` both removed, both breaking; only the static, which the
+        // const's type has, marked maybe still there
+        let foos: Vec<&ApiChange> = d.iter().filter(|c| c.name == "C.foo" && c.change == "removed").collect();
+        assert_eq!(foos.len(), 2, "{d:#?}");
+        assert!(foos.iter().all(|c| c.verdict == BREAKING), "{d:#?}");
+        assert_eq!(foos.iter().filter(|c| marked(c)).map(|c| c.before.as_deref().unwrap()).collect::<Vec<_>>(), ["foo(): C"], "{d:#?}");
+        let make = d.iter().find(|c| c.name == "C.make").unwrap();
+        assert!(make.verdict == BREAKING && !make.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "the const's type lacks it: {d:#?}");
+        let ctor = d.iter().find(|c| c.name == "C.constructor").unwrap();
+        assert!(ctor.verdict == BREAKING && !ctor.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "no `new` in the const's type: {d:#?}");
+        assert_eq!(bump(&d), "major");
+        let opaque = api(&[("index.ts", "export interface C {}\nexport const C: Ctor<C> = null as any;\n")]);
+        let d = diff(&old, &opaque);
+        let ctor = d.iter().find(|c| c.name == "C.constructor").unwrap();
+        assert!(ctor.verdict == BREAKING && ctor.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+    }
+
+    /// `Error`'s members: one declared exactly as lib.d.ts does is still there through an `Error` base; one declared
+    /// otherwise (a getter whose type is inferred) stays breaking for the bump
+    #[test]
+    fn error_members_are_compatible_only_as_lib_declares_them() {
+        let d = diff(&api(&[("index.ts", "export class E extends Error {\n  message: string;\n}\n")]), &api(&[("index.ts", "export class E extends Error {}\n")]));
+        assert_eq!(d.iter().find(|c| c.name == "E.message").map(|c| c.verdict.as_str()), Some(COMPATIBLE), "{d:#?}");
+        let d = diff(&api(&[("index.ts", "export class E extends Error {\n  get message() { return 'x'; }\n}\n")]), &api(&[("index.ts", "export class E extends Error {}\n")]));
+        let m = d.iter().find(|c| c.name == "E.message").unwrap();
+        assert!(m.verdict == BREAKING && m.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+    }
+
+    /// an `Error` imported or declared in the file isn't the global one: a member removed stays breaking, unmarked
+    #[test]
+    fn an_error_base_bound_in_the_file_is_not_the_global() {
+        for before in [
+            "import { Error } from 'x';\nexport class E extends Error {\n  message: string;\n}\n",
+            "class Error { code = 1; }\nexport class E extends Error {\n  message: string;\n}\n",
+        ] {
+            let after = before.replace("  message: string;\n", "");
+            let d = diff(&api(&[("index.ts", before)]), &api(&[("index.ts", &after)]));
+            let m = d.iter().find(|c| c.name == "E.message").unwrap();
+            assert!(m.verdict == BREAKING && !m.reason.as_deref().unwrap_or("").contains("extends `Error`"), "{d:#?}");
+            assert_eq!(bump(&d), "major");
+        }
+    }
+
     /// a class whose members move into a base it now extends (an `abstract class Base` in the same file, in another
     /// file, in another workspace package, in an installed package's types) keeps them: nothing is removed
     #[test]
@@ -3080,6 +3400,152 @@ mod tests {
         assert!(all.iter().all(|c| seen.insert(c.name.clone())), "{all:?}");
     }
 
+    /// a change to a member internal by convention only (`Client._make`) doesn't make its owner a change of its own: the
+    /// owner's members naming a changed declaration are still probed (`getConfig(): Config`, `Config` widened)
+    #[test]
+    fn a_conventional_internal_change_leaves_its_owner_probed() {
+        let pkg = |src: &str| PackageApi { id: "x".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        // (an untyped field holding a function: its signature is read from its value, which the class's text drops - the
+        // class reads the same)
+        let before = pkg("export interface Config { a: string }\nexport class Client {\n  _make = (c: Config): Config => c;\n  getConfig(): Config { return null as any; }\n}\n");
+        let now = pkg("export interface Config { a: string | number }\nexport class Client {\n  _make = (c: Config, n?: number): Config => c;\n  getConfig(): Config { return null as any; }\n}\n");
+        assert_eq!(before.items.iter().find(|i| i.name == "Client").map(|i| &i.signature), now.items.iter().find(|i| i.name == "Client").map(|i| &i.signature));
+        let changes = package_diff(&before, &now);
+        assert!(changes.iter().any(|c| c.name == "Client._make" && c.verdict == INTERNAL), "{changes:#?}");
+        let probes = dependent_probes(&before, &now, &changes);
+        assert!(probes.iter().any(|c| c.name == "Client.getConfig" || c.name == "Client"), "{probes:#?} {changes:#?}");
+    }
+
+    /// a key the interface also declares (`m`), added to the const merged with it: the const's change - the interface,
+    /// read the same, is still probed through the type it names; and a member change either side may have is neither
+    /// side's own: both sides still probed
+    #[test]
+    fn a_member_both_sides_have_leaves_the_interface_probed() {
+        let pkg = |src: &str| PackageApi { id: "x".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        let before = pkg("export interface _Dep { a: string }\nexport interface X { m: number; get(): _Dep }\nexport const X = { k: 1 };\n");
+        let now = pkg("export interface _Dep { a: number }\nexport interface X { m: number; get(): _Dep }\nexport const X = { k: 1, m: 1 };\n");
+        let changes = package_diff(&before, &now);
+        let m = changes.iter().find(|c| c.name == "X.m").unwrap_or_else(|| panic!("{changes:#?}"));
+        assert_eq!(change_side(m, "X.m", &before.items, &now.items), Some(true), "{m:?}");
+        let probes = dependent_probes(&before, &now, &changes);
+        assert!(probes.iter().any(|c| (c.name == "X" && c.kind == "interface") || c.name == "X.get"), "{probes:#?} {changes:#?}");
+        // (the same text on both sides: can't be told)
+        let mut x = now.items.iter().find(|i| i.name == "X").unwrap().clone();
+        x.members = vec![member("m".into(), "property", "m".into(), false)];
+        let mut ox = x.clone();
+        ox.members.clear();
+        if let Some(c) = ox.merged_const.as_deref_mut() {
+            c.members.retain(|m| m.name != "m");
+        }
+        let added = ApiChange { name: "X.m".into(), kind: "property".into(), change: "added".into(), before: None, after: Some("m".into()), verdict: FEATURE.into(), reason: None, probe: false };
+        assert_eq!(change_side(&added, "X.m", std::slice::from_ref(&ox), std::slice::from_ref(&x)), None);
+    }
+
+    /// the const merged with an interface, read the same, its type naming a changed declaration: probed as its own
+    /// kind under the name - const first in export declarations, interface first exported by `export { X }`, and
+    /// beside a change to the interface itself - by `dependent_probes` and by `import_probes`
+    #[test]
+    fn the_const_merged_with_an_interface_is_probed_for_what_its_type_names() {
+        let pkg = |src: &str| PackageApi { id: "x".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        let shapes = [
+            ("export interface Dep { a: string }\nexport const X: { make(d: Dep): X } = null as any;\nexport interface X { run(): void }\n", "export interface Dep { a: number }\nexport const X: { make(d: Dep): X } = null as any;\nexport interface X { run(): void }\n"),
+            ("export interface Dep { a: string }\ninterface X { run(): void }\nconst X: { make(d: Dep): X } = null as any;\nexport { X };\n", "export interface Dep { a: number }\ninterface X { run(): void }\nconst X: { make(d: Dep): X } = null as any;\nexport { X };\n"),
+            ("export interface Dep { a: string }\nexport interface X { run(): void }\nexport const X: { make(d: Dep): X } = null as any;\n", "export interface Dep { a: number }\nexport interface X { run(): void; stop(): void }\nexport const X: { make(d: Dep): X } = null as any;\n"),
+        ];
+        for (b, n) in shapes {
+            let (before, now) = (pkg(b), pkg(n));
+            let x = now.items.iter().find(|i| i.name == "X").unwrap();
+            assert_eq!((x.kind.as_str(), x.merged_const.as_ref().map(|c| c.kind.as_str())), ("interface", Some("variable")), "{x:#?}");
+            let changes = package_diff(&before, &now);
+            let probes = dependent_probes(&before, &now, &changes);
+            assert!(probes.iter().any(|c| c.name == "X" && c.kind == "variable"), "{n}: {probes:#?} {changes:#?}");
+            let taken: HashSet<(String, String)> = changes.iter().map(|c| (c.name.clone(), c.kind.clone())).collect();
+            let probes = import_probes(&before, &now, &taken, "dep");
+            assert!(probes.iter().any(|c| c.name == "X" && c.kind == "variable"), "{n}: {probes:#?}");
+        }
+    }
+
+    /// a public const beside an `@internal` interface of its name is compared as the public API it is
+    #[test]
+    fn a_public_const_beside_an_internal_interface_is_compared() {
+        let d = diff(
+            &api(&[("index.ts", "/** @internal */\nexport interface X { run(): void }\nexport const X: { make(a: string): X } = null as any;\n")]),
+            &api(&[("index.ts", "/** @internal */\nexport interface X { run(): void }\nexport const X: { make(a: number): X } = null as any;\n")]),
+        );
+        assert!(d.iter().any(|c| c.name == "X" && c.kind == "variable" && c.verdict != INTERNAL && c.verdict != COMPATIBLE), "{d:#?}");
+        let d = diff(
+            &api(&[("index.ts", "/** @internal */\nexport interface X { run(): void }\nexport const X: { make(a: string): X } = null as any;\n")]),
+            &api(&[("index.ts", "/** @internal */\nexport interface X { run(): void }\n")]),
+        );
+        assert_eq!(bump(&d), "major", "{d:#?}");
+    }
+
+    /// a function declared before the interface of its name, both exported by `export { X }`: the function is kept as
+    /// the interface's value, and compared
+    #[test]
+    fn a_function_before_its_interface_is_kept_as_its_value() {
+        let src = |p: &str| format!("function X(a: {p}): X {{ return null as any; }}\ninterface X {{ run(): void }}\nexport {{ X }};\n");
+        let old = api(&[("index.ts", &src("string"))]);
+        let x = old.iter().find(|i| i.name == "X").unwrap();
+        assert_eq!((x.kind.as_str(), x.merged_const.as_ref().map(|c| c.kind.as_str())), ("interface", Some("function")), "{x:#?}");
+        let d = diff(&old, &api(&[("index.ts", &src("number"))]));
+        assert!(d.iter().any(|c| c.name == "X" && c.kind == "function" && c.change == "changed"), "{d:#?}");
+        let d = diff(&old, &api(&[("index.ts", "interface X { run(): void }\nexport { X };\n")]));
+        assert_eq!(bump(&d), "major", "{d:#?}");
+        // (in export declarations too)
+        let src = |p: &str| format!("export function X(a: {p}): X {{ return null as any; }}\nexport interface X {{ run(): void }}\n");
+        let d = diff(&api(&[("index.ts", &src("string"))]), &api(&[("index.ts", "export interface X { run(): void }\n")]));
+        assert_eq!(bump(&d), "major", "{d:#?}");
+    }
+
+    /// an interface removed while the const of its name stays, neither with members: the interface is removed
+    #[test]
+    fn an_interface_removed_beside_its_kept_const_is_removed() {
+        let d = diff(&api(&[("index.ts", "export interface X {}\nexport const X = 1;\n")]), &api(&[("index.ts", "export const X = 1;\n")]));
+        assert!(d.iter().any(|c| c.name == "X" && c.kind == "interface" && c.change == "removed" && c.verdict == BREAKING), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+        let d = diff(&api(&[("index.ts", "export const X = 1;\nexport interface X {}\n")]), &api(&[("index.ts", "export const X = 1;\n")]));
+        assert_eq!(bump(&d), "major", "{d:#?}");
+    }
+
+    /// `Error.cause` is lib es2022's: one removed from a class extending `Error` stays breaking, marked
+    #[test]
+    fn an_error_cause_removed_stays_breaking() {
+        let d = diff(&api(&[("index.ts", "export class E extends Error {\n  cause?: unknown;\n}\n")]), &api(&[("index.ts", "export class E extends Error {}\n")]));
+        let c = d.iter().find(|c| c.name == "E.cause").unwrap();
+        assert!(c.verdict == BREAKING && c.reason.as_deref().unwrap().contains(MAY_STILL_BE_THERE), "{d:#?}");
+        assert_eq!(bump(&d), "major");
+    }
+
+    /// the inferred const merged with an interface in a subpath entry (`./sub:X`): probed beside the interface's change
+    #[test]
+    fn an_inferred_const_merged_with_an_interface_in_a_subpath_is_probed() {
+        let entry = |src: &str| {
+            let items = api(&[("index.ts", src)]);
+            PackageApi { id: "x".into(), entries: vec![EntryApi { subpath: "./sub".into(), main_file: "sub.ts".into(), items }], ..Default::default() }
+        };
+        // (the interface's own line changed: a change named `./sub:X`)
+        let before = entry("function makeX() { return { a: 1 }; }\nexport interface A { run(): void }\nexport interface B { run(): void }\nexport interface X extends A {}\nexport const X = makeX();\n");
+        let now = entry("function makeX() { return { a: 'x' }; }\nexport interface A { run(): void }\nexport interface B { run(): void }\nexport interface X extends B {}\nexport const X = makeX();\n");
+        let changes = package_diff(&before, &now);
+        assert!(changes.iter().any(|c| c.name == "./sub:X" && c.kind == "interface"), "{changes:#?}");
+        let probes = typescript_probes(&before, &now, &changes, true);
+        assert!(probes.iter().any(|c| c.name == "./sub:X" && c.kind == "variable" && c.probe), "{probes:#?} {changes:#?}");
+    }
+
+    /// the const merged with an interface, its type left to inference (`export const X = makeX()`): probed as its own
+    /// kind under the shared name - beside a change to the interface of that name, too
+    #[test]
+    fn an_inferred_const_merged_with_an_interface_is_probed() {
+        let pkg = |src: &str| PackageApi { id: "x".into(), items: api(&[("index.ts", src)]), ..Default::default() };
+        let before = pkg("function makeX() { return { a: 1 }; }\nexport interface X { run(): void }\nexport const X = makeX();\n");
+        let now = pkg("function makeX() { return { a: 'x' }; }\nexport interface X { run(): void; stop(): void }\nexport const X = makeX();\n");
+        assert_eq!(inferred_names(&now), vec!["X".to_string()]);
+        let changes = diff(&before.items, &now.items);
+        let probes = typescript_probes(&before, &now, &changes, true);
+        assert!(probes.iter().any(|c| c.name == "X" && c.kind == "variable" && c.probe), "{probes:#?} {changes:#?}");
+    }
+
     #[test]
     fn follows_exports_and_strips_bodies() {
         let items = api(&[
@@ -3499,7 +3965,111 @@ fn default_changes(before: &str, after: &str) -> Vec<String> {
 /// it isn't a callable signature
 pub fn required_params(sig: &str) -> Option<usize> {
     let (_, params, _) = callable(sig)?;
-    Some(params.iter().take_while(|p| !p.optional && !p.rest).count())
+    // (TypeScript's `this:` parameter isn't an argument)
+    Some(params.iter().filter(|p| p.name != "this").take_while(|p| !p.optional && !p.rest).count())
+}
+
+/// The fewest arguments a call must pass to be broken by a callable's change in the parameters it already had: a
+/// parameter removed, one inserted before another, a callback's arity cut, a parameter's type changed - each reaches
+/// only the calls passing that position, so an optional one's (`any(params?)` → `any()`) only calls passing at least
+/// that many arguments; a required one's every call (0). (A parameter made required or added breaks the calls passing
+/// too few: `required_params` - the caller combines both.) A callback parameter whose function type changed but not
+/// its arity (`() => Inner` → `() => T`) isn't counted: a renamed type parameter, review at most. TypeScript's `this:`
+/// parameter isn't an argument. None when nothing it had changed, or for an overloaded or unreadable signature.
+pub fn args_breaking_from(before: &str, after: &str) -> Option<usize> {
+    if before.trim().contains('\n') || after.trim().contains('\n') {
+        return None;
+    }
+    let (og, op, _) = callable(before)?;
+    let (ng, np, _) = callable(after)?;
+    let (op, np): (Vec<Param>, Vec<Param>) = (op.into_iter().filter(|p| p.name != "this").collect(), np.into_iter().filter(|p| p.name != "this").collect());
+    let in_old = |n: &str| !n.is_empty() && op.iter().any(|o| o.name == n);
+    let in_new = |n: &str| !n.is_empty() && np.iter().any(|p| p.name == n);
+    let from = |j: usize| if op[j].optional || op[j].rest { j + 1 } else { 0 };
+    let function_type = |t: &str| t.starts_with('(') && t.contains("=>");
+    // (a parameter typed by one of the signature's own type parameters - `innerType: T` - takes what it's inferred
+    // from: a type parameter renamed or introduced there isn't counted)
+    let generic_names = |sig: &str| type_generics(sig).unwrap_or_default().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    let (old_generics, new_generics) = (generic_names(before), generic_names(after));
+    let mut found: Vec<usize> = Vec::new();
+    for (i, n) in np.iter().enumerate() {
+        let o = op.iter().position(|o| !n.name.is_empty() && o.name == n.name).or_else(|| op.get(i).filter(|o| !in_new(&o.name)).map(|_| i));
+        match o {
+            Some(j) => {
+                let (ot, nt) = (unwrap_parens(&op[j].ty), unwrap_parens(&n.ty));
+                if callback_arity_change(&op[j].ty, &n.ty).is_some() {
+                    found.push(from(j));
+                } else if (ot != nt && !(function_type(&ot) && function_type(&nt) && callable(&ot).map(|c| c.1.len()) == callable(&nt).map(|c| c.1.len())) && !new_generics.contains(&nt) && !old_generics.contains(&ot) && !widens(&ot, &nt)) || op[j].rest != n.rest {
+                    // (its type changed: the calls passing it may no longer fit; written out where it was inferred
+                    // isn't a change)
+                    if !ot.is_empty() {
+                        found.push(from(j));
+                    }
+                }
+            }
+            // (an optional one inserted before one it had: the calls passing that one now pass it here; a required
+            // one inserted is the calls passing too few - `required_params` - as the old signature shown may be one
+            // of several overloads: zod 3's `record(valueType)` and `record(keyType, valueType)`)
+            None if op.get(i).is_some() && (n.optional || n.rest) => found.push(from(i)),
+            None => {}
+        }
+    }
+    let rest_at_end = np.last().is_some_and(|p| p.rest);
+    for (j, o) in op.iter().enumerate() {
+        let renamed = np.get(j).is_some_and(|n| !in_old(&n.name)) && !in_new(&o.name);
+        if !in_new(&o.name) && !renamed && !rest_at_end {
+            found.push(from(j));
+        }
+    }
+    if og != ng && one_line(before).split('(').next().is_some_and(|h| h.starts_with("fn ") || h.contains(" fn ")) {
+        // (a Rust call naming the type parameters: every call may)
+        found.push(0);
+    }
+    found.into_iter().min()
+}
+
+/// Whether `sig` reads as a callable signature (a function's, a method's, an arrow's)
+pub fn callable_sig(sig: &str) -> bool {
+    callable(sig).is_some()
+}
+
+/// Whether a parameter's type `new` takes every value `old` did, as written: `any`/`unknown`, or a union with each
+/// of the old one's members (`string` → `string | number`). A call passing it still compiles.
+fn widens(old: &str, new: &str) -> bool {
+    if old == new || matches!(new, "any" | "unknown") {
+        return true;
+    }
+    let parts = |t: &str| split_top(t, '|').into_iter().map(|p| unwrap_parens(p.trim())).filter(|p| !p.is_empty()).collect::<Vec<_>>();
+    let (o, n) = (parts(old), parts(new));
+    !o.is_empty() && n.len() > o.len() && o.iter().all(|p| n.contains(p))
+}
+
+/// The fewest arguments a call passes to reach a parameter a breaking reason names (TypeScript's `parameter \`cb\`:
+/// … no longer accepted`, `parameter 2: …` for a destructured one): its position plus one when it was optional, else
+/// every call (0); the least of them when it names several. None when the reason names none of the callable's
+/// parameters (its return, a type parameter, the whole type).
+pub fn args_reaching_named(before: &str, after: &str, reason: &str) -> Option<usize> {
+    let (_, op, _) = callable(before)?;
+    let np = callable(after).map(|c| c.1).unwrap_or_default();
+    let (op, np): (Vec<Param>, Vec<Param>) = (op.into_iter().filter(|p| p.name != "this").collect(), np.into_iter().filter(|p| p.name != "this").collect());
+    let mut found: Vec<usize> = Vec::new();
+    for part in reason.split("; ") {
+        // (`type parameter \`T\``: not an argument)
+        let Some(rest) = part.strip_prefix("parameter ") else { continue };
+        let at = if let Some(named) = rest.strip_prefix('`') {
+            let name = named.split('`').next().unwrap_or("");
+            np.iter().position(|p| p.name == name).or_else(|| op.iter().position(|p| p.name == name))
+        } else {
+            rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse::<usize>().ok()).and_then(|n| n.checked_sub(1))
+        };
+        if let Some(j) = at {
+            found.push(match op.get(j) {
+                Some(o) if o.optional || o.rest => j + 1,
+                _ => 0,
+            });
+        }
+    }
+    found.into_iter().min()
 }
 
 /// A callable's change from a caller's side: what breaks a call that compiled before, what only adds.
@@ -3676,9 +4246,104 @@ fn variant_verdict(before: &str, after: &str) -> (&'static str, Option<String>) 
 /// (name, has a default), lifetimes as `'a`.
 fn type_generics(sig: &str) -> Option<Vec<(String, bool)>> {
     let s = one_line(sig);
-    // the declaration's name, then its `<…>`
-    let head_end = s.find(['{', '(', '=']).unwrap_or(s.len());
-    let open = s[..head_end].find('<')?;
+    // (a head this can't walk: the first `<` before a body, parameters or `=`, as it was read before)
+    let open = match own_generics_open(&s) {
+        Ok(open) => open?,
+        Err(()) => {
+            let head_end = s.find(['{', '(', '=']).unwrap_or(s.len());
+            s[..head_end].find('<')?
+        }
+    };
+    generics_at(&s, open)
+}
+
+/// Where a declaration's own `<…>` opens in `s` (one line): Ok(None) when it has none, Err when the head can't be
+/// walked. The declaration's words (modifiers, the keyword, its name - a raw `r#name` too), attributes (`#[…]`, their
+/// strings' brackets not counted), `pub(…)`, an ABI string (`extern "C"`) and a generator's `*` are walked; its `<…>`
+/// is only right after a word: a `<` past `extends`/`implements`/`where`, a `:` (a Rust supertrait, a const's type) or
+/// a `(`/`{`/`=` isn't its own (`interface ZodNumber extends _ZodNumber<core.$ZodNumberInternals<number>>` has none,
+/// `core` isn't one).
+fn own_generics_open(s: &str) -> Result<Option<usize>, ()> {
+    // the bracket closing the one at `open`, past quoted strings (`#[doc = "a > b"]`); `<`/`>` aren't counted
+    let close_quoted = |open: usize| -> Option<usize> {
+        let (mut depth, mut quote, mut prev) = (0i32, None::<char>, ' ');
+        for (i, c) in s[open..].char_indices() {
+            if let Some(q) = quote {
+                if c == q && prev != '\\' {
+                    quote = None;
+                }
+                prev = if prev == '\\' && c == '\\' { ' ' } else { c };
+                continue;
+            }
+            match c {
+                // (a Rust `'` is a lifetime or a char: only `"` opens a string)
+                '"' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(open + i);
+                    }
+                }
+                _ => {}
+            }
+            prev = c;
+        }
+        None
+    };
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut i = 0;
+    loop {
+        i += s[i..].len() - s[i..].trim_start().len();
+        let rest = &s[i..];
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        if rest.starts_with("#[") {
+            i = close_quoted(i + 1).ok_or(())? + 1;
+            continue;
+        }
+        if rest.starts_with("pub(") {
+            i = close_quoted(i + 3).ok_or(())? + 1;
+            continue;
+        }
+        // an ABI (`extern "C" fn`), a generator's `*` (`function* gen<T>`)
+        if rest.starts_with('"') {
+            i += 1 + rest[1..].find('"').ok_or(())? + 1;
+            continue;
+        }
+        if rest.starts_with('*') {
+            i += 1;
+            continue;
+        }
+        let mut start = i + usize::from(rest.starts_with('@'));
+        // (a raw identifier: `r#type`)
+        if s[start..].starts_with("r#") && s[start + 2..].starts_with(ident) {
+            start += 2;
+        }
+        let word_len = s[start..].find(|c: char| !ident(c)).unwrap_or(s.len() - start);
+        if word_len == 0 {
+            return match rest.chars().next() {
+                Some('(' | '{' | '=' | ':' | ';' | ',') => Ok(None),
+                _ => Err(()),
+            };
+        }
+        if matches!(&s[start..start + word_len], "extends" | "implements" | "where") {
+            return Ok(None);
+        }
+        i = start + word_len;
+        i += s[i..].len() - s[i..].trim_start().len();
+        match s[i..].chars().next() {
+            Some('<') => return Ok(Some(i)),
+            Some(c) if ident(c) || c == '@' || c == '#' || c == '*' || c == '"' => continue,
+            None | Some('(' | '{' | '=' | ':' | ';' | ',' | '[' | '?' | '!' | ')' | '.') => return Ok(None),
+            _ => return Err(()),
+        }
+    }
+}
+
+/// The type parameters in the `<…>` opening at `open` in `s` (`type_generics`).
+fn generics_at(s: &str, open: usize) -> Option<Vec<(String, bool)>> {
     let mut depth = 0;
     let mut close = None;
     let mut prev = ' ';
@@ -3703,12 +4368,28 @@ fn type_generics(sig: &str) -> Option<Vec<(String, bool)>> {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .map(|p| {
-                let p = p.trim_start_matches("const ").to_string();
+                // (a modifier isn't the name: `const T`, variance's `in T` / `out T`)
+                let mut p = p.as_str();
+                while let Some(rest) = ["const ", "in ", "out "].iter().find_map(|m| p.strip_prefix(m)) {
+                    p = rest.trim_start();
+                }
+                let p = p.to_string();
                 let name: String = p.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '\'').collect();
                 (name, split_top(&p, '=').len() > 1)
             })
             .collect(),
     )
+}
+
+/// How many type parameters a type's declaration takes (`interface Box<T, U = string>` → 2; none written → 0). None
+/// when its head can't be read: never a count lower than it may take.
+pub fn type_param_count(sig: &str) -> Option<usize> {
+    let s = one_line(sig);
+    match own_generics_open(&s) {
+        Ok(None) => Some(0),
+        Ok(Some(open)) => generics_at(&s, open).map(|g| g.iter().filter(|(n, _)| !n.starts_with('\'')).count()),
+        Err(()) => None,
+    }
 }
 
 /// How a type's generic parameters changed for code naming it, matched by position (a parameter renamed - `T` to
@@ -3991,12 +4672,21 @@ fn classify(c: &mut ApiChange, parent: Option<&str>) {
 }
 
 /// An overload removed while the function keeps others: a call that used it may resolve to another, or may not -
-/// review, not breaking. Run over a diff's changes after `classify`.
-fn soften_overload_removals(out: &mut [ApiChange], new: &[ApiItem]) {
+/// review, not breaking. A method's or constructor's stays breaking, marked maybe still there for code elsewhere.
+/// Run over a diff's changes after `classify`.
+fn soften_overload_removals(out: &mut [ApiChange], new: &[ApiItem], overload_reduced: &HashSet<usize>) {
     for c in out.iter_mut().filter(|c| c.kind == "overload" && c.change == "removed") {
         if new.iter().any(|i| i.name == c.name && i.kind == "function") {
             c.verdict = REVIEW.to_string();
             c.reason = Some("overload removed: calls that used it may resolve to another overload".into());
+        }
+    }
+    // a method's or constructor's overload (zod 4's `refine`: two signatures → one), the member - static or not -
+    // keeping a public signature of its kind (`diff` marks them): the calls of the one removed break, so it stays
+    // breaking for the bump; where code elsewhere calls it, it's reviewed - a call may resolve to the one kept
+    for (i, c) in out.iter_mut().enumerate() {
+        if overload_reduced.contains(&i) && c.change == "removed" && c.verdict == BREAKING {
+            c.reason = Some(format!("{}{MAY_STILL_BE_THERE}calls that used this overload may resolve to another one", c.reason.clone().unwrap_or_else(|| "overload removed".into())));
         }
     }
 }
@@ -4027,6 +4717,12 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
         c
     };
     let old_by_name: HashMap<&str, &ApiItem> = old.iter().rev().map(|o| (o.name.as_str(), o)).collect();
+    // the changes to members internal by convention only (`Owner._def`): labelled internal at the end
+    let mut conventional_internal: HashSet<String> = HashSet::new();
+    // (by their place in `out`) a method's or constructor's signature removed while the same member - static or not
+    // - keeps at least one public signature of its own kind: an overload reduction; and the removals of static members
+    let mut overload_reduced: HashSet<usize> = HashSet::new();
+    let mut static_removed: HashSet<usize> = HashSet::new();
     for n in new {
         match old_by_name.get(n.name.as_str()).copied() {
             _ if internal(n) && !internal_names.contains(n.name.as_str()) => {
@@ -4035,6 +4731,9 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
                 }
             }
             None => out.push(change(n.name.clone(), &n.kind, "added", None, Some(n.summary.clone()))),
+            // a const (or function) that gained an interface of its name: its value is compared as the interface's
+            // const, below - the interface is a type the name didn't have, nothing to compare its members with
+            Some(o) if matches!(o.kind.as_str(), "variable" | "function") && n.kind == "interface" && n.merged_const.as_deref().is_some_and(|c| c.kind == o.kind) => {}
             Some(o) if !n.members.is_empty() || !o.members.is_empty() => {
                 // a class's or interface's own line (extends, type parameters) is API; an enum's or an overloaded
                 // function's summary only lists its members
@@ -4060,6 +4759,31 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
                 if !n.unresolved_bases.is_empty() {
                     om.retain(|m| m.from.is_none() || known(m, &nm0));
                 }
+                // a property internal by convention only (`_def`: not `@internal`), on both sides or removed: listed
+                // as internal API - never breaking, never in the bump - so code reading it elsewhere can be told its
+                // type changed (zod's `_def`)
+                let conventional = |m: &ApiMember| m.internal && m.name.starts_with('_') && m.release.is_none() && matches!(m.kind.as_str(), "property" | "getter") && !m.is_static;
+                let mut conventional_seen: HashSet<&str> = HashSet::new();
+                for b in o.members.iter().filter(|m| conventional(m)) {
+                    // (once a name: a member two bases bring is listed once)
+                    if !conventional_seen.insert(b.name.as_str()) {
+                        continue;
+                    }
+                    if n.unresolved_bases.is_empty() || b.from.is_none() {
+                        let a = n.members.iter().find(|m| conventional(m) && m.name == b.name);
+                        match a {
+                            Some(a) if canon(&a.signature) != canon(&b.signature) => {
+                                out.push(change(format!("{}.{}", n.name, a.name), &a.kind, "changed", Some(b.signature.clone()), Some(a.signature.clone())));
+                                conventional_internal.insert(format!("{}.{}", n.name, a.name));
+                            }
+                            None if !n.members.iter().any(|m| m.name == b.name) && n.unresolved_bases.is_empty() => {
+                                out.push(change(format!("{}.{}", n.name, b.name), &b.kind, "removed", Some(b.signature.clone()), None));
+                                conventional_internal.insert(format!("{}.{}", n.name, b.name));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 // members by name, new order first; a name can hold several signatures (overloads)
                 let mut keys: Vec<String> = Vec::new();
                 let (mut by_key_old, mut by_key_new): (HashMap<String, Vec<&ApiMember>>, HashMap<String, Vec<&ApiMember>>) = Default::default();
@@ -4078,6 +4802,9 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
                 for k in keys {
                     let mut before: Vec<&ApiMember> = by_key_old.remove(&k).unwrap_or_default();
                     let mut after: Vec<&ApiMember> = by_key_new.remove(&k).unwrap_or_default();
+                    // (the signatures of each kind this key had, and has: an overload reduction keeps one)
+                    let of_kind = |ms: &[&ApiMember], kind: &str| ms.iter().filter(|m| m.kind == kind).count();
+                    let counts: Vec<(String, usize, usize)> = before.iter().map(|b| (b.kind.clone(), of_kind(&before, &b.kind), of_kind(&after, &b.kind))).collect();
                     // an overload's change names its function; a member's, `Export.member`
                     let name = |m: &ApiMember| if m.kind == "overload" { n.name.clone() } else { format!("{}.{}", n.name, m.name) };
                     // the same signature in both pairs off; the rest pair in order (a changed signature), and what's
@@ -4118,15 +4845,70 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
                         out.push(change(name(a), &a.kind, "added", None, Some(a.signature.clone())));
                     }
                     for b in &before {
+                        if matches!(b.kind.as_str(), "method" | "constructor") && counts.iter().any(|(k, was, now)| *k == b.kind && *was >= 2 && *now >= 1) {
+                            overload_reduced.insert(out.len());
+                        }
+                        if b.is_static {
+                            static_removed.insert(out.len());
+                        }
                         out.push(change(name(b), &b.kind, "removed", Some(b.signature.clone()), None));
                     }
                 }
+            }
+            // an interface removed while the const of its name stays (no members on either side): the interface -
+            // a type code names - is removed; the const is compared as itself, below
+            Some(o) if o.kind == "interface" && matches!(n.kind.as_str(), "variable" | "function") && o.merged_const.as_deref().is_some_and(|c| c.kind == n.kind) => {
+                out.push(change(n.name.clone(), &o.kind, "removed", Some(o.summary.clone()), None));
             }
             Some(o) => {
                 if canon_sig(&o.signature) != canon_sig(&n.signature) || o.kind != n.kind {
                     out.push(change(n.name.clone(), &n.kind, "changed", Some(o.summary.clone()), Some(n.summary.clone())));
                 }
             }
+        }
+    }
+    // the const merged with an interface of its name (or the export itself, when it was or became only that const):
+    // compared as an export of its own - its signature, its keys, the const removed while the interface stays. (A
+    // class is its own value: a class on either side is compared through its members, `soften_value_side_removals`.)
+    let mut const_changes: Vec<ApiChange> = Vec::new();
+    // (the removals of an interface's const keys a class of its name has no static for: by their place in `out`,
+    // marked maybe still there after `classify` when the class has a base that couldn't be read)
+    let mut key_maybe_inherited: HashSet<usize> = HashSet::new();
+    // (a function merged with an interface is its value too: `function X()` and `interface X`)
+    let as_const = |i: &ApiItem| -> Option<ApiItem> { if matches!(i.kind.as_str(), "variable" | "function") { Some(i.clone()) } else { i.merged_const.as_deref().cloned() } };
+    for n in new {
+        let Some(o) = old_by_name.get(n.name.as_str()).copied() else { continue };
+        // an interface and a const that became a class: the class is the value now - each key of the const's needs a
+        // static of the class's (`Schema.create()` still compiles), else it's removed
+        if o.kind == "interface" && n.kind == "class" && !internal(n) {
+            for (key, kind, sig) in o.merged_const.as_deref().map(value_keys).unwrap_or_default() {
+                if !n.members.iter().any(|m| m.is_static && m.name == key) {
+                    static_removed.insert(out.len());
+                    if !n.unresolved_bases.is_empty() {
+                        key_maybe_inherited.insert(out.len());
+                    }
+                    out.push(change(format!("{}.{key}", n.name), &kind, "removed", Some(sig), None));
+                }
+            }
+        }
+        // (only where an interface is: a const merges with an interface - a const that became a function is the
+        // export's own change)
+        if o.kind == "class" || n.kind == "class" || !(o.kind == "interface" || n.kind == "interface") {
+            continue;
+        }
+        let (oc, nc) = (as_const(o), as_const(n));
+        // (the const's own internal-ness, not the interface's: a public const beside an `@internal` interface is
+        // compared - and labelled internal by the comparison when it's internal itself)
+        if internal(n) && oc.as_ref().is_none_or(internal) && nc.as_ref().is_none_or(internal) {
+            continue;
+        }
+        // (a function only one side has, as the export itself - an interface that became a function, or the other
+        // way: the export's own change, compared above)
+        if (oc.is_none() && n.kind == "function") || (nc.is_none() && o.kind == "function") {
+            continue;
+        }
+        if oc.is_some() || nc.is_some() {
+            const_changes.extend(diff(&oc.into_iter().collect::<Vec<_>>(), &nc.into_iter().collect::<Vec<_>>()));
         }
     }
     let new_names: HashSet<&str> = new.iter().map(|n| n.name.as_str()).collect();
@@ -4138,17 +4920,24 @@ pub fn diff(old: &[ApiItem], new: &[ApiItem]) -> Vec<ApiChange> {
         let parent = c.name.split_once('.').and_then(|(p, _)| parents.get(p).copied()).filter(|_| !parents.contains_key(c.name.as_str()));
         classify(c, parent);
     }
-    soften_overload_removals(&mut out, new);
+    for i in key_maybe_inherited {
+        if let Some(c) = out.get_mut(i).filter(|c| c.verdict == BREAKING) {
+            c.reason = Some(format!("{}{MAY_STILL_BE_THERE}the class extends a base that couldn't be read: a static of its name may come from it", c.reason.clone().unwrap_or_default()));
+        }
+    }
+    soften_overload_removals(&mut out, new, &overload_reduced);
     settle_call_shapes(&mut out, new);
-    soften_inherited_removals(&mut out, old, new);
+    soften_inherited_removals(&mut out, old, new, &static_removed);
+    soften_value_side_removals(&mut out, old, new, &static_removed);
     soften_reexported_removals(&mut out, new);
     classify_heritage_changes(&mut out, old, new);
     classify_type_parameters(&mut out);
     classify_interface_additions(&mut out, new);
     label_releases(&mut out, old, new);
-    for c in out.iter_mut().filter(|c| internal_names.contains(c.name.split_once('.').map(|(o, _)| o).unwrap_or(&c.name))) {
+    for c in out.iter_mut().filter(|c| internal_names.contains(c.name.split_once('.').map(|(o, _)| o).unwrap_or(&c.name)) || conventional_internal.contains(&c.name)) {
         label_internal(c);
     }
+    out.extend(const_changes);
     out
 }
 
@@ -4428,8 +5217,8 @@ fn extends_of(summary: &str) -> Vec<String> {
 /// type it didn't (`extends Intl.RelativeTimeFormatOptions` brings `localeMatcher`), or one that became a type alias
 /// (`type NormalizedInterval = Interval<D, D>`). Review, not breaking - the workspace's TypeScript, when it runs,
 /// looks them up through the alias and the parents and settles it.
-fn soften_inherited_removals(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiItem]) {
-    for c in out.iter_mut().filter(|c| c.change == "removed" && c.verdict == BREAKING) {
+fn soften_inherited_removals(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiItem], static_removed: &HashSet<usize>) {
+    for (i, c) in out.iter_mut().enumerate().filter(|(_, c)| c.change == "removed" && c.verdict == BREAKING) {
         let Some((owner, member)) = c.name.split_once('.') else { continue };
         let (Some(o), Some(n)) = (old.iter().find(|i| i.name == owner), new.iter().find(|i| i.name == owner)) else { continue };
         let reason = if (o.kind == "interface" || o.kind == "type") && n.kind == "type" && n.members.is_empty() {
@@ -4439,6 +5228,27 @@ fn soften_inherited_removals(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiI
             // function (a class component made a function component: state and lifecycle gone, JSX unaffected) -
             // TypeScript, when it runs, tells which
             Some(format!("`{owner}` is no longer declared as a{} {} (now a {}): `{member}` can't be read here", if o.kind.starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" }, o.kind, n.kind))
+        } else if n.extends_global_error && n.unresolved_bases.iter().any(|b| b == "Error") && ["message", "name", "stack", "cause"].contains(&member) && !static_removed.contains(&i) {
+            // (an instance member only: `Error` has no static `message` - a static's signature reads like one)
+            // (a global's members aren't read, but `Error`'s are known - lib.d.ts: `name: string`, `message: string`,
+            // `stack?: string`, `cause?: unknown`. zod 4's `ZodError` declares no `message`: it extends `$ZodError
+            // extends Error`.) Compatible only when what it declared is exactly that; else still breaking for the
+            // bump (a getter's inferred type may not be `string`), its uses reviewed
+            let lib = match member {
+                "message" => "message: string",
+                "name" => "name: string",
+                "stack" => "stack?: string",
+                _ => "cause?: unknown",
+            };
+            let declared = one_line(c.before.as_deref().unwrap_or("")).trim_start_matches("readonly ").trim_end_matches(';').replace(" ;", "");
+            // (`cause` only from lib es2022 on - the target may not have it: never compatible, only marked)
+            if member != "cause" && (declared == lib || (declared == format!("get {}(): {}", member, lib.split(": ").nth(1).unwrap_or("")) && !lib.contains('?'))) {
+                c.verdict = COMPATIBLE.to_string();
+                c.reason = Some(format!("`{owner}` extends `Error`: `{member}` comes from it, the same type"));
+            } else {
+                c.reason = Some(format!("{}{MAY_STILL_BE_THERE}`{owner}` extends `Error`, which has `{member}` (`{lib}`)", c.reason.clone().unwrap_or_default()));
+            }
+            continue;
         } else if o.kind == n.kind && matches!(n.kind.as_str(), "interface" | "class") {
             // a base it extends now whose members couldn't be read here (a mixin, another package's class that
             // isn't installed): the member may be inherited from it - TypeScript, when it runs, looks it up there
@@ -4451,6 +5261,36 @@ fn soften_inherited_removals(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiI
             c.verdict = REVIEW.to_string();
             c.reason = Some(r);
         }
+    }
+}
+
+/// The mark in a breaking removal's reason that what was removed may still be there where syntax can't read it (a
+/// const's type, a global base): breaking for the bump - it can't be shown not to break - and reviewed, not counted a
+/// break, where code elsewhere uses it (`impact --repo`)
+pub const MAY_STILL_BE_THERE: &str = " - may still be there: ";
+
+/// A class that became an interface and a const of the same name (zod 4: `interface ZodType` and `const ZodType:
+/// core.$constructor<ZodType>`): its constructor and static members are the const's now, and what the const's type
+/// gives isn't read here. Still breaking for the bump; the reason says it may still be there (`new ZodType(…)` may
+/// well compile) - unless the const's type is written out as an object type that visibly lacks it.
+fn soften_value_side_removals(out: &mut [ApiChange], old: &[ApiItem], new: &[ApiItem], static_removed: &HashSet<usize>) {
+    for (i, c) in out.iter_mut().enumerate().filter(|(_, c)| c.change == "removed" && c.verdict == BREAKING) {
+        let Some((owner, member)) = c.name.split_once('.') else { continue };
+        let (Some(o), Some(n)) = (old.iter().find(|i| i.name == owner), new.iter().find(|i| i.name == owner)) else { continue };
+        let Some(value) = n.merged_const.as_deref().filter(|_| o.kind == "class" && n.kind == "interface") else { continue };
+        if c.kind != "constructor" && !static_removed.contains(&i) {
+            continue;
+        }
+        // (`const X: { new (…): X; create(): X }`: what it has is written - one it lacks is gone)
+        let sig = one_line(&value.signature);
+        let written = sig.split_once(':').map(|(_, t)| t.trim()).filter(|t| value.kind == "variable" && t.starts_with('{'));
+        // (a function declaration isn't constructed with `new`)
+        let lacks = (value.kind == "function" && c.kind == "constructor") || written.is_some_and(|t| if c.kind == "constructor" { !t.contains("new (") && !t.contains("new(") && !t.contains("new <") } else { replace_word(t, member, "\u{0}") == t }) || (!value.members.is_empty() && c.kind != "constructor" && !value.members.iter().any(|m| m.name == member));
+        if lacks {
+            continue;
+        }
+        let what = if c.kind == "constructor" { "constructor is".to_string() } else { format!("static `{member}` is") };
+        c.reason = Some(format!("{}{MAY_STILL_BE_THERE}`{owner}` is now an interface and a const (`{}`): its {what} the const's type's - not read here", c.reason.clone().unwrap_or_default(), sig.trim_end_matches(';')));
     }
 }
 
@@ -4492,6 +5332,14 @@ pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> 
             if o.signature == n.signature && inferred(&n.kind, &n.signature) {
                 out.push(probe(format!("{prefix}{}", n.name), &n.kind, &n.signature));
             }
+            // the value merged with an interface of its name (`export const X = makeX()` and `export interface X`):
+            // probed as its own kind under the shared name - TypeScript reads the value side, and its verdict comes
+            // back by name and kind
+            if let (Some(oc), Some(nc)) = (o.merged_const.as_deref(), n.merged_const.as_deref()) {
+                if oc.kind == nc.kind && oc.signature == nc.signature && inferred(&nc.kind, &nc.signature) {
+                    out.push(probe(format!("{prefix}{}", n.name), &nc.kind, &nc.signature));
+                }
+            }
             // (a namespace's re-exported members are probed as the exports they are, in their own module)
             for m in n.members.iter().filter(|m| !m.internal && m.kind != "constructor" && n.kind != "module" && n.kind != "namespace") {
                 if o.members.iter().any(|om| om.name == m.name && om.kind == m.kind && om.signature == m.signature) && inferred(&m.kind, &m.signature) {
@@ -4517,58 +5365,106 @@ pub fn inferred_probes(before: &PackageApi, now: &PackageApi) -> Vec<ApiChange> 
 pub fn dependent_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiChange]) -> Vec<ApiChange> {
     let mut out = Vec::new();
     let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
-        // what changed in this entry, by export name (a member's change is its owner's)
-        let own = |name: &str| -> Option<String> {
-            let name = if prefix.is_empty() { (!name.starts_with("./")).then_some(name)? } else { name.strip_prefix(prefix)? };
-            Some(name.split_once('.').map(|(o, _)| o).unwrap_or(name).to_string())
+        // (a change's name in this entry, else None)
+        let local = |name: &str| -> Option<String> {
+            if prefix.is_empty() {
+                (!name.starts_with("./")).then(|| name.to_string())
+            } else {
+                name.strip_prefix(prefix).map(String::from)
+            }
         };
-        let mut changed: Vec<String> = changes.iter().filter(|c| !c.probe && c.kind != "entry" && (c.change != "added" || c.name.contains('.'))).filter_map(|c| own(&c.name)).collect();
+        // what's listed in this entry - the changes to members internal by convention only aside (`Owner._def`): they
+        // neither make their owner a change of its own nor lead anywhere - each (its local name, the side of the name
+        // it's to: `change_side`)
+        let listed: Vec<(String, Option<bool>)> = changes
+            .iter()
+            .filter(|c| !conventional_internal_change(c, old, new))
+            .filter_map(|c| {
+                let name = local(&c.name)?;
+                let side = change_side(c, &name, old, new);
+                Some((name, side))
+            })
+            .collect();
+        // (a member's change is its owner's; an export added isn't one another export's type can name yet)
+        let mut changed: Vec<String> = changes
+            .iter()
+            .filter(|c| !c.probe && c.kind != "entry" && (c.change != "added" || c.name.contains('.')) && !conventional_internal_change(c, old, new))
+            .filter_map(|c| local(&c.name).map(|n| n.split_once('.').map(|(o, _)| o).unwrap_or(&n).to_string()))
+            .collect();
         changed.sort();
         changed.dedup();
         if changed.is_empty() {
             return;
         }
-        let touched: HashSet<String> = changes.iter().filter_map(|c| if prefix.is_empty() { (!c.name.starts_with("./")).then(|| c.name.clone()) } else { c.name.strip_prefix(prefix).map(String::from) }).collect();
+        // the exports whose own declaration changed - the type side and the value side of a name apart: an interface
+        // whose const changed still reads the same, and the other way round
+        let kinded = |c: &ApiChange| c.kind != "entry" && (c.change != "added" || c.name.contains('.'));
+        let changed_side = |value: bool| -> HashSet<String> { changes.iter().filter(|c| !c.probe && kinded(c) && !conventional_internal_change(c, old, new)).filter_map(|c| local(&c.name).filter(|n| change_side(c, n, old, new) == Some(value)).map(|n| n.split_once('.').map(|(o, _)| o).unwrap_or(&n).to_string())).collect() };
+        let (changed_type, changed_value) = (changed_side(false), changed_side(true));
+        // (a change either side may have is listed for both: neither probes it again)
+        let touched_type: HashSet<String> = listed.iter().filter(|(_, v)| *v != Some(true)).map(|(n, _)| n.clone()).collect();
+        let touched_value: HashSet<String> = listed.iter().filter(|(_, v)| *v != Some(false)).map(|(n, _)| n.clone()).collect();
         let mentions = |text: &str, names: &[(String, String)]| names.iter().find(|(n, _)| replace_word(text, n, "\u{0}") != text).map(|(n, via)| (n.clone(), via.clone()));
         // (name, the changed declaration it leads back to), grown until no other export names one of them
         let mut reached: Vec<(String, String)> = changed.iter().map(|n| (n.clone(), n.clone())).collect();
-        let mut probed: HashSet<String> = HashSet::new();
+        // (each side of a name probed once: the declaration, and the value merged with it)
+        let mut probed: HashSet<(String, bool)> = HashSet::new();
+        let probe = |name: String, kind: &str, sig: &str, via: &str| ApiChange { name, kind: kind.to_string(), change: "changed".into(), before: Some(sig.to_string()), after: Some(sig.to_string()), verdict: REVIEW.into(), reason: Some(format!("{DEPENDENT_PROBE_PREFIX}{via}`")), probe: true };
         loop {
             let mut grew = false;
             for n in new {
                 let internal = n.release.as_deref() == Some("internal") || n.name.starts_with('_');
-                if internal || probed.contains(&n.name) || changed.contains(&n.name) || n.kind == "module" || n.kind == "namespace" {
-                    continue;
-                }
-                // (only an export that reads the same: one whose text changed is a change of its own)
-                let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) else { continue };
-                if o.signature != n.signature {
+                if internal || n.kind == "module" || n.kind == "namespace" {
                     continue;
                 }
                 let others: Vec<(String, String)> = reached.iter().filter(|(r, _)| *r != n.name).cloned().collect();
-                let own_text = format!("{}\n{}", n.signature, n.summary);
-                let hit = mentions(&own_text, &others);
-                let probe = |name: String, kind: &str, sig: &str, via: &str| ApiChange { name, kind: kind.to_string(), change: "changed".into(), before: Some(sig.to_string()), after: Some(sig.to_string()), verdict: REVIEW.into(), reason: Some(format!("{DEPENDENT_PROBE_PREFIX}{via}`")), probe: true };
-                if let Some((_, via)) = hit {
-                    if !touched.contains(&n.name) {
-                        out.push(probe(format!("{prefix}{}", n.name), &n.kind, &n.signature, &via));
+                // each side: the declaration itself, then the value merged with an interface of its name (`const X:
+                // XConstructor` beside `interface X`), probed as its own kind under the name - as before the two were
+                // read together, when the const was the export read
+                let old_value = |o: &ApiItem| -> Option<ApiItem> { if matches!(o.kind.as_str(), "variable" | "function") { Some(o.clone()) } else { o.merged_const.as_deref().cloned() } };
+                let sides: Vec<(bool, ApiItem, ApiItem)> = {
+                    let mut v = Vec::new();
+                    if let Some(o) = old.iter().find(|o| o.name == n.name && o.kind == n.kind) {
+                        v.push((false, o.clone(), n.clone()));
                     }
-                    probed.insert(n.name.clone());
-                    reached.push((n.name.clone(), via));
-                    grew = true;
-                    continue;
-                }
-                // a class's or interface's own members naming one (a method taking it): each member compared
-                for m in n.members.iter().filter(|m| !m.internal && m.kind != "constructor") {
-                    let full = format!("{}.{}", n.name, m.name);
-                    if touched.contains(&full) || !o.members.iter().any(|om| om.name == m.name && om.kind == m.kind && om.signature == m.signature) {
+                    if let Some(nc) = n.merged_const.as_deref() {
+                        if let Some(oc) = old.iter().filter(|o| o.name == n.name).find_map(old_value).filter(|oc| oc.kind == nc.kind) {
+                            v.push((true, oc, nc.clone()));
+                        }
+                    }
+                    v
+                };
+                for (value, o, it) in sides {
+                    let (changed_here, touched) = if value { (&changed_value, &touched_value) } else { (&changed_type, &touched_type) };
+                    if probed.contains(&(n.name.clone(), value)) || changed_here.contains(&n.name) {
                         continue;
                     }
-                    if let Some((_, via)) = mentions(&m.signature, &others) {
-                        out.push(probe(format!("{prefix}{full}"), &m.kind, &m.signature, &via));
-                        if probed.insert(n.name.clone()) {
-                            reached.push((n.name.clone(), via));
-                            grew = true;
+                    // (only an export that reads the same: one whose text changed is a change of its own)
+                    if o.signature != it.signature {
+                        continue;
+                    }
+                    let own_text = format!("{}\n{}", it.signature, it.summary);
+                    if let Some((_, via)) = mentions(&own_text, &others) {
+                        if !touched.contains(&n.name) {
+                            out.push(probe(format!("{prefix}{}", n.name), &it.kind, &it.signature, &via));
+                        }
+                        probed.insert((n.name.clone(), value));
+                        reached.push((n.name.clone(), via));
+                        grew = true;
+                        continue;
+                    }
+                    // a class's or interface's own members naming one (a method taking it): each member compared
+                    for m in it.members.iter().filter(|m| !m.internal && m.kind != "constructor") {
+                        let full = format!("{}.{}", n.name, m.name);
+                        if touched.contains(&full) || !o.members.iter().any(|om| om.name == m.name && om.kind == m.kind && om.signature == m.signature) {
+                            continue;
+                        }
+                        if let Some((_, via)) = mentions(&m.signature, &others) {
+                            out.push(probe(format!("{prefix}{full}"), &m.kind, &m.signature, &via));
+                            if probed.insert((n.name.clone(), value)) {
+                                reached.push((n.name.clone(), via));
+                                grew = true;
+                            }
                         }
                     }
                 }
@@ -4585,6 +5481,69 @@ pub fn dependent_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiCha
         }
     }
     out
+}
+
+/// Whether `c` is a change to a member internal by convention only (`Owner._def`, `diff`'s internal label) of an
+/// export that isn't itself internal: listed for code reading it, but no change to its owner's API.
+fn conventional_internal_change(c: &ApiChange, old: &[ApiItem], new: &[ApiItem]) -> bool {
+    if c.verdict != INTERNAL {
+        return false;
+    }
+    let name = c.name.rsplit_once(':').filter(|(p, _)| p.starts_with("./")).map(|(_, n)| n).unwrap_or(&c.name);
+    let Some((owner, member)) = name.split_once('.') else { return false };
+    let internal = |i: &ApiItem| i.release.as_deref() == Some("internal") || i.name.starts_with('_');
+    member.starts_with('_') && new.iter().chain(old.iter()).any(|i| i.name == owner) && !new.iter().chain(old.iter()).any(|i| i.name == owner && internal(i))
+}
+
+/// Which side of a name `c` (its local name `name`) is to, where an interface and the value merged with it share the
+/// name (`const X` beside `interface X`, `diff`'s const changes): `Some(true)` the value - the const itself, or a key
+/// of it the interface doesn't have; `Some(false)` the declaration; `None` either - a member both have (`m` on the
+/// interface and a key `m` of the const) whose change can't be told apart by its text. Such a change is neither
+/// side's own: both sides still lead to what they name.
+fn change_side(c: &ApiChange, name: &str, old: &[ApiItem], new: &[ApiItem]) -> Option<bool> {
+    let (owner, member) = match name.split_once('.') {
+        Some((o, m)) => (o, Some(m)),
+        None => (name, None),
+    };
+    fn merged<'a>(items: &'a [ApiItem], owner: &str) -> Vec<(&'a ApiItem, &'a ApiItem)> {
+        items.iter().filter(|i| i.name == owner && i.kind == "interface").filter_map(|i| i.merged_const.as_deref().map(|v| (i, v))).collect()
+    }
+    let (old_merged, new_merged) = (merged(old, owner), merged(new, owner));
+    let Some(m) = member else {
+        return Some(old_merged.iter().chain(new_merged.iter()).next().is_some() && matches!(c.kind.as_str(), "variable" | "function"));
+    };
+    let both = || old_merged.iter().chain(new_merged.iter());
+    let value_has = both().any(|(_, v)| v.members.iter().any(|vm| vm.name == m));
+    if !value_has {
+        return Some(false);
+    }
+    if !both().any(|(i, _)| i.members.iter().any(|im| im.name == m)) {
+        return Some(true);
+    }
+    // a member both sides have: the side whose own member reads as the change's before and after (a key `m: 1` →
+    // `m: 2` of the const, the interface's `m: number` the same); else - both, neither - it can't be told
+    let sig_in = |members: &[ApiMember], sig: &str| members.iter().any(|x| x.name == m && x.signature == sig);
+    let lacks = |members: &[ApiMember]| !members.iter().any(|x| x.name == m);
+    let fits = |value: bool| -> bool {
+        let olds: Vec<&[ApiMember]> = old_merged.iter().map(|(i, v)| if value { v.members.as_slice() } else { i.members.as_slice() }).collect();
+        let news: Vec<&[ApiMember]> = new_merged.iter().map(|(i, v)| if value { v.members.as_slice() } else { i.members.as_slice() }).collect();
+        if olds.is_empty() || news.is_empty() {
+            return false;
+        }
+        let was = |sig: &str| olds.iter().any(|ms| sig_in(ms, sig));
+        let is = |sig: &str| news.iter().any(|ms| sig_in(ms, sig));
+        match (c.change.as_str(), c.before.as_deref(), c.after.as_deref()) {
+            ("changed", Some(b), Some(a)) => b != a && was(b) && is(a),
+            ("removed", Some(b), _) => was(b) && news.iter().all(|ms| lacks(ms)),
+            ("added", _, Some(a)) => is(a) && olds.iter().all(|ms| lacks(ms)),
+            _ => false,
+        }
+    };
+    match (fits(true), fits(false)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
 }
 
 /// What `modified_imports` found, kept for the run: each package's version and whether its files differ from it,
@@ -4776,18 +5735,32 @@ pub fn before_package_json(dir: &Path, name: &str, main: &str) {
     let _ = std::fs::write(&file, serde_json::to_vec_pretty(&pj).unwrap_or_default());
 }
 
-/// Every export of `now` that reads as it did in `before` (and isn't `taken`), as a change for TypeScript to
-/// compare: what a component it imports (`via`) changed may have changed its types.
-pub fn import_probes(before: &PackageApi, now: &PackageApi, taken: &HashSet<String>, via: &str) -> Vec<ApiChange> {
+/// Every export of `now` that reads as it did in `before` (and isn't `taken`: (name, kind) of the changes already
+/// listed), as a change for TypeScript to compare: what a component it imports (`via`) changed may have changed its
+/// types. The value merged with an interface of its name (`const X: XConstructor` beside `interface X`) is probed as
+/// its own kind under the name, as when the const was the export read.
+pub fn import_probes(before: &PackageApi, now: &PackageApi, taken: &HashSet<(String, String)>, via: &str) -> Vec<ApiChange> {
     let mut out = Vec::new();
     let mut entry = |prefix: &str, old: &[ApiItem], new: &[ApiItem]| {
+        let probe = |name: String, kind: &str, sig: &str| ApiChange { name, kind: kind.to_string(), change: "changed".into(), before: Some(sig.to_string()), after: Some(sig.to_string()), verdict: REVIEW.into(), reason: Some(format!("{DEPENDENT_PROBE_PREFIX}{via}`")), probe: true };
         for n in new {
             let internal = n.release.as_deref() == Some("internal") || n.name.starts_with('_');
             let name = format!("{prefix}{}", n.name);
-            if internal || taken.contains(&name) || n.kind == "module" || n.kind == "namespace" || !old.iter().any(|o| o.name == n.name && o.kind == n.kind && o.signature == n.signature) {
+            if internal || n.kind == "module" || n.kind == "namespace" {
                 continue;
             }
-            out.push(ApiChange { name, kind: n.kind.clone(), change: "changed".into(), before: Some(n.signature.clone()), after: Some(n.signature.clone()), verdict: REVIEW.into(), reason: Some(format!("{DEPENDENT_PROBE_PREFIX}{via}`")), probe: true });
+            // (the declaration: taken by a change of its name - not one to the value merged with it)
+            let value_kind = |k: &str| n.kind == "interface" && n.merged_const.is_some() && matches!(k, "variable" | "function");
+            let declaration_taken = taken.iter().any(|(t, k)| *t == name && !value_kind(k));
+            if !declaration_taken && old.iter().any(|o| o.name == n.name && o.kind == n.kind && o.signature == n.signature) {
+                out.push(probe(name.clone(), &n.kind, &n.signature));
+            }
+            if let Some(nc) = n.merged_const.as_deref() {
+                let old_value = old.iter().filter(|o| o.name == n.name).find_map(|o| if matches!(o.kind.as_str(), "variable" | "function") { Some(o) } else { o.merged_const.as_deref() });
+                if !taken.contains(&(name.clone(), nc.kind.clone())) && old_value.is_some_and(|oc| oc.kind == nc.kind && oc.signature == nc.signature) {
+                    out.push(probe(name, &nc.kind, &nc.signature));
+                }
+            }
         }
     };
     entry("", &before.items, &now.items);
@@ -4804,8 +5777,20 @@ pub fn import_probes(before: &PackageApi, now: &PackageApi, taken: &HashSet<Stri
 pub fn typescript_probes(before: &PackageApi, now: &PackageApi, changes: &[ApiChange], inferred: bool) -> Vec<ApiChange> {
     let mut out = dependent_probes(before, now, changes);
     if inferred {
-        let taken: HashSet<String> = changes.iter().chain(out.iter()).map(|c| c.name.clone()).collect();
-        out.extend(inferred_probes(before, now).into_iter().filter(|c| !taken.contains(&c.name)));
+        let taken: HashSet<(String, String)> = changes.iter().chain(out.iter()).map(|c| (c.name.clone(), c.kind.clone())).collect();
+        let taken_names: HashSet<&str> = taken.iter().map(|(n, _)| n.as_str()).collect();
+        // (the value merged with an interface goes by name and kind: the interface's change doesn't stand for it)
+        // (in its entry point: `./sub:X` is the subpath's `X`)
+        let merged_value = |c: &ApiChange| {
+            let in_items = |items: &[ApiItem], name: &str| items.iter().any(|i| i.name == name && i.kind == "interface" && i.merged_const.is_some());
+            c.kind != "interface"
+                && match c.name.split_once(':').filter(|(p, _)| p.starts_with("./")) {
+                    Some((sub, name)) => now.entries.iter().any(|e| e.subpath == sub && in_items(&e.items, name)),
+                    None => in_items(&now.items, &c.name),
+                }
+        };
+        let probes: Vec<ApiChange> = inferred_probes(before, now).into_iter().filter(|c| !taken.contains(&(c.name.clone(), c.kind.clone())) && (merged_value(c) || !taken_names.contains(c.name.as_str()))).collect();
+        out.extend(probes);
     }
     out
 }
@@ -4820,7 +5805,11 @@ pub fn inferred_names(api: &PackageApi) -> Vec<String> {
     if !typescript_api(api) {
         return Vec::new();
     }
-    api.items.iter().filter(|i| inferred(&i.kind, &i.signature) || i.members.iter().any(|m| !m.internal && inferred(&m.kind, &m.signature))).map(|i| i.name.clone()).collect()
+    api.items
+        .iter()
+        .filter(|i| inferred(&i.kind, &i.signature) || i.members.iter().any(|m| !m.internal && inferred(&m.kind, &m.signature)) || i.merged_const.as_deref().is_some_and(|c| inferred(&c.kind, &c.signature)))
+        .map(|i| i.name.clone())
+        .collect()
 }
 
 /// A JavaScript or TypeScript package's API (no core env reads it): only there does TypeScript compare what the
@@ -5118,7 +6107,16 @@ pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSe
     crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
     let pass = refine(ws, &mut list, true, &mut |_, _| {});
     crate::progress::log("api types: dependents compared");
+    if debug_enabled() {
+        debug_record("dependents", &(list.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>(), &pass));
+    }
     (list.into_iter().filter_map(|(id, c)| c.filter(|c| !c.is_empty()).map(|c| (id, c))).collect(), pass)
+}
+
+/// Whether every change listed is to internal API (`@internal`, a `_` member's type): nothing for consumers - not
+/// "API changed"
+pub fn only_internal(changes: &[ApiChange]) -> bool {
+    !changes.is_empty() && changes.iter().all(|c| c.verdict == INTERNAL)
 }
 
 /// One line for a component's API changes: the verdict and its most severe change, `breaking: \`b\` export
@@ -5181,7 +6179,11 @@ fn tsconfig_above(root: &Path, dir: &Path) -> Option<PathBuf> {
 /// exports left to inference compared through the types TypeScript infers for them. Needs node and the workspace
 /// installed; without them the syntax verdicts stand, and the pass says why. What `bitx api --diff` runs.
 pub fn refine_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    refine(ws, changes, true, &mut |_, _| {})
+    let pass = refine(ws, changes, true, &mut |_, _| {});
+    if debug_enabled() {
+        debug_record("typescript", &(changes.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>(), &pass));
+    }
+    pass
 }
 
 /// `refine_with_typescript` for `bitx status`: the same verdicts for the changes syntax left to review, but only for
@@ -5591,7 +6593,7 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         // every export reading the same, when a component it imports changed: compared through the types it names
         if !deps.is_empty() {
             let via: Vec<&str> = deps.iter().map(|(n, _)| n.as_str()).collect();
-            let taken: HashSet<String> = list.iter().chain(extra.iter()).map(|c| c.name.clone()).collect();
+            let taken: HashSet<(String, String)> = list.iter().chain(extra.iter()).map(|c| (c.name.clone(), c.kind.clone())).collect();
             extra.extend(import_probes(&before, &now, &taken, &via.join("`, `")));
         }
         list.extend(extra);
@@ -5789,7 +6791,9 @@ pub fn judge_items(ws: &crate::workspace::Workspace, items: Vec<serde_json::Valu
     for r in v["results"].as_array().into_iter().flatten() {
         let (Some(id), Some(name), Some(verdict)) = (r["id"].as_str(), r["name"].as_str(), r["verdict"].as_str()) else { continue };
         let Some(list) = changes.get_mut(id) else { continue };
-        for c in list.iter_mut().filter(|c| c.name == name && c.verdict == REVIEW) {
+        // (by name and kind: an interface and the const of its name are two changes under one name)
+        let kind = r["kind"].as_str();
+        for c in list.iter_mut().filter(|c| c.name == name && kind.is_none_or(|k| k == c.kind) && c.verdict == REVIEW) {
             let internal_probe = c.probe && c.reason.as_deref() == Some(INTERNAL_PROBE_REASON);
             // (an export judged for the changed declaration its type names: its reason says which)
             let via = c.reason.as_deref().filter(|_| c.probe).and_then(|r| r.strip_prefix(DEPENDENT_PROBE_PREFIX)).map(|v| v.trim_end_matches('`').to_string());
@@ -5872,7 +6876,7 @@ fn cached_version_api(repo: &crate::repo::Repository, scope: &Path, id: &str, v:
 }
 
 /// Bumped whenever extraction changes what it produces, so an old cache entry is never read.
-const API_CACHE_VERSION: &str = "v17";
+const API_CACHE_VERSION: &str = "v20";
 
 /// Each component's API changes since its current version (`None`: a new component, everything is new).
 pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models::ComponentId]) -> Result<Vec<(crate::models::ComponentId, Option<Vec<ApiChange>>)>> {
@@ -5900,5 +6904,28 @@ pub fn workspace_changes(ws: &crate::workspace::Workspace, ids: &[crate::models:
         })
         .collect::<Result<Vec<_>>>()?;
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    if debug_enabled() {
+        debug_record("syntax", &out.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>());
+    }
     Ok(out)
+}
+
+/// Whether `debug_record` writes anything (`BITX_DEBUG_API_LOG` set): read once, so a call site builds its record
+/// only when it's wanted.
+#[doc(hidden)]
+pub fn debug_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BITX_DEBUG_API_LOG").is_some_and(|d| !d.is_empty()))
+}
+
+/// A record of the verdicts a command reached, for comparing two builds' (`scripts/api-verdict-diff.sh`): with
+/// `BITX_DEBUG_API_LOG` set to a directory, one JSON file per record - the hook, the e2e case (`BITX_E2E_CASE`), the
+/// command's arguments and `data`. Nothing when it isn't set: no user-facing behavior.
+#[doc(hidden)]
+pub fn debug_record<T: Serialize>(hook: &str, data: &T) {
+    let Some(dir) = std::env::var_os("BITX_DEBUG_API_LOG").filter(|d| !d.is_empty()).map(PathBuf::from) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let record = serde_json::json!({ "hook": hook, "case": std::env::var("BITX_E2E_CASE").unwrap_or_default(), "cwd": std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default(), "args": std::env::args().skip(1).collect::<Vec<_>>(), "t": t.to_string(), "data": data });
+    let _ = std::fs::write(dir.join(format!("{t:024}-{}-{hook}.json", std::process::id())), serde_json::to_vec(&record).unwrap_or_default());
 }

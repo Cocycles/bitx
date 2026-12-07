@@ -3,7 +3,7 @@
 //! what changed - a removed export imported, a call passing fewer arguments than the new signature requires, a
 //! changed type used - with its file and line.
 
-use crate::api::{ApiChange, BREAKING, REVIEW};
+use crate::api::{ApiChange, BREAKING, INTERNAL, REVIEW};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -166,13 +166,16 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
     }
     for (id, changes) in api_changes {
         let pkg = names.get(id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
-        for c in changes.iter().filter(|c| c.verdict == BREAKING || c.verdict == REVIEW) {
+        for c in changes.iter().filter(|c| c.verdict == BREAKING || c.verdict == REVIEW || conventional_member(c)) {
             // `./sub:Name`: the subpath's own specifier
             let (spec, name) = match c.name.split_once(':').filter(|(s, _)| s.starts_with("./")) {
                 Some((sub, n)) => (format!("{pkg}/{}", sub.trim_start_matches("./")), n.to_string()),
                 None => (pkg.clone(), c.name.clone()),
             };
-            out.changes.entry(spec).or_default().push(ApiChange { name, ..c.clone() });
+            // (a removal that may still be there where syntax can't read it - a const's type, a global base: breaking
+            // for the bump, reviewed where it's used)
+            let verdict = if c.verdict == BREAKING && c.reason.as_deref().is_some_and(|r| r.contains(crate::api::MAY_STILL_BE_THERE)) { REVIEW.to_string() } else { c.verdict.clone() };
+            out.changes.entry(spec).or_default().push(ApiChange { name, verdict, ..c.clone() });
         }
     }
     if typescript_off() {
@@ -194,6 +197,12 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
     }
     out.judge = Some(Judge { ws_root: ws.root.clone(), packages, overlays });
     out
+}
+
+/// A change to a member internal by convention only (`ZodString._def`, listed as internal API): code elsewhere reading
+/// it is told, at review level - it isn't the package's API, but it's read (zod's `_def`)
+fn conventional_member(c: &ApiChange) -> bool {
+    c.verdict == INTERNAL && matches!(c.kind.as_str(), "property" | "getter") && c.name.split_once('.').is_some_and(|(_, m)| m.starts_with('_') && !m.contains('.'))
 }
 
 /// `BITX_IMPACT_TYPESCRIPT=off`: consumers judged by syntax alone
@@ -653,6 +662,28 @@ struct Scan<'a> {
     members: Vec<(String, String, usize)>,
     /// `.member` read on anything, and keys destructured: (member, line)
     reads: Vec<(String, usize)>,
+    /// `.member(…)` called on anything: (member, line, argument count)
+    member_calls: Vec<(String, usize, usize)>,
+    /// a binding named as a type (`Box<A, B>`, `extends Box<A>`, `implements I<A>`, `new Box<A>()`): (binding's local
+    /// name or `ns.Export`, line, type argument count)
+    type_refs: Vec<(String, usize, usize)>,
+    /// `super(…)` in a class extending a binding: (binding, line, argument count)
+    super_calls: Vec<(String, usize, usize)>,
+    /// a class extending a binding with no `super(…)` of its own (its implicit constructor): (binding, line)
+    implicit_extends: Vec<(String, usize)>,
+    /// the binding the class being read extends
+    extending: Option<String>,
+    /// the members internal by convention whose changes are targets (`_def`): what's read through one is its type's
+    internal_members: std::collections::HashSet<String>,
+    /// the fields the file's own classes declare (a class extending no binding): a field of theirs named as an
+    /// internal member (`_def`) is theirs - what's read through it is read as ever
+    own_fields: std::collections::HashSet<String>,
+    /// inside a class of the file's own (extending no binding): `this._def` is its own field
+    in_own_class: bool,
+    /// reads and calls through an internal member, until it's known whether the file's own classes declare a field of
+    /// its name: (field, member, line) and (field, member, line, argument count)
+    deferred_reads: Vec<(String, String, usize)>,
+    deferred_calls: Vec<(String, String, usize, usize)>,
     /// string literals: (value, line)
     literals: Vec<(String, usize)>,
 }
@@ -696,6 +727,23 @@ impl Scan<'_> {
         n.1
     }
     /// The binding an expression names (`Button`, `ns.Button`), if it's one
+    /// The internal member (`_def`) an expression reads through, when it's a changed target's - not `this._def` in a
+    /// class of the file's own, its own field
+    fn through_internal(&self, obj: &Expr) -> Option<String> {
+        let (field, on) = match obj {
+            Expr::Member(MemberExpr { prop: MemberProp::Ident(i), obj, .. }) => (i, obj),
+            Expr::OptChain(o) => match &*o.base {
+                OptChainBase::Member(MemberExpr { prop: MemberProp::Ident(i), obj, .. }) => (i, obj),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if !self.internal_members.contains(&*field.sym) || (self.in_own_class && matches!(&**on, Expr::This(_))) {
+            return None;
+        }
+        Some(field.sym.to_string())
+    }
+
     fn binding_of(&self, e: &Expr) -> Option<String> {
         match e {
             Expr::Ident(i) if self.bindings.contains_key(&*i.sym) => Some(i.sym.to_string()),
@@ -869,6 +917,11 @@ impl Visit for Scan<'_> {
     }
 
     fn visit_call_expr(&mut self, c: &CallExpr) {
+        if let (Callee::Super(_), Some(b)) = (&c.callee, self.extending.clone()) {
+            let line = self.line(c.span);
+            let n = if c.args.iter().any(|a| a.spread.is_some()) { usize::MAX } else { c.args.len() };
+            self.super_calls.push((b, line, n));
+        }
         if let Callee::Expr(callee) = &c.callee {
             let n = c.args.len();
             let line = self.line(c.span);
@@ -882,6 +935,15 @@ impl Visit for Scan<'_> {
                 }
                 return;
             }
+            if let Expr::Member(MemberExpr { prop: MemberProp::Ident(p), obj, .. }) = &**callee {
+                // (a spread argument passes any number of them; a call through an internal member - `x._def.shape()`
+                // - is that member's type's)
+                let n = if c.args.iter().any(|a| a.spread.is_some()) { usize::MAX } else { n };
+                match self.through_internal(obj) {
+                    Some(field) => self.deferred_calls.push((field, p.sym.to_string(), line, n)),
+                    None => self.member_calls.push((p.sym.to_string(), line, n)),
+                }
+            }
         }
         c.visit_children_with(self);
     }
@@ -889,6 +951,9 @@ impl Visit for Scan<'_> {
     fn visit_new_expr(&mut self, c: &NewExpr) {
         if let Some(b) = self.binding_of(&c.callee) {
             let line = self.line(c.span);
+            if let Some(t) = &c.type_args {
+                self.type_refs.push((b.clone(), line, t.params.len()));
+            }
             self.refs.push((b.clone(), line, Some(c.args.as_ref().map_or(0, |a| a.len()))));
             for a in c.args.iter().flatten() {
                 if let Expr::Object(o) = &*a.expr {
@@ -899,6 +964,57 @@ impl Visit for Scan<'_> {
             return;
         }
         c.visit_children_with(self);
+    }
+
+    // `class X extends Box<A>`: a type use of `Box` (its type arguments counted), and the class whose `super(…)` calls
+    // its constructor
+    fn visit_class(&mut self, c: &Class) {
+        let sup = c.super_class.as_deref().and_then(|e| self.binding_of(e));
+        if let (Some(b), Some(e)) = (&sup, c.super_class.as_deref()) {
+            let line = self.line(e.span());
+            self.type_refs.push((b.clone(), line, c.super_type_params.as_ref().map_or(0, |p| p.params.len())));
+        }
+        // (a class of the file's own: its fields are its own, `this._def` included)
+        if sup.is_none() {
+            for m in &c.body {
+                match m {
+                    ClassMember::ClassProp(p) => {
+                        if let PropName::Ident(i) = &p.key {
+                            self.own_fields.insert(i.sym.to_string());
+                        }
+                    }
+                    ClassMember::Constructor(k) => {
+                        for p in &k.params {
+                            if let ParamOrTsParamProp::TsParamProp(TsParamProp { param: TsParamPropParam::Ident(i), .. }) = p {
+                                self.own_fields.insert(i.id.sym.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let before = self.super_calls.len();
+        let prev = std::mem::replace(&mut self.extending, sup.clone());
+        let prev_own = std::mem::replace(&mut self.in_own_class, sup.is_none());
+        c.visit_children_with(self);
+        self.extending = prev;
+        self.in_own_class = prev_own;
+        if let (Some(b), Some(e)) = (sup, c.super_class.as_deref()) {
+            if !self.super_calls[before..].iter().any(|(s, _, _)| *s == b) && !c.body.iter().any(|m| matches!(m, ClassMember::Constructor(_))) {
+                let line = self.line(e.span());
+                self.implicit_extends.push((b, line));
+            }
+        }
+    }
+
+    // `implements I<A>`, `interface J extends Box<A>`: type uses, their type arguments counted
+    fn visit_ts_expr_with_type_args(&mut self, e: &TsExprWithTypeArgs) {
+        if let Some(b) = self.binding_of(&e.expr) {
+            let line = self.line(e.span);
+            self.type_refs.push((b, line, e.type_args.as_ref().map_or(0, |p| p.params.len())));
+        }
+        e.visit_children_with(self);
     }
 
     fn visit_member_expr(&mut self, m: &MemberExpr) {
@@ -918,7 +1034,13 @@ impl Visit for Scan<'_> {
             if let Some(owner) = self.binding_of(&m.obj).filter(|b| b.contains('.')) {
                 self.members.push((owner, p.sym.to_string(), line));
             }
-            self.reads.push((p.sym.to_string(), line));
+            // (read through an internal member - `schema._def.items` - it's that member's type's, never a changed
+            // export's: internal members aren't API)
+            // (only a changed target's conventional member: a consumer's own `this._client.fetch` is read as ever)
+            match self.through_internal(&m.obj) {
+                Some(field) => self.deferred_reads.push((field, p.sym.to_string(), line)),
+                None => self.reads.push((p.sym.to_string(), line)),
+            }
         }
         m.visit_children_with(self);
     }
@@ -950,13 +1072,21 @@ impl Visit for Scan<'_> {
 
     // a type position (`e: PaymentError`) names it too
     fn visit_ts_type_ref(&mut self, t: &TsTypeRef) {
+        let args = t.type_params.as_ref().map_or(0, |p| p.params.len());
         match &t.type_name {
-            TsEntityName::Ident(i) => self.visit_ident(i),
+            TsEntityName::Ident(i) => {
+                if self.bindings.contains_key(&*i.sym) {
+                    let line = self.line(i.span);
+                    self.type_refs.push((i.sym.to_string(), line, args));
+                }
+                self.visit_ident(i)
+            }
             TsEntityName::TsQualifiedName(q) => {
                 if let TsEntityName::Ident(o) = &q.left {
                     if self.bindings.get(&*o.sym).is_some_and(|b| b.export.is_none()) {
                         let line = self.line(t.span());
                         self.refs.push((format!("{}.{}", o.sym, q.right.sym), line, None));
+                        self.type_refs.push((format!("{}.{}", o.sym, q.right.sym), line, args));
                     }
                 }
             }
@@ -1037,10 +1167,82 @@ fn scan(path: &Path, src: &str, targets: &HashMap<String, Vec<ApiChange>>) -> Op
         objects: Vec::new(),
         members: Vec::new(),
         reads: Vec::new(),
+        member_calls: Vec::new(),
+        type_refs: Vec::new(),
+        super_calls: Vec::new(),
+        implicit_extends: Vec::new(),
+        extending: None,
+        internal_members: targets.values().flatten().filter(|c| conventional_member(c)).filter_map(|c| c.name.split_once('.').map(|(_, m)| m.to_string())).collect(),
+        own_fields: Default::default(),
+        in_own_class: false,
+        deferred_reads: Vec::new(),
+        deferred_calls: Vec::new(),
         literals: Vec::new(),
     };
     module.visit_with(&mut s);
+    // (through a field the file's own classes declare under an internal member's name: read as ever)
+    for (f, m, l) in std::mem::take(&mut s.deferred_reads) {
+        if s.own_fields.contains(&f) {
+            s.reads.push((m, l));
+        }
+    }
+    for (f, m, l, n) in std::mem::take(&mut s.deferred_calls) {
+        if s.own_fields.contains(&f) {
+            s.member_calls.push((m, l, n));
+        }
+    }
     Some((s.imports, judge(&s)))
+}
+
+/// "passes 2 arguments: <reason>" (a spread's count isn't known: the reason alone)
+fn passes(n: usize, reason: &str) -> String {
+    match n {
+        usize::MAX => reason.to_string(),
+        _ => format!("passes {n} argument{}: {reason}", if n == 1 { "" } else { "s" }),
+    }
+}
+
+/// Whether a callable's change says which calls it breaks (`calls_broken` is Some)
+fn has_call_rule(c: &ApiChange) -> bool {
+    calls_broken(c, &[]).is_some()
+}
+
+/// Whether a callable's change breaks every call, whatever it passes: TypeScript found it breaking somewhere other
+/// than a parameter it names (its return - it checks the parameters first -, a type parameter, the whole type)
+fn every_call(c: &ApiChange) -> bool {
+    let reason = c.reason.as_deref().unwrap_or("");
+    c.change == "changed" && c.verdict == BREAKING && reason.contains("(TypeScript)") && crate::api::callable_sig(c.before.as_deref().unwrap_or("")) && crate::api::args_reaching_named(c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""), reason).is_none()
+}
+
+/// The calls (line, arguments passed) a callable's change breaks, by the arguments each passes: those passing too few
+/// for a parameter now required or added (`api::required_params`), those passing a position whose parameter was
+/// removed, shifted or retyped (`api::args_breaking_from`), and those passing a parameter TypeScript's breaking reason
+/// names (`api::args_reaching_named`: a callback of the same arity syntax leaves alone) - every rule that applies at
+/// once; every call when TypeScript found the break elsewhere (`every_call`: its return). None when the change isn't
+/// one of those (the caller decides).
+fn calls_broken(c: &ApiChange, calls: &[(usize, usize)]) -> Option<Vec<(usize, usize)>> {
+    if c.change != "changed" {
+        return None;
+    }
+    if every_call(c) {
+        return Some(calls.to_vec());
+    }
+    let (b, a) = (c.before.as_deref().unwrap_or(""), c.after.as_deref().unwrap_or(""));
+    let required = match (crate::api::required_params(b), crate::api::required_params(a)) {
+        (Some(rb), Some(r)) if r > rb => Some(r),
+        _ => None,
+    };
+    let mut from = crate::api::args_breaking_from(b, a);
+    if c.verdict == BREAKING && c.reason.as_deref().is_some_and(|r| r.contains("(TypeScript)")) {
+        if let Some(k) = crate::api::args_reaching_named(b, a, c.reason.as_deref().unwrap_or("")) {
+            from = Some(from.map_or(k, |f| f.min(k)));
+        }
+    }
+    if required.is_none() && from.is_none() {
+        return None;
+    }
+    // (a spread's count isn't known: it may pass any position)
+    Some(calls.iter().copied().filter(|(_, n)| *n == usize::MAX || required.is_some_and(|r| *n < r) || from.is_some_and(|k| *n >= k)).collect())
 }
 
 /// The string literals a signature names (`'top' | 'left'`, `"basil"`)
@@ -1114,10 +1316,17 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
         let names = names_of(spec, export);
         s.refs.iter().filter(|(n, _, _)| names.contains(n)).map(|(_, l, a)| (*l, *a)).collect()
     };
+    // (the lines an internal member's read is reviewed on, by member)
+    let mut internal_seen: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
     for (spec, changes) in s.targets {
         // the exports a change reaches consumers through: `Tooltip` for `TooltipProps` (it changed through it, or its
         // signature names it)
+        // (once an owner: a type's every member change asks for it, and each call reads every change)
+        let related_cache: std::cell::RefCell<HashMap<String, Vec<String>>> = Default::default();
         let related = |owner: &str| -> Vec<String> {
+            if let Some(v) = related_cache.borrow().get(owner) {
+                return v.clone();
+            }
             let mut v = vec![owner.to_string()];
             // (a component's props: `ButtonProps` reaches consumers through `<Button>`)
             if let Some(component) = owner.strip_suffix("Props").filter(|c| !c.is_empty()) {
@@ -1130,6 +1339,7 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
                     v.push(c.name.clone());
                 }
             }
+            related_cache.borrow_mut().insert(owner.to_string(), v.clone());
             v
         };
         // the owners whose members changed: an export changed through one of them is felt where those members are
@@ -1153,6 +1363,21 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
                 continue;
             }
             let reason = c.reason.clone().unwrap_or_else(|| format!("{} {}", c.kind, c.change));
+            // a member internal by convention whose type changed (zod's `_def`): review where it's read - once a line,
+            // whichever owner's (every schema class inherits it)
+            if conventional_member(c) {
+                let Some(member) = member else { continue };
+                for (m, l) in s.reads.iter().filter(|(m, _)| m == member) {
+                    if internal_seen.insert((*l, member.to_string())) {
+                        let what = match (c.before.as_deref(), c.after.as_deref()) {
+                            (Some(b), Some(a)) => format!("type changed (`{}`: `{}` → `{}`)", c.name, crate::api::one_line(b), crate::api::one_line(a)),
+                            _ => format!("removed (`{}`)", c.name),
+                        };
+                        push(use_of(spec, &c.name, *l, "review", format!("reads `{m}`, internal API whose {what}: check what's read through it")), false);
+                    }
+                }
+                continue;
+            }
             // a re-export passes it on: what imports it from here is where it's felt
             for (l, _) in imported_here.iter().filter(|(_, r)| *r) {
                 push(use_of(spec, &c.name, *l, REEXPORTS, format!("re-exports `{owner}`: {reason}")), false);
@@ -1180,7 +1405,9 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
             if let Some(member) = member {
                 // a member's change: where it's set (an attribute, a key), read (`.member`, destructured) or - when it's
                 // now required - left out
-                let now_required = c.reason.as_deref().is_some_and(|r| r.contains("now required")) || (c.before.as_deref().is_some_and(|b| b.contains("?:")) && c.after.as_deref().is_some_and(|a| !a.contains("?:") && !a.is_empty()));
+                // (a method's or constructor's: what it takes, judged call by call below - not a key left out)
+                let callable_member = c.kind == "constructor" || (c.kind == "method" && has_call_rule(c));
+                let now_required = !callable_member && (c.reason.as_deref().is_some_and(|r| r.contains("now required")) || (c.before.as_deref().is_some_and(|b| b.contains("?:")) && c.after.as_deref().is_some_and(|a| !a.contains("?:") && !a.is_empty())));
                 let value_changed = c.reason.as_deref().is_some_and(|r| r.contains("value changed"));
                 let read_breaks = c.change == "removed" || c.reason.as_deref().is_some_and(|r| r.contains("code reading it no longer compiles"));
                 // the owner's own member (`Owner.KEY`)
@@ -1188,6 +1415,21 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
                     if m == member && rel_names.iter().take(names_of(spec, owner).len()).any(|n| n == b) {
                         if value_changed {
                             push(use_of(spec, &c.name, *l, "review", format!("compiles, but `{}` now stands for another value: {reason}", c.name)), true);
+                        } else if has_call_rule(c) {
+                            // a callable reached through its owner (`z.lazy(…)`, `Owner.create(…)`): the calls its
+                            // change breaks, by the arguments each passes; read without a call (`xs.map(z.lazy)`),
+                            // what it's passed to may pass them - reviewed, or broken when every call is
+                            let calls: Vec<(usize, usize)> = s.member_calls.iter().filter(|(mm, ll, _)| mm == member && ll == l).map(|(_, ll, n)| (*ll, *n)).collect();
+                            if calls.is_empty() {
+                                if every_call(c) {
+                                    push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
+                                } else {
+                                    push(use_of(spec, &c.name, *l, "review", format!("referenced, not called: {reason}")), false);
+                                }
+                            }
+                            for (ll, n) in calls_broken(c, &calls).unwrap_or_default() {
+                                push(use_of(spec, &c.name, ll, "breaks", if every_call(c) { reason.clone() } else { passes(n, &reason) }), false);
+                            }
                         } else {
                             push(use_of(spec, &c.name, *l, "breaks", reason.clone()), false);
                         }
@@ -1195,6 +1437,36 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
                 }
                 if value_changed {
                     continue;
+                }
+                // the calls a constructor's change reaches: `new Owner(…)` and `super(…)` in a class extending it (every
+                // object has a `.constructor`: reading it isn't a use), by the arguments each passes; a class extending
+                // it without a constructor of its own passes on whatever `new` gets - reviewed when the change has an
+                // argument rule, else broken
+                if c.kind == "constructor" {
+                    let owners = names_of(spec, owner);
+                    let mut calls: Vec<(usize, usize)> = refs.iter().filter_map(|(l, a)| a.map(|n| (*l, n))).collect();
+                    calls.extend(s.super_calls.iter().filter(|(b, _, _)| owners.contains(b)).map(|(_, l, n)| (*l, *n)));
+                    let rule = calls_broken(c, &calls);
+                    for (l, n) in rule.clone().unwrap_or(calls) {
+                        push(use_of(spec, &c.name, l, "breaks", passes(n, &reason)), false);
+                    }
+                    for (_, l) in s.implicit_extends.iter().filter(|(b, _)| owners.contains(b)) {
+                        if rule.is_some() && !every_call(c) {
+                            push(use_of(spec, &c.name, *l, "review", format!("extends `{owner}` without a constructor of its own: {reason}")), false);
+                        } else {
+                            push(use_of(spec, &c.name, *l, "breaks", format!("extends `{owner}`: {reason}")), false);
+                        }
+                    }
+                    continue;
+                }
+                // a method's changed parameters with an argument rule: the calls of `.member(…)` it breaks, each by the
+                // arguments it passes - then, as for any member, where it's set as a key or attribute (a method
+                // without one: as before, below)
+                if callable_member {
+                    let calls: Vec<(usize, usize)> = s.member_calls.iter().filter(|(m, _, _)| m == member).map(|(_, l, n)| (*l, *n)).collect();
+                    for (l, n) in calls_broken(c, &calls).unwrap_or_default() {
+                        push(use_of(spec, &c.name, l, "breaks", passes(n, &reason)), false);
+                    }
                 }
                 let tagged = |tag: &str| rel_names.iter().any(|n| n == tag);
                 // the value set where it's narrowed: only one the new type left out (a literal it no longer has, or one
@@ -1248,6 +1520,36 @@ fn judge(s: &Scan) -> Vec<(Use, bool)> {
                 _ => false,
             };
             let calls: Vec<(usize, usize)> = refs.iter().filter_map(|(l, a)| a.map(|n| (*l, n))).collect();
+            // a parameter removed (or one inserted before it, or one TypeScript names): only the calls passing that
+            // position break - an optional one's, the calls passing at least that many arguments; a reference that
+            // isn't a call (`const f = z.any`, `xs.map(z.any)`) is reviewed - what it's passed to may pass them. (Not
+            // when TypeScript found the break elsewhere - its return: every call and use, below.)
+            let by_args = (c.before.as_deref().zip(c.after.as_deref()).and_then(|(b, a)| crate::api::args_breaking_from(b, a)).is_some() || (c.verdict == BREAKING && reason.contains("(TypeScript)") && has_call_rule(c))) && !every_call(c);
+            if by_args {
+                for (l, n) in calls_broken(c, &calls).unwrap_or_default() {
+                    push(use_of(spec, &c.name, l, "breaks", passes(n, &reason)), false);
+                }
+                let called: std::collections::HashSet<usize> = calls.iter().map(|(l, _)| *l).collect();
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                for (l, _) in refs.iter().filter(|(l, a)| a.is_none() && !called.contains(l)) {
+                    if seen.insert(*l) {
+                        push(use_of(spec, &c.name, *l, "review", format!("referenced, not called: {reason}")), false);
+                    }
+                }
+                continue;
+            }
+            // a type's type parameters removed (zod 4's `ZodObject<T, UnknownKeys, Catchall, Output, Input>` →
+            // `ZodObject<Shape, Config>`): only the uses passing more type arguments than it now takes break
+            let only_removed = !reason.is_empty() && reason.split("; ").all(|r| r.starts_with("type parameter `") && r.ends_with("` removed"));
+            if c.change == "changed" && only_removed && matches!(c.kind.as_str(), "class" | "interface" | "type") {
+                if let Some(now) = c.after.as_deref().and_then(crate::api::type_param_count) {
+                    let names = names_of(spec, owner);
+                    for (_, l, n) in s.type_refs.iter().filter(|(t, _, n)| names.contains(t) && *n > now) {
+                        push(use_of(spec, &c.name, *l, "breaks", format!("passes {n} type argument{}: {reason}", if *n == 1 { "" } else { "s" })), false);
+                    }
+                    continue;
+                }
+            }
             if let (Some(req), true) = (required, more_required) {
                 if !calls.is_empty() {
                     for (l, n) in calls.into_iter().filter(|(_, n)| *n < req) {
@@ -1424,6 +1726,110 @@ mod tests {
         targets.insert("@acme/kitchen".into(), vec![value]);
         let (_, u) = scan(Path::new("a.ts"), src, &targets).unwrap();
         assert_eq!(u.iter().map(|(u, v)| (u.line, u.verdict.as_str(), *v)).collect::<Vec<_>>(), [(2, "review", true)]);
+    }
+
+    /// zod 4: `any(params?)` → `any()`, `.strict(message?)` → `.strict()` - only the calls passing the argument break
+    /// (not every call, and a method's change isn't a key left out of objects); a constructor's removal is felt at
+    /// `new Owner(…)`, not where `.constructor` is read (every object has one)
+    #[test]
+    fn a_removed_optional_parameter_breaks_only_the_calls_passing_it() {
+        let any = ApiChange { kind: "function".into(), ..changed("any", "function", "changed", Some("function any(params?: RawCreateParams): ZodAny"), Some("function any(): ZodAny"), "parameter `params` removed") };
+        let strict = changed("ZodObject.strict", "method", "changed", Some("strict(message?: ErrMessage): ZodObject<T, \"strict\">"), Some("strict(): ZodObject<Shape, core.$strict>"), "parameter `message` removed");
+        let src = "import { z } from '@acme/kitchen';\nexport const a = z.any();\nexport const b = z.any({ description: 'x' });\nexport const o = z.object({ a: z.any() }).strict();\nexport const p = z.object({}).strict('no extra keys');\n";
+        let mut targets: HashMap<String, Vec<ApiChange>> = HashMap::new();
+        targets.insert("@acme/kitchen".into(), vec![any, strict, ApiChange { verdict: REVIEW.into(), ..changed("object", "function", "changed", None, Some("function object(shape?: T): ZodObject<T>"), "return type changed") }]);
+        let (_, u) = scan(Path::new("a.ts"), &src.replace("import { z }", "import * as z"), &targets).unwrap();
+        let got: Vec<(usize, String, String)> = u.into_iter().filter(|(u, _)| u.verdict == "breaks").map(|(u, _)| (u.line, u.export, u.note)).collect();
+        assert_eq!(got, [(3, "any".into(), "passes 1 argument: parameter `params` removed".into()), (5, "ZodObject.strict".into(), "passes 1 argument: parameter `message` removed".into())], "{got:#?}");
+        let ctor = changed("ZodType.constructor", "constructor", "removed", Some("constructor(def: Def)"), None, "constructor removed");
+        let src = "import { ZodType } from '@acme/kitchen';\nexport function name(schema: ZodType) {\n  return schema.constructor.name;\n}\nexport const t = new ZodType({});\n";
+        assert_eq!(judged(vec![ctor], src, "a.ts"), [(5, "ZodType.constructor".into(), "breaks".into())]);
+        // reached through an imported object (`import { z }`, zod's `z.lazy`): the same, call by call
+        let lazy = changed("z.lazy", "function", "changed", Some("create: (getter: () => Inner, params?: RawCreateParams) => ZodLazy<Inner>"), Some("lazy<T extends core.SomeType>(getter: () => T): ZodLazy<T>"), "parameter `params` removed");
+        let src = "import { z } from '@acme/kitchen';\nexport const a = z.lazy(() => z.string());\nexport const b = z.lazy(() => z.string(), { description: 'x' });\n";
+        assert_eq!(judged(vec![lazy], src, "a.ts"), [(3, "z.lazy".into(), "breaks".into())]);
+    }
+
+    /// a consumer's own `_` field is read as ever (`this._client.fetch`): only a changed target's conventional member
+    /// (`_def`) hides what's read through it
+    #[test]
+    fn a_consumers_own_internal_field_is_still_read_through() {
+        let fetch = changed("Client.fetch", "method", "removed", Some("fetch(id: number): Promise<unknown>"), None, "method removed");
+        let src = "import { Client } from '@acme/kitchen';\nexport class Api {\n  _client = new Client();\n  get(id: number) {\n    return this._client.fetch(id);\n  }\n}\n";
+        assert!(judged(vec![fetch.clone()], src, "a.ts").contains(&(5, "Client.fetch".into(), "breaks".into())));
+        let def = ApiChange { verdict: INTERNAL.into(), kind: "property".into(), ..changed("Client._def", "property", "changed", Some("_def: Def"), Some("_def: Internals['def']"), "internal API: property type changed") };
+        let src = "import { Client } from '@acme/kitchen';\nexport const f = (c: Client) => c._def.fetch;\n";
+        let u = judged(vec![fetch, def], src, "a.ts");
+        assert!(!u.iter().any(|x| x.1 == "Client.fetch"), "read through the target's `_def`: {u:?}");
+        assert!(u.iter().any(|x| x.1 == "Client._def" && x.2 == "review"), "{u:?}");
+    }
+
+    /// a consumer's own class declaring a field named as a changed target's internal member (`_def`): what's read
+    /// through `this._def`, or through that field elsewhere in the file, is read as ever
+    #[test]
+    fn a_consumers_own_field_named_as_an_internal_member_is_read_through() {
+        let fetch = changed("Client.fetch", "method", "removed", Some("fetch(id: number): Promise<unknown>"), None, "method removed");
+        let def = ApiChange { verdict: INTERNAL.into(), kind: "property".into(), ..changed("Client._def", "property", "changed", Some("_def: Def"), Some("_def: Internals['def']"), "internal API: property type changed") };
+        let src = "import { Client } from '@acme/kitchen';\nexport class Api {\n  _def = new Client();\n  get(id: number) {\n    return this._def.fetch(id);\n  }\n}\n";
+        let u = judged(vec![fetch.clone(), def.clone()], src, "a.ts");
+        assert!(u.contains(&(5, "Client.fetch".into(), "breaks".into())), "{u:?}");
+        let src = "import { Client } from '@acme/kitchen';\nexport const read = (a: Api) => a._def.fetch;\nclass Api {\n  _def = new Client();\n}\n";
+        let u = judged(vec![fetch, def], src, "a.ts");
+        assert!(u.contains(&(2, "Client.fetch".into(), "breaks".into())), "{u:?}");
+    }
+
+    /// with an argument rule: a reference that isn't a call is reviewed; a parameter only widened breaks no call; and
+    /// a return type TypeScript found broken breaks every call, not only those passing the parameter
+    #[test]
+    fn argument_rules_leave_references_returns_and_widened_parameters_right() {
+        let any = changed("any", "function", "changed", Some("function any(params?: RawCreateParams): ZodAny"), Some("function any(): ZodAny"), "parameter `params` removed");
+        let src = "import { any } from '@acme/kitchen';\nexport const a = any();\nexport const f = any;\n";
+        let u = judged(vec![any], src, "a.ts");
+        assert!(u.contains(&(3, "any".into(), "review".into())) && !u.iter().any(|x| x.2 == "breaks"), "{u:?}");
+        let wide = changed("f", "function", "changed", Some("function f(a: string, b?: string, c?: X): void"), Some("function f(a: string, b?: string | number): void"), "parameter `c` removed");
+        let src = "import { f } from '@acme/kitchen';\nf('a', 'b');\nf('a', 'b', x);\n";
+        assert_eq!(judged(vec![wide], src, "a.ts"), [(3, "f".into(), "breaks".into())]);
+        let ret = changed("g", "function", "changed", Some("function g(a: string, b?: number): R"), Some("function g(a: string, b?: string): S"), "return type: S lacks `x` (TypeScript)");
+        let src = "import { g } from '@acme/kitchen';\ng('a');\ng('a', 1);\n";
+        let u = judged(vec![ret], src, "a.ts");
+        assert!(u.contains(&(2, "g".into(), "breaks".into())) && u.contains(&(3, "g".into(), "breaks".into())), "{u:?}");
+        // a same-arity callback TypeScript names: the calls passing it
+        let cb = changed("h", "function", "changed", Some("function h(cb: (a: A) => void, o?: X): void"), Some("function h(cb: (a: B) => void): void"), "parameter `cb`: (a: A) => void no longer accepted (now (a: B) => void) (TypeScript)");
+        let src = "import { h } from '@acme/kitchen';\nh(() => {});\n";
+        assert!(judged(vec![cb], src, "a.ts").contains(&(2, "h".into(), "breaks".into())));
+    }
+
+    /// a method change without an argument rule keeps the earlier judging: its key set in an object made for the owner
+    /// breaks, as do reads TypeScript says no longer compile
+    #[test]
+    fn a_method_change_without_an_argument_rule_is_judged_as_before() {
+        let m = changed("Handlers.onSave", "method", "changed", None, None, "narrower (TypeScript): code reading it no longer compiles");
+        let src = "import type { Handlers } from '@acme/kitchen';\nexport const h: Handlers = {\n  onSave() {},\n};\nexport const r = (x: Handlers) => x.onSave;\n";
+        let u = judged(vec![m], src, "a.ts");
+        assert!(u.contains(&(3, "Handlers.onSave".into(), "breaks".into())) && u.contains(&(5, "Handlers.onSave".into(), "breaks".into())), "{u:?}");
+    }
+
+    /// a constructor's change reaches `super(…)` in a class extending it, by its arguments, and a class extending it
+    /// with no constructor of its own (reviewed: it passes on what `new` gets)
+    #[test]
+    fn a_constructor_change_reaches_subclasses() {
+        let c = changed("Base.constructor", "constructor", "changed", Some("constructor(a: number, b?: number)"), Some("constructor(a: number)"), "parameter `b` removed");
+        let src = "import { Base } from '@acme/kitchen';\nexport class Two extends Base {\n  constructor() {\n    super(1, 2);\n  }\n}\nexport class One extends Base {\n  constructor() {\n    super(1);\n  }\n}\nexport class Plain extends Base {}\n";
+        let u = judged(vec![c], src, "a.ts");
+        assert!(u.contains(&(4, "Base.constructor".into(), "breaks".into())), "{u:?}");
+        assert!(!u.iter().any(|x| x.0 == 9 && x.2 == "breaks"), "{u:?}");
+        assert!(u.contains(&(12, "Base.constructor".into(), "review".into())), "{u:?}");
+    }
+
+    /// a type that drops type parameters breaks the uses passing more, wherever the type is named with them:
+    /// `extends`, `implements`, an interface's `extends`, `new Box<…>()`
+    #[test]
+    fn type_arguments_are_counted_in_heritage_and_new() {
+        let c = ApiChange { kind: "class".into(), ..changed("Box", "class", "changed", Some("class Box<A, B, C>"), Some("class Box<A, B>"), "type parameter `C` removed") };
+        let src = "import { Box } from '@acme/kitchen';\nexport class X extends Box<1, 2, 3> {}\nexport interface J extends Box<1, 2, 3> {}\nexport class Y implements Box<1, 2, 3> {}\nexport const b = new Box<1, 2, 3>();\nexport const ok: Box<1, 2> = b;\n";
+        let u = judged(vec![c], src, "a.ts");
+        let lines: Vec<usize> = u.iter().filter(|x| x.2 == "breaks").map(|x| x.0).collect();
+        assert_eq!(lines, [2, 3, 4, 5], "{u:?}");
     }
 
     #[test]

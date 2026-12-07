@@ -6,6 +6,48 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
+  so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
+  login. Before, `whoami` still reported you as logged in right after `logout`.
+- `start` listens on every interface, as legacy's UI server does, instead of 127.0.0.1 only. Inside a container or a
+  cloud workspace the UI couldn't be reached through the published port or the workspace's proxy.
+- `impact --repo` reports far fewer false breaks on a change that moves a type's members into bases (measured on
+  zod 3 → 4 against `tsc`). An interface declared together with a const of the same name (`interface ZodString
+  extends _ZodString<…>` plus `const ZodString`) is read as the interface, so members moved into its base interface
+  count as inherited instead of "method removed"; the const is still compared as an export of its own (its signature,
+  its keys, removed while the interface stays). A base's namespace-qualified type arguments
+  (`core.$ZodStringInternals`) are no longer read as type parameters of the type itself ("type parameter `core`
+  added"), and a variance modifier (`out T`) is no longer read as a parameter's name. `Error`'s instance `message`,
+  `name`, `stack` and `cause` stay inherited from an `Error` base when they were declared as lib.d.ts declares them.
+- A constructor or static member of a class that became an interface plus a const, an `Error` member declared
+  otherwise than lib.d.ts, and a method's or constructor's overload removed while another stays, still count as
+  breaking for the bump: the const's type and the global base aren't read, and calls of the removed overload break.
+  `impact --repo` reviews their uses instead of reporting them as breaks. A static `message` removed from an `Error`
+  subclass stays breaking, and so does a key of an interface's const that the class replacing them has no static for.
+- With TypeScript, an interface and the const of the same name get their own verdicts: the interface found
+  compatible no longer hides a breaking change to the const. A const left to inference beside an interface of its
+  name is compared by TypeScript too, in a subpath entry as well. A function declared beside an interface of its name
+  is compared as its value, whichever comes first. A const beside an interface of its name is still compared through
+  the types it names when a dependency, or a declaration they name, changed.
+- `impact --repo` checks each call's arguments. A removed or retyped optional parameter breaks only the calls that
+  pass it (`z.any()` and `.strict()` with no arguments compile). A type that drops type parameters breaks only the
+  uses that pass more type arguments than it now takes, in `extends`, `implements` and `new` too. A method's changed
+  parameters no longer count as a key left out of object literals. A parameter only widened breaks no call; a return
+  type, or a callback of the same arity, that TypeScript found broken still breaks the calls the argument rule leaves
+  out; and a reference that isn't a call is reviewed. Reading `.constructor`, which every object has,
+  no longer counts as a use of a removed constructor; `new X(…)`, `super(…)` and subclasses do. A read through a
+  changed package's internal member (`schema._def.items`) no longer counts as a read of one of its members, unless
+  the consumer's own class declares that field.
+- `impact --repo` reports reads of a member that is internal by naming convention (`_def`) when its type changed,
+  for review instead of not at all. `api --diff` lists such changes as internal API, which never affects the bump;
+  a component whose only changes are internal isn't reported as having changed API by `tag` or `ci`. Such a change
+  no longer stops the component's other exports being compared through the types they name.
+- An interface removed while the const of its name stays is a breaking removal, and a public const beside an
+  `@internal` interface of its name is compared as public API. An `Error` subclass's `cause` (lib es2022) removed
+  stays breaking.
+
 ## [0.1.0-alpha.18] - 2026-12-06
 
 ### Fixed

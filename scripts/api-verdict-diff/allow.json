@@ -1,0 +1,56 @@
+[
+  {
+    "kind": "^interface$",
+    "change": "^changed$",
+    "base_reason": "^type parameter `(core|string)` added without a default[^;]*$",
+    "new_verdict": "^(review|compatible)$",
+    "why": "`extends Base<core.X<…>>` / `extends _X<string>`: the base's type arguments aren't the interface's own type parameters (tsc: it declares none) - the line is still listed as changed, review (or TypeScript's verdict)"
+  },
+  {
+    "suite": "^zod$",
+    "kind": "^interface$",
+    "change": "^changed$",
+    "name": "^\\./v4:((default|z)\\.)?Zod(Float32|Float64|Int|Int32|UInt32)$",
+    "base_reason": "^type parameter `` added without a default[^;]*$",
+    "new_verdict": "^review$",
+    "new_reason": "^signature changed$",
+    "why": "`interface ZodFloat32 extends ZodNumberFormat` -> `extends ZodNumberFormat<\"float32\">`: the base read the string-literal type argument of the extends clause as a type parameter of the interface's own (an empty name) - it declares none (tsc); the line is still listed as changed, review"
+  },
+  {
+    "suite": "^zod$",
+    "name": "^(ZodString\\.(regex|includes|startsWith|endsWith|min|max|length|nonempty|trim|toLowerCase|toUpperCase|minLength|maxLength)|ZodDiscriminatedUnion\\.options|ZodFunction\\.validate|\\./v4/core:\\$ZodObject\\.~standard)$",
+    "base_reason": "^(method|getter|property) removed$",
+    "new_verdict": "^(review|missing)$",
+    "why": "inherited through `extends` (zod 4's `interface ZodString extends _ZodString<…>`, `$ZodObject extends $ZodType`): the member is still there, from the base - compared as a changed member (review, the verdict a changed member gets) or unchanged, not removed (tsc: the property exists on the type)"
+  },
+  {
+    "suite": "^impact_repo_accuracy$",
+    "name": "^ZodString\\.(min|max)$",
+    "base_reason": "^method removed$",
+    "new_verdict": "^review$",
+    "why": "inherited through `extends` from a base interface merged with a const (the zod 3 -> 4 fixture): compared as a changed member, not removed (tsc: the method exists on the type)"
+  },
+  {
+    "suite": "^api_verdict_corpus$",
+    "case": "^class_to_interface_and_const_and_back$",
+    "name": "^X\\.min$",
+    "base_reason": "^method removed$",
+    "new_verdict": "^missing$",
+    "why": "inherited through `extends _X<string>` (an interface merged with a const): `min` is declared there with the same signature - nothing removed (tsc: X has min(n: number): this)"
+  },
+  {
+    "name": "\\.(message|name|stack)$",
+    "kind": "^property$",
+    "base_reason": "^property removed$",
+    "new_reason": "extends `Error`: `(message|name|stack)` comes from it, the same type$",
+    "why": "a redeclaration of `Error`'s `message`/`name`/`stack` exactly as lib.d.ts declares it, removed from a class extending `Error`: the inherited member has the same type (tsc: the instance type is identical) - `cause` (es2022), getters and statics stay breaking"
+  },
+  {
+    "suite": "^api_verdict_corpus$",
+    "case": "^interface_and_const_both_orders_and_export_styles_changed_in_the_component$",
+    "name": "^X\\.run$",
+    "base_reason": "^required method added",
+    "new_verdict": "^missing$",
+    "why": "an interface and a const of its name where the base read only the const (const first in export declarations, or last in `export { X }`): its existing members read as added; both builds' bump for the change (the const removed) is major - the interface itself didn't gain `run`"
+  }
+]

@@ -10,17 +10,7 @@ use std::path::PathBuf;
 
 /// A TypeScript package to link into a case's workspace: the one Bit's runtime installs (under `~/.bitx/runtime`).
 fn typescript() -> Option<PathBuf> {
-    let runtime = PathBuf::from(std::env::var("HOME").ok()?).join(".bitx").join("runtime");
-    for r in fs::read_dir(runtime).ok()?.flatten() {
-        let pnpm = r.path().join("node_modules").join(".pnpm");
-        for e in fs::read_dir(&pnpm).into_iter().flatten().flatten() {
-            let ts = e.path().join("node_modules").join("typescript");
-            if e.file_name().to_string_lossy().starts_with("typescript@") && ts.join("lib").join("typescript.js").is_file() {
-                return Some(ts);
-            }
-        }
-    }
-    None
+    common::typescript_package()
 }
 
 const BASE: &str = "export type BaseProps = { id: string; tone?: 'light' | 'dark' };\nexport const base = (p: BaseProps) => p.id;\n";
@@ -70,7 +60,7 @@ fn edit_bitmap_entry(h: &Helper, dir: &str, f: impl Fn(&mut Value)) {
 #[test]
 fn cached_status_and_api_diff_match_a_full_recomputation_after_every_kind_of_edit() {
     let Some(ts) = typescript() else {
-        eprintln!("skipped: no TypeScript under ~/.bitx/runtime");
+        common::skipped_without_typescript(module_path!());
         return;
     };
     let h = Helper::new();

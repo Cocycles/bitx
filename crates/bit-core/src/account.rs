@@ -28,9 +28,14 @@ pub fn whoami() -> Result<Option<String>> {
     Ok(me.or_else(|| cfg.get(NAME_KEY)))
 }
 
-/// Removes the token from wherever it is (the OS store and the config file), this machine's signing key, and the
+/// Removes the token from wherever it is (the OS store and the config file; the legacy CLI's login, read as a fallback,
+/// is ignored from then on), this machine's signing key, and the
 /// saved username.
 pub fn logout() -> Result<()> {
+    // the legacy CLI's login is read as a fallback, and its files are never written: remember that this one logged out
+    if let Some(t) = GlobalConfig::legacy_login_token() {
+        GlobalConfig::write(crate::remote::LEGACY_LOGGED_OUT_KEY, Some(&crate::remote::token_fingerprint(&t)))?;
+    }
     crate::keychain::delete_token()?;
     crate::device::delete_key()?;
     GlobalConfig::write(TOKEN_KEY, None)?;

@@ -44,6 +44,7 @@ fn packages() -> Vec<Pkg> {
         Pkg { name: "pl-peer-user", version: "2.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^2.0.0" } }) },
         Pkg { name: "@pl/peer-user-s", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^1.0.0" } }) },
         Pkg { name: "@pl/peer-user-s", version: "2.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^2.0.0" } }) },
+        Pkg { name: "@pl/peer-any-s", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
         Pkg { name: "pl-peer-any", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
     ]
 }
@@ -633,7 +634,7 @@ fn a_packages_own_peer_version_reaches_what_peers_on_it() {
     h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
     h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
     for (dir, major) in [("a", "2"), ("b", "2"), ("old", "1")] {
-        let deps = json!({ "pl-peer-host": format!("^{major}.0.0"), "pl-peer-user": format!("^{major}.0.0"), "@pl/peer-user-s": format!("^{major}.0.0"), "pl-peer-any": "^1.0.0" });
+        let deps = json!({ "pl-peer-host": format!("^{major}.0.0"), "pl-peer-user": format!("^{major}.0.0"), "@pl/peer-user-s": format!("^{major}.0.0"), "pl-peer-any": "^1.0.0", "@pl/peer-any-s": "^1.0.0" });
         h.write(&format!("packages/{dir}/package.json"), &json!({ "name": format!("@acme/{dir}"), "version": "1.0.0", "main": "index.js", "dependencies": deps }).to_string());
         h.write(&format!("packages/{dir}/index.js"), "module.exports = [require('pl-peer-host'), require('pl-peer-user'), require('pl-peer-any')];\n");
     }
@@ -648,6 +649,8 @@ fn a_packages_own_peer_version_reaches_what_peers_on_it() {
     assert_eq!(host_seen_by("old", "pl-peer-user"), "1.0.0", "its own pl-peer-user 1, against its own host 1");
     assert_eq!(host_seen_by("old", "pl-peer-any"), "1.0.0", "the shared pl-peer-any, against its own host 1");
     assert_eq!(host_seen_by("old", "@pl/peer-user-s"), "1.0.0", "a scoped one too");
+    assert_eq!(host_seen_by("old", "@pl/peer-any-s"), "1.0.0", "a scoped shared one, against its own host 1");
+    assert_eq!(host_seen_by("a", "@pl/peer-any-s"), "2.0.0", "the root's scoped one stays against the root's host");
     assert_eq!(host_seen_by("a", "pl-peer-user"), "2.0.0");
     assert_eq!(host_seen_by("a", "pl-peer-any"), "2.0.0", "the root's stays against the root's host");
     let out = h.bit("install");
