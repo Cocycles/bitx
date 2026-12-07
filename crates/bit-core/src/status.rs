@@ -734,6 +734,13 @@ fn deprecated_at(repo: &Repository, model: &ModelComponent, version: &str) -> bo
     model.tags().iter().any(|(t, _)| t == version) && crate::install::range::Range::parse(range).is_some_and(|r| r.satisfies(&tag))
 }
 
+/// The NonLoadedEnv issue of the component in `dir` (new or snapped) whose env is `env`: none in manifest mode for a
+/// package building with its own script (the env isn't what builds it).
+fn component_env_not_loaded(ctx: &WorkspaceContext, env: Option<&str>, dir: &std::path::Path) -> Option<String> {
+    let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(dir, "build").is_some();
+    env.filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, env, dir))
+}
+
 /// NonLoadedEnv approximation: the component's current env isn't a workspace component, isn't core,
 /// and isn't installed in node_modules.
 fn env_not_loaded(ctx: &WorkspaceContext, env: &str, comp_dir: &std::path::Path) -> Option<String> {
@@ -986,6 +993,9 @@ fn component_status(
         let (fs_c, issues) = from_filesystem(ctx, entry, &files, &hashes, &empty).map_err(|e| anyhow::anyhow!("{}: detecting its dependencies: {e:#}", st.id))?;
         st.issues = issues;
         st.fs_component_deps = fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect();
+        // its env, as a snapped component's: legacy loads a new component's env too, and one that fails to load is
+        // the NonLoadedEnv issue, which blocks its first snap
+        st.env_not_loaded = component_env_not_loaded(ctx, st.issues.env.as_deref(), &dir);
         // the same link/dist warnings as a snapped component (legacy reports them for new ones too); never for
         // the workspace root, it isn't linked or compiled
         if crate::toolchain::Toolchain::of(&ws.root, &dir).is_none() && entry.root_dir() != crate::workspace::files::WORKSPACE_ROOT_DIR {
@@ -1054,9 +1064,7 @@ fn component_status(
             .chain(fs_c.extension_dependencies.iter())
             .map(|d| ctx.parse_id(d).0)
             .collect();
-        // (manifest mode, a package building with its own script: the env isn't what builds it - not an issue)
-        let own_build = !ctx.root.join(crate::workspace::BITMAP).exists() && crate::package_script::script(&dir, "build").is_some();
-        st.env_not_loaded = st.issues.env.clone().filter(|_| !own_build).and_then(|env| env_not_loaded(ctx, &env, &dir));
+        st.env_not_loaded = component_env_not_loaded(ctx, st.issues.env.as_deref(), &dir);
     }
     // warnings: the component's package link in node_modules, and its compiled dist (JS components only:
     // a crate or a Python project is never linked into node_modules)

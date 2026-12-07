@@ -1236,11 +1236,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             None => wanted.push((name.clone(), range.clone())),
         }
     }
-    // envs nothing provides yet (no version of the package anywhere in the install)
-    let provided: HashSet<String> = edges.keys().chain(edges.values().flatten()).filter_map(|id| parse_node_id(id).map(|(n, _)| n)).collect();
+    // every component's env is a root dependency, as legacy installs envs: its link at the root is how the env is
+    // found (status's NonLoadedEnv issue reads it). An env already in the install only as another package's
+    // dependency - `@bitdev/node.node-env` depends on `@bitdev/react.react-env` - is still wanted: being installed
+    // under the other env gave it no root link, and the root kept the lock's roots from then on
     for (name, ver) in &env_pkgs {
         // (another version of the env, wanted above for the components on it, isn't the root's: this one still is)
-        if !root_votes.contains_key(name) && !provided.contains(name) && !wanted.iter().any(|(n, r)| n == name && !own_extras.contains(&(n.clone(), r.clone()))) {
+        if !root_votes.contains_key(name) && !wanted.iter().any(|(n, r)| n == name && !own_extras.contains(&(n.clone(), r.clone()))) {
             wanted.push((name.clone(), ver.clone()));
         }
     }
