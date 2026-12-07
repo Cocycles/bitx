@@ -82,6 +82,10 @@ pub fn set_string(src: &str, path: &[&str], value: &str) -> Result<String> {
 
 /// `set_string` for any JSON value (written compact)
 pub fn set_value(src: &str, path: &[&str], value: &Value) -> Result<String> {
+    // a UTF-8 byte order mark before the object (a file some editors save so; Node reads it): kept as it is
+    if let Some(rest) = src.strip_prefix('\u{feff}') {
+        return Ok(format!("\u{feff}{}", set_value(rest, path, value)?));
+    }
     let b = src.as_bytes();
     let mut obj = skip_trivia(b, 0);
     anyhow::ensure!(b.get(obj) == Some(&b'{'), "not a JSON object");
@@ -140,6 +144,10 @@ pub fn set_value(src: &str, path: &[&str], value: &Value) -> Result<String> {
 
 /// `set_value` with the value written pretty, indented like the member it replaces (or the member's line).
 pub fn set_value_pretty(src: &str, path: &[&str], value: &Value) -> Result<String> {
+    // a UTF-8 byte order mark before the object (a file some editors save so; Node reads it): kept as it is
+    if let Some(rest) = src.strip_prefix('\u{feff}') {
+        return Ok(format!("\u{feff}{}", set_value_pretty(rest, path, value)?));
+    }
     const MARK: &str = "\u{1}bitx-pretty\u{1}";
     let out = set_value(src, path, &Value::String(MARK.into()))?;
     let marked = serde_json::to_string(MARK)?;
@@ -328,6 +336,12 @@ fn line_indent(src: &str, i: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_byte_order_mark_is_kept() {
+        let out = super::set_value("\u{feff}{\"name\": \"a\"}", &["version"], &serde_json::json!("1.0.1")).unwrap();
+        assert!(out.starts_with('\u{feff}') && out.contains("\"version\""), "{out}");
+    }
+
 
     #[test]
     fn set_value_pretty_indents() {
