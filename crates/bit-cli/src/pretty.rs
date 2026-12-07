@@ -65,7 +65,7 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 }
 
 pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, opts: &Options, st: &Style) -> String {
-    render_unchecked(report, workspace_name, elapsed, opts, st, &Unchecked { ids: &std::collections::BTreeSet::new(), refresh: None })
+    render_unchecked(report, workspace_name, elapsed, opts, st, &Unchecked { ids: &std::collections::BTreeSet::new(), refresh: None, judging: false })
 }
 
 /// The components whose API verdicts are syntax's, the workspace's TypeScript yet to judge them (`with_cached_api`'s
@@ -73,6 +73,9 @@ pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, op
 pub struct Unchecked<'a> {
     pub ids: &'a std::collections::BTreeSet<ComponentId>,
     pub refresh: Option<&'a crate::api_refresh::Refresh>,
+    /// `ids` are being judged by TypeScript in this process (Windows' live status, `api_refresh::SUPPORTED` false):
+    /// "checking API…" where their verdict will be, as before the background refresh
+    pub judging: bool,
 }
 
 /// `render`, the verdicts that may change once TypeScript judges them (`unchecked`) marked so - "(checking types…)"
@@ -192,7 +195,7 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
         &mut out,
         "CHANGED",
         changed.len(),
-        match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review")), on_lane) {
+        match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review") || (unchecked.judging && unchecked.ids.contains(&s.id))), on_lane) {
             (true, false) => bit_core::cmds!("{BIT} api --diff · {BIT} diff · {BIT} tag"),
             (true, true) => bit_core::cmds!("{BIT} api --diff · {BIT} diff · {BIT} snap"),
             (false, false) => bit_core::cmds!("{BIT} diff · {BIT} tag"),
@@ -203,7 +206,8 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
             .map(|s| {
                 // the API verdict first: what the change means for consumers, then what changed
                 // (syntax's verdict, TypeScript yet to judge it: it may change - said)
-                let hint = if unchecked.ids.contains(&s.id) && api_of(s) != Some("major") {
+                let judging = unchecked.judging && unchecked.ids.contains(&s.id);
+                let hint = if !unchecked.judging && unchecked.ids.contains(&s.id) && api_of(s) != Some("major") {
                     let hint = match unchecked.refresh {
                         Some(r) if r.covered.contains(&s.id.to_string()) => "(checking types…)",
                         // (a refresh started earlier is running and doesn't cover it: a later status judges it)
@@ -216,12 +220,15 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
                 };
                 let verdict = match api_of(s) {
                     Some("major") => format!("{} ", st.red("⚠ breaking ·")),
+                    _ if judging => format!("{} ", st.dim("checking API… ·")),
+                    Some("review") if hint.is_empty() => format!("{} ", st.yellow("? api review ·")),
                     Some("review") => format!("{}{hint} {} ", st.yellow("? api review"), st.yellow("·")),
+                    Some("minor") if hint.is_empty() => format!("{} ", st.green("+ api feature ·")),
                     Some("minor") => format!("{}{hint} {} ", st.green("+ api feature"), st.green("·")),
                     _ => String::new(),
                 };
                 // an API change that's safe for consumers: still a change to its API, so it's shown (after what changed)
-                let compatible = api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
+                let compatible = !judging && api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
                 let compatible = if compatible { format!(" {}", st.dim("· api compatible")) } else { String::new() };
                 row(st.yellow("●"), &s.id, format!("{verdict}{}{compatible}", st.dim(&modified_summary(s, opts.verbose))))
             })
@@ -634,3 +641,25 @@ pub fn one_line_reason(e: &str) -> String {
     e.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The verdicts of the components TypeScript judged after the status was shown (Windows' live status: `judging`), as
+/// rows under it - for a terminal the status no longer fits in, where it can't be redrawn in place.
+#[cfg(windows)]
+pub fn judged_rows(report: &StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &Style) -> String {
+    let scopes: std::collections::BTreeSet<&str> = report.components.iter().map(|s| s.id.scope.as_str()).collect();
+    let common = (scopes.len() == 1).then(|| scopes.iter().next().map(|s| s.to_string())).flatten();
+    let name = |id: &ComponentId| if common.as_deref() == Some(id.scope.as_str()) { id.name.clone() } else { id.to_string() };
+    let mut out = format!("\n {}\n", st.bold("API"));
+    for id in judging {
+        let changes = report.api.as_ref().and_then(|a| a.get(id));
+        let verdict = match changes.map(|c| bit_core::api::bump(c)) {
+            Some("major") => st.red("⚠ breaking"),
+            Some("review") => st.yellow("? api review"),
+            Some("minor") => st.green("+ api feature"),
+            Some(_) if changes.is_some_and(|c| !c.is_empty()) => st.dim("api compatible"),
+            Some(_) => st.dim("no api change"),
+            None => st.yellow("API not checked"),
+        };
+        out.push_str(&format!("   {} {}  {verdict}\n", st.yellow("●"), name(id)));
+    }
+    out
+}

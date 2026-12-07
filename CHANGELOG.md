@@ -16,8 +16,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   or a CI provider's own variable) or under `BITX_NO_BACKGROUND=1`. In `--json`, a verdict TypeScript hasn't checked
   yet keeps syntax's value (often `"review"`, and always so in CI unless the cache already has the verdict), and its
   `api` object gains `"typesChecked": false`; the existing fields are unchanged. `tag`, `snap`, `ci`, `api --diff`
-  and `impact` still run TypeScript, so bumps are unchanged. On Windows, `status` still runs TypeScript itself, as
-  before. `BITX_STATUS_LIVE` is gone: `status` prints once, with its verdicts.
+  and `impact` still run TypeScript, so bumps are unchanged. `BITX_STATUS_LIVE` no longer applies there: `status`
+  prints once, with its verdicts. On Windows, `status` is unchanged: it still runs TypeScript itself.
 - `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
   so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
   login. Before, `whoami` still reported you as logged in right after `logout`.

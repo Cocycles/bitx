@@ -22,6 +22,36 @@ fn exit_for_issues(fail: bool) -> Result<()> {
     Ok(())
 }
 
+/// Windows (no background refresh yet): whether `bitx status` shows itself at once and the API verdicts the
+/// workspace's TypeScript gives once they're ready (a terminal), or everything together (redirected, `--json`).
+/// `BITX_STATUS_LIVE=1`/`0` forces it on or off.
+#[cfg(windows)]
+fn live_status() -> bool {
+    use std::io::IsTerminal;
+    match std::env::var("BITX_STATUS_LIVE").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => std::io::stdout().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
+    }
+}
+
+/// What replaces the status a terminal was shown before TypeScript judged `judging` (`before`) with the complete one
+/// (`after`): redrawn in place when all of it is still on screen - moved up over it and cleared - else the verdicts
+/// as rows below it. Nothing when they didn't change it.
+#[cfg(windows)]
+fn redraw(before: &str, after: &str, report: &bit_core::status::StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &crate::pretty::Style) -> String {
+    if before == after {
+        return String::new();
+    }
+    let lines = before.matches('\n').count();
+    // (every line within the terminal's width - none wrapped - and all of them below its top)
+    let fits = terminal_size::terminal_size().is_some_and(|(w, h)| w.0 as usize >= st.width && lines < h.0 as usize);
+    if fits && lines > 0 {
+        return format!("\x1b[{lines}A\x1b[J{after}");
+    }
+    crate::pretty::judged_rows(report, judging, st)
+}
+
 /// legacy's default lane id (consumer.getDefaultLaneId: `LaneId.from('main', scope.name)`): the local scope's
 /// scope.json name, then `/main`; a bare `main` when there's no name (LaneId.toString without a scope).
 fn default_lane_id(ws: &Workspace) -> String {
@@ -66,13 +96,35 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     // TypeScript's verdicts from the cache, syntax's where it has none - status never waits for TypeScript - and those
     // judged in the background for the next status (`api_refresh`)
     let mut pending = std::collections::BTreeSet::new();
+    // (where the background refresh isn't supported yet - Windows: TypeScript judges here, as before - a terminal
+    // shown the status at once, the verdicts added when they're ready)
+    #[cfg(windows)]
+    let mut shown: Option<(String, std::collections::BTreeSet<ComponentId>)> = None;
     if !classic && crate::api_refresh::SUPPORTED {
         let (r, p) = report.with_cached_api(&ws);
         report = r;
         pending = p;
     } else if !classic {
-        // (where the background refresh isn't supported yet - Windows: TypeScript judges here, as before)
-        report = report.with_judged_api(&ws);
+        #[cfg(windows)]
+        {
+            if !as_json && !ws.is_manifest_mode() && live_status() {
+                let st = crate::pretty::Style::detect();
+                report = report.with_judged_api_live(&ws, &mut |standing, judging| {
+                    use std::io::Write;
+                    let unchecked = crate::pretty::Unchecked { ids: judging, refresh: None, judging: true };
+                    let text = crate::pretty::render_unchecked(standing, &name, started.elapsed(), &opts, &st, &unchecked);
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                    shown = Some((text, judging.clone()));
+                });
+            } else {
+                report = report.with_judged_api(&ws);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            report = report.with_judged_api(&ws);
+        }
     }
     let refresh = crate::api_refresh::spawn(&ws, &pending);
     let elapsed = started.elapsed();
@@ -88,8 +140,14 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
             return exit_for_issues(fail);
         }
-        let unchecked = crate::pretty::Unchecked { ids: &pending, refresh: refresh.as_ref() };
-        print!("{}", crate::pretty::render_unchecked(&report, &name, elapsed, &opts, &st, &unchecked));
+        let unchecked = crate::pretty::Unchecked { ids: &pending, refresh: refresh.as_ref(), judging: false };
+        let text = crate::pretty::render_unchecked(&report, &name, elapsed, &opts, &st, &unchecked);
+        #[cfg(windows)]
+        if let Some((before, judging)) = shown {
+            print!("{}", redraw(&before, &text, &report, &judging, &st));
+            return exit_for_issues(fail);
+        }
+        print!("{text}");
         return exit_for_issues(fail);
     }
     let c = &report.components;
@@ -155,8 +213,12 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                 let mut d = json!({"id": s.id.to_string(), "files": s.file_changes.iter().map(change_str).collect::<Vec<_>>(), "reasons": s.modified_reasons});
                 // the API change: its bump and each change with its verdict
                 if let Some(api) = report.api.as_ref().and_then(|a| a.get(&s.id)) {
-                    // (typesChecked false: syntax's verdicts, TypeScript yet to judge them - they may change)
-                    d["api"] = json!({ "bump": bit_core::api::bump(api), "changes": api, "typesChecked": !pending.contains(&s.id) });
+                    d["api"] = json!({ "bump": bit_core::api::bump(api), "changes": api });
+                    // (typesChecked false: syntax's verdicts, TypeScript yet to judge them - they may change; not on
+                    // Windows yet, where status judges them itself, as before)
+                    if crate::api_refresh::SUPPORTED {
+                        d["api"]["typesChecked"] = json!(!pending.contains(&s.id));
+                    }
                 }
                 d
             }).collect::<Vec<_>>(),

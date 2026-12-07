@@ -194,7 +194,7 @@ fn json_shows_the_cached_verdict_in_the_same_shape() {
 }
 
 /// Windows: the background refresh isn't used yet - status judges with TypeScript itself, as before: TypeScript's
-/// verdict at once, no "checking types" hint, `typesChecked` true.
+/// verdict at once, no "checking types" hint, no `typesChecked` field (the JSON as before).
 #[test]
 #[cfg(windows)]
 fn windows_status_judges_with_typescript_inline() {
@@ -204,5 +204,5 @@ fn windows_status_judges_with_typescript_inline() {
     let v = h.status();
     let card = v["modifiedDetails"].as_array().unwrap().iter().find(|d| d["id"] == "my-scope/card").cloned().unwrap_or_else(|| panic!("{v}"));
     assert_eq!(card["api"]["bump"], "major", "{card}");
-    assert_eq!(card["api"]["typesChecked"], true, "{card}");
+    assert!(card["api"].get("typesChecked").is_none(), "{card}");
 }

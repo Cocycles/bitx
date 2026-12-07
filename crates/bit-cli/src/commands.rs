@@ -1488,7 +1488,7 @@ enum Cmd {
     /// Show workspace component status
     #[command(
         alias = "s",
-        after_help = "Environment:\n  BITX_NO_CACHE=1       don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_NO_BACKGROUND=1  don't judge the API verdicts the cache lacks with TypeScript in the background (never in CI)"
+        after_help = "Environment:\n  BITX_NO_CACHE=1       don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_NO_BACKGROUND=1  macOS, Linux: don't judge the API verdicts the cache lacks with TypeScript in the background (never in CI)\n  BITX_STATUS_LIVE=0    Windows: in a terminal, print once with the API verdicts instead of adding them when they're ready"
     )]
     Status {
         /// output JSON

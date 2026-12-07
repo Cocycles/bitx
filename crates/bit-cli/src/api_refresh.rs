@@ -105,7 +105,8 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
         drop(lock);
         cmd.stdin(Stdio::null());
     }
-    crate::background::detach(&mut cmd);
+    #[cfg(windows)]
+    detach(&mut cmd);
     match cmd.spawn() {
         #[allow(unused_mut)]
         Ok(mut child) => {
@@ -120,6 +121,35 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
             bit_core::progress::log(&format!("status: the API verdicts' background refresh couldn't start: {e}"));
             let _ = std::fs::remove_file(&ids_file);
             none()
+        }
+    }
+}
+
+/// On Windows, the refresh detached from this status (only here: `SUPPORTED` is false there until it's verified on a
+/// Windows runner, and other background work keeps `crate::background`'s spawn): a console of its own, hidden
+/// (`CREATE_NO_WINDOW`: node shares it instead of opening a window, as it would under `DETACHED_PROCESS`), its own
+/// process group, and none of this process's standard handles inherited - a caller reading status's output through a
+/// pipe (`execSync('bitx status --json')`) would otherwise wait for the refresh to end too. (Children started later
+/// still get them: std duplicates an inherited handle for each child.)
+#[cfg(windows)]
+fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    type Handle = *mut core::ffi::c_void;
+    extern "system" {
+        fn GetStdHandle(which: u32) -> Handle;
+        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    }
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    for which in [-10i32, -11, -12] {
+        unsafe {
+            let h = GetStdHandle(which as u32);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
         }
     }
 }
