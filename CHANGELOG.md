@@ -8,6 +8,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
+  so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
+  login. Before, `whoami` still reported you as logged in right after `logout`.
 - `start` listens on every interface, as legacy's UI server does, instead of 127.0.0.1 only. Inside a container or a
   cloud workspace the UI couldn't be reached through the published port or the workspace's proxy.
 - `impact --repo` reports far fewer false breaks on a change that moves a type's members into bases (measured on
