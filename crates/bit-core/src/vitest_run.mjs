@@ -19,7 +19,14 @@ const viteExports = JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'
 const viteEntry = typeof viteExports === 'string' ? viteExports : viteExports.import?.default || viteExports.import || viteExports.default;
 const { mergeConfig, loadConfigFromFile } = await importFrom(viteDir, viteEntry);
 
+// JSX compiled with React's automatic runtime, whatever the repo's own tsconfig says: a Next.js app's root tsconfig
+// keeps JSX as written ("jsx": "preserve", for Next's compiler), and Vite reads it for every file under it - the
+// components' spec files included ("Unexpected JSX expression"). The env's config, merged over this, still decides.
+const viteMajor = Number(JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'), 'utf8')).version.split('.')[0]);
+const jsx = viteMajor >= 8 ? { oxc: { jsx: { runtime: 'automatic' } } } : { esbuild: { jsx: 'automatic' } };
+
 const base = {
+  ...jsx,
   root: wsRoot,
   configFile: false,
   envFile: false,

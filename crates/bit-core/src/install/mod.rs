@@ -4730,6 +4730,9 @@ pub(crate) enum OwnLayout<'a> {
 }
 
 fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, node: &str, layout: &OwnLayout) -> Result<bool> {
+    if is_root_dir(c) {
+        return Ok(false);
+    }
     let dir = ws_root.join(&c.root_dir);
     let at = dir.join("node_modules").join(name);
     let target = match layout {
@@ -4886,7 +4889,19 @@ fn installed_version_at(dir: &Path) -> Option<String> {
 /// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
 /// hoisted layout, a copy it placed there goes with the record of them (OWN_COPIES, after linking). Whether the dir's
 /// went.
+/// The component at the workspace's root (a single-package repo's app, kept as a component when a second one is
+/// created): it has no folder of its own - its node_modules is the workspace's, whose links are the root's (the root
+/// package.json's versions). No own-version rule links or unlinks there: an unlink would take the root's own link
+/// (react, next) away.
+fn is_root_dir(c: &WsComponent) -> bool {
+    let d = c.root_dir.to_string();
+    d.is_empty() || d == "."
+}
+
 fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, layout: &OwnLayout) -> bool {
+    if is_root_dir(c) {
+        return false;
+    }
     crate::platform::remove_link(&nm.join(&c.package_name).join("node_modules").join(name));
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
     // (hoisted: a copy this install placed earlier, by another rule, goes now - out of the placed ones, so the record
