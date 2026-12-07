@@ -984,26 +984,37 @@ pub(crate) fn merge_versions(ws: &Workspace, remote: &Remote, targets: &[(Compon
 /// local one - its heads where the local lane is behind (the workspace then shows them outdated), diverged ones left
 /// for a merge (pending merge) - and the remote refs updated. Nothing is written to the workspace. The moves.
 pub fn sync_current_lane(ws: &Workspace, remote: &Remote) -> Result<Vec<(ComponentId, String)>> {
+    sync_current_lane_fetched(ws, remote).map(|(moves, _)| moves)
+}
+
+/// [`sync_current_lane`], with the remote lane as it was fetched (None: no exported lane to fetch) - its components
+/// came with it at their remote lane heads, so a caller refreshing heads needn't ask for them again.
+pub fn sync_current_lane_fetched(ws: &Workspace, remote: &Remote) -> Result<(Vec<(ComponentId, String)>, Option<crate::import::FetchedLane>)> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
-    let Some(id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok(Vec::new()) };
+    let Some(id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok((Vec::new(), None)) };
     // an exported lane the local scope lost (a scope re-created): fetched and registered again, as it is remotely
     if Lane::load(&repo, &id)?.is_none() && bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false) {
         let fetched = crate::import::fetch_lane(&repo, remote, &id, false, true)?;
         crate::import::register_lane(&repo, &id, &fetched.hash, &fetched.components)?;
         let (path, content) = remote_lane_refs(&repo, &id, &fetched.components)?;
         fs::write(path, content)?;
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Some(fetched)));
     }
-    sync_lane(&repo, remote, &id)
+    sync_lane_fetched(&repo, remote, &id)
 }
 
 /// The exported local lane `id` fast-forwarded to the remote lane's heads where it's behind (diverged components
 /// left for a merge), its hidden updateDependents and remote refs updated. The moves.
 pub(crate) fn sync_lane(repo: &Repository, remote: &Remote, id: &LaneId) -> Result<Vec<(ComponentId, String)>> {
-    let Some(mut lane) = Lane::load(repo, id)? else { return Ok(Vec::new()) };
+    sync_lane_fetched(repo, remote, id).map(|(moves, _)| moves)
+}
+
+/// [`sync_lane`], with the remote lane as fetched (None: the lane isn't exported).
+fn sync_lane_fetched(repo: &Repository, remote: &Remote, id: &LaneId) -> Result<(Vec<(ComponentId, String)>, Option<crate::import::FetchedLane>)> {
+    let Some(mut lane) = Lane::load(repo, id)? else { return Ok((Vec::new(), None)) };
     if lane.is_new {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let fetched = crate::import::fetch_lane(repo, remote, id, false, false)?;
     let mut report = CheckoutReport::default();
@@ -1020,7 +1031,7 @@ pub(crate) fn sync_lane(repo: &Repository, remote: &Remote, id: &LaneId) -> Resu
     let (path, content) = remote_lane_refs(repo, id, &fetched.components)?;
     txn.file(path, content);
     txn.commit(repo)?;
-    Ok(moves)
+    Ok((moves, Some(fetched)))
 }
 
 /// The local Lane with the remote lane's hidden updateDependents (Ripple owns them: the remote's are current - a

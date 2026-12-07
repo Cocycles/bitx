@@ -294,6 +294,9 @@ pub struct Remote {
     /// how long a hedged request (`fetch_direct_hedged`) waits for the scope before asking the importer too
     /// (BITX_IMPORTER_HEDGE_MS, `bitx.importerHedgeMs` in the config; 5 s)
     hedge_after: Duration,
+    /// a background refresh that must never stall the command ([`Remote::quick`]): connecting is bounded, and a
+    /// remote that can't be reached isn't asked again (no retries of a scope lookup or of a fetch at a cached URL)
+    quick: bool,
 }
 
 impl Remote {
@@ -320,7 +323,26 @@ impl Remote {
             (std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{symphony}/importer/api/fetch")), agent)
         });
         let hedge_after = std::env::var("BITX_IMPORTER_HEDGE_MS").ok().or_else(|| cfg.get("bitx.importerHedgeMs")).and_then(|v| v.trim().parse::<u64>().ok()).map_or(Duration::from_secs(5), Duration::from_millis);
-        Self { agent, token: cfg.token(), symphony, scope_urls: Mutex::new(HashMap::new()), importer, importer_shadow, importer_down: std::sync::atomic::AtomicBool::new(false), importer_gaps: Mutex::new(Default::default()), absent_objects: Mutex::new(Default::default()), file_remotes: crate::file_remote::remotes(), http_remotes: crate::file_remote::http_remotes(), hedge_after }
+        Self { agent, token: cfg.token(), symphony, scope_urls: Mutex::new(HashMap::new()), importer, importer_shadow, importer_down: std::sync::atomic::AtomicBool::new(false), importer_gaps: Mutex::new(Default::default()), absent_objects: Mutex::new(Default::default()), file_remotes: crate::file_remote::remotes(), http_remotes: crate::file_remote::http_remotes(), hedge_after, quick: false }
+    }
+
+    /// A remote for a refresh that must never stall the command (install's head refresh): resolving and connecting
+    /// bounded (`BITX_REMOTE_CONNECT_TIMEOUT`, seconds; 4), an answer due within a minute, and a remote that can't be
+    /// reached failing at once - no retried scope lookup, no second try at a cached scope URL (it's forgotten, so the
+    /// next command looks it up again). A blackholed remote costs the connect timeout, once.
+    pub fn quick() -> Self {
+        let connect = std::env::var("BITX_REMOTE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).map_or(Duration::from_secs(4), Duration::from_secs_f64);
+        let mut r = Self::new();
+        r.agent = crate::platform::http_config()
+            .timeout_resolve(Some(connect))
+            .timeout_connect(Some(connect))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_global(Some(Duration::from_secs(300)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        r.quick = true;
+        r
     }
 
     /// A copy with this one's settings, sharing its connections: for a request on a thread that may outlive the
@@ -340,6 +362,7 @@ impl Remote {
             file_remotes: self.file_remotes.clone(),
             http_remotes: self.http_remotes.clone(),
             hedge_after: self.hedge_after,
+            quick: self.quick,
         }
     }
 
@@ -667,7 +690,13 @@ impl Remote {
                     return Ok(url);
                 }
                 Err(e) => {
+                    // (quick: a network failure isn't retried - offline, three tries only triple the wait)
+                    // (but a first connect timeout is tried once more: it may be a single dropped packet)
+                    let give_up = self.quick && network_error(&e) && !(attempt == 0 && matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect)));
                     last_err = Some(e);
+                    if give_up {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
                 }
             }
@@ -676,8 +705,13 @@ impl Remote {
         // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
         // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
         if network_error(&e) {
-            let host = self.symphony.split("://").nth(1).unwrap_or(&self.symphony).split('/').next().unwrap_or_default().to_string();
-            return Err(anyhow::Error::new(Unreachable(format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({e})"))));
+            let host = url_host(&self.symphony);
+            let msg = format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({e})");
+            // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
+            if connect_failure(&e) {
+                return Err(anyhow::Error::new(HostUnreachable { host: format!("lookup:{host}"), msg }));
+            }
+            return Err(anyhow::Error::new(Unreachable(msg)));
         }
         Err(anyhow!("resolving scope \"{scope}\": {e}"))
     }
@@ -862,6 +896,28 @@ impl Remote {
             return crate::file_remote::fetch(dir, scope, ids, &options);
         }
         match self.fetch_once(scope, ids, options.clone()) {
+            // (quick: an unreachable remote isn't asked again - the cached URL is forgotten for the next command -
+            // except once after a connect timeout, which may be a single dropped packet)
+            Err(e) if self.quick && is_unreachable(&e) => {
+                let e = if e.chain().any(|c| c.downcast_ref::<ureq::Error>().is_some_and(|u| matches!(u, ureq::Error::Timeout(ureq::Timeout::Connect)))) {
+                    match self.fetch_once(scope, ids, options) {
+                        Ok(r) => return Ok(r),
+                        Err(again) => again,
+                    }
+                } else {
+                    e
+                };
+                if format!("{e:#}").contains("fetching from") {
+                    // the host it couldn't connect to, named before its URL is forgotten: each bit.cloud scope has a
+                    // host of its own, and a caller dropping that host's other requests mustn't drop the lookup's
+                    let host = self.endpoint_of(scope);
+                    self.forget_scope_url(scope);
+                    if let Some(host) = host.filter(|_| e.chain().any(|c| c.downcast_ref::<ureq::Error>().is_some_and(connect_failure))) {
+                        return Err(anyhow::Error::new(HostUnreachable { host, msg: format!("{e:#}") }));
+                    }
+                }
+                Err(e)
+            }
             Err(e) if format!("{e:#}").contains("fetching from") => {
                 self.forget_scope_url(scope);
                 self.fetch_once(scope, ids, options)
@@ -1404,7 +1460,66 @@ fn network_error(e: &ureq::Error) -> bool {
 /// Whether a remote request failed because the remote couldn't be reached (the network, DNS, a timeout) - asking it
 /// again soon would fail the same way - rather than because of what it answered (an error, a "not found").
 pub fn is_unreachable(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<Unreachable>().is_some() || c.downcast_ref::<ureq::Error>().is_some_and(network_error) || c.downcast_ref::<std::io::Error>().is_some())
+    e.chain().any(|c| c.downcast_ref::<Unreachable>().is_some() || c.downcast_ref::<HostUnreachable>().is_some() || c.downcast_ref::<ureq::Error>().is_some_and(network_error) || c.downcast_ref::<std::io::Error>().is_some())
+}
+
+/// A host that couldn't be connected to at all (no DNS, no route, refused, the connection timed out): `host` names it
+/// (`lookup:<host>` for bit.cloud's scope lookup).
+#[derive(Debug)]
+pub struct HostUnreachable {
+    pub host: String,
+    pub msg: String,
+}
+impl std::fmt::Display for HostUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for HostUnreachable {}
+
+/// Connecting failed - the name didn't resolve, no route, refused, or the connection (not an answer) timed out - as
+/// opposed to a slow or broken answer, or a local I/O error.
+fn connect_failure(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
+        ureq::Error::Io(io) => matches!(io.kind(), ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown),
+        _ => false,
+    }
+}
+
+/// The host part of a URL (`https://host:port/path` → `host:port`).
+fn url_host(url: &str) -> String {
+    url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default().to_string()
+}
+
+impl Remote {
+    /// The host `scope`'s requests go to as far as known without asking anything (a scope server the workspace
+    /// names, a URL looked up before) - else bit.cloud's lookup host (`lookup:<host>`), which a request asks first.
+    /// None: a scope directory (never a host).
+    pub fn endpoint_of(&self, scope: &str) -> Option<String> {
+        if self.file_remotes.contains_key(scope) {
+            return None;
+        }
+        if let Some(u) = self.http_remotes.get(scope).cloned().or_else(|| self.scope_urls.lock().unwrap().get(scope).cloned()).or_else(|| disk_scope_url(scope)) {
+            return Some(url_host(&u));
+        }
+        Some(format!("lookup:{}", url_host(&self.symphony)))
+    }
+
+    /// When `e` (a request to `scope`) failed connecting to a host, that host ([`Remote::endpoint_of`]'s form): its
+    /// other requests would fail the same way. None: anything else - a slow or broken answer, a refusal, a local error
+    /// - which is that request's alone.
+    pub fn unreachable_host(&self, scope: &str, e: &anyhow::Error) -> Option<String> {
+        if let Some(h) = e.chain().find_map(|c| c.downcast_ref::<HostUnreachable>()) {
+            return Some(h.host.clone());
+        }
+        if e.chain().any(|c| c.downcast_ref::<ureq::Error>().is_some_and(connect_failure)) {
+            return self.endpoint_of(scope);
+        }
+        None
+    }
 }
 
 /// An importer answer missing something asked for (not a broken answer)
@@ -1567,6 +1682,10 @@ fn disk_scope_url(scope: &str) -> Option<String> {
 }
 
 fn save_scope_url(scope: &str, url: Option<&str>) {
+    // (unit tests never touch the user's cache)
+    if cfg!(test) {
+        return;
+    }
     let path = scope_url_cache_path();
     let mut v: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
     let Some(obj) = v.as_object_mut() else { return };
@@ -1628,7 +1747,26 @@ mod push_retry_tests {
             file_remotes: HashMap::new(),
             http_remotes: HashMap::new(),
             hedge_after: Duration::from_secs(5),
+            quick: false,
         }
+    }
+
+    /// A quick refresh that can't connect to a scope's own host (each bit.cloud scope has one) names that host -
+    /// not bit.cloud's lookup - even though the scope's cached URL is forgotten: the other scopes' lookups go on.
+    #[test]
+    fn a_dead_scope_host_is_named_not_the_lookup() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut r = remote_at("http://127.0.0.1:1".into());
+        r.quick = true;
+        r.scope_urls.lock().unwrap().insert("org.dead".into(), format!("http://127.0.0.1:{port}"));
+        let Err(e) = r.fetch_direct("org.dead", &["org.dead/comp".into()], json!({ "type": "component" })) else { panic!("a dead host answered") };
+        assert_eq!(r.unreachable_host("org.dead", &e).as_deref(), Some(format!("127.0.0.1:{port}").as_str()), "{e:#}");
+        // (its URL forgotten: the next command looks it up again)
+        assert!(r.scope_urls.lock().unwrap().get("org.dead").is_none());
+        // another, uncached scope still goes to the lookup, which isn't down
+        assert_eq!(r.endpoint_of("org.other").as_deref(), Some("lookup:127.0.0.1:1"));
     }
 
     /// reads one request (headers + content-length body) and answers it

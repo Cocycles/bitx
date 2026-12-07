@@ -57,6 +57,26 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - An interface removed while the const of its name stays is a breaking removal, and a public const beside an
   `@internal` interface of its name is compared as public API. An `Error` subclass's `cause` (lib es2022) removed
   stays breaking.
+- `install` refreshes the workspace components' remote heads first, as legacy's does (`importCurrentObjects`): a
+  workspace whose local scope was behind its remote (a clone at 0.0.1 while 0.0.2 was exported elsewhere) showed
+  nothing outdated, and `snap` went on top of the old version, forking the component's history. `status` now lists
+  them as outdated, and `snap` and `tag` refuse with legacy's messages ("this version started from an older version
+  … please run "bitx checkout head"" for a snap, "current version 0.0.1 is older than the latest 0.0.2" for a tag,
+  and for a soft tag on a lane, against the lane's head, as legacy). The refresh is lean, as legacy's: each
+  component is asked for with the head its remote ref has, and a scope answers nothing for those that didn't move
+  (an install with nothing new fetches no objects); a lane's components come with the lane. It never stalls the
+  install: connecting is bounded, a remote that can't be reached is said once and skipped, and a scope that denies
+  access (or a component deleted there) doesn't keep the others from coming. `install --skip-import` skips it.
+- `snap` no longer hangs offline asking envs for their build tasks: Bit's runtime installed an env's scope capsule,
+  which never ended without a network (0% CPU, no error, and a killed probe was started again for the rest).
+  Offline (the registries unreachable, through the configured proxy when there is one), a capsule that isn't
+  installed yet isn't installed. A probe that sits idle - no answer, no output, no CPU - for 15 minutes (3 offline;
+  `BITX_ENV_PROBE_TIMEOUT`, `0` waits) is stopped with every process it started, and isn't started again for the
+  envs it didn't answer; a probe that crashes still is. Ctrl-C stops a probe and everything it started.
+- `snap` and `tag` never record another env's build data: when an env can't be asked at all (offline, or its probe
+  stopped), a component whose previous version recorded exactly that env keeps that version's build plan (said),
+  and any other - a new component, a changed env - refuses the snap ("env X couldn't be loaded offline … connect and
+  retry"), as legacy fails to load the env.
 
 ## [0.1.0-alpha.18] - 2026-12-06
 
