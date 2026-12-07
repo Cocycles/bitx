@@ -849,11 +849,32 @@ impl Previews {
                 };
                 let pkg = crate::deps::detect::component_package_name(&c.id);
                 rels.into_iter()
-                    .map(|r| {
-                        let file = self.root.join("node_modules").join(&pkg).join("dist").join(dist_path(r));
+                    .filter_map(|r| {
+                        let compiled = self.root.join("node_modules").join(&pkg).join("dist").join(dist_path(r));
+                        let readme = prefix == "overview" && r == crate::previews::README_DOCS;
+                        // a package with its own build script (a Next.js app) isn't compiled by bitx: no dist. Its README
+                        // goes where the compiled one would be (the preview's loaders take dist's files) - in bitx's own
+                        // package folder, never through a dist linked to the repo's own output; other docs without a
+                        // compiled file are left out
+                        let file = if compiled.exists() {
+                            compiled
+                        } else {
+                            if !readme {
+                                return None;
+                            }
+                            let src = c.root_dir.as_ref().map(|d| self.root.join(d).join(r)).filter(|p| p.is_file())?;
+                            let pkg_dir = self.root.join("node_modules").join(&pkg);
+                            let real = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+                            if !real(&pkg_dir) || std::fs::symlink_metadata(pkg_dir.join("dist")).is_ok_and(|m| !m.is_dir()) {
+                                return None;
+                            }
+                            std::fs::create_dir_all(compiled.parent()?).ok()?;
+                            std::fs::copy(&src, &compiled).ok()?;
+                            compiled
+                        };
                         // a README as docs: without its title (the docs page shows the component's)
-                        let file = if prefix == "overview" && r == crate::previews::README_DOCS { crate::previews::readme_docs_file(&file) } else { file };
-                        file.to_string_lossy().into_owned()
+                        let file = if readme { crate::previews::readme_docs_file(&file) } else { file };
+                        Some(file.to_string_lossy().into_owned())
                     })
                     .collect()
             };
