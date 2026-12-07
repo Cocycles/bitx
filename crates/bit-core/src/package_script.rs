@@ -135,6 +135,9 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
             unsafe {
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
+            // (Windows: the whole tree - npm → cmd → node - not just the shell)
+            #[cfg(windows)]
+            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
             let _ = child.kill();
             let _ = child.wait();
             break None;
