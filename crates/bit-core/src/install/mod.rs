@@ -3102,7 +3102,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let forced_harmony = ws.config()?.is_some_and(|c| harmony_in_policy(&c));
     // a component's own version in its context (own_ctx): the variant built against its own peers, in the node's place
     let link_own_version = |ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, target: &Path| -> Result<bool> {
-        let node_path = target.parent().and_then(Path::parent);
+        // (`<store>/<node>/node_modules/<name>`, the name one or two parts: `@scope/name`)
+        let node_path = target.ancestors().nth(name.split('/').count() + 1);
         let variant = node_path.and_then(|p| p.file_name()).and_then(|d| own_ctx.get(&(c.root_dir.to_string(), d.to_string_lossy().to_string())));
         match (variant, node_path.and_then(Path::parent)) {
             (Some(v), Some(store)) => link_own_version(ws_root, nm, forced_harmony, c, name, &store.join(node_dir(v)).join("node_modules").join(name)),
