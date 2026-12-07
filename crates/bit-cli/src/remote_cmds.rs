@@ -995,6 +995,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.pnpm_lock_unsynced {
         println!(" {} pnpm-lock.yaml isn't updated by bitx: set \"lockfile\": \"pnpm\" in workspace.jsonc to keep it in sync, or delete it", st.yellow("⚠"));
     }
+    lifecycle_lines(&st, &r.lifecycle);
     let total = started.elapsed().as_millis();
     if r.up_to_date {
         println!(" {} {}  {}", st.green("✓"), st.bold("already up to date"), st.dim(&format!("{} packages · {} components · {}", thousands(r.packages), thousands(r.components_linked), duration(total))));
@@ -3258,4 +3259,24 @@ pub fn run_action(name: &str, remote_name: &str, options: Option<&str>) -> Resul
 /// downloads it)
 fn core_aspects_pending_note() -> &'static str {
     bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (~1 GB, once per machine)")
+}
+
+/// The workspace's own lifecycle scripts that ran (`postinstall`, `prepare` …): one line each; a failed one with the
+/// end of its output - the install stands
+fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRun]) {
+    for r in runs {
+        let what = format!("{} {}", r.dir, r.scripts.join(", "));
+        if r.ok {
+            println!(" {} ran {}  {}", st.green("✓"), what, st.dim(&duration(r.took.as_millis())));
+            continue;
+        }
+        println!(" {} {} failed", st.yellow("⚠"), what);
+        let lines: Vec<&str> = r.output.lines().collect();
+        for l in &lines[lines.len().saturating_sub(15)..] {
+            println!("     {}", st.dim(l));
+        }
+    }
+    if runs.iter().any(|r| !r.ok) {
+        println!("   {}", st.dim(bit_core::cmds!("the install itself is done; the scripts run again on the next {BIT} install (--ignore-scripts skips them)")));
+    }
 }

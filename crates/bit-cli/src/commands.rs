@@ -578,6 +578,9 @@ enum Cmd {
         /// don't fetch the objects of the versions .bitmap names that the local scope lacks (after a `git pull`)
         #[arg(long)]
         skip_import: bool,
+        /// don't run the workspace's own lifecycle scripts (its packages' postinstall, prepare …) after installing
+        #[arg(long)]
+        ignore_scripts: bool,
     },
     /// Remove packages from the workspace policy (workspace.jsonc), then install
     #[command(alias = "un")]
@@ -3415,7 +3418,8 @@ impl Cli {
             }
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
-            Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, .. } => {
+            Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
+                bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
                 // legacy's install imports first: the versions a `git pull` brought into .bitmap (CI's merge commit)
                 if !skip_import {
                     crate::remote_cmds::fetch_bitmap_objects();
