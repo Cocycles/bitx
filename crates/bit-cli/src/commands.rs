@@ -575,7 +575,8 @@ enum Cmd {
         /// DEPRECATED in legacy (it's the default): accepted
         #[arg(long, hide = true)]
         update_existing: bool,
-        /// don't fetch the objects of the versions .bitmap names that the local scope lacks (after a `git pull`)
+        /// don't import the workspace components' objects first (their remote heads, and the versions .bitmap names that
+        /// the local scope lacks after a `git pull`)
         #[arg(long)]
         skip_import: bool,
     },
@@ -3416,25 +3417,31 @@ impl Cli {
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, .. } => {
-                // legacy's install imports first: the versions a `git pull` brought into .bitmap (CI's merge commit)
-                if !skip_import {
-                    crate::remote_cmds::fetch_bitmap_objects();
+                // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
+                // the versions a `git pull` brought into .bitmap (CI's merge commit) - the heads' requests running
+                // while the packages install, what they brought written after
+                let refresh = (!skip_import).then(crate::remote_cmds::import_current_objects_start);
+                let installed = (|| -> Result<()> {
+                    if !allow_scripts.is_empty() || !disallow_scripts.is_empty() {
+                        let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+                        bit_core::deps_cmd::set_allow_scripts(&ws, &allow_scripts, &disallow_scripts)?;
+                    }
+                    if !packages.is_empty() {
+                        crate::remote_cmds::add_packages(&packages, lifecycle == "peer", &save_prefix)?;
+                    }
+                    if lockfile_only {
+                        let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+                        let r = bit_core::install::install_lockfile_only(&ws, &bit_core::remote::Remote::new())?;
+                        println!(" ✓ resolved {} packages · bit.lock {}", r.packages, if r.lock_written { "written" } else { "up to date" });
+                        return Ok(());
+                    }
+                    let skipped = if add_missing_deps { crate::remote_cmds::add_missing_packages(&save_prefix, skip_unavailable)? } else { Vec::new() };
+                    crate::remote_cmds::install_prefetching(force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, &skipped)
+                })();
+                if let Some(r) = refresh {
+                    r.finish();
                 }
-                if !allow_scripts.is_empty() || !disallow_scripts.is_empty() {
-                    let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                    bit_core::deps_cmd::set_allow_scripts(&ws, &allow_scripts, &disallow_scripts)?;
-                }
-                if !packages.is_empty() {
-                    crate::remote_cmds::add_packages(&packages, lifecycle == "peer", &save_prefix)?;
-                }
-                if lockfile_only {
-                    let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
-                    let r = bit_core::install::install_lockfile_only(&ws, &bit_core::remote::Remote::new())?;
-                    println!(" ✓ resolved {} packages · bit.lock {}", r.packages, if r.lock_written { "written" } else { "up to date" });
-                    return Ok(());
-                }
-                let skipped = if add_missing_deps { crate::remote_cmds::add_missing_packages(&save_prefix, skip_unavailable)? } else { Vec::new() };
-                crate::remote_cmds::install_prefetching(force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, &skipped)
+                installed
             }
             Cmd::Uninstall { packages } => {
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;

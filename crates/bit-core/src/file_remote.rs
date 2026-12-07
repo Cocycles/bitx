@@ -202,6 +202,19 @@ pub fn fetch(dir: &Path, scope: &str, ids: &[String], options: &Value) -> Result
                     }
                     anyhow::bail!("component {id} was not found in {scope}");
                 };
+                // a delta request (legacy's fetchHeadIfLocalIsBehind: `returnNothingIfGivenVersionExists`, or the
+                // older `component-delta` type) names the head the client knows: nothing comes back when it's still
+                // the head (legacy pushComponentObjects' collectParentsUntil), else the component as at its head
+                let delta = options["returnNothingIfGivenVersionExists"] == true || options["type"] == "component-delta";
+                let version = if delta {
+                    let current = lane_heads.get(&id.to_string()).cloned().or_else(|| model.resolve(""));
+                    if current.as_deref().is_some_and(|c| c == version) {
+                        continue;
+                    }
+                    ""
+                } else {
+                    version
+                };
                 push(&id.object_hash(), &mut out)?;
                 let head = match lane_heads.get(&id.to_string()) {
                     Some(h) if version.is_empty() => Some(h.clone()),

@@ -302,7 +302,7 @@ pub fn current() -> Arc<NetworkState> {
     cur.get_or_insert_with(|| Arc::new(NetworkState { settings: Network::default(), agents: OnceLock::new() })).clone()
 }
 
-fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
+pub(crate) fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
     use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
     let b = TlsConfig::builder();
     if n.strict_ssl.as_ref().is_some_and(|(s, _)| !s) {
