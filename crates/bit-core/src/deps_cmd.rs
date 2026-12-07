@@ -583,8 +583,8 @@ pub struct FixReport {
 
 pub fn fix(ws: &Workspace, pattern: Option<&str>, dry_run: bool, prune: bool) -> Result<Vec<FixReport>> {
     use crate::workspace::manifest_deps as md;
-    if !ws.is_manifest_mode() {
-        bail!("`bitx deps fix` is for manifest mode: a .bitmap workspace's dependencies are computed from its imports and envs, never written into package.json files");
+    if !ws.reads_component_package_json() {
+        bail!("`bitx deps fix` is for components with their own package.json: manifest mode, or a .bitmap workspace with \"componentPackageJson\": true (teambit.workspace/workspace) - otherwise dependencies are computed from imports and envs, never written into package.json files");
     }
     let bitmap = ws.bitmap()?;
     let only: Option<Vec<ComponentId>> = match pattern {

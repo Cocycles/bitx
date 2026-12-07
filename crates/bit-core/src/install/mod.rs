@@ -1434,7 +1434,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // manifest mode: each component's package.json dependency fields as its imports and its env say (see
     // workspace::manifest_deps) - not in a frozen install (CI: nothing written) nor a pnpm workspace (its manifests are
     // pnpm's: reported above)
-    if ws.is_manifest_mode() && !frozen && !ws.root.join("pnpm-workspace.yaml").is_file() {
+    if ws.reads_component_package_json() && !frozen && !ws.root.join("pnpm-workspace.yaml").is_file() {
         report.added.extend(sync_manifest_deps(ws, &status_report, &comps, &resolved_now)?);
     }
     // overrides: every matching reference - in the stored graphs, bit.lock's packages, the roots - goes to
