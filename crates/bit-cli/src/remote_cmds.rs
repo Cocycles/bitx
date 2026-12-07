@@ -1958,7 +1958,8 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
     let file_scopes = bit_core::file_remote::remotes_at(&ws.root);
     let versions: Vec<(bit_core::models::ComponentId, String)> = snapped
         .iter()
-        .filter(|s| explicit || (!opts.skip_build && file_scopes.contains_key(&s.id.scope)))
+        // (a deletion has nothing to build)
+        .filter(|s| !s.removed && (explicit || (!opts.skip_build && file_scopes.contains_key(&s.id.scope))))
         .map(|s| (s.id.clone(), s.hash.clone()))
         .collect();
     if versions.is_empty() {
@@ -2154,7 +2155,7 @@ fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snappe
     println!(" {} {}  {}", st.green("✓"), st.bold(title), st.dim(&counts.join(" · ")));
     const SHOWN: usize = 12;
     for s in direct.iter().take(SHOWN) {
-        println!("   {} {}  {}", st.cyan("◆"), s.id, change(s));
+        println!("   {} {}  {}{}", st.cyan("◆"), s.id, change(s), if s.removed { st.dim(" (deleted)") } else { String::new() });
     }
     if direct.len() > SHOWN {
         println!("   {}", st.dim(&format!("… {} more changed", direct.len() - SHOWN)));

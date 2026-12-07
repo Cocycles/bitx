@@ -152,7 +152,8 @@ pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&
     if let Some(p) = pattern {
         return Ok((crate::defender::select(ws, Some(p), false)?, st.lane.clone()));
     }
-    let mut out: BTreeSet<ComponentId> = st.components.iter().filter(|c| c.is_new || c.is_modified()).map(|c| c.id.clone()).collect();
+    // (a deletion too: its dependents lose it)
+    let mut out: BTreeSet<ComponentId> = st.components.iter().filter(|c| c.is_new || c.is_modified() || c.pending_delete).map(|c| c.id.clone()).collect();
     out.extend(st.staged.iter().map(|s| s.id.clone()));
     if let Some(l) = &st.lane {
         let repo = crate::repo::Repository::open(&ws.scope_path)?;
@@ -515,6 +516,18 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     for id in &seed_ids {
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
         let (now_dir, before_dir) = (ws.root.join(e.root_dir()), tmp.join(e.root_dir()));
+        // deleted since base (its directory gone): its whole API is removed
+        if !now_dir.is_dir() {
+            if before_dir.is_dir() {
+                let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
+                let empty = crate::api::PackageApi { id: id.to_string(), ..Default::default() };
+                let changes = crate::api::package_diff(&before, &empty);
+                if !changes.is_empty() {
+                    api_changes.insert(id.to_string(), changes);
+                }
+            }
+            continue;
+        }
         let now = crate::api::package_api_in(&id.to_string(), &now_dir, &crate::api::entry_file_at(&now_dir, e.main_file(), &read_package_json(&now_dir)), &now_packages);
         if let Some(why) = crate::api::partial_reason(&now) {
             partial.insert(id.to_string(), why);

@@ -823,11 +823,14 @@ fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
         }
         md.push_str(&format!("| {} |\n|{}\n", head.join(" | "), "---|".repeat(head.len())));
         for r in &sum.components {
-            let mut cells = vec![imd::code(&r.id), imd::code(&r.version)];
+            let mut cells = vec![imd::code(&r.id), if r.removed { format!("{} 🗑️ deleted", imd::code(&r.version)) } else { imd::code(&r.version) }];
+            // (a deletion has nothing to build)
             if let Some(l) = local {
-                cells.push(l.component_result(&r.id).unwrap_or_else(|| "➖ not built".into()));
+                cells.push(if r.removed { "➖".into() } else { l.component_result(&r.id).unwrap_or_else(|| "➖ not built".into()) });
             }
-            if built {
+            if built && r.removed {
+                cells.push("➖".into());
+            } else if built {
                 cells.push(b.build.component_result(&r.id).unwrap_or_else(|| if b.build.state == BuildState::Running { "⏳ building".into() } else { "➖ not in the job".into() }));
             }
             md.push_str(&format!("| {} |\n", cells.join(" | ")));
@@ -1307,7 +1310,7 @@ mod tests {
         s.lane_url = Some("https://bit.cloud/acme/shop/~lane/fix-cart".into());
         s.event = Some("pull_request.synchronize".into());
         s.pull = Some(PullTarget { number: Some(7), head_sha: Some("0123456789abcdef0123456789abcdef01234567".into()) });
-        s.components.push(Released { id: "acme.shop/cart".into(), version: "a1b2c3d".into(), hash: "a1b2c3d4".into() });
+        s.components.push(Released { id: "acme.shop/cart".into(), version: "a1b2c3d".into(), hash: "a1b2c3d4".into(), removed: false });
         s.change_request = Some(CrOutcome { number: Some(3), url: Some("https://bit.cloud/acme/shop/~change-requests/3".into()), ..CrOutcome::new("updated") });
         s
     }
@@ -1352,6 +1355,15 @@ mod tests {
         let mut s = summary();
         s.lane_url = None;
         assert!(!markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None).contains("Review on Bit Cloud"));
+    }
+
+    #[test]
+    fn a_deleted_unit_shows_as_deleted() {
+        let mut s = summary();
+        s.components.push(Released { id: "acme.shop/sauce".into(), version: "e5f6a7b".into(), hash: "e5f6a7b8".into(), removed: true });
+        let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
+        assert!(md.contains("| `acme.shop/sauce` | `e5f6a7b` 🗑️ deleted | ➖ |"), "{md}");
+        assert!(md.contains("| `acme.shop/cart` | `a1b2c3d` | ⏳ building |"), "{md}");
     }
 
     #[test]
@@ -1519,7 +1531,7 @@ mod tests {
         let seeds = s.impact.as_ref().map(|i| i.seeds.clone()).unwrap_or_default();
         for id in &seeds {
             let hash = bit_core::hash::sha1_hex(format!("{id}{sha}").as_bytes());
-            s.components.push(Released { id: id.clone(), version: hash[..7].to_string(), hash });
+            s.components.push(Released { id: id.clone(), version: hash[..7].to_string(), hash, removed: false });
         }
         let nodes: Vec<Value> = seeds.iter().enumerate().map(|(i, id)| json!({ "id": format!("c{i}"), "attr": { "ids": [id], "status": { "name": format!("c{i}"), "phase": "RUNNING" } } })).collect();
         let job = RippleJob { id: Some("j1".into()), slug: Some("sample-job".into()), lane_id: Some(lane), status: Some(ripple::JobStatus { phase: Some("RUNNING".into()), ..Default::default() }), ci_graph: Some(json!({ "nodes": nodes }).to_string()), ..Default::default() };

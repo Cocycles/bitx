@@ -5,7 +5,7 @@
 //! is checked out at — lives in the generated `bit.lock`; the current lane is local state in the scope
 //! directory (like git's HEAD). Everything else in bitx keeps working on the same in-memory `BitMap`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1211,6 +1211,71 @@ impl BuildLayout {
     }
 }
 
+/// The `teambit.component/remove` config a package deleted from the repo gets (legacy `bit delete`): its next snap or
+/// tag records the removal, which export sends, so its scope marks it deleted. On a lane (a pull request's), as legacy
+/// `bit delete --update-main`: the lane records it, and the package stays marked until main records it too.
+fn deleted_config(on_lane: bool) -> Value {
+    if on_lane {
+        json!({ "teambit.component/remove": { "removed": true, "removeOnMain": true } })
+    } else {
+        json!({ "teambit.component/remove": { "removed": true } })
+    }
+}
+
+/// A bit.lock entry whose directory is gone, as a deleted component: only an exported one, with a version, that
+/// isn't somewhere else now (a package moved or its directory renamed - discovery finds the same id at another path),
+/// isn't left out of a sparse checkout, and isn't a lane-only entry (whose files aren't expected here).
+fn deleted_entry(path: &str, l: &Value, discovered: &[Discovered], default_scope: &str, sparse: &HashSet<String>, on_lane: bool) -> Option<BitMapEntry> {
+    let version = l["version"].as_str().filter(|v| !v.is_empty())?;
+    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR || sparse.contains(path) {
+        return None;
+    }
+    let id = l["id"].as_str()?;
+    let (scope, name) = id.split_once('/')?;
+    let moved = discovered.iter().any(|d| d.name == name && d.scope.as_deref().unwrap_or(default_scope) == scope);
+    if moved {
+        return None;
+    }
+    let mut value = Map::new();
+    value.insert("name".into(), json!(name));
+    value.insert("scope".into(), json!(scope));
+    value.insert("version".into(), json!(version));
+    value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
+    value.insert("rootDir".into(), json!(path));
+    for (k, v) in l.as_object().into_iter().flatten() {
+        if !matches!(k.as_str(), "id" | "version" | "exported" | "mainFile" | "config") {
+            value.insert(k.clone(), v.clone());
+        }
+    }
+    let mut config = l["config"].as_object().cloned().unwrap_or_default();
+    config.extend(deleted_config(on_lane).as_object().cloned().unwrap_or_default());
+    value.insert("config".into(), Value::Object(config));
+    Some(BitMapEntry { key: name.to_string(), value: Value::Object(value) })
+}
+
+/// Of `paths` (tracked directories that aren't on disk), those a sparse checkout leaves out: git still has their
+/// files, marked skip-worktree. Not a deletion.
+fn sparse_paths(root: &Path, paths: &[&String]) -> HashSet<String> {
+    if paths.is_empty() {
+        return HashSet::new();
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C").arg(root).args(["ls-files", "-v", "--"]).args(paths.iter().map(|p| p.as_str()));
+    let Ok(out) = cmd.stderr(std::process::Stdio::null()).output() else { return HashSet::new() };
+    if !out.status.success() {
+        return HashSet::new();
+    }
+    let mut sparse = HashSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        // `S <path>`: skip-worktree (sparse checkout); a lower case tag is the same, assumed unchanged too
+        let Some(file) = line.strip_prefix("S ").or_else(|| line.strip_prefix("s ")) else { continue };
+        if let Some(p) = paths.iter().find(|p| file.starts_with(&format!("{p}/"))) {
+            sparse.insert(p.to_string());
+        }
+    }
+    sparse
+}
+
 pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config: Option<&Value>) -> Result<BitMap> {
     let lock = read_lock(root)?;
     let discovered = discover(root, ws_config)?;
@@ -1220,8 +1285,16 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     for l in lock.values() {
         *lock_ids.entry(l["id"].as_str().unwrap_or_default()).or_default() += 1;
     }
+    // tracked paths whose directory is gone: an exported package deleted from the repo is soft-removed (legacy
+    // `bit delete`), the rest dropped
+    let gone: Vec<&String> = lock.keys().filter(|p| !root.join(p).is_dir()).collect();
+    let sparse = sparse_paths(root, &gone);
+    let on_lane = !gone.is_empty() && read_state(scope_path)?["lane"]["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main");
     for (path, l) in &lock {
         if !root.join(path).is_dir() {
+            if let Some(e) = deleted_entry(path, l, &discovered, default_scope, &sparse, on_lane) {
+                entries.insert(path.clone(), e);
+            }
             continue;
         }
         let id = l["id"].as_str().unwrap_or_default();
@@ -1348,6 +1421,16 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                     for (ik, iv) in &implied {
                         if m.get(ik) == Some(iv) {
                             m.shift_remove(ik);
+                        }
+                    }
+                    // (a package deleted from the repo: its directory being gone says so, not bit.lock)
+                    if !root.join(e.root_dir()).is_dir() {
+                        for on_lane in [false, true] {
+                            for (dk, dv) in deleted_config(on_lane).as_object().into_iter().flatten() {
+                                if m.get(dk) == Some(dv) {
+                                    m.shift_remove(dk);
+                                }
+                            }
                         }
                     }
                 }

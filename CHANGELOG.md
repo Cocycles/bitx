@@ -8,6 +8,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- In a workspace without a .bitmap (package.json, Cargo, Python or Java packages), a package is clean again after it's
+  tagged. A tag leaves a package name Bit derives from the id out of the Version (0.1.0-alpha.18), but status still
+  compared the package.json name with it, so every tagged package read as `config ~ teambit.pkg/pkg` modified. Each
+  pull request's lane snapped it again, and each merge tagged it again with no change. Status, snap, tag, `ci` and
+  auto-tag now compare the name the same way the tag records it. A version tagged before alpha.18, which recorded
+  the derived name, still compares equal. .bitmap workspaces are unchanged.
+- In a workspace without a .bitmap, a package deleted from the repo after it was exported is now soft-removed, as
+  legacy's `bit delete` does. bit.lock keeps its entry until the removal is recorded. `status` lists it as deleted
+  (`locallySoftRemoved` in `--json`), `impact` counts it as a change, and the next snap or tag records the removal
+  (`teambit.component/remove`), on a pull request's lane and on the merge to main. Export then marks it deleted in
+  its scope, and the pull request's report shows it as deleted. Before, bit.lock dropped the entry silently and the
+  last version stayed live. A package moved or renamed to another directory, one a sparse checkout leaves out, and
+  one that was never exported aren't treated as deleted.
 - `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
   so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
   login. Before, `whoami` still reported you as logged in right after `logout`.

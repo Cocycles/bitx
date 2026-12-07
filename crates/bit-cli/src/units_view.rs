@@ -26,6 +26,7 @@ pub fn units_json(view: &UnitsView) -> Value {
             "exports": u.exports,
             "dependents": u.dependents,
             "modified": u.modified,
+            "deleted": u.deleted,
             "customPackage": u.custom_package.as_ref().map(|c| json!({ "name": c.name, "registry": c.registry, "note": c.note() })),
         }))
         .collect::<Vec<_>>())
@@ -75,6 +76,9 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
         }
         if used_w > 0 {
             cells.push(st.dim(&format!("{:<used_w$}", used_text(u))));
+        }
+        if u.deleted {
+            cells.push(st.red("✖ deleted · the next snap/tag removes it from its scope"));
         }
         if u.modified {
             let verdict = match u.api_bump {
@@ -160,7 +164,7 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
     }
 
     // next step: what the changes mean for the units using them
-    let changed = units.iter().filter(|u| u.modified).count();
+    let changed = units.iter().filter(|u| u.modified || u.deleted).count();
     if changed > 0 {
         let what = if changed == 1 { "1 unit changed".to_string() } else { format!("{changed} units changed") };
         out.push_str(&format!("\n {} {}  {}\n", st.dim("next ›"), st.bold(bit_core::cmds!("{BIT} impact")), st.dim(&format!("{what} · who uses the changes, and what they break"))));

@@ -235,6 +235,9 @@ pub struct Unit {
     pub api_bump: Option<&'static str>,
     /// a package name Bit Cloud's registry doesn't serve for this unit, and the registry its build publishes to
     pub custom_package: Option<crate::package_naming::CustomPackage>,
+    /// deleted from the repo (its directory gone, its last version exported): the next snap or tag records the
+    /// removal, and export marks it deleted in its scope
+    pub deleted: bool,
 }
 
 /// The units view: every unit, and the git branch.
@@ -325,7 +328,10 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 });
                 let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
                 let custom_package = custom.get(&id).cloned();
-                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package }
+                // (deleted: the version it had, as bit.lock recorded it)
+                let deleted = e.is_soft_removed() && !dir.is_dir();
+                let version = if deleted { Some(e.version().to_string()).filter(|v| !v.is_empty()) } else { version };
+                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted }
             })
             .collect();
         let git = git.join().ok().flatten();
@@ -343,6 +349,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         for u in units.iter_mut() {
             // tagged by bitx: changed since that version (status compared the files); never tagged: since git's HEAD
             u.modified = match by_id.get(&u.id) {
+                _ if u.deleted => false,
                 Some(s) if !s.is_new => s.has_own_changes(),
                 _ => git_dirty.contains(&u.path),
             };

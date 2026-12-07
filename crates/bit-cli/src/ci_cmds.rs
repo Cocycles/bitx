@@ -137,11 +137,13 @@ struct Released {
     id: String,
     version: String,
     hash: String,
+    /// the version records the component's deletion (its directory is gone from the repo)
+    removed: bool,
 }
 
 impl Released {
     fn new(id: &bit_core::models::ComponentId, tag: Option<&str>, hash: &str) -> Self {
-        Released { id: id.to_string(), version: tag.map(String::from).unwrap_or_else(|| hash[..7.min(hash.len())].to_string()), hash: hash.to_string() }
+        Released { id: id.to_string(), version: tag.map(String::from).unwrap_or_else(|| hash[..7.min(hash.len())].to_string()), hash: hash.to_string(), removed: false }
     }
 
     fn label(&self) -> String {
@@ -402,7 +404,8 @@ impl Summary {
     /// What a snap or tag made: the components asked for, and the dependents auto-snapped with them.
     fn record_released(&mut self, released: &[bit_core::snap::Snapped]) {
         for s in released {
-            let r = Released::new(&s.id, s.tag.as_deref(), &s.hash);
+            let mut r = Released::new(&s.id, s.tag.as_deref(), &s.hash);
+            r.removed = s.removed;
             if s.auto {
                 self.dependents.push(r);
             } else {
@@ -452,7 +455,9 @@ impl Summary {
         let Some(l) = bit_core::heads::Lane::load(&repo, lane)? else { return Ok(()) };
         for r in self.components.iter_mut().chain(self.dependents.iter_mut()) {
             if let Some((id, head)) = l.components.iter().find(|(id, _)| id.to_string() == r.id) {
+                let removed = r.removed;
                 *r = Released::new(id, None, head);
+                r.removed = removed;
             }
         }
         Ok(())
@@ -581,7 +586,13 @@ impl Summary {
     }
 
     fn to_json(&self) -> Value {
-        let released = |v: &[Released]| v.iter().map(|r| serde_json::json!({ "id": r.id, "version": r.version, "hash": r.hash })).collect::<Vec<_>>();
+        let released = |v: &[Released]| v.iter().map(|r| {
+            let mut j = serde_json::json!({ "id": r.id, "version": r.version, "hash": r.hash });
+            if r.removed {
+                j["removed"] = true.into();
+            }
+            j
+        }).collect::<Vec<_>>();
         let mut timings = serde_json::Map::new();
         for (n, d) in &self.phases {
             timings.insert((*n).into(), (d.as_millis() as u64).into());
@@ -1162,6 +1173,9 @@ impl CiBuild {
 /// marked built. A failure fails the run (its rollback undoes the snaps: nothing exported), unless
 /// `--ignore-build-errors`.
 fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::ComponentId, String)], b: CiBuild, deploy: bit_core::build_pipeline::Deploy) -> Result<()> {
+    // (a deletion has nothing to build)
+    let versions: Vec<(bit_core::models::ComponentId, String)> = versions.iter().filter(|(id, _)| !sum.components.iter().any(|r| r.removed && r.id == id.to_string())).cloned().collect();
+    let versions = &versions[..];
     if !b.build || versions.is_empty() {
         return Ok(());
     }
@@ -1370,7 +1384,7 @@ fn snap_all(st: &Style, message: &str, sum: &mut Summary, guard: &mut Rollback) 
         st.dim(&format!("{}{}", if auto > 0 { format!("{auto} dependents · ") } else { String::new() }, crate::progress_view::duration(t.elapsed())))
     );
     for s in r.snapped.iter().filter(|s| !s.auto).take(12) {
-        println!("   {} {}  {}", st.cyan("◆"), s.id, st.dim(&s.hash[..7.min(s.hash.len())]));
+        println!("   {} {}  {}{}", st.cyan("◆"), s.id, st.dim(&s.hash[..7.min(s.hash.len())]), if s.removed { st.dim(" (deleted)") } else { String::new() });
     }
     Ok(Some(r.snapped.iter().map(|s| (s.id.clone(), s.hash.clone())).collect()))
 }
@@ -2121,7 +2135,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     } else {
         println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {} component{}", tagged.snapped.len(), if tagged.snapped.len() == 1 { "" } else { "s" })), st.dim(&crate::progress_view::duration(t.elapsed())));
         for s in tagged.snapped.iter().filter(|s| !s.auto).take(12) {
-            println!("   {} {}@{}", st.cyan("◆"), s.id, s.tag.as_deref().unwrap_or(&s.hash));
+            println!("   {} {}@{}{}", st.cyan("◆"), s.id, s.tag.as_deref().unwrap_or(&s.hash), if s.removed { st.dim(" (deleted)") } else { String::new() });
         }
         // what `bitx tag` says of them too: a type change syntax couldn't judge went in as a feature
         if !reviewed.is_empty() {
