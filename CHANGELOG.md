@@ -8,6 +8,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `start` listens on every interface, as legacy's UI server does, instead of 127.0.0.1 only. Inside a container or a
+  cloud workspace the UI couldn't be reached through the published port or the workspace's proxy.
 - `impact --repo` reports far fewer false breaks on a change that moves a type's members into bases (measured on
   zod 3 → 4 against `tsc`). An interface declared together with a const of the same name (`interface ZodString
   extends _ZodString<…>` plus `const ZodString`) is read as the interface, so members moved into its base interface

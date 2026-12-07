@@ -70,12 +70,16 @@ pub fn port_free(p: u16) -> bool {
         .all(|a| !matches!(TcpListener::bind((*a, p)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse))
 }
 
+/// Where the UI listens: every IPv4 interface, as Bit's UI server does (`server.listen(port)`). A loopback-only
+/// listener can't be reached through a container's published port or a cloud workspace's proxy.
+const UI_HOST: &str = "0.0.0.0";
+
 /// The UI's port: the one asked for (an error when it's taken), else the first free one from 3000 (Bit's UI range).
 pub fn bind(port: Option<u16>) -> Result<TcpListener> {
     match port {
         Some(p) if !port_free(p) => Err(anyhow!("port {p} is in use (another app listens on it): pick another with -p, or leave -p out for the first free one")),
-        Some(p) => TcpListener::bind(("127.0.0.1", p)).map_err(|e| anyhow!("port {p}: {e}")),
-        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199")),
+        Some(p) => TcpListener::bind((UI_HOST, p)).map_err(|e| anyhow!("port {p}: {e}")),
+        None => (3000..3200).filter(|p| port_free(*p)).find_map(|p| TcpListener::bind((UI_HOST, p)).ok()).ok_or_else(|| anyhow!("no free port in 3000-3199")),
     }
 }
 
@@ -339,6 +343,12 @@ mod tests {
     fn chunked_bodies() {
         let mut input = &b"4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\n\r\n"[..];
         assert_eq!(read_chunked(&mut input).unwrap(), b"Wikipedia");
+    }
+
+    #[test]
+    fn the_ui_listens_on_every_interface() {
+        let l = bind(None).unwrap();
+        assert!(l.local_addr().unwrap().ip().is_unspecified(), "UI bound to {:?}", l.local_addr());
     }
 
     #[test]
