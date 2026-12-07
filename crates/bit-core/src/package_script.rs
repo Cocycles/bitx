@@ -44,6 +44,12 @@ pub struct ScriptRun {
 /// Runs `pre<name>`, `<name>` and `post<name>` (those the package has) in `dir`, stopping at the first that fails.
 /// No terminal input: a tool that watches when it has one (vitest) runs once.
 pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
+    run_within(root, dir, name, None)
+}
+
+/// [`run`], each step given at most `timeout`: one still running then is stopped with everything it started (a dev
+/// server, a watcher), and the run fails saying so
+pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>) -> Result<ScriptRun> {
     let started = Instant::now();
     let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let path = crate::test_runner::script_path(root, dir)?;
@@ -69,15 +75,80 @@ pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
             .env("pnpm_config_verify_deps_before_run", "false")
             .env("npm_config_verify_deps_before_run", "false")
             .stdin(std::process::Stdio::null());
-        let out = cmd.output()?;
-        output.push_str(&String::from_utf8_lossy(&out.stdout));
-        output.push_str(&String::from_utf8_lossy(&out.stderr));
-        if !out.status.success() {
-            ok = false;
-            break;
+        let (status, out, err) = output_within(&mut cmd, timeout)?;
+        output.push_str(&String::from_utf8_lossy(&out));
+        output.push_str(&String::from_utf8_lossy(&err));
+        match status {
+            Some(st) if st.success() => {}
+            Some(_) => {
+                ok = false;
+                break;
+            }
+            None => {
+                output.push_str(&format!("\n{step} didn't finish within {}s: stopped (BITX_LIFECYCLE_TIMEOUT sets the limit)\n", timeout.unwrap_or_default().as_secs()));
+                ok = false;
+                break;
+            }
         }
     }
     Ok(ScriptRun { ok, output, took: started.elapsed() })
+}
+
+/// `cmd`'s exit status and output; None for the status when `timeout` passed first - the command and every process
+/// it started (its process group, on Unix) are killed then
+fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+    use std::io::Read;
+    let Some(limit) = timeout else {
+        let out = cmd.output()?;
+        return Ok((Some(out.status), out.stdout, out.stderr));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    // each pipe read as it comes, into a buffer shared with this thread
+    let read = |mut r: Box<dyn Read + Send>| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = buf.clone();
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        (buf, handle)
+    };
+    let out = child.stdout.take().map(|o| read(Box::new(o)));
+    let err = child.stderr.take().map(|e| read(Box::new(e)));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if started.elapsed() >= limit {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // a process the script left running (a daemon it started) can hold the pipes open: what's been read within a
+    // moment is the output - the install never waits on it
+    let grace = Instant::now();
+    while [&out, &err].iter().any(|r| r.as_ref().is_some_and(|(_, h)| !h.is_finished())) && grace.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let take = |r: &Option<(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>| r.as_ref().map(|(b, _)| b.lock().unwrap().clone()).unwrap_or_default();
+    Ok((status, take(&out), take(&err)))
 }
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any

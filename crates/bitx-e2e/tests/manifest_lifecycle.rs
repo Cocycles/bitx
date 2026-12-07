@@ -79,3 +79,35 @@ fn a_bitmap_workspace_runs_none() {
     h.bit("install");
     assert!(ran(&h).is_empty());
 }
+
+/// A lifecycle script that never finishes (a server, a watcher, something waiting) is stopped at the limit with what
+/// it started, and reported; the install stands
+#[test]
+fn a_script_that_never_finishes_is_stopped() {
+    let h = workspace();
+    let mut pj: serde_json::Value = serde_json::from_str(&h.read("packages/core/package.json")).unwrap();
+    pj["scripts"]["postinstall"] = json!("node -e \"setInterval(() => {}, 1000)\"");
+    h.write("packages/core/package.json", &pj.to_string());
+    let started = std::time::Instant::now();
+    let r = h.run_with("install", &[("BITX_LIFECYCLE_TIMEOUT", "3")]);
+    assert!(r.ok, "{}", r.out);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{}", r.out);
+    assert!(r.out.contains("didn't finish within 3s"), "{}", r.out);
+    // the others ran
+    assert!(ran(&h).contains(&"ui:postinstall".to_string()), "{}", r.out);
+}
+
+/// A script that starts a daemon and exits (the daemon keeping its output open) doesn't hold the install
+#[test]
+fn a_daemon_a_script_leaves_running_doesnt_hold_the_install() {
+    let h = workspace();
+    let mut pj: serde_json::Value = serde_json::from_str(&h.read("packages/core/package.json")).unwrap();
+    // the daemon inherits the script's output and lives 20s
+    pj["scripts"]["postinstall"] = json!("node -e \"require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: 'inherit' }).unref()\"");
+    h.write("packages/core/package.json", &pj.to_string());
+    let started = std::time::Instant::now();
+    let r = h.run_with("install", &[("BITX_LIFECYCLE_TIMEOUT", "60")]);
+    assert!(r.ok, "{}", r.out);
+    assert!(started.elapsed() < std::time::Duration::from_secs(18), "waited for the daemon: {:?}\n{}", started.elapsed(), r.out);
+    assert!(r.out.contains("ran packages/core"), "{}", r.out);
+}

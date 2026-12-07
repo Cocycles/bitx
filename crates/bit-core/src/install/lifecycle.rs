@@ -24,6 +24,12 @@ pub static IGNORE_SCRIPTS: AtomicBool = AtomicBool::new(false);
 const EVENTS: [&str; 2] = ["install", "prepare"];
 const STATE: &str = ".bitx-lifecycle";
 
+/// How long one lifecycle script may run (`BITX_LIFECYCLE_TIMEOUT`, seconds; 10 minutes): one that doesn't finish (it
+/// waits on something, or starts a server) is stopped with everything it started, and reported
+fn timeout() -> Duration {
+    Duration::from_secs(std::env::var("BITX_LIFECYCLE_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(600))
+}
+
 /// One package's lifecycle event that ran
 #[derive(Debug, Clone)]
 pub struct LifecycleRun {
@@ -119,7 +125,7 @@ pub fn run(ws: &Workspace, changed: bool) -> Vec<LifecycleRun> {
                 continue;
             }
             out.scripts.extend(scripts);
-            match package_script::run(&root_dir, dir, e) {
+            match package_script::run_within(&root_dir, dir, e, Some(timeout())) {
                 Ok(r) => {
                     out.output.push_str(&r.output);
                     if !r.ok {
