@@ -11,17 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// TypeScript from `~/.bitx/runtime`'s pnpm store, as Bit's runtime installs it. None: the case is skipped.
 fn typescript() -> Option<PathBuf> {
-    let runtime = PathBuf::from(std::env::var("HOME").ok()?).join(".bitx").join("runtime");
-    for r in std::fs::read_dir(runtime).ok()?.flatten() {
-        let pnpm = r.path().join("node_modules").join(".pnpm");
-        for e in std::fs::read_dir(&pnpm).into_iter().flatten().flatten() {
-            let ts = e.path().join("node_modules").join("typescript");
-            if e.file_name().to_string_lossy().starts_with("typescript@") && ts.join("lib").join("typescript.js").is_file() {
-                return Some(ts);
-            }
-        }
-    }
-    None
+    common::typescript_package()
 }
 
 const TOOLTIP: &str = "export interface TooltipProps { placement?: 'top' | 'right' | 'bottom' | 'left'; content?: string }\nexport const DELAY = 400;\n";
@@ -35,7 +25,7 @@ const BADGE: &str = "import { DELAY } from '@my-scope/tooltip';\nexport function
 /// tooltip constant - tagged at the versions given (`tag ui/tooltip@1.0.0 …`).
 fn workspace(tooltip: &str, button: &str, badge: &str) -> Option<Helper> {
     let Some(ts) = typescript() else {
-        eprintln!("skipped: no TypeScript under ~/.bitx/runtime");
+        common::skipped_without_typescript(module_path!());
         return None;
     };
     let h = Helper::new();

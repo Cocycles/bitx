@@ -308,6 +308,7 @@ impl Summary {
                             self.api = impact
                                 .api_changes
                                 .iter()
+                                .filter(|(_, c)| !bit_core::api::only_internal(c))
                                 .filter_map(|(id, c)| bit_core::api::summary_line(c).map(|l| (id.clone(), (bit_core::api::bump(c), l))))
                                 .collect();
                             self.api_base = Some(format!("{base} @ {}", &commit[..commit.len().min(7)]));
@@ -346,11 +347,13 @@ impl Summary {
                 Err(e) => println!(" ⚠ first tags not compared with their releases: {e:#}"),
             }
         }
+        // (a component whose only changes are internal API isn't one whose API changed)
         self.api = api
             .iter()
+            .filter(|(_, c)| !bit_core::api::only_internal(c))
             .filter_map(|(id, c)| bit_core::api::summary_line(c).map(|l| (id.to_string(), (bit_core::api::bump(c), l))))
             .collect();
-        let api_changes: std::collections::BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.into_iter().filter(|(_, c)| !c.is_empty()).map(|(id, c)| (id.to_string(), c)).collect();
+        let api_changes: std::collections::BTreeMap<String, Vec<bit_core::api::ApiChange>> = api.into_iter().filter(|(_, c)| !c.is_empty() && !bit_core::api::only_internal(c)).map(|(id, c)| (id.to_string(), c)).collect();
         let mut impact = bit_core::impact::Impact { seeds: api_changes.keys().cloned().collect(), api_changes, types: Some(types), ..Default::default() };
         self.check_consumers(ws, &mut impact);
         self.api_sites = annotate::api_sites(ws, None, &impact.api_changes);
@@ -2095,7 +2098,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
                     note(&st, &format!("{id}: types naming its dependencies' couldn't be compared across the versions - bumped as a patch"));
                     continue;
                 }
-                if let Some(line) = bit_core::api::summary_line(c) {
+                if let Some(line) = bit_core::api::summary_line(c).filter(|_| !bit_core::api::only_internal(c)) {
                     note(&st, &format!("{id}: API changed through its dependencies ({line})"));
                 }
                 releases.insert(id.to_string(), bit_core::snap::api_release(bump).to_string());

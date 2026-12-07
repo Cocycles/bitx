@@ -555,6 +555,7 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
         types.skipped = Some(crate::cmds!("the workspace isn't installed ({BIT} install)").into());
     }
     let _ = std::fs::remove_dir_all(&tmp);
+    crate::api::debug_record("since", &(&api_changes, &types));
     Ok(BaseApiChanges { seeds: seed_ids, api_changes, types })
 }
 

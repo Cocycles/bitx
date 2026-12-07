@@ -8,16 +8,20 @@ mod common;
 use common::Helper;
 use std::path::{Path, PathBuf};
 
-/// A package under `~/.bitx/runtime`'s pnpm store (`typescript`, `@types/react`), as Bit's runtime installs it.
-/// None when there's none - the case is skipped, not failed.
+/// A package in a Bit runtime's pnpm store (`@types/react`), as Bit's runtime installs it: under `$HOME/.bitx/runtime`,
+/// else the user's own `~/.bitx/runtime` (the tests may run with another `HOME`). None when there's none - the case
+/// is skipped ([`common::skipped_without_typescript`]).
 fn runtime_package(store_prefix: &str, path: &[&str], marker: &str) -> Option<PathBuf> {
-    let runtime = PathBuf::from(std::env::var("HOME").ok()?).join(".bitx").join("runtime");
-    for r in std::fs::read_dir(runtime).ok()?.flatten() {
-        let pnpm = r.path().join("node_modules").join(".pnpm");
-        for e in std::fs::read_dir(&pnpm).into_iter().flatten().flatten() {
-            let pkg = path.iter().fold(e.path().join("node_modules"), |p, s| p.join(s));
-            if e.file_name().to_string_lossy().starts_with(store_prefix) && pkg.join(marker).is_file() {
-                return Some(pkg);
+    let own = std::process::Command::new("sh").arg("-c").arg("eval echo ~$(id -un)").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|h| !h.is_empty());
+    for home in std::env::var("HOME").ok().into_iter().chain(own) {
+        let runtime = PathBuf::from(home).join(".bitx").join("runtime");
+        for r in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
+            let pnpm = r.path().join("node_modules").join(".pnpm");
+            for e in std::fs::read_dir(&pnpm).into_iter().flatten().flatten() {
+                let pkg = path.iter().fold(e.path().join("node_modules"), |p, s| p.join(s));
+                if e.file_name().to_string_lossy().starts_with(store_prefix) && pkg.join(marker).is_file() {
+                    return Some(pkg);
+                }
             }
         }
     }
@@ -32,15 +36,15 @@ fn link(src: &Path, dst: &Path) {
 /// A workspace with TypeScript (and, with `react`, React's types) in its node_modules and `ui/<name>` tagged with
 /// `src` as its `index.ts`.
 fn workspace(name: &str, src: &str, react: bool) -> Option<Helper> {
-    let Some(ts) = runtime_package("typescript@", &["typescript"], "lib/typescript.js") else {
-        eprintln!("skipped: no TypeScript under ~/.bitx/runtime");
+    let Some(ts) = common::typescript_package() else {
+        common::skipped_without_typescript(module_path!());
         return None;
     };
     let types = if react {
         match runtime_package("@types+react@", &["@types", "react"], "index.d.ts") {
             Some(t) => Some(t),
             None => {
-                eprintln!("skipped: no @types/react under ~/.bitx/runtime");
+                common::skipped_without_typescript(&format!("{} (no @types/react)", module_path!()));
                 return None;
             }
         }

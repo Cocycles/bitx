@@ -362,6 +362,8 @@ impl Helper {
             .env("BITX_RUNTIME", "lazy")
             // snaps record dependency graphs (opt-in in bitx): the cases cover them; one checks the default
             .env("BITX_DEPS_GRAPH", "1")
+            // (the case running it - the test's name - for bitx's debug records: `scripts/api-verdict-diff.sh`)
+            .env("BITX_E2E_CASE", std::thread::current().name().unwrap_or_default())
             .env_remove("BITX_DEBUG")
             // run as bitx (`bin()`), whatever name a shim passed down to the suite
             .env_remove("BITX_INVOKED_AS");
@@ -597,3 +599,72 @@ pub fn strip_ansi(s: &str) -> String {
     }
     out
 }
+
+/// The TypeScript package the TypeScript-path cases link into a workspace: `BITX_E2E_TYPESCRIPT` (a package
+/// directory), else the newest 5.x Bit's runtime installed under `$HOME/.bitx/runtime`, else under the user's own
+/// `~/.bitx/runtime` (when the tests run with another `HOME`) - a 5.x first (the compiler API the worker uses), then
+/// the newest other with `lib/typescript.js`. None when there's none: the case says SKIPPED
+/// ([`skipped_without_typescript`]).
+pub fn typescript_package() -> Option<PathBuf> {
+    find_typescript(false)
+}
+
+/// [`typescript_package`], a 5.x only (`BITX_E2E_TYPESCRIPT` too): for the cases written against its compiler API.
+pub fn typescript_5_package() -> Option<PathBuf> {
+    find_typescript(true)
+}
+
+/// A version's numbers, compared as numbers (`5.10.1` after `5.9.3`): `typescript@5.10.1_x` → [5, 10, 1].
+pub fn version_numbers(v: &str) -> Vec<u64> {
+    let v = v.split(['_', '(', '+']).next().unwrap_or(v);
+    let v = v.split('-').next().unwrap_or(v);
+    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+fn find_typescript(only_five: bool) -> Option<PathBuf> {
+    if let Some(ts) = std::env::var_os("BITX_E2E_TYPESCRIPT").map(PathBuf::from) {
+        let version = fs::read_to_string(ts.join("package.json")).ok().and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()).and_then(|p| p["version"].as_str().map(String::from)).unwrap_or_default();
+        if !ts.join("lib").join("typescript.js").is_file() {
+            eprintln!("BITX_E2E_TYPESCRIPT={} has no lib/typescript.js: looking under ~/.bitx/runtime", ts.display());
+        } else if only_five && !version.starts_with("5.") {
+            eprintln!("BITX_E2E_TYPESCRIPT={} is TypeScript {version}, not 5.x: looking under ~/.bitx/runtime", ts.display());
+        } else {
+            return Some(ts);
+        }
+    }
+    let own = Command::new("sh").arg("-c").arg("eval echo ~$(id -un)").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|h| !h.is_empty());
+    for home in std::env::var("HOME").ok().into_iter().chain(own) {
+        let runtime = PathBuf::from(home).join(".bitx").join("runtime");
+        let (mut five, mut other): (Vec<(Vec<u64>, PathBuf)>, Vec<(Vec<u64>, PathBuf)>) = Default::default();
+        for r in fs::read_dir(runtime).into_iter().flatten().flatten() {
+            for e in fs::read_dir(r.path().join("node_modules").join(".pnpm")).into_iter().flatten().flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let ts = e.path().join("node_modules").join("typescript");
+                let Some(version) = name.strip_prefix("typescript@") else { continue };
+                if !ts.join("lib").join("typescript.js").is_file() {
+                    continue;
+                }
+                let v = version_numbers(version);
+                if v.first() == Some(&5) { five.push((v, ts)) } else { other.push((v, ts)) }
+            }
+        }
+        five.sort();
+        other.sort();
+        if let Some((_, ts)) = five.pop().or_else(|| if only_five { None } else { other.pop() }) {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+/// Says - loudly, on stderr - that a TypeScript-path case was skipped: no TypeScript was found
+/// ([`typescript_package`]). With `CI` or `BITX_E2E_REQUIRE_TYPESCRIPT` set it fails the case instead: a passing
+/// case's stderr isn't shown, so a skip there would pass unseen.
+pub fn skipped_without_typescript(case: &str) {
+    let message = format!("*** SKIPPED: {case}: no TypeScript found (BITX_E2E_TYPESCRIPT, $HOME/.bitx/runtime, ~/.bitx/runtime) - the TypeScript path did NOT run ***");
+    if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) || std::env::var_os("BITX_E2E_REQUIRE_TYPESCRIPT").is_some_and(|v| !v.is_empty()) {
+        panic!("{message} (CI / BITX_E2E_REQUIRE_TYPESCRIPT is set: TypeScript is required)");
+    }
+    eprintln!("\n{message}\n");
+}
+

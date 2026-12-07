@@ -5,7 +5,7 @@
 // old one was used - and, for a shape consumers also create (an interface, a type), the other way round.
 // stdin: {"root", "items": [{"id", "project": path|null, "oldMain": abs, "newMain": abs, "oldRoot": abs, "newRoot": abs,
 //          "changes": [{"name", "orig", "kind", "parentKind": string|null, "change": "added"|"removed"|"changed"}]}]}
-//   → stdout: {"version", "results": [{"id", "name", "verdict", "reason"}], "errors": [{"id", "error"}]}
+//   → stdout: {"version", "results": [{"id", "name", "kind", "verdict", "reason"}], "errors": [{"id", "error"}]}
 'use strict';
 const { createRequire } = require('module');
 const fs = require('fs');
@@ -342,7 +342,13 @@ function judge(ts, item, program) {
     return null;
   };
   const out = [];
+  // (each result echoes its change's kind: an interface and the const of its name share the name, and each gets its
+  // own verdict)
+  let current = null;
+  const pushResults = out.push.bind(out);
+  out.push = (...rs) => pushResults(...rs.map((r) => ({ ...r, kind: current.kind })));
   for (const change of item.changes) {
+    current = change;
     const o = typeOf(before, change);
     const n = typeOf(after, change);
     // a member or export syntax saw removed but couldn't rule out being inherited or re-exported: TypeScript looks
