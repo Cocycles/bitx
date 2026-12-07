@@ -228,3 +228,17 @@ fn a_bitmap_workspace_reads_component_package_json_only_when_asked() {
         assert!(!version.contains("\"packageJson\":{\"name\":\"button\""), "{version}");
     }
 }
+
+/// `init` where a .bitmap already is (its workspace.jsonc gone, or `--reset-hard`) writes workspace.jsonc without
+/// `componentPackageJson`: those components' package.json files never counted, and legacy (ignoring the key) would
+/// compute other dependencies than bitx if they started to
+#[test]
+fn init_over_an_existing_bitmap_leaves_component_package_json_off() {
+    let h = Helper::new();
+    h.remove("workspace.jsonc");
+    assert!(h.ws.join(".bitmap").exists());
+    h.bit("init --bitmap");
+    assert!(!h.read("workspace.jsonc").contains("componentPackageJson"), "{}", h.read("workspace.jsonc"));
+    h.bit("init --bitmap --reset-hard");
+    assert!(!h.read("workspace.jsonc").contains("componentPackageJson"), "{}", h.read("workspace.jsonc"));
+}
