@@ -86,7 +86,15 @@ impl GlobalConfig {
     /// The token `bitx login` saved (the config file's `user.token`, the OS store), else the legacy CLI's login -
     /// never the environment's.
     pub fn login_token(&self) -> Option<String> {
-        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from).or_else(crate::keychain::token).or_else(Self::legacy_token)
+        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from).or_else(crate::keychain::token).or_else(|| {
+            // (`bitx logout` ignores the legacy login it logged out of: that token, until a new login replaces it)
+            Self::legacy_token().filter(|t| self.values[LEGACY_LOGGED_OUT_KEY].as_str() != Some(token_fingerprint(t).as_str()))
+        })
+    }
+
+    /// The legacy CLI's login token, if any (see [`Self::login_token`]).
+    pub fn legacy_login_token() -> Option<String> {
+        Self::legacy_token()
     }
 
     /// The legacy CLI's login: `user.token` in its config file, read on every use while bitx has no token of its own
@@ -137,6 +145,14 @@ impl GlobalConfig {
 }
 
 const TOKEN_KEY: &str = "user.token";
+/// The legacy login `bitx logout` logged out of (a fingerprint of its token, never the token): ignored from then on.
+pub const LEGACY_LOGGED_OUT_KEY: &str = "bitx.legacy_login_logged_out";
+
+/// A token's fingerprint (sha256, hex): matches a token without storing it.
+pub fn token_fingerprint(token: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(token.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
 /// The bit.cloud token's environment variable (CI secrets): wins over the legacy name.
 pub const TOKEN_ENV: &str = "BIT_CLOUD_TOKEN";
 /// Legacy Bit's `user.token` config as an environment variable: still read, after `TOKEN_ENV`.

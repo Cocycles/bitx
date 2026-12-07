@@ -4,6 +4,7 @@
 pub mod aspects;
 pub mod hoisted;
 pub mod legacy_manifests;
+pub mod lifecycle;
 pub mod network;
 pub mod npm_config;
 pub mod optional_peers;
@@ -58,6 +59,8 @@ pub struct ToolchainInstall {
 
 #[derive(Debug, Default)]
 pub struct InstallReport {
+    /// the workspace's own lifecycle scripts that ran after the install (manifest mode: `postinstall`, `prepare` …)
+    pub lifecycle: Vec<lifecycle::LifecycleRun>,
     /// versions overrides replaced (`react@19.1.0` → `react@18.3.1`; removed: None)
     pub overridden: Vec<(String, Option<String>)>,
     /// overrides that couldn't be used, and why
@@ -244,7 +247,11 @@ pub fn install(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool,
         );
     }
     // (~/.bitx is kept small by the CLI's install, inline, once it's done: prune::prune_if_due)
-    let report = install_settled(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
+    let mut report = install_settled(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
+    // the repo's own setup (`prisma generate`, `nuxt prepare`), as pnpm runs a project's lifecycle scripts
+    if report.failures.is_empty() && !report.fetch_failed {
+        report.lifecycle = lifecycle::run(ws, !report.up_to_date);
+    }
     // what else watches this workspace (bitx watch, an IDE) reloads what the install replaced (legacy's onPostInstall)
     crate::watch::publish_event(&ws.scope_path, "onPostInstall");
     Ok(report)

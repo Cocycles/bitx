@@ -14,6 +14,26 @@ pub fn script(dir: &Path, name: &str) -> Option<String> {
     pj["scripts"][name].as_str().filter(|s| !s.trim().is_empty()).map(String::from)
 }
 
+/// The user agent scripts see: the repo's own package manager (package.json `packageManager`, else its lockfile) with
+/// bitx after it - `pnpm/11.5.2 bitx/0.1.0 darwin arm64`; npm's when the repo has none
+pub fn user_agent(root: &Path) -> String {
+    let pj: Value = std::fs::read(root.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let declared = pj["packageManager"].as_str().and_then(|s| s.split('+').next()).and_then(|s| s.split_once('@')).map(|(n, v)| (n.to_string(), v.to_string()));
+    let (pm, version) = declared.unwrap_or_else(|| {
+        let pm = if root.join("pnpm-lock.yaml").is_file() || root.join("pnpm-workspace.yaml").is_file() {
+            "pnpm"
+        } else if root.join("yarn.lock").is_file() {
+            "yarn"
+        } else if root.join("bun.lock").is_file() || root.join("bun.lockb").is_file() {
+            "bun"
+        } else {
+            "npm"
+        };
+        (pm.to_string(), "0.0.0".to_string())
+    });
+    format!("{pm}/{version} bitx/{} {} {}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
+}
+
 /// One script run: whether it passed, its output (stdout then stderr, per step), how long it took
 pub struct ScriptRun {
     pub ok: bool,
@@ -24,6 +44,12 @@ pub struct ScriptRun {
 /// Runs `pre<name>`, `<name>` and `post<name>` (those the package has) in `dir`, stopping at the first that fails.
 /// No terminal input: a tool that watches when it has one (vitest) runs once.
 pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
+    run_within(root, dir, name, None)
+}
+
+/// [`run`], each step given at most `timeout`: one still running then is stopped with everything it started (a dev
+/// server, a watcher), and the run fails saying so
+pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>) -> Result<ScriptRun> {
     let started = Instant::now();
     let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let path = crate::test_runner::script_path(root, dir)?;
@@ -40,16 +66,92 @@ pub fn run(root: &Path, dir: &Path, name: &str) -> Result<ScriptRun> {
             .env("npm_package_name", pj["name"].as_str().unwrap_or(""))
             .env("npm_package_version", pj["version"].as_str().unwrap_or(""))
             .env("npm_package_json", dir.join("package.json"))
+            // (where npm was run: the workspace's root, which a postinstall tool reads to find the project)
+            .env("INIT_CWD", root)
+            // the repo's own package manager, as it would report itself (`only-allow pnpm` checks it)
+            .env("npm_config_user_agent", user_agent(root))
+            // a script calling pnpm (`pnpm run clean`) doesn't make pnpm install first: node_modules is bitx's, and
+            // pnpm would take it for out of date and lay it out again (rewriting pnpm-lock.yaml)
+            .env("pnpm_config_verify_deps_before_run", "false")
+            .env("npm_config_verify_deps_before_run", "false")
             .stdin(std::process::Stdio::null());
-        let out = cmd.output()?;
-        output.push_str(&String::from_utf8_lossy(&out.stdout));
-        output.push_str(&String::from_utf8_lossy(&out.stderr));
-        if !out.status.success() {
-            ok = false;
-            break;
+        let (status, out, err) = output_within(&mut cmd, timeout)?;
+        output.push_str(&String::from_utf8_lossy(&out));
+        output.push_str(&String::from_utf8_lossy(&err));
+        match status {
+            Some(st) if st.success() => {}
+            Some(_) => {
+                ok = false;
+                break;
+            }
+            None => {
+                output.push_str(&format!("\n{step} didn't finish within {}s: stopped (BITX_LIFECYCLE_TIMEOUT sets the limit)\n", timeout.unwrap_or_default().as_secs()));
+                ok = false;
+                break;
+            }
         }
     }
     Ok(ScriptRun { ok, output, took: started.elapsed() })
+}
+
+/// `cmd`'s exit status and output; None for the status when `timeout` passed first - the command and every process
+/// it started (its process group, on Unix) are killed then
+fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+    use std::io::Read;
+    let Some(limit) = timeout else {
+        let out = cmd.output()?;
+        return Ok((Some(out.status), out.stdout, out.stderr));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    // each pipe read as it comes, into a buffer shared with this thread
+    let read = |mut r: Box<dyn Read + Send>| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = buf.clone();
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                into.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        });
+        (buf, handle)
+    };
+    let out = child.stdout.take().map(|o| read(Box::new(o)));
+    let err = child.stderr.take().map(|e| read(Box::new(e)));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if started.elapsed() >= limit {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            // (Windows: the whole tree - npm → cmd → node - not just the shell)
+            #[cfg(windows)]
+            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // a process the script left running (a daemon it started) can hold the pipes open: what's been read within a
+    // moment is the output - the install never waits on it
+    let grace = Instant::now();
+    while [&out, &err].iter().any(|r| r.as_ref().is_some_and(|(_, h)| !h.is_finished())) && grace.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let take = |r: &Option<(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>| r.as_ref().map(|(b, _)| b.lock().unwrap().clone()).unwrap_or_default();
+    Ok((status, take(&out), take(&err)))
 }
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any
@@ -142,6 +244,18 @@ pub fn dependency_order(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_see_the_repos_own_package_manager() {
+        let tmp = std::env::temp_dir().join(format!("bitx-ua-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("package.json"), r#"{ "packageManager": "pnpm@11.5.2+sha512.abc" }"#).unwrap();
+        assert!(user_agent(&tmp).starts_with("pnpm/11.5.2 bitx/"), "{}", user_agent(&tmp));
+        std::fs::write(tmp.join("package.json"), "{}").unwrap();
+        std::fs::write(tmp.join("yarn.lock"), "").unwrap();
+        assert!(user_agent(&tmp).starts_with("yarn/0.0.0 bitx/"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn a_package_comes_after_its_workspace_dependencies() {
