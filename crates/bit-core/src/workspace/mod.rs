@@ -89,9 +89,21 @@ impl Workspace {
         dirs.into_iter().find(|d| manifest::discover(d, None).is_ok_and(|v| !v.is_empty())).map(Path::to_path_buf)
     }
 
+    /// (see `reads_component_package_json`)
+    pub fn component_package_json_setting(config: Option<&serde_json::Value>) -> bool {
+        component_package_json_enabled(config)
+    }
+
     /// No `.bitmap`: components come from the manifests, versions from `bit.lock` (see `manifest`).
     pub fn is_manifest_mode(&self) -> bool {
         !self.root.join(BITMAP).exists()
+    }
+
+    /// Components' own package.json files say their dependencies: always in manifest mode; in a .bitmap workspace
+    /// when `teambit.workspace/workspace.componentPackageJson` is true (off by default: a package.json legacy ignored
+    /// keeps being ignored)
+    pub fn reads_component_package_json(&self) -> bool {
+        self.is_manifest_mode() || self.config().ok().flatten().is_some_and(|c| component_package_json_enabled(Some(&c)))
     }
 
     pub fn bitmap(&self) -> Result<BitMap> {
@@ -209,4 +221,9 @@ pub fn scope_path_for(root: &Path) -> PathBuf {
         return dot_git.join("bit");
     }
     dot_bit
+}
+
+/// `teambit.workspace/workspace.componentPackageJson`: a .bitmap workspace reading its components' package.json files
+pub fn component_package_json_enabled(config: Option<&serde_json::Value>) -> bool {
+    config.is_some_and(|c| c["teambit.workspace/workspace"]["componentPackageJson"] == true)
 }

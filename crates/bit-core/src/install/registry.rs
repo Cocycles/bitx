@@ -452,6 +452,10 @@ impl Downloader {
         integrity: &str,
         accept_published: bool,
     ) -> Result<(usize, Option<String>)> {
+        // a tarball's URL, a git repository's commit (see `remote`)
+        if super::remote::is_remote_version(version) {
+            return self.fetch_remote(regs, store, version, integrity).map(|n| (n, None)).with_context(|| format!("fetching {name}@{version}"));
+        }
         self.fetch_into_store_from_any(regs, store, name, version, integrity, accept_published).map_err(hint_once)
     }
 
@@ -540,6 +544,16 @@ impl Downloader {
     }
 
     fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {
+        let bytes = self.get_bytes(regs, registry, url)?;
+        // the caller names the package
+        verify(&bytes, integrity)?;
+        extract(&bytes, &store.path_for(integrity)?)?;
+        Ok(bytes.len())
+    }
+
+    /// GET `url`'s body with `registry`'s credentials, retried on a connection failure, a broken-off body or a
+    /// transient HTTP status.
+    pub(crate) fn get_bytes(&self, regs: &Registries, registry: &str, url: &str) -> Result<Vec<u8>> {
         let url = url.to_string();
         let registry = registry.to_string();
         let mut last: Option<anyhow::Error> = None;
@@ -568,10 +582,7 @@ impl Downloader {
                         last = Some(anyhow!("{url}: the download broke off after {} bytes: {e}", bytes.len()));
                         continue;
                     }
-                    // the caller names the package
-                    verify(&bytes, integrity)?;
-                    extract(&bytes, &store.path_for(integrity)?)?;
-                    return Ok(bytes.len());
+                    return Ok(bytes);
                 }
                 Ok(resp) => {
                     let e = status_error(&url, &resp, auth.is_some());
@@ -707,7 +718,7 @@ impl Default for Downloader {
     }
 }
 
-fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
+pub(crate) fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
     let (algo, expected) = integrity_digest(integrity)?;
     let got: String = match algo {
         "sha512" => Sha512::digest(bytes).iter().map(|b| format!("{b:02x}")).collect(),
@@ -720,7 +731,7 @@ fn verify(bytes: &[u8], integrity: &str) -> Result<()> {
 }
 
 /// Extract a .tgz into `dest`, stripping the top-level directory (usually `package/`).
-fn extract(tgz: &[u8], dest: &Path) -> Result<()> {
+pub(crate) fn extract(tgz: &[u8], dest: &Path) -> Result<()> {
     let tmp = dest.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir_all(&tmp)?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tgz));

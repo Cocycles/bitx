@@ -105,6 +105,7 @@ async function main() {
   const startDir = process.cwd();
   const jobs = JSON.parse(fs.readFileSync(jobsFile, 'utf8'));
   redirectEnvRoots(nodeModules, new Set(jobs.map((j) => j.package).filter(Boolean)));
+  refuseScopeCapsulesOffline(bitDir);
   try {
     const wc = require(require.resolve('@teambit/compiler/dist/workspace-compiler.js', { paths: [bitDir] }));
     (wc.WorkspaceCompiler || wc.default).prototype.onAspectLoadFail = async () => false;
@@ -233,7 +234,10 @@ async function main() {
         } catch {}
         answer(jobs[i].key, out);
       } catch (err) {
-        answer(jobs[i].key, { error: String((err && err.message) || err) });
+        // (offline: a capsule install refused in this process is what kept the env from loading - Bit reports it as
+        // the env not loading, without the reason: said, so bitx knows the env was unavailable, not that it failed)
+        const refused = Array.from(new Set(global.__bitxOfflineRefusals || []));
+        answer(jobs[i].key, { error: String((err && err.message) || err) + (refused.length ? ` (${refused.join('; ')})` : '') });
       }
     }
   } finally {
