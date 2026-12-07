@@ -157,11 +157,18 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
 
     let ids = &expand_patterns(remote, ids, opts.include_deprecated)?;
     // on a lane: a component the lane has comes at its lane head (fetched as on the lane when it's exported)
-    let ws_lane: Option<crate::heads::Lane> = match ws.bitmap()?.lane_id().and_then(|l| crate::heads::LaneId::parse(&l)) {
-        Some(l) => crate::heads::Lane::load(&repo, &l)?,
+    let bitmap_lane = ws.bitmap()?.lane.clone();
+    let bitmap_lane_id = ws.bitmap()?.lane_id().and_then(|l| crate::heads::LaneId::parse(&l));
+    let ws_lane: Option<crate::heads::Lane> = match &bitmap_lane_id {
+        Some(l) => crate::heads::Lane::load(&repo, l)?,
         None => None,
     };
-    let mut fetch_lane_id: Option<String> = ws_lane.as_ref().filter(|l| !l.is_new).map(|l| l.id.to_string());
+    // the lane .bitmap says was exported, even when its Lane object isn't local (a .bitmap from git, a scope that lost
+    // it): its components' snaps live in the lane's scope, not their own (onLanesOnly) - fetched without the lane they
+    // aren't found, and the workspace has no recorded dependencies to install (legacy's importCurrentObjects fetches
+    // with the .bitmap's lane)
+    let exported_bitmap_lane = bitmap_lane_id.as_ref().filter(|_| bitmap_lane.as_ref().is_some_and(|l| l["exported"] == true)).map(|l| l.to_string());
+    let mut fetch_lane_id: Option<String> = ws_lane.as_ref().filter(|l| !l.is_new).map(|l| l.id.to_string()).or_else(|| ws_lane.is_none().then(|| exported_bitmap_lane.clone()).flatten());
     // a local lane not exported yet whose id the remote has (another workspace exported it): its components come at
     // the remote lane's heads (legacy)
     let mut remote_lane_heads: HashMap<ComponentId, String> = HashMap::new();
@@ -236,43 +243,6 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
         }
     }
 
-    // every scope's components fetched up front, concurrently (requests of up to 50 ids), then written
-    let requests: Vec<(String, Vec<String>)> = by_scope
-        .iter()
-        .flat_map(|(scope, comps)| {
-            let ids: Vec<String> = comps
-                .iter()
-                .map(|(id, v)| match v {
-                    Some(v) => format!("{id}@{v}"),
-                    None => id.to_string(),
-                })
-                .collect();
-            ids.chunks(50).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()
-        })
-        .collect();
-    let fetched_by_scope: Vec<(String, Vec<RawFetched>)> = {
-        use rayon::prelude::*;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build()?;
-        pool.install(|| {
-            requests
-                .par_iter()
-                .map(|(scope, chunk)| {
-                    let mut opts = json!({
-                        "type": "component",
-                        "withoutDependencies": true,
-                        "includeArtifacts": false,
-                        "allowExternal": false,
-                        "includeVersionHistory": true,
-                        "ignoreMissingHead": true,
-                    });
-                    if let Some(l) = &fetch_lane_id {
-                        opts["laneId"] = l.clone().into();
-                    }
-                    remote.fetch(scope, chunk, opts).map(|f| (scope.clone(), f))
-                })
-                .collect::<Result<_>>()
-        })?
-    };
     // on a lane, a component the lane has keeps its main head as it is locally: fetching the lane's history isn't an
     // update from main (legacy: `bit import` on a diverged lane leaves main's new snaps on the remote)
     let lane_main_heads: Vec<(ComponentId, String)> = match &ws_lane {
@@ -284,17 +254,99 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
             .collect(),
         _ => Vec::new(),
     };
+    // every scope's components fetched up front from their own scopes, concurrently (requests of up to 50 ids), then
+    // written. On a lane, what a component's own scope doesn't have - an onLanesOnly snap lives only in the lane's
+    // scope (legacy's ObjectFetcher groupByLanes) - is asked from the lane's scope after; with no local Lane object
+    // (the .bitmap's exported lane), for every id.
+    let lane_scope: Option<String> = fetch_lane_id.as_deref().and_then(crate::heads::LaneId::parse).map(|l| l.scope);
+    let on_lane = |id: &ComponentId| match &ws_lane {
+        Some(l) => l.components.contains_key(id) || l.update_dependents.contains_key(id),
+        None => remote_lane_heads.contains_key(id) || exported_bitmap_lane.is_some(),
+    };
+    let id_str = |id: &ComponentId, v: &Option<String>| match v {
+        Some(v) => format!("{id}@{v}"),
+        None => id.to_string(),
+    };
+    let requests: Vec<(String, Vec<String>)> = by_scope
+        .iter()
+        .flat_map(|(scope, comps)| {
+            let ids: Vec<String> = comps.iter().map(|(id, v)| id_str(id, v)).collect();
+            ids.chunks(50).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()
+        })
+        .collect();
+    // (scope asked, ids, whether it's the lane's scope answering for the components of others)
+    let fetch_all = |requests: &[(String, Vec<String>)], from_lane_scope: bool| -> Result<Vec<(String, Vec<RawFetched>)>> {
+        use rayon::prelude::*;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build()?;
+        pool.install(|| {
+            requests
+                .par_iter()
+                .map(|(scope, chunk)| {
+                    let mut opts = json!({
+                        "type": "component",
+                        "withoutDependencies": true,
+                        "includeArtifacts": false,
+                        "allowExternal": from_lane_scope,
+                        "includeVersionHistory": true,
+                        "ignoreMissingHead": true,
+                    });
+                    if let Some(l) = &fetch_lane_id {
+                        opts["laneId"] = l.clone().into();
+                    }
+                    match remote.fetch(scope, chunk, opts) {
+                        Ok(f) => Ok((scope.clone(), f)),
+                        // (a lane's scope that can't answer for them: the components stay as their own scopes left them)
+                        Err(_) if from_lane_scope => Ok((scope.clone(), Vec::new())),
+                        Err(e) => Err(e),
+                    }
+                })
+                .collect::<Result<_>>()
+        })
+    };
+    let fetched_by_scope = fetch_all(&requests, false)?;
     let mut objects_of: HashMap<String, usize> = HashMap::new();
     // each component's head as the remote has it (the merged local model's head may be a local, unexported tag)
     let mut remote_head: HashMap<String, String> = HashMap::new();
+    // the components their own scope returned: only those get main's remote ref
+    let mut from_own_scope: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (scope, fetched) in &fetched_by_scope {
         *objects_of.entry(scope.clone()).or_default() += fetched.len();
         for f in fetched.iter().filter(|f| f.object.kind == ObjectType::Component) {
+            from_own_scope.insert(f.hash.clone());
             if let Some(h) = f.object.json_value().ok().and_then(|v| v["head"].as_str().map(String::from)) {
                 remote_head.insert(f.hash.clone(), h);
             }
         }
         write_objects(&repo, fetched)?;
+    }
+    if let Some(ls) = &lane_scope {
+        let have = |id: &ComponentId, v: &Option<String>| {
+            ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| match v {
+                Some(v) => m.resolve(v).is_some_and(|h| repo.has(&h)),
+                // (on the lane: its lane head; else main's head or latest tag)
+                None => ws_lane.as_ref().and_then(|l| l.components.get(id).cloned()).or_else(|| remote_lane_heads.get(id).cloned()).or_else(|| m.head()).or_else(|| m.latest_tag().map(|(_, h)| h)).is_some_and(|h| repo.has(&h)),
+            })
+        };
+        let missing: Vec<(String, Vec<String>)> = by_scope
+            .iter()
+            .filter(|(scope, _)| *scope != ls)
+            .flat_map(|(scope, comps)| comps.iter().filter(|(id, v)| on_lane(id) && !have(id, v)).map(move |(id, v)| (scope.clone(), id_str(id, v))))
+            .fold(Vec::new(), |mut acc: Vec<(String, Vec<String>)>, (scope, id)| {
+                match acc.last_mut() {
+                    Some((s, ids)) if *s == scope && ids.len() < 50 => ids.push(id),
+                    _ => acc.push((scope, vec![id])),
+                }
+                acc
+            });
+        if !missing.is_empty() {
+            let asked: Vec<(String, Vec<String>)> = missing.iter().map(|(_, ids)| (ls.clone(), ids.clone())).collect();
+            for ((scope, _), (_, fetched)) in missing.iter().zip(fetch_all(&asked, true)?) {
+                *objects_of.entry(scope.clone()).or_default() += fetched.len();
+                // the exporter's copy of another scope's component: its versions and Versions, never its head (legacy
+                // merges a non-origin Component without touching the head; its tags go to orphanedVersions)
+                write_objects_non_origin(&repo, &fetched)?;
+            }
+        }
     }
     for (id, head) in &lane_main_heads {
         if let Some(m) = ModelComponent::load(&repo, id)? {
@@ -364,6 +416,8 @@ pub fn import(ws: &Workspace, remote: &Remote, ids: &[String], opts: &ImportOpti
                         update_remote_ref(&repo, &id, h)?;
                     }
                 }
+                // (a component only the lane's scope returned: main's ref stays as it was)
+                _ if !from_own_scope.contains(&model.hash) && lane_scope.is_some() => {}
                 _ => update_remote_ref(&repo, &id, remote_head.get(&model.hash).unwrap_or(&head))?,
             }
 
@@ -591,6 +645,54 @@ pub(crate) fn is_deleted(v: &Version) -> bool {
 /// remote tags and head are added, local-only state is kept.
 pub(crate) fn write_objects(repo: &Repository, fetched: &[RawFetched]) -> Result<()> {
     write_objects_from(repo, fetched, true)
+}
+
+/// Objects another scope returned for a component (a lane's scope serving the exporter's copy): written as
+/// `write_objects` does, except a Component, which never moves the local head - its tags the local one doesn't have
+/// become orphaned versions, and one new here is written without a head (legacy ModelComponentMerger with
+/// isIncomingFromOrigin false). Its snaps are their Version objects, written as fetched.
+pub(crate) fn write_objects_non_origin(repo: &Repository, fetched: &[RawFetched]) -> Result<()> {
+    let (components, rest): (Vec<&RawFetched>, Vec<&RawFetched>) = fetched.iter().partition(|f| f.object.kind == ObjectType::Component);
+    let rest: Vec<RawFetched> = rest.into_iter().map(|f| RawFetched { hash: f.hash.clone(), compressed: f.compressed.clone(), object: f.object.clone() }).collect();
+    write_objects_from(repo, &rest, true)?;
+    for f in components {
+        let _guard = component_writes();
+        let incoming = f.object.json_value()?;
+        let existing = repo.load(&f.hash)?.map(|o| o.json_value()).transpose()?;
+        let merged = merge_non_origin(existing.as_ref(), &incoming);
+        let obj = crate::object::RawObject::json(ObjectType::Component, f.hash.clone(), &merged)?;
+        repo.write_compressed(&f.hash, &obj.compress()?)?;
+    }
+    Ok(())
+}
+
+/// A non-origin Component merged into the local one (or none): head untouched (none for a new one), incoming tags
+/// not in `versions` added to `orphanedVersions`.
+fn merge_non_origin(local: Option<&Value>, incoming: &Value) -> Value {
+    let mut out = match local {
+        Some(l) => l.clone(),
+        None => {
+            let mut v = incoming.clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("head");
+                o.insert("versions".into(), json!({}));
+                o.insert("orphanedVersions".into(), json!({}));
+                o.remove("state");
+            }
+            v
+        }
+    };
+    let versions: std::collections::HashSet<String> = out["versions"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let mut orphaned = out["orphanedVersions"].as_object().cloned().unwrap_or_default();
+    for key in ["versions", "orphanedVersions"] {
+        for (k, v) in incoming[key].as_object().into_iter().flatten() {
+            if !versions.contains(k) {
+                orphaned.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    out["orphanedVersions"] = Value::Object(orphaned);
+    out
 }
 
 /// `write_objects`; `own_scope`: fetched from the components' own scope (not a dependent's copy), whose Component
@@ -1849,6 +1951,21 @@ pub fn fetch_missing_history(repo: &Repository, remote: &Remote, id: &ComponentI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_non_origin_component_never_moves_the_head() {
+        let local = json!({ "head": "b", "versions": { "0.0.2": "b" }, "orphanedVersions": {} });
+        let stale = json!({ "head": "a", "versions": { "0.0.1": "a", "0.0.2": "b" } });
+        let merged = merge_non_origin(Some(&local), &stale);
+        assert_eq!(merged["head"], "b");
+        assert_eq!(merged["versions"], json!({ "0.0.2": "b" }));
+        assert_eq!(merged["orphanedVersions"], json!({ "0.0.1": "a" }));
+        // new here: no head, its tags orphaned
+        let fresh = merge_non_origin(None, &stale);
+        assert!(fresh.get("head").is_none(), "{fresh}");
+        assert_eq!(fresh["versions"], json!({}));
+        assert_eq!(fresh["orphanedVersions"], json!({ "0.0.1": "a", "0.0.2": "b" }));
+    }
 
     #[test]
     fn an_importer_head_is_taken_only_at_or_after_the_known_one() {
