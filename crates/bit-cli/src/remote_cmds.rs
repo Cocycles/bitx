@@ -856,11 +856,26 @@ pub fn add_missing_packages(prefix: &str, skip_unavailable: bool) -> Result<Vec<
     let cfg = ws.config()?.unwrap_or(serde_json::Value::Null);
     let policy = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
     let in_policy = |p: &str| ["dependencies", "peerDependencies"].iter().any(|f| policy[*f].get(p).is_some());
+    // nor is one a component already records with a version (legacy's root manifest has every component's
+    // dependencies hoisted to it): it's only not installed, and `install` installs it at that version - a policy
+    // entry at its latest tag would override the snap the component was built against
+    let recorded: std::collections::HashSet<&str> = status
+        .components
+        .iter()
+        .flat_map(|c| {
+            let o = &c.issues.ordered;
+            o.components
+                .iter()
+                .filter(|d| !d.version.is_empty())
+                .map(|d| d.package_name.as_str())
+                .chain(o.packages.iter().filter(|p| !p.version.is_empty()).map(|p| p.name.as_str()))
+        })
+        .collect();
     let mut missing: Vec<String> = status
         .components
         .iter()
         .flat_map(|c| c.issues.missing_packages.iter().cloned())
-        .filter(|p| !bit_core::deps::core_aspects::is_core_aspect_package(p) && !in_policy(p))
+        .filter(|p| !bit_core::deps::core_aspects::is_core_aspect_package(p) && !in_policy(p) && !recorded.contains(p.as_str()))
         .collect();
     missing.sort();
     missing.dedup();
@@ -1288,6 +1303,17 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             if r.scripts_ignored.len() > 8 { format!(" + {} more", r.scripts_ignored.len() - 8) } else { String::new() }
         );
         println!("   {}", st.dim(bit_core::cmds!("allow one: {BIT} install --allow-scripts=<package> (saved to workspace.jsonc allowScripts)")));
+    }
+    if !r.components_without_version.is_empty() {
+        let n = r.components_without_version.len();
+        println!("\n {} {}", st.yellow("⚠"), st.bold(&format!("{n} {} not in the local scope: the dependencies {} not installed", plural(n, "component version", "component versions"), plural(n, "it records are", "they record are"))));
+        for c in r.components_without_version.iter().take(10) {
+            println!("   {c}");
+        }
+        if n > 10 {
+            println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+        }
+        println!("   {}", st.dim(bit_core::cmds!("{BIT} import fetches them, then {BIT} install")));
     }
     if !r.unresolved.is_empty() {
         println!("\n {} {}", st.yellow("⚠"), st.bold(&format!("{} {} the registry couldn't resolve (not installed)", r.unresolved.len(), plural(r.unresolved.len(), "package", "packages"))));

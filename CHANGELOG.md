@@ -13,6 +13,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   login. Before, `whoami` still reported you as logged in right after `logout`.
 - `start` listens on every interface, as legacy's UI server does, instead of 127.0.0.1 only. Inside a container or a
   cloud workspace the UI couldn't be reached through the published port or the workspace's proxy.
+- `install --add-missing-deps` no longer adds a package a component already records - a component dependency
+  imported but not installed yet - to workspace.jsonc's policy. Legacy's install skips every package already in its
+  root manifest, which holds the components' recorded dependencies. Before, the package went in at its latest tag,
+  the policy overrode the recorded version (often a snap), and the next snap recorded the tag, so code built against
+  the snap's API stopped compiling. It now goes in only when nothing records it, still at its latest version.
+- On a lane, `import` and `install` ask the lane's scope for what a component's own scope doesn't have, as legacy
+  does. A component's lane-only snaps aren't in its own scope, so a version an older .bitmap names (a git checkout)
+  wasn't found, and install had no recorded dependencies to install for it. The lane scope's copy of a component
+  never moves its main head or main's remote ref. In a .bitmap workspace, `install` now names the component versions
+  it couldn't find in the local scope instead of skipping them silently.
 - `impact --repo` reports far fewer false breaks on a change that moves a type's members into bases (measured on
   zod 3 → 4 against `tsc`). An interface declared together with a const of the same name (`interface ZodString
   extends _ZodString<…>` plus `const ZodString`) is read as the interface, so members moved into its base interface
