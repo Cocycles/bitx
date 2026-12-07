@@ -1108,6 +1108,9 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             }
         }
     }
+    for k in &r.own_copies_kept {
+        println!(" {} kept {k}", st.yellow("⚠"));
+    }
     for w in &r.override_warnings {
         println!("   {} {}", label(if r.overridden.is_empty() { "overrides" } else { "" }), st.yellow(&format!("not applied: {w}")));
     }

@@ -58,6 +58,9 @@ pub struct ToolchainInstall {
 
 #[derive(Debug, Default)]
 pub struct InstallReport {
+    /// nodeLinker "hoisted": a component's own version not placed where something bitx didn't place is (a package by
+    /// hand, a symlinked node_modules): the path and why
+    pub own_copies_kept: Vec<String>,
     /// versions overrides replaced (`react@19.1.0` → `react@18.3.1`; removed: None)
     pub overridden: Vec<(String, Option<String>)>,
     /// overrides that couldn't be used, and why
@@ -3142,7 +3145,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement - a real copy there
     // in the hoisted layout (no virtual store to link into)
     let own_placed: std::sync::Mutex<BTreeMap<PathBuf, String>> = Default::default();
-    let own_layout = if flat { OwnLayout::Hoisted(&store, &versions, &own_placed) } else { OwnLayout::Isolated(&pnpm) };
+    let own_recorded = if flat { read_own_copies(&nm) } else { BTreeMap::new() };
+    let own_kept: std::sync::Mutex<Vec<String>> = Default::default();
+    let own_layout = if flat { OwnLayout::Hoisted(&store, &versions, &own_placed, &own_recorded, &own_kept) } else { OwnLayout::Isolated(&pnpm) };
     // the components' folders a recorded copy can be in (not the workspace root's: its node_modules is the root's)
     let own_dirs: BTreeSet<String> = comps.iter().map(|c| c.root_dir.to_string()).filter(|d| !d.is_empty() && d != ".").collect();
     // the workspace left the hoisted layout: the copies it placed go before the isolated links are made (a copy left
@@ -3457,6 +3462,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         write_own_copies(&nm, &now)?;
     }
+    report.own_copies_kept = std::mem::take(&mut *own_kept.lock().unwrap());
     report.nested_links = nested;
     report.components_linked = comps.len();
     // a component's own bins whose package went (its own version unlinked, pruned, or an earlier install's that this
@@ -4694,8 +4700,9 @@ fn dedupe_to_root_copies(
 /// which has none - a real copy in the component's node_modules, as npm and Yarn nest a version other than the root's
 pub(crate) enum OwnLayout<'a> {
     Isolated(&'a Path),
-    /// (the copies this install placed, with their versions: a recorded one it didn't place again is a stale one)
-    Hoisted(&'a Store, &'a BTreeMap<(String, String), String>, &'a std::sync::Mutex<BTreeMap<PathBuf, String>>),
+    /// (the copies this install placed, with their versions: a recorded one it didn't place again is a stale one; the
+    /// record an earlier install left - what's bitx's to replace; the paths left alone, as they aren't bitx's)
+    Hoisted(&'a Store, &'a BTreeMap<(String, String), String>, &'a std::sync::Mutex<BTreeMap<PathBuf, String>>, &'a BTreeMap<String, String>, &'a std::sync::Mutex<Vec<String>>),
 }
 
 fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, node: &str, layout: &OwnLayout) -> Result<bool> {
@@ -4703,12 +4710,42 @@ fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsCompo
     let at = dir.join("node_modules").join(name);
     let target = match layout {
         OwnLayout::Isolated(pnpm) => pnpm.join(node_dir(node)).join("node_modules").join(name),
-        OwnLayout::Hoisted(store, versions, placed) => {
+        OwnLayout::Hoisted(store, versions, placed, recorded, kept) => {
             // (the component's own folder holds the copy; its linked package points at it)
             if !dir.is_dir() || bit_owns_root(name, forced_harmony) {
                 return Ok(false);
             }
             let Some((real, ver)) = parse_node_id(node.split('(').next().unwrap_or(node)) else { return Ok(false) };
+            let rel = at.strip_prefix(ws_root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            // only what's bitx's is replaced, as the isolated layout leaves what isn't a link alone: nothing reached
+            // through a symlink (the component's folder, its node_modules, an @scope folder - linked elsewhere, maybe
+            // outside the workspace), and no package there that bitx didn't place (by hand: kept; at this version
+            // already: kept as it is, and not recorded as bitx's)
+            let mut through_link = false;
+            let mut p = ws_root.to_path_buf();
+            for part in rel.split('/').take(rel.split('/').count().saturating_sub(1)) {
+                p.push(part);
+                through_link |= fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+            }
+            let ours = match fs::symlink_metadata(&at) {
+                Err(_) => true,
+                // a link an earlier (isolated) install made into the virtual store
+                Ok(m) if m.file_type().is_symlink() => fs::read_link(&at)
+                    .map(|t| if t.is_absolute() { t } else { at.parent().unwrap_or(&at).join(t) })
+                    .is_ok_and(|t| crate::build_store::normalize(&t).starts_with(nm.join(".pnpm"))),
+                Ok(m) if m.is_dir() => {
+                    let have = installed_version_at(&at);
+                    if have.as_deref() == Some(ver.as_str()) && recorded.get(&rel) != Some(&ver) {
+                        return Ok(false);
+                    }
+                    recorded.get(&rel).is_some_and(|v| have.as_ref() == Some(v))
+                }
+                Ok(_) => false,
+            };
+            if through_link || !ours {
+                kept.lock().unwrap().push(format!("{rel}: {} - {}'s own {real}@{ver} isn't installed there", if through_link { "reached through a symlink" } else { "not placed by bitx" }, c.package_name));
+                return Ok(false);
+            }
             let before = installed_version_at(&at);
             hoisted::place(store, versions, &real, &ver, &at)?;
             placed.lock().unwrap().insert(at.clone(), ver.clone());
@@ -4797,11 +4834,17 @@ fn remove_own_copy(ws_root: &Path, dirs: &BTreeSet<String>, rel: &str, version: 
         let mut c = Path::new(p).components();
         matches!((c.next(), c.next()), (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(p)) && !p.contains(['\\', ':'])
     };
-    if !parts.iter().all(|p| plain(p)) {
+    // (and named exactly as on disk: Windows drops a trailing dot or space, and a case-insensitive file system takes
+    // another case for the same entry)
+    if !parts.iter().all(|p| plain(p) && !p.ends_with(['.', ' '])) {
         return false;
     }
     let mut at = ws_root.to_path_buf();
     for part in &parts {
+        let listed = fs::read_dir(&at).into_iter().flatten().flatten().any(|e| e.file_name() == std::ffi::OsStr::new(part));
+        if !listed {
+            return false;
+        }
         at.push(part);
         if fs::symlink_metadata(&at).map_or(true, |m| m.file_type().is_symlink()) {
             return false;
@@ -4824,7 +4867,7 @@ fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, la
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
     // (hoisted: a copy this install placed earlier, by another rule, goes now - out of the placed ones, so the record
     // drops it too; a copy an earlier install placed goes with the record, after linking)
-    if let OwnLayout::Hoisted(_, _, placed) = layout {
+    if let OwnLayout::Hoisted(_, _, placed, _, _) = layout {
         if let Some(ver) = placed.lock().unwrap().remove(&at) {
             let rel = at.strip_prefix(ws_root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
             let dirs: BTreeSet<String> = [c.root_dir.to_string()].into_iter().filter(|d| !d.is_empty() && d != ".").collect();

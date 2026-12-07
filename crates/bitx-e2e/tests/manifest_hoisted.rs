@@ -172,3 +172,50 @@ fn tempfile_dir(h: &Helper, name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     d
 }
+
+/// a depish package placed by hand at `dir` (its own version)
+fn handmade_depish(h: &Helper, dir: &str, version: &str) {
+    h.write(&format!("{dir}/depish/package.json"), &json!({ "name": "depish", "version": version }).to_string());
+    h.write(&format!("{dir}/depish/index.js"), "module.exports = 'by hand';\n");
+}
+
+/// The hoisted placement replaces only what's bitx's: a package placed by hand where a component's own version goes
+/// is kept (and said), as the isolated layout leaves what isn't a link alone
+#[test]
+fn a_hand_placed_package_where_a_copy_goes_is_kept() {
+    let h = workspace(true);
+    handmade_depish(&h, "packages/a/node_modules", "0.9.0");
+    let out = h.bit("install");
+    assert_eq!(version_at(&h, "packages/a/node_modules/depish").as_deref(), Some("0.9.0"), "{out}");
+    assert!(out.contains("kept packages/a/node_modules/depish") && out.contains("not placed by bitx"), "{out}");
+    let record = std::fs::read_to_string(h.path("node_modules/.bitx-own-copies.json")).unwrap_or_default();
+    assert!(!record.contains("packages/a"), "not recorded as bitx's: {record}");
+}
+
+/// A package placed by hand at the very version the component gets is left as it is - and not recorded as bitx's: a
+/// later install doesn't remove it when the component takes the root's version
+#[test]
+fn a_hand_placed_package_at_the_wanted_version_isnt_taken_as_bitxs() {
+    let h = workspace(true);
+    handmade_depish(&h, "packages/a/node_modules", "1.0.0");
+    let out = h.bit("install");
+    assert_eq!(h.read("packages/a/node_modules/depish/index.js"), "module.exports = 'by hand';\n", "{out}");
+    write_a(&h, "2.0.0");
+    let out = h.bit("install");
+    assert!(h.path("packages/a/node_modules/depish/package.json").is_file(), "{out}");
+}
+
+/// A component whose node_modules is a symlink to a folder outside the workspace: nothing is placed through it
+#[test]
+#[cfg(unix)]
+fn nothing_is_placed_through_a_symlinked_node_modules() {
+    let h = workspace(true);
+    let outside = tempfile_dir(&h, "outside-nm");
+    handmade_depish(&h, "../outside-nm", "0.9.0");
+    std::fs::write(outside.join("depish/precious.txt"), "keep me\n").unwrap();
+    std::os::unix::fs::symlink(&outside, h.path("packages/a/node_modules")).unwrap();
+    let out = h.bit("install");
+    assert_eq!(std::fs::read_to_string(outside.join("depish/precious.txt")).unwrap(), "keep me\n", "{out}");
+    assert_eq!(std::fs::read_to_string(outside.join("depish/index.js")).unwrap(), "module.exports = 'by hand';\n", "{out}");
+    assert!(out.contains("kept packages/a/node_modules/depish") && out.contains("symlink"), "{out}");
+}
