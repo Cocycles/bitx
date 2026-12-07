@@ -41,7 +41,41 @@ pub fn spawn(workspace_root: &Path, scope: &Path, args: &[&std::ffi::OsStr]) -> 
         let _ = scope;
         cmd.stdin(Stdio::null());
     }
+    detach(&mut cmd);
     cmd.spawn().map(drop)
+}
+
+/// On Windows, `cmd` detached from this process: no console, its own process group, and none of this process's
+/// standard handles inherited - a caller reading bitx's output through a pipe (`execSync('bitx status --json')`)
+/// would otherwise wait for the child to end too. (Its own stdio is set explicitly by the caller.) Elsewhere nothing:
+/// the caller sets its process group and stdio.
+pub fn detach(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        type Handle = *mut core::ffi::c_void;
+        extern "system" {
+            fn GetStdHandle(which: u32) -> Handle;
+            fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        }
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const HANDLE_FLAG_INHERIT: u32 = 0x1;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: not inheritable (the children bitx starts later still
+        // get them - std duplicates an inherited handle for each child)
+        for which in [-10i32, -11, -12] {
+            unsafe {
+                let h = GetStdHandle(which as u32);
+                if !h.is_null() && h as isize != -1 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// In the background child: keep the lock for the rest of the process. On unix it already holds it (its stdin);

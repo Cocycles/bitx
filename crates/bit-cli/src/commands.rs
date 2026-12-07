@@ -1484,7 +1484,7 @@ enum Cmd {
     /// Show workspace component status
     #[command(
         alias = "s",
-        after_help = "Environment:\n  BITX_NO_CACHE=1     don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_STATUS_LIVE=0  in a terminal, print once with the API verdicts instead of adding them when they're ready"
+        after_help = "Environment:\n  BITX_NO_CACHE=1       don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_NO_BACKGROUND=1  don't judge the API verdicts the cache lacks with TypeScript in the background (never in CI)"
     )]
     Status {
         /// output JSON
@@ -2115,6 +2115,9 @@ enum Cmd {
     /// (internal) complete a lean import in the background
     #[command(hide = true, name = "__complete-fetch")]
     InternalCompleteFetch { list: PathBuf },
+    /// (internal) judge and cache the API verdicts `status` showed syntax's for, in the background
+    #[command(hide = true, name = "__api-types-refresh")]
+    InternalApiTypesRefresh,
     /// An IDE's request (the VS Code extension's): one call of legacy's bit-server API, without a server. Prints the
     /// JSON the server responds with; what the call prints along the way goes to stderr
     #[command(hide = true)]
@@ -3415,6 +3418,7 @@ impl Cli {
             }
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
+            Cmd::InternalApiTypesRefresh => crate::api_refresh::run(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, .. } => {
                 // legacy's install imports first: the versions a `git pull` brought into .bitmap (CI's merge commit)
                 if !skip_import {
@@ -3689,6 +3693,7 @@ impl Cmd {
                 | Cmd::RunAction { .. }
                 | Cmd::Scope(ScopeCmd::Serve { .. })
                 | Cmd::InternalCompleteFetch { .. }
+                | Cmd::InternalApiTypesRefresh
                 | Cmd::External(_)
         )
     }

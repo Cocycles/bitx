@@ -22,17 +22,6 @@ fn exit_for_issues(fail: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether `bitx status` shows itself at once and the API verdicts the workspace's TypeScript gives once they're ready
-/// (a terminal), or everything together (redirected, `--json`). `BITX_STATUS_LIVE=1`/`0` forces it on or off.
-fn live_status() -> bool {
-    use std::io::IsTerminal;
-    match std::env::var("BITX_STATUS_LIVE").ok().as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => std::io::stdout().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
-    }
-}
-
 /// legacy's default lane id (consumer.getDefaultLaneId: `LaneId.from('main', scope.name)`): the local scope's
 /// scope.json name, then `/main`; a bare `main` when there's no name (LaneId.toString without a scope).
 fn default_lane_id(ws: &Workspace) -> String {
@@ -73,23 +62,16 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     report.staged.sort_by(|a, b| bit_core::collate::locale_compare(&a.id.to_string(), &b.id.to_string()));
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let opts = crate::pretty::Options { verbose, all: expand, warnings };
-    // (a manifest-mode workspace shows its units instead, below)
-    let live = !as_json && !classic && !ws.is_manifest_mode() && live_status();
-    // what a terminal was shown before TypeScript judged the rest, and which components it was judging
-    let mut shown: Option<(String, std::collections::BTreeSet<ComponentId>)> = None;
-    // what each changed component's API change means for its consumers (the classic legacy text has no room for it)
-    if !classic && live {
-        let st = crate::pretty::Style::detect();
-        report = report.with_judged_api_live(&ws, &mut |standing, judging| {
-            use std::io::Write;
-            let text = crate::pretty::render_live(standing, &name, started.elapsed(), &opts, &st, judging);
-            print!("{text}");
-            let _ = std::io::stdout().flush();
-            shown = Some((text, judging.clone()));
-        });
-    } else if !classic {
-        report = report.with_judged_api(&ws);
+    // what each changed component's API change means for its consumers (the classic legacy text has no room for it):
+    // TypeScript's verdicts from the cache, syntax's where it has none - status never waits for TypeScript - and those
+    // judged in the background for the next status (`api_refresh`)
+    let mut pending = std::collections::BTreeSet::new();
+    if !classic {
+        let (r, p) = report.with_cached_api(&ws);
+        report = r;
+        pending = p;
     }
+    let refresh = crate::api_refresh::spawn(&ws, &pending);
     let elapsed = started.elapsed();
     // --strict: any component with issues or warnings fails; --fail-on-error: only snap/tag blockers (legacy)
     let fail = (strict && report.components.iter().any(|s| !s.issue_list().is_empty() || !s.warnings.is_empty()))
@@ -103,11 +85,8 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
             return exit_for_issues(fail);
         }
-        let text = crate::pretty::render(&report, &name, elapsed, &opts, &st);
-        match shown {
-            None => print!("{text}"),
-            Some((before, judging)) => print!("{}", redraw(&before, &text, &report, &judging, &st)),
-        }
+        let unchecked = crate::pretty::Unchecked { ids: &pending, refresh: refresh.as_ref() };
+        print!("{}", crate::pretty::render_unchecked(&report, &name, elapsed, &opts, &st, &unchecked));
         return exit_for_issues(fail);
     }
     let c = &report.components;
@@ -173,7 +152,8 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                 let mut d = json!({"id": s.id.to_string(), "files": s.file_changes.iter().map(change_str).collect::<Vec<_>>(), "reasons": s.modified_reasons});
                 // the API change: its bump and each change with its verdict
                 if let Some(api) = report.api.as_ref().and_then(|a| a.get(&s.id)) {
-                    d["api"] = json!({ "bump": bit_core::api::bump(api), "changes": api });
+                    // (typesChecked false: syntax's verdicts, TypeScript yet to judge them - they may change)
+                    d["api"] = json!({ "bump": bit_core::api::bump(api), "changes": api, "typesChecked": !pending.contains(&s.id) });
                 }
                 d
             }).collect::<Vec<_>>(),
@@ -957,22 +937,6 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool)
 /// The exported lane the workspace is on, if any.
 fn lane_id_of(bitmap: &bit_core::workspace::BitMap) -> Option<bit_core::heads::LaneId> {
     bitmap.lane.as_ref().filter(|l| l["exported"] != false).and_then(|_| bitmap.lane_id()).and_then(|l| bit_core::heads::LaneId::parse(&l))
-}
-
-/// What replaces the status a terminal was shown before TypeScript judged `judging` (`before`) with the complete one
-/// (`after`): redrawn in place when all of it is still on screen - moved up over it and cleared - else the verdicts
-/// as rows below it. Nothing when they didn't change it.
-fn redraw(before: &str, after: &str, report: &bit_core::status::StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &crate::pretty::Style) -> String {
-    if before == after {
-        return String::new();
-    }
-    let lines = before.matches('\n').count();
-    // (every line within the terminal's width - none wrapped - and all of them below its top)
-    let fits = terminal_size::terminal_size().is_some_and(|(w, h)| w.0 as usize >= st.width && lines < h.0 as usize);
-    if fits && lines > 0 {
-        return format!("\x1b[{lines}A\x1b[J{after}");
-    }
-    crate::pretty::judged_rows(report, judging, st)
 }
 
 /// `status --quick` (legacy's): the new components and those whose files changed, from their files alone - no
