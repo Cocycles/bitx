@@ -338,7 +338,7 @@ fn svg_of(m: &Model, marked: &BTreeSet<String>, cycles: bool) -> String {
     } else {
         vec![Subgraph { label: None, nodes, edges: m.edges.clone() }]
     };
-    graph_image::render_svg(&graphs, &marked)
+    graph_image::render_svg(&graphs, &marked, cycles)
 }
 
 /// A graph read from bit.cloud (or the configured remotes) instead of the workspace.
