@@ -298,6 +298,12 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
     make_versions(ws, message, only, Some(opts), None, false)
 }
 
+/// Legacy's NewerVersionFound: each (component, the version the workspace has, the local head as a tag or hash).
+fn newer_version_found(newer: &[(ComponentId, String, String)]) -> String {
+    let each: Vec<String> = newer.iter().map(|(id, current, latest)| format!("unable to tag {id}\ncurrent version {current} is older than the latest {latest}.")).collect();
+    format!("{}\nuse checkout to merge latest versions with current changes. you can also tag current changes as a newer version with the --ignore-newest-version flag", each.join("\n"))
+}
+
 pub(crate) const WORKSPACE_ROOT_ASPECT: &str = "teambit.workspace/workspace-root";
 
 fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option<&TagOpts>, ignore_issues: Option<&str>, snap_unmodified: bool) -> Result<SnapReport> {
@@ -514,6 +520,37 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         bail!("{}", blocking_issues_message(&blocked));
     }
 
+    // a tag of a component whose local head is newer than the version the workspace has (another workspace exported a
+    // newer version, imported here without a checkout) is refused before anything is computed, all of them in one
+    // message: legacy's checkForNewerVersions (NewerVersionFound). --ignore-newest-version and --detach-head tag anyway
+    // (on the old version: the head moves, or stays as the detached head). A snap is refused per component below (legacy addVersion), its own message
+    // (--detach-head counts as --ignore-newest-version: snapping.main.runtime's tag sets
+    // `ignoreNewestVersion = ignoreNewestVersion || detachHead || overrideHead`; a soft tag on a lane compares with the
+    // lane's head - getHeadRegardlessOfLane - and a model without a head with its latest version)
+    if tagging.is_some_and(|o| !o.ignore_newest && !o.detach_head) && !DETACH.with(|d| d.get()) {
+        let mut newer: Vec<(ComponentId, String, String)> = Vec::new();
+        for s in &order {
+            let Some(entry) = bitmap.entries.iter().find(|e| e.id() == s.id) else { continue };
+            if entry.is_new() || entry.version().is_empty() {
+                continue;
+            }
+            let Some(model) = ModelComponent::load(&repo, &s.id)? else { continue };
+            // (no tags yet: legacy's check doesn't apply - `listVersions()` is the tags)
+            if model.tags().is_empty() {
+                continue;
+            }
+            let lane_head = lane.as_ref().and_then(|l| l.head_of(&s.id).cloned());
+            let Some(head) = lane_head.or_else(|| model.head()).or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
+            let latest = model.display_version(&head);
+            if latest != entry.version() && model.resolve(entry.version()).as_deref() != Some(head.as_str()) {
+                newer.push((s.id.clone(), entry.version().to_string(), latest));
+            }
+        }
+        if !newer.is_empty() {
+            bail!("{}", newer_version_found(&newer));
+        }
+    }
+
     // --soft: what would be tagged, recorded in .bitmap (`nextVersion`, like legacy's
     // updateNextVersionOnBitmap): the release type or exact version, the message and author; no versions
     if let Some(o) = tagging.filter(|o| o.soft) {
@@ -609,12 +646,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             // (-I: a hotfix tag on top of an older version)
             // (a resolved unrelated merge snaps on top of the history main knows, whatever the workspace was on)
             let resolving_unrelated = unmerged.entry(&s.id).is_some_and(|e| e.get("unrelated").is_some_and(|u| !u.is_null()));
+            // (legacy ModelComponent.addVersion's error, word for word: the version .bitmap has, the head's hash)
             if let Some(head) = head.filter(|h| *h != parent && !resolving_unrelated && !tagging.is_some_and(|o| o.ignore_newest || o.detach_head) && !DETACH.with(|d| d.get())) {
                 bail!(
-                    "unable to snap {}: the workspace has {} but the head is {}.\nrun \"{BIT} checkout head\" (or \"bit checkout head\") to be up to date, then snap your changes",
+                    "unable to add a new version for \"{}\" on main.\nthis version started from an older version ({}), and not from the head ({head}).\nplease run \"{BIT} checkout head\" to be up to date, then snap/tag your changes.\nif this is done intentionally, you can use --detach-head (or --override-head if available), but make sure you understand the implications as this is an experimental feature that may not be fully stable.",
                     s.id,
-                    model.display_version(&parent),
-                    model.display_version(&head)
+                    entry.version()
                 );
             }
             (Some(model), Some(parent))
@@ -1068,6 +1105,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             let cid = ComponentId::parse(id).0;
             unchanged_envs.get(&cid).is_some_and(|before| parent_env == format!("{id}@{before}"))
         };
+        // per env asked: whether every component asking it has a parent that recorded exactly this env, in data this
+        // Bit reads as it is (not an older major's) - what an env that can't be asked here and now (offline, its probe
+        // stopped) may fall back to. Anything else (a new component, a changed env, an env component's own
+        // descriptor) would record another env's data into the new Version: the snap is refused instead
+        let reusable: std::cell::RefCell<HashMap<String, bool>> = Default::default();
         let envs: Vec<(String, bool, String)> = built
             .iter()
             .zip(preps.iter())
@@ -1084,6 +1126,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 if let Some(env) = env_of(&b.v) {
                     let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
                     if older_major || !same_code(&env, parent_env.as_deref()) || !crate::env_aspects::is_cached(&ws.root, &env, workspace) {
+                        let exact = !older_major && parent_env.as_deref() == Some(env.as_str());
+                        *reusable.borrow_mut().entry(env.clone()).or_insert(true) &= exact;
                         out.push((env, workspace, p.entry.main_file().to_string()));
                     }
                 }
@@ -1092,6 +1136,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 // snapped only for its dependencies keeps the parent's
                 let env_component = is_env_component(&b.v) || ctx.is_env_id(&p.s.id.to_string());
                 if env_component && (p.parent.is_none() || p.s.has_own_changes() || !is_env_component(&b.v) || older_major) {
+                    reusable.borrow_mut().insert(p.s.id.to_string(), false);
                     out.push((p.s.id.to_string(), true, p.entry.main_file().to_string()));
                 }
                 out
@@ -1100,9 +1145,32 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // an env the probe couldn't load. Whether the env loads is legacy's NonLoadedEnv issue, which status reports
         // natively and which blocks the snap above (where legacy's would); a probe failure alone isn't that issue
         // (the probe isn't the workspace), so the snap goes on with the previous version's build data - said, not
-        // silent, and not cached: the next snap asks again
+        // silent, and not cached: the next snap asks again.
+        // An env that couldn't be asked at all (offline - Bit would install its capsule from the registry - or its
+        // probe stopped) is different: nothing says what it records. Its components go on only when their parents
+        // recorded exactly that env; else the snap is refused (legacy fails to load the env too), never recording
+        // another env's tasks into a Version that Ripple and `sign` then build from
+        let reusable = reusable.into_inner();
+        let mut refused: Vec<(String, String)> = Vec::new();
         for (env, why) in crate::env_aspects::prewarm(&ws.root, &envs) {
+            if crate::env_aspects::is_unavailable(&why) && !reusable.get(&env).copied().unwrap_or(false) {
+                refused.push((env, why));
+                continue;
+            }
             crate::ui::console::get().line(&format!(" ⚠ {env} couldn't be asked what it records on a snap ({why}): its components keep their previous versions' build plan"));
+        }
+        if !refused.is_empty() {
+            let each: Vec<String> = refused
+                .iter()
+                .map(|(env, why)| {
+                    let how = if why.contains(crate::env_aspects::OFFLINE_REFUSAL) { "couldn't be loaded offline (Bit would install it from the registry)" } else { "couldn't be loaded (its probe was stopped, answering nothing)" };
+                    format!("env {env} {how}")
+                })
+                .collect();
+            bail!(
+                "{}\nwhat the env records on a snap (its build tasks) is unknown, and the components on it don't have a previous version with the same env to keep them from. connect and retry, or set BITX_ENV_PROBE_TIMEOUT for a longer wait, or keep these components out of the snap",
+                each.join("\n")
+            );
         }
     }
     let t_versions = t_all.elapsed();

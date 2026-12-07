@@ -11,10 +11,8 @@ static CHILDREN: [AtomicI32; SLOTS] = [const { AtomicI32::new(0) }; SLOTS];
 /// `pid` is stopped when bitx is (until `unregister`)
 pub fn register(pid: u32) {
     let Ok(pid) = i32::try_from(pid) else { return };
-    for slot in &CHILDREN {
-        if slot.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            return;
-        }
+    if pid > 0 {
+        register_slot(pid);
     }
 }
 
@@ -26,12 +24,38 @@ pub fn unregister(pid: u32) {
     }
 }
 
-/// SIGTERM to every registered child; async-signal-safe (for bitx's signal handlers)
+/// The process group `pgid` (a child started as its own group's leader - out of the terminal's foreground group, so a
+/// Ctrl-C reaches bitx alone) is stopped, every process in it, when bitx is (until `unregister_group`)
+pub fn register_group(pgid: u32) {
+    let Ok(pgid) = i32::try_from(pgid) else { return };
+    if pgid > 0 {
+        register_slot(-pgid);
+    }
+}
+
+/// The group `pgid` is gone (or bitx stopped it): never signalled again
+pub fn unregister_group(pgid: u32) {
+    let Ok(pgid) = i32::try_from(pgid) else { return };
+    for slot in &CHILDREN {
+        let _ = slot.compare_exchange(-pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+fn register_slot(v: i32) {
+    for slot in &CHILDREN {
+        if slot.compare_exchange(0, v, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return;
+        }
+    }
+}
+
+/// SIGTERM to every registered child, and to every process of each registered group (a negative slot is a group:
+/// `kill(-pgid)`); async-signal-safe (for bitx's signal handlers)
 #[cfg(unix)]
 pub fn terminate_all() {
     for slot in &CHILDREN {
         let pid = slot.load(Ordering::SeqCst);
-        if pid > 0 {
+        if pid != 0 {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
@@ -94,5 +118,16 @@ mod tests {
         assert!(!CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == 4_000_001));
         assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == 4_000_002));
         unregister(4_000_002);
+    }
+
+    #[test]
+    fn registered_groups_are_negative_slots() {
+        register_group(4_000_003);
+        assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == -4_000_003));
+        // (a pid of the same number isn't the group)
+        unregister(4_000_003);
+        assert!(CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == -4_000_003));
+        unregister_group(4_000_003);
+        assert!(!CHILDREN.iter().any(|s| s.load(Ordering::SeqCst) == -4_000_003));
     }
 }

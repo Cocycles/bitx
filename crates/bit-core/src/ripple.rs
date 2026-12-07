@@ -790,7 +790,7 @@ pub fn job_url(cloud_domain: &str, job: &RippleJob) -> String {
     format!("https://{cloud_domain}/ripple-ci/job/{segment}")
 }
 
-pub(crate) fn is_loopback(url: &str) -> bool {
+pub fn is_loopback(url: &str) -> bool {
     let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?']).next().unwrap_or_default();
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
     let host = if host.starts_with('[') { host.split(']').next().map(|h| &h[1..]).unwrap_or_default() } else { host.split(':').next().unwrap_or_default() };
