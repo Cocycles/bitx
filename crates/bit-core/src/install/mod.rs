@@ -484,7 +484,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // the workspace's policy and overrides
         if let Some(cfg) = ws.config()? {
             let dr = &cfg["teambit.dependencies/dependency-resolver"];
-            h.push_str(&format!("{}\n{}\n{}\n", dr["policy"], dr["overrides"], dr["aspectsAsPeers"]));
+            // (nodeLinker: switching layouts lays node_modules out again)
+            h.push_str(&format!("{}\n{}\n{}\n{}\n", dr["policy"], dr["overrides"], dr["aspectsAsPeers"], dr["nodeLinker"]));
             h.push_str(&format!("{}\n", cfg["teambit.generator/generator"]["envs"]));
         }
         for c in &comps {
@@ -3140,8 +3141,18 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // a component whose own graph wants another version than the root's gets it in its own node_modules
     // (node resolves node_modules/<pkg>/node_modules first), like legacy's per-component placement - a real copy there
     // in the hoisted layout (no virtual store to link into)
-    let own_placed: std::sync::Mutex<HashSet<PathBuf>> = Default::default();
+    let own_placed: std::sync::Mutex<BTreeMap<PathBuf, String>> = Default::default();
     let own_layout = if flat { OwnLayout::Hoisted(&store, &versions, &own_placed) } else { OwnLayout::Isolated(&pnpm) };
+    // the components' folders a recorded copy can be in (not the workspace root's: its node_modules is the root's)
+    let own_dirs: BTreeSet<String> = comps.iter().map(|c| c.root_dir.to_string()).filter(|d| !d.is_empty() && d != ".").collect();
+    // the workspace left the hoisted layout: the copies it placed go before the isolated links are made (a copy left
+    // there is "not a link", and the component's own version wouldn't be linked in its place)
+    if !flat && nm.join(OWN_COPIES).exists() {
+        for (rel, ver) in read_own_copies(&nm) {
+            remove_own_copy(&ws.root, &own_dirs, &rel, &ver);
+        }
+        let _ = fs::remove_file(nm.join(OWN_COPIES));
+    }
     let graph_of: HashMap<&ComponentId, &Value> = graphs.iter().map(|(id, g)| (id, g)).collect();
     // what the workspace policy lists is the policy's version in every component (the root's copy), unless a
     // component's own config pins it (legacy: the workspace policy, then component config, decide the version)
@@ -3437,19 +3448,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // (a package placed by hand) stays. The isolated layout's links are the unlink rules' (and dangle when pruned).
     if flat {
         let placed = own_placed.lock().unwrap();
-        let now: BTreeSet<String> = placed.iter().filter_map(|p| p.strip_prefix(&ws.root).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).collect();
-        for rel in read_own_copies(&nm).difference(&now) {
-            if remove_own_copy(&ws.root, rel) {
+        let now: BTreeMap<String, String> =
+            placed.iter().filter_map(|(p, v)| p.strip_prefix(&ws.root).ok().map(|r| (r.to_string_lossy().replace('\\', "/"), v.clone()))).collect();
+        for (rel, ver) in read_own_copies(&nm) {
+            if !now.contains_key(&rel) && remove_own_copy(&ws.root, &own_dirs, &rel, &ver) {
                 dirs_relinked = true;
             }
         }
         write_own_copies(&nm, &now)?;
-    } else if nm.join(OWN_COPIES).exists() {
-        // (the workspace left the hoisted layout: its copies were the hoisted layout's)
-        for rel in read_own_copies(&nm) {
-            remove_own_copy(&ws.root, &rel);
-        }
-        let _ = fs::remove_file(nm.join(OWN_COPIES));
     }
     report.nested_links = nested;
     report.components_linked = comps.len();
@@ -4688,8 +4694,8 @@ fn dedupe_to_root_copies(
 /// which has none - a real copy in the component's node_modules, as npm and Yarn nest a version other than the root's
 pub(crate) enum OwnLayout<'a> {
     Isolated(&'a Path),
-    /// (the copies this install placed: any other in a component's node_modules is a stale one)
-    Hoisted(&'a Store, &'a BTreeMap<(String, String), String>, &'a std::sync::Mutex<HashSet<PathBuf>>),
+    /// (the copies this install placed, with their versions: a recorded one it didn't place again is a stale one)
+    Hoisted(&'a Store, &'a BTreeMap<(String, String), String>, &'a std::sync::Mutex<BTreeMap<PathBuf, String>>),
 }
 
 fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, node: &str, layout: &OwnLayout) -> Result<bool> {
@@ -4705,7 +4711,7 @@ fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsCompo
             let Some((real, ver)) = parse_node_id(node.split('(').next().unwrap_or(node)) else { return Ok(false) };
             let before = installed_version_at(&at);
             hoisted::place(store, versions, &real, &ver, &at)?;
-            placed.lock().unwrap().insert(at.clone());
+            placed.lock().unwrap().insert(at.clone(), ver.clone());
             symlink_relative(&at, &nm.join(&c.package_name).join("node_modules").join(name))?;
             link_bins(&dir.join("node_modules"), name)?;
             return Ok(installed_version_at(&at) != before);
@@ -4759,11 +4765,12 @@ fn remove_dangling_bins(bin_dir: &Path) {
 /// `packages/a/node_modules/depish`)
 const OWN_COPIES: &str = ".bitx-own-copies.json";
 
-fn read_own_copies(nm: &Path) -> BTreeSet<String> {
+/// path → the version placed there (anything else in the file: nothing recorded)
+fn read_own_copies(nm: &Path) -> BTreeMap<String, String> {
     fs::read(nm.join(OWN_COPIES)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-fn write_own_copies(nm: &Path, copies: &BTreeSet<String>) -> Result<()> {
+fn write_own_copies(nm: &Path, copies: &BTreeMap<String, String>) -> Result<()> {
     let path = nm.join(OWN_COPIES);
     if copies.is_empty() {
         let _ = fs::remove_file(path);
@@ -4773,26 +4780,34 @@ fn write_own_copies(nm: &Path, copies: &BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-/// A recorded copy removed (`rel`: workspace-relative): only a real package directory inside a component's own
-/// node_modules - never the root's node_modules, and never through a symlink (a linked node_modules or @scope
-/// directory, or the copy's path itself).
-fn remove_own_copy(ws_root: &Path, rel: &str) -> bool {
+/// A recorded copy removed (`rel`: workspace-relative, `<component dir>/node_modules/<name>`), only when all of it
+/// holds: its component folder is a current component's (`dirs`, never the workspace root - a record naming another
+/// folder, a deleted component's now kept by hand, is ignored); every part is a plain name (no `..`, root or drive,
+/// on any platform); no part of the path is a symlink (nothing outside the workspace is reached through one); it's a
+/// real package directory still at the version placed there.
+fn remove_own_copy(ws_root: &Path, dirs: &BTreeSet<String>, rel: &str, version: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let Some(nm_at) = parts.iter().position(|p| *p == "node_modules") else { return false };
-    // (a component's folder, not the workspace root: `<dir>/node_modules/<name>` with <dir> non-empty)
-    if nm_at == 0 || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    let name_parts = parts.len() - nm_at - 1;
+    let scoped = name_parts == 2 && parts[nm_at + 1].starts_with('@');
+    if nm_at == 0 || !(name_parts == 1 || scoped) || !dirs.contains(&parts[..nm_at].join("/")) {
+        return false;
+    }
+    let plain = |p: &str| {
+        let mut c = Path::new(p).components();
+        matches!((c.next(), c.next()), (Some(std::path::Component::Normal(n)), None) if n == std::ffi::OsStr::new(p)) && !p.contains(['\\', ':'])
+    };
+    if !parts.iter().all(|p| plain(p)) {
         return false;
     }
     let mut at = ws_root.to_path_buf();
-    for (i, part) in parts.iter().enumerate() {
+    for part in &parts {
         at.push(part);
-        let Ok(meta) = fs::symlink_metadata(&at) else { return false };
-        // every directory from node_modules down is a real one
-        if i >= nm_at && meta.file_type().is_symlink() {
+        if fs::symlink_metadata(&at).map_or(true, |m| m.file_type().is_symlink()) {
             return false;
         }
     }
-    fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && at.join("package.json").is_file() && fs::remove_dir_all(&at).is_ok()
+    fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && installed_version_at(&at).as_deref() == Some(version) && fs::remove_dir_all(&at).is_ok()
 }
 
 /// The version of the package installed at `dir` (its package.json), if any
@@ -4804,9 +4819,18 @@ fn installed_version_at(dir: &Path) -> Option<String> {
 /// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
 /// hoisted layout, a copy it placed there goes with the record of them (OWN_COPIES, after linking). Whether the dir's
 /// went.
-fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, _layout: &OwnLayout) -> bool {
+fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, layout: &OwnLayout) -> bool {
     crate::platform::remove_link(&nm.join(&c.package_name).join("node_modules").join(name));
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
+    // (hoisted: a copy this install placed earlier, by another rule, goes now - out of the placed ones, so the record
+    // drops it too; a copy an earlier install placed goes with the record, after linking)
+    if let OwnLayout::Hoisted(_, _, placed) = layout {
+        if let Some(ver) = placed.lock().unwrap().remove(&at) {
+            let rel = at.strip_prefix(ws_root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            let dirs: BTreeSet<String> = [c.root_dir.to_string()].into_iter().filter(|d| !d.is_empty() && d != ".").collect();
+            return remove_own_copy(ws_root, &dirs, &rel, &ver);
+        }
+    }
     let Ok(target) = fs::read_link(&at) else { return false };
     let real = if target.is_absolute() { target } else { at.parent().unwrap_or(&at).join(target) };
     let ours = crate::build_store::normalize(&real).starts_with(nm.join(".pnpm"));
