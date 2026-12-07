@@ -43,8 +43,7 @@ pub fn locked(root: &Path) -> HashMap<String, Vec<String>> {
 /// `name@specifier` → [version] for every importer's dependency in a pnpm-lock.yaml (`version: 15.5.28(react@…)`,
 /// its peer suffix dropped; `link:`/`workspace:` ones left out)
 fn pnpm_importers(src: &str, out: &mut HashMap<String, Vec<String>>) {
-    let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(src) else { return };
-    let Some(doc) = docs.into_iter().next() else { return };
+    let Some(doc) = super::pnpm_lock::lock_document(src) else { return };
     for (_, imp) in doc["importers"].as_hash().into_iter().flatten() {
         for section in ["dependencies", "devDependencies", "optionalDependencies"] {
             for (name, d) in imp[section].as_hash().into_iter().flatten() {
@@ -201,5 +200,10 @@ mod tests {
         assert_eq!(p["next@^15.5.0"], ["15.5.28"]);
         assert!(!p.keys().any(|k| k.starts_with("@tanstack")));
         assert_eq!(p["next"], ["15.5.28"]);
+        // after pnpm 11's document locking pnpm itself
+        let mut two = HashMap::new();
+        pnpm_importers(&format!("{}{}", crate::install::pnpm_lock::tests::PM_DOC, "lockfileVersion: '9.0'\nimporters:\n  apps/web:\n    dependencies:\n      next:\n        specifier: ^16.4.4\n        version: 16.4.4(react@19.3.1)\n"), &mut two);
+        assert_eq!(two["next@^16.4.4"], ["16.4.4"]);
+        assert!(!two.contains_key("pnpm"));
     }
 }
