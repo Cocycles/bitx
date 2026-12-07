@@ -4,6 +4,7 @@
 pub mod aspects;
 pub mod hoisted;
 pub mod legacy_manifests;
+pub mod lifecycle;
 pub mod network;
 pub mod npm_config;
 pub mod optional_peers;
@@ -58,6 +59,8 @@ pub struct ToolchainInstall {
 
 #[derive(Debug, Default)]
 pub struct InstallReport {
+    /// the workspace's own lifecycle scripts that ran after the install (manifest mode: `postinstall`, `prepare` …)
+    pub lifecycle: Vec<lifecycle::LifecycleRun>,
     /// versions overrides replaced (`react@19.1.0` → `react@18.3.1`; removed: None)
     pub overridden: Vec<(String, Option<String>)>,
     /// overrides that couldn't be used, and why
@@ -69,6 +72,9 @@ pub struct InstallReport {
     pub bytes_downloaded: usize,
     pub roots: usize,
     pub components_without_graph: Vec<ComponentId>,
+    /// workspace components (`id@version`) whose version .bitmap names isn't in the local scope: what it records
+    /// can't be installed (`bitx import` fetches it)
+    pub components_without_version: Vec<String>,
     pub failures: Vec<String>,
     /// packages the registry couldn't resolve (not published, a component package of a scope with no registry):
     /// reported; the rest is installed
@@ -244,7 +250,11 @@ pub fn install(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bool,
         );
     }
     // (~/.bitx is kept small by the CLI's install, inline, once it's done: prune::prune_if_due)
-    let report = install_settled(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
+    let mut report = install_settled(ws, remote, force, legacy_roots, frozen, accept_registry_integrity)?;
+    // the repo's own setup (`prisma generate`, `nuxt prepare`), as pnpm runs a project's lifecycle scripts
+    if report.failures.is_empty() && !report.fetch_failed {
+        report.lifecycle = lifecycle::run(ws, !report.up_to_date);
+    }
     // what else watches this workspace (bitx watch, an IDE) reloads what the install replaced (legacy's onPostInstall)
     crate::watch::publish_event(&ws.scope_path, "onPostInstall");
     Ok(report)
@@ -421,6 +431,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     crate::progress::phase("reading components", 0);
     let comps: Vec<WsComponent> = workspace_components(ws, &repo, &bitmap);
     let ws_packages: HashMap<String, &WsComponent> = comps.iter().map(|c| (c.package_name.clone(), c)).collect();
+    // (a .bitmap workspace: a manifest-mode one installs from its package.json files, not from recorded versions)
+    report.components_without_version = if ws.is_manifest_mode() { Vec::new() } else { comps.iter().filter(|c| c.version.is_none() && !c.bitmap_version.is_empty()).map(|c| format!("{}@{}", c.id, c.bitmap_version)).collect() };
     let pnpm_mode = pnpm_lock::enabled(ws.config()?.as_ref());
     if pnpm_mode && !cfg!(feature = "pnpm") {
         bail!("this workspace installs with pnpm (workspace.jsonc \"installer\": \"pnpm\"), and this bitx build doesn't include pnpm's engine: remove the setting to install with bitx (pnpm-lock.yaml's versions are kept), or build bitx with --features pnpm");

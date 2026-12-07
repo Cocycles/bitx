@@ -84,3 +84,34 @@ fn refresh_token_logs_in_again_and_updates_npmrc() {
     assert!(npmrc.contains(&format!("{NPMRC_KEY}=new-token")) && !npmrc.contains("stale-token"), "{npmrc}");
     assert!(npmrc.contains("registry=https://registry.npmjs.org/"), "other lines stay: {npmrc}");
 }
+
+/// The legacy CLI's login is read as a fallback, and its files are never written: `bitx logout` logs out of it all
+/// the same (that token is ignored from then on), the legacy CLI stays logged in, and a new legacy login counts again.
+#[test]
+#[cfg(not(windows))] // (the globals live under %LOCALAPPDATA% there)
+fn logout_ignores_the_legacy_login_it_logged_out_of() {
+    let h = Helper::new();
+    let legacy = h.root.join("home").join("Library").join("Caches").join("Bit").join("config").join("config.json");
+    let write_legacy = |token: &str| {
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, format!(r#"{{"user.token": "{token}", "user.name": "someone"}}"#)).unwrap();
+    };
+    write_legacy("legacy-token");
+    h.bit("config set symphony_url http://127.0.0.1:9");
+    let out = h.bit("whoami");
+    assert!(out.contains("logged in as someone"), "the legacy login counts: {out}");
+
+    h.bit("logout");
+    let out = h.fails("whoami");
+    assert!(out.contains("not logged in"), "{out}");
+    assert!(std::fs::read_to_string(&legacy).unwrap().contains("legacy-token"), "the legacy CLI's file is left alone");
+    let cfg = std::fs::read_to_string(h.root.join("home").join("Library").join("Caches").join("Bitx").join("config").join("config.json")).unwrap_or_default();
+    assert!(!cfg.contains("legacy-token"), "only a fingerprint is stored: {cfg}");
+
+    // a new legacy login (another token) counts again (bit.cloud is unreachable here: whoami shows the saved username,
+    // which logout removed)
+    write_legacy("new-legacy-token");
+    h.bit("config set user.name someone");
+    let out = h.bit("whoami");
+    assert!(out.contains("logged in as someone"), "{out}");
+}
