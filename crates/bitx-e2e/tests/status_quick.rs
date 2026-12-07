@@ -69,23 +69,13 @@ fn quick_text_views() {
 /// A TypeScript package to link into a case's workspace: the one Bit's runtime installs (under `~/.bitx/runtime`).
 /// None when there's none - the case is skipped, not failed.
 fn typescript() -> Option<PathBuf> {
-    let runtime = PathBuf::from(std::env::var("HOME").ok()?).join(".bitx").join("runtime");
-    for r in std::fs::read_dir(runtime).ok()?.flatten() {
-        let pnpm = r.path().join("node_modules").join(".pnpm");
-        for e in std::fs::read_dir(&pnpm).into_iter().flatten().flatten() {
-            let ts = e.path().join("node_modules").join("typescript");
-            if e.file_name().to_string_lossy().starts_with("typescript@") && ts.join("lib").join("typescript.js").is_file() {
-                return Some(ts);
-            }
-        }
-    }
-    None
+    common::typescript_package()
 }
 
 /// A workspace with TypeScript linked in, `comps/card` tagged with `src` and then edited to `edited`.
 fn typescript_case(src: &str, edited: &str) -> Option<Helper> {
     let Some(ts) = typescript() else {
-        eprintln!("skipped: no TypeScript under ~/.bitx/runtime");
+        common::skipped_without_typescript(module_path!());
         return None;
     };
     let h = Helper::new();

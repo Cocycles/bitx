@@ -2163,7 +2163,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         let auto = if s.auto { st.dim("  (dependency bumped)") } else { String::new() };
         // what the API change says about the bump
         // (an auto-tagged dependent: its API change through its changed dependencies)
-        let changes = if s.auto { dependents.get(&s.id) } else { api.as_ref().and_then(|a| a.get(&s.id)) }.filter(|c| !c.is_empty());
+        // (internal API only - `@internal`, a `_` member's type: nothing for consumers, not noted)
+        let changes = if s.auto { dependents.get(&s.id) } else { api.as_ref().and_then(|a| a.get(&s.id)) }.filter(|c| !c.is_empty() && !bit_core::api::only_internal(c));
         let note = changes.and_then(|c| bit_core::api::summary_line(c)).map(|n| {
             let breaking = changes.is_some_and(|c| bit_core::api::bump(c) == "major");
             let major = bit_core::semver::Semver::parse(&version).zip(bit_core::semver::Semver::parse(&from)).is_some_and(|(v, f)| v.major > f.major || (f.major == 0 && v.minor > f.minor));
@@ -2200,7 +2201,7 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
         }
     }
     // the dependents whose API changed through their dependencies, and why: said once, with what it did to them
-    let through: Vec<&bit_core::snap::Snapped> = r.snapped.iter().filter(|s| s.auto && dependents.get(&s.id).is_some_and(|c| !c.is_empty() && bit_core::api::bump(c) != "review")).collect();
+    let through: Vec<&bit_core::snap::Snapped> = r.snapped.iter().filter(|s| s.auto && dependents.get(&s.id).is_some_and(|c| !c.is_empty() && !bit_core::api::only_internal(c) && bit_core::api::bump(c) != "review")).collect();
     let uncompared: Vec<String> = r.snapped.iter().filter(|s| s.auto && dependents.get(&s.id).is_some_and(|c| bit_core::api::bump(c) == "review")).map(|s| s.id.to_string()).collect();
     if !uncompared.is_empty() {
         let more = if uncompared.len() > 5 { format!(" +{} more", uncompared.len() - 5) } else { String::new() };

@@ -23,23 +23,18 @@ fn git(h: &Helper, args: &[&str]) {
     assert!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr));
 }
 
-/// A TypeScript package to link into a case's workspace: the one Bit's runtime installs (under `~/.bitx/runtime`).
+/// A TypeScript package to link into a case's workspace: a 5.x (the compiler API the worker uses) -
+/// `BITX_E2E_TYPESCRIPT`, else the newest Bit's runtime installs (under `~/.bitx/runtime`).
 fn typescript() -> Option<PathBuf> {
-    let runtime = PathBuf::from(std::env::var("HOME").ok()?).join(".bitx").join("runtime");
-    let mut found: Vec<PathBuf> = Vec::new();
-    for r in std::fs::read_dir(runtime).ok()?.flatten() {
-        let pnpm = r.path().join("node_modules").join(".pnpm");
-        for e in std::fs::read_dir(&pnpm).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            let ts = e.path().join("node_modules").join("typescript");
-            // (5.x: the compiler API the worker uses)
-            if name.starts_with("typescript@5.") && ts.join("lib").join("typescript.js").is_file() {
-                found.push(ts);
-            }
-        }
-    }
-    found.sort();
-    found.pop()
+    common::typescript_5_package()
+}
+
+/// (the newest TypeScript found is by version numbers: 5.10 after 5.9)
+#[test]
+fn typescript_versions_compare_as_numbers() {
+    assert!(common::version_numbers("5.10.1") > common::version_numbers("5.9.3"));
+    assert!(common::version_numbers("5.9.3_abc") > common::version_numbers("5.9.2"));
+    assert_eq!(common::version_numbers("5.4.0-beta"), vec![5, 4, 0]);
 }
 
 /// `@acme/dough`, `@acme/theme`, `@acme/stack` (its props name the theme's `Spacing` and intersect a declaration it
@@ -49,7 +44,7 @@ fn workspace(with_typescript: bool) -> Option<Helper> {
         match typescript() {
             Some(t) => Some(t),
             None => {
-                eprintln!("skipped: no TypeScript 5 under ~/.bitx/runtime");
+                common::skipped_without_typescript(module_path!());
                 return None;
             }
         }

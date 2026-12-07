@@ -174,6 +174,8 @@ pub fn ensure_scope(root: &Path, scope_path: &Path) -> Result<()> {
 }
 
 pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
+    // (before --reset-hard removes it: a workspace with components already, whatever init writes now)
+    let had_bitmap = dir.join(BITMAP).exists();
     if dir.join(WORKSPACE_JSONC).exists() || (dir.join(BITMAP).exists() && opts.reset_hard) {
         let scope_path = scope_path_for(dir);
         if opts.reset_hard {
@@ -261,6 +263,14 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<Workspace> {
     // own - install writes none of an env's (bitx ws-config write does, when asked)
     if manifest_mode && !super::manifest::discover(dir, None)?.is_empty() {
         ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace-config-files", "enableWorkspaceConfigWrite"], &json!(false))?;
+    }
+    // a new .bitmap workspace reads its components' own package.json files (none of them predates bitx: nothing a
+    // legacy workspace ignored starts counting); an existing workspace, without the setting, doesn't - nor one
+    // init writes workspace.jsonc for again (a .bitmap without it, --reset-hard): its components' package.json files
+    // would start counting, and legacy, ignoring the key, would compute other dependencies
+    // (not Bit Cloud's workspace creation - legacy's --name / --generator: legacy's workspace.jsonc, as legacy writes it)
+    if !manifest_mode && !legacy_creation && !had_bitmap {
+        ws_jsonc = super::jsonc::set_value(&ws_jsonc, &["teambit.workspace/workspace", "componentPackageJson"], &json!(true))?;
     }
     fs::write(dir.join(WORKSPACE_JSONC), ws_jsonc)?;
     if !manifest_mode {

@@ -219,6 +219,8 @@ pub struct WorkspaceContext {
     /// manifest mode: a component's dependencies as its imports and its env say, the package.json's dependency fields
     /// left out (its `bit` field's exceptions kept) - what `bitx deps fix` compares the package.json with
     pub derive_manifest_deps: bool,
+    /// a .bitmap workspace reading its components' own package.json files (`componentPackageJson`)
+    pub component_package_json: bool,
 }
 
 impl WorkspaceContext {
@@ -338,6 +340,7 @@ impl WorkspaceContext {
             merge_configs: load_merge_configs(root),
             scan_cache: None,
             derive_manifest_deps: false,
+            component_package_json: crate::workspace::component_package_json_enabled(workspace_config),
         }
     }
 
@@ -1207,7 +1210,8 @@ pub fn from_filesystem(
     // manifest mode (no .bitmap): the component's own package.json declares its dependencies - the user's, as npm reads
     // them. (`derive_manifest_deps`: left out, so the imports and the env's policy - its peers, dev dependencies,
     // what's hidden - decide them as a .bitmap component's: what `bitx deps fix` brings the package.json to)
-    if !ctx.root.join(crate::workspace::BITMAP).exists() {
+    // (and a .bitmap workspace that asks for it: `componentPackageJson`)
+    if !ctx.root.join(crate::workspace::BITMAP).exists() || ctx.component_package_json {
         if let Some(pj) = std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
             // the exceptions (legacy's component policy, written by `bitx deps set/remove`): a version forces a
             // package in, "-" leaves a detected one out - first, so they win over the fields below

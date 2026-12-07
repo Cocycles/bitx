@@ -36,8 +36,16 @@ fn packages() -> Vec<Pkg> {
         Pkg { name: "pl-dep-b", version: "1.1.0", extra: json!({}) },
         Pkg { name: "pl-dep-a", version: "1.0.0", extra: json!({ "dependencies": { "pl-dep-b": "^1.0.0" } }) },
         Pkg { name: "@pl/peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-dep-b": "^1.0.0" } }) },
-        Pkg { name: "pl-major", version: "1.0.0", extra: json!({}) },
-        Pkg { name: "pl-major", version: "2.0.0", extra: json!({}) },
+        Pkg { name: "pl-major", version: "1.0.0", extra: json!({ "bin": { "pl-major": "index.js" } }) },
+        Pkg { name: "pl-major", version: "2.0.0", extra: json!({ "bin": { "pl-major": "index.js" } }) },
+        Pkg { name: "pl-peer-host", version: "1.0.0", extra: json!({}) },
+        Pkg { name: "pl-peer-host", version: "2.0.0", extra: json!({}) },
+        Pkg { name: "pl-peer-user", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^1.0.0" } }) },
+        Pkg { name: "pl-peer-user", version: "2.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^2.0.0" } }) },
+        Pkg { name: "@pl/peer-user-s", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^1.0.0" } }) },
+        Pkg { name: "@pl/peer-user-s", version: "2.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^2.0.0" } }) },
+        Pkg { name: "@pl/peer-any-s", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
+        Pkg { name: "pl-peer-any", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
     ]
 }
 
@@ -417,4 +425,234 @@ fn an_adopted_pnpm_lock_keeps_a_packages_own_major() {
     };
     assert_eq!(version_from("a"), "2.0.0");
     assert_eq!(version_from("old"), "1.0.0", "the package pinning ^1 gets its own 1.0.0");
+}
+
+/// pnpm 11 writes the document locking pnpm itself (`packageManagerDependencies`) ahead of the lockfile's own in
+/// pnpm-lock.yaml: adopting it keeps the versions the second document locks, not a fresh resolution (pl-dep-b 1.0.0,
+/// with 1.1.0 out), and leaves the file as it is.
+#[test]
+fn an_adopted_pnpm_11_lock_keeps_its_versions() {
+    let h = Helper::new();
+    let (url, integrities) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    h.write("packages/a/package.json", &json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-b": "^1.0.0" } }).to_string());
+    h.write("packages/a/index.js", "module.exports = require('pl-dep-b');\n");
+    let ib = &integrities["pl-dep-b@1.0.0"];
+    let lock = format!(
+        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.18.0\n        version: 12.18.0\n\npackages:\n\n  pnpm@12.18.0:\n    resolution: {{integrity: sha512-pnpm}}\n    hasBin: true\n\nsnapshots:\n\n  pnpm@12.18.0: {{}}\n\n---\nlockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {{}}\n\n  packages/a:\n    dependencies:\n      pl-dep-b:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  pl-dep-b@1.0.0:\n    resolution: {{integrity: {ib}}}\n\nsnapshots:\n\n  pl-dep-b@1.0.0: {{}}\n"
+    );
+    h.write("pnpm-lock.yaml", &lock);
+    h.bit("init --manifest");
+    h.bit("install");
+    let out = std::process::Command::new("node").current_dir(h.ws.join("packages/a")).args(["-p", "require('pl-dep-b/package.json').version"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.0.0", "the lock's 1.0.0, not a fresh 1.1.0");
+    assert_eq!(h.read("pnpm-lock.yaml"), lock);
+}
+
+// ---------------------------------------------------------------- tarball URLs and git repositories
+
+/// A local git repository (`file://`) holding the package `git-pkg`, its tags `v1.0.0` and `v1.1.0` (one commit each).
+/// Returns its URL and each tag's commit.
+fn git_repo(h: &Helper) -> (String, String, String) {
+    let dir = h.root.join("git-pkg");
+    fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    let mut shas = Vec::new();
+    for v in ["1.0.0", "1.1.0"] {
+        fs::write(dir.join("package.json"), json!({ "name": "git-pkg", "version": v, "main": "index.js", "dependencies": { "pl-dep-b": "^1.0.0" } }).to_string()).unwrap();
+        fs::write(dir.join("index.js"), format!("module.exports = 'git {v}';\n")).unwrap();
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", v]);
+        git(&["tag", &format!("v{v}")]);
+        shas.push(git(&["rev-parse", "HEAD"]));
+    }
+    (format!("file://{}", dir.display()), shas[0].clone(), shas[1].clone())
+}
+
+fn require_from(h: &Helper, dir: &str, expr: &str) -> String {
+    let out = Command::new("node").current_dir(h.ws.join(dir)).args(["-p", expr]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A tarball's URL and a git repository's tag install as pnpm keys them (`name@<url>`, `name@git+<repo>#<commit>`),
+/// their own dependencies from the registry; the next install is up to date without asking anything; a new tag is
+/// resolved again, and a cold store fetches them from bit.lock alone.
+#[test]
+fn a_tarball_url_and_a_git_tag_install_and_stay_locked() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    let (repo, v1, v11) = git_repo(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    let tarball = format!("{url}/pl-dep-a/-/pl-dep-a-1.0.0.tgz");
+    let manifest = |tag: &str| json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-a": tarball, "git-pkg": format!("git+{repo}#{tag}") } }).to_string();
+    h.write("packages/a/package.json", &manifest("v1.0.0"));
+    h.write("packages/a/index.js", "module.exports = [require('pl-dep-a'), require('git-pkg')];\n");
+    h.bit("init --manifest");
+    h.bit("install");
+    assert_eq!(require_from(&h, "packages/a", "require('pl-dep-a/package.json').version"), "1.0.0");
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.0.0");
+    // their own dependencies, from the registry
+    assert_eq!(require_from(&h, "packages/a", "require(require.resolve('pl-dep-b/package.json', { paths: [require.resolve('git-pkg')] })).version"), "1.1.0");
+    let lock = bit_lock(&h);
+    let git_id = format!("git-pkg@git+{repo}#{v1}");
+    assert_eq!(lock["packages"]["roots"]["pl-dep-a"], format!("pl-dep-a@{tarball}"));
+    assert_eq!(lock["packages"]["roots"]["git-pkg"], git_id);
+    let entry = &lock["packages"]["resolved"][&git_id];
+    assert_eq!(entry["version"], "1.0.0", "{entry}");
+    assert!(entry["specs"].as_array().unwrap().iter().any(|s| s == &json!(format!("git+{repo}#v1.0.0"))), "{entry}");
+    assert!(lock["packages"]["resolved"][format!("pl-dep-a@{tarball}")]["integrity"].as_str().unwrap().starts_with("sha512-"));
+
+    // up to date: the repository's tags move on, nothing is asked
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
+
+    // another tag: resolved again
+    h.write("packages/a/package.json", &manifest("v1.1.0"));
+    h.bit("install");
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.1.0");
+    assert_eq!(bit_lock(&h)["packages"]["roots"]["git-pkg"], format!("git-pkg@git+{repo}#{v11}"));
+
+    // a cold store and no node_modules: fetched from what bit.lock records (the repository by its commit)
+    h.remove("node_modules");
+    let before = h.read("bit.lock");
+    let cold = h.root.join("cold-store");
+    let r = h.run_with("install", &[("BITX_STORE", cold.to_str().unwrap())]);
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.1.0");
+    assert_eq!(h.read("bit.lock"), before);
+}
+
+/// With `"lockfile": "pnpm"`, pnpm-lock.yaml records them as pnpm does - a tarball's `{integrity, tarball}`, a
+/// repository's `{commit, repo, type: git}`, each with its own `version` - and a frozen install reads them back.
+#[test]
+fn pnpm_lock_records_a_tarball_and_a_git_repository_as_pnpm_does() {
+    let (h, _) = workspace(true);
+    let (repo, v1, _) = git_repo(&h);
+    let url = h.read(".npmrc").trim().trim_start_matches("registry=").trim_end_matches('/').to_string();
+    let tarball = format!("{url}/pl-dep-a/-/pl-dep-a-1.0.0.tgz");
+    set_dr(&h, "policy", json!({ "dependencies": { "pl-dep-a": tarball, "git-pkg": format!("git+{repo}#v1.0.0"), "pl-dep-b": "^1.0.0", "@pl/peer-user": "^1.0.0" } }));
+    h.write("comp1/index.js", "module.exports = [require('pl-dep-a'), require('git-pkg'), require('@pl/peer-user')];\n");
+    h.bit("install");
+    let lock = h.read("pnpm-lock.yaml");
+    assert!(lock.contains(&format!("  pl-dep-a@{tarball}:\n    resolution: {{integrity: sha512-")), "{lock}");
+    assert!(lock.contains(&format!(", tarball: {tarball}}}\n    version: 1.0.0\n")), "{lock}");
+    assert!(lock.contains(&format!("  git-pkg@git+{repo}#{v1}:\n    resolution: {{commit: {v1}, repo: '{repo}', type: git}}\n    version: 1.0.0\n")) || lock.contains(&format!("  git-pkg@git+{repo}#{v1}:\n    resolution: {{commit: {v1}, repo: {repo}, type: git}}\n    version: 1.0.0\n")), "{lock}");
+    h.remove("node_modules");
+    h.bit("install --frozen");
+    assert_eq!(installed_version(&h, "git-pkg"), "1.0.0");
+    assert_eq!(installed_version(&h, "pl-dep-a"), "1.0.0");
+}
+
+/// A repo's own pnpm-lock.yaml with a tarball and a git repository (pnpm's own keys and resolutions) is adopted with
+/// them: the locked commit is kept, though the tag has moved on since.
+#[test]
+fn an_adopted_pnpm_lock_keeps_a_tarball_and_a_git_commit() {
+    let h = Helper::new();
+    let (url, integrities) = mock_registry(&h);
+    let (repo, v1, _) = git_repo(&h);
+    // the tag the lock resolved is v1.0.0's commit; `main` is at v1.1.0 by now
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    let tarball = format!("{url}/pl-dep-a/-/pl-dep-a-1.0.0.tgz");
+    h.write("packages/a/package.json", &json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-a": tarball, "git-pkg": format!("git+{repo}#main") } }).to_string());
+    h.write("packages/a/index.js", "module.exports = [require('pl-dep-a'), require('git-pkg')];\n");
+    let (ia, ib) = (&integrities["pl-dep-a@1.0.0"], &integrities["pl-dep-b@1.0.0"]);
+    h.write(
+        "pnpm-lock.yaml",
+        &format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {{}}\n\n  packages/a:\n    dependencies:\n      git-pkg:\n        specifier: git+{repo}#main\n        version: git+{repo}#{v1}\n      pl-dep-a:\n        specifier: {tarball}\n        version: {tarball}\n\npackages:\n\n  git-pkg@git+{repo}#{v1}:\n    resolution: {{commit: {v1}, repo: '{repo}', type: git}}\n    version: 1.0.0\n\n  pl-dep-a@{tarball}:\n    resolution: {{integrity: {ia}, tarball: {tarball}}}\n    version: 1.0.0\n\n  pl-dep-b@1.0.0:\n    resolution: {{integrity: {ib}}}\n\nsnapshots:\n\n  git-pkg@git+{repo}#{v1}:\n    dependencies:\n      pl-dep-b: 1.0.0\n\n  pl-dep-a@{tarball}:\n    dependencies:\n      pl-dep-b: 1.0.0\n\n  pl-dep-b@1.0.0: {{}}\n"
+        ),
+    );
+    h.bit("init --manifest");
+    h.bit("install");
+    assert_eq!(require_from(&h, "packages/a", "require('git-pkg')"), "git 1.0.0", "the locked commit, not main's");
+    assert_eq!(require_from(&h, "packages/a", "require('pl-dep-a/package.json').version"), "1.0.0");
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
+}
+
+/// A package's own version of a package with a bin (one the root's isn't) gets its command in the package's
+/// `node_modules/.bin`, where its scripts find it before the root's - and loses it when it takes the root's version.
+#[test]
+fn a_packages_own_version_brings_its_own_bin() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    let write = |dir: &str, range: &str| {
+        h.write(&format!("packages/{dir}/package.json"), &json!({ "name": format!("@acme/{dir}"), "version": "1.0.0", "main": "index.js", "dependencies": { "pl-major": range } }).to_string());
+        h.write(&format!("packages/{dir}/index.js"), "module.exports = require('pl-major');\n");
+    };
+    for (dir, range) in [("a", "^2.0.0"), ("b", "^2.0.0"), ("old", "^1.0.0")] {
+        write(dir, range);
+    }
+    h.bit("init --manifest");
+    h.bit("install");
+    let bin_version = |rel: &str| -> Option<String> {
+        let real = std::fs::canonicalize(h.ws.join(rel)).ok()?;
+        let pj = real.parent()?.join("package.json");
+        Some(serde_json::from_str::<Value>(&std::fs::read_to_string(pj).ok()?).ok()?["version"].as_str()?.to_string())
+    };
+    assert_eq!(bin_version("packages/old/node_modules/.bin/pl-major").as_deref(), Some("1.0.0"));
+    assert_eq!(bin_version("node_modules/.bin/pl-major").as_deref(), Some("2.0.0"));
+    assert!(!h.ws.join("packages/a/node_modules/.bin/pl-major").exists(), "the root's version: the root's bin");
+    // the root's version now: its own bin goes (left there, it would point at nothing)
+    write("old", "^2.0.0");
+    h.bit("install");
+    assert!(std::fs::symlink_metadata(h.ws.join("packages/old/node_modules/.bin/pl-major")).is_err());
+}
+
+/// pnpm's per-project peers: a package with its own version of a peer (pl-peer-host 1 beside the root's 2) gets its own
+/// version of a package peering on it (pl-peer-user 1), and the root's version of one it shares (pl-peer-any), built
+/// against its own version - not the root's, two copies of the peer in one program.
+#[test]
+fn a_packages_own_peer_version_reaches_what_peers_on_it() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    for (dir, major) in [("a", "2"), ("b", "2"), ("old", "1")] {
+        let deps = json!({ "pl-peer-host": format!("^{major}.0.0"), "pl-peer-user": format!("^{major}.0.0"), "@pl/peer-user-s": format!("^{major}.0.0"), "pl-peer-any": "^1.0.0", "@pl/peer-any-s": "^1.0.0" });
+        h.write(&format!("packages/{dir}/package.json"), &json!({ "name": format!("@acme/{dir}"), "version": "1.0.0", "main": "index.js", "dependencies": deps }).to_string());
+        h.write(&format!("packages/{dir}/index.js"), "module.exports = [require('pl-peer-host'), require('pl-peer-user'), require('pl-peer-any')];\n");
+    }
+    h.bit("init --manifest");
+    h.bit("install");
+    // the host version a package resolves from inside its own (real) directory
+    let host_seen_by = |dir: &str, pkg: &str| -> String {
+        let real = std::fs::canonicalize(h.ws.join(format!("packages/{dir}/node_modules/{pkg}"))).or_else(|_| std::fs::canonicalize(h.ws.join(format!("node_modules/{pkg}")))).unwrap();
+        let out = std::process::Command::new("node").current_dir(&real).args(["-p", "require('pl-peer-host/package.json').version"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_eq!(host_seen_by("old", "pl-peer-user"), "1.0.0", "its own pl-peer-user 1, against its own host 1");
+    assert_eq!(host_seen_by("old", "pl-peer-any"), "1.0.0", "the shared pl-peer-any, against its own host 1");
+    assert_eq!(host_seen_by("old", "@pl/peer-user-s"), "1.0.0", "a scoped one too");
+    assert_eq!(host_seen_by("old", "@pl/peer-any-s"), "1.0.0", "a scoped shared one, against its own host 1");
+    assert_eq!(host_seen_by("a", "@pl/peer-any-s"), "2.0.0", "the root's scoped one stays against the root's host");
+    assert_eq!(host_seen_by("a", "pl-peer-user"), "2.0.0");
+    assert_eq!(host_seen_by("a", "pl-peer-any"), "2.0.0", "the root's stays against the root's host");
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
 }
