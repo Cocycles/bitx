@@ -1,0 +1,261 @@
+//! What a tag bumps by the API when a type's declarations merge or move (zod 3 → 4 shaped changes): a real break
+//! still makes a major - an overload removed that wasn't a reduction, the const merged with an interface removed, a
+//! class's static or constructor its new const visibly lacks, an `Error` member that may not come back the same type.
+
+mod common;
+
+use common::Helper;
+use std::path::{Path, PathBuf};
+
+/// `ui/schema` at `before`, tagged 2.0.0; then `after`, tagged: the version it got, and the tag's output.
+fn bump(before: &str, after: &str) -> (String, String) {
+    let h = Helper::new();
+    h.write("ui/schema/index.ts", before);
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    h.write("ui/schema/index.ts", after);
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    (b["schema"]["version"].as_str().unwrap_or_default().to_string(), out)
+}
+
+#[test]
+fn a_static_removed_beside_an_instance_member_of_its_name_is_a_major() {
+    let (v, out) = bump("export class C {\n  static foo(a: string): void {}\n  foo(): void {}\n}\n", "export class C {\n  foo(): void {}\n}\n");
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+#[test]
+fn an_overload_whose_sibling_is_now_internal_is_a_major() {
+    let (v, out) = bump(
+        "export declare class C {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n",
+        "export declare class C {\n  /** @internal */\n  foo(a: string): void;\n}\n",
+    );
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+#[test]
+fn the_const_merged_with_an_interface_removed_is_a_major() {
+    let (v, out) = bump(
+        "export interface Schema { parse(v: unknown): unknown }\nexport const Schema: { create(): Schema } = { create: () => null as any };\n",
+        "export interface Schema { parse(v: unknown): unknown }\n",
+    );
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+#[test]
+fn a_class_turned_interface_and_const_lacking_its_static_is_a_major() {
+    let (v, out) = bump(
+        "export class C {\n  static make(): C { return new C(); }\n  run(): void {}\n}\n",
+        "export interface C {\n  run(): void;\n}\nexport const C: { other(): C } = null as any;\n",
+    );
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+#[test]
+fn a_constructor_the_new_const_may_have_still_bumps_major() {
+    let (v, out) = bump("export class C {\n  constructor(a: string) {}\n  run(): void {}\n}\n", "export interface C {\n  run(): void;\n}\nexport const C: Ctor<C> = null as any;\ntype Ctor<T> = { new (a: string): T };\n");
+    assert_eq!(v, "3.0.0", "can't be shown not to break: {out}");
+}
+
+#[test]
+fn an_error_getter_left_to_the_error_base_is_a_major() {
+    let (v, out) = bump("export class AppError extends Error {\n  get message() { return 'x'; }\n}\n", "export class AppError extends Error {}\n");
+    assert_eq!(v, "3.0.0", "its inferred type may not be `string`: {out}");
+}
+
+/// TypeScript from the bitx runtime (`BITX_E2E_TYPESCRIPT`, else under `~/.bitx/runtime`, the HOME set or the user's
+/// own): the TypeScript pass needs it in the workspace
+fn typescript() -> Option<PathBuf> {
+    common::typescript_package()
+}
+
+/// As `bump`, with TypeScript installed in the workspace (the TypeScript pass runs): None when there's none to link
+fn bump_with_typescript(before: &str, after: &str) -> Option<(String, String)> {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return None;
+    };
+    let h = Helper::new();
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+    h.write("ui/schema/index.ts", before);
+    h.bit("add ui/schema");
+    h.bit("tag schema --ver 2.0.0 -m first --skip-build");
+    h.write("ui/schema/index.ts", after);
+    let out = h.bit("tag -m changed --skip-build");
+    let b = h.bitmap();
+    Some((b["schema"]["version"].as_str().unwrap_or_default().to_string(), out))
+}
+
+#[cfg(unix)]
+fn symlink(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(from, to)
+}
+#[cfg(windows)]
+fn symlink(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(from, to)
+}
+
+/// An interface and the const of its name, both changed: TypeScript finds the interface the same and the const's type
+/// broken - each verdict goes to its own change, not the interface's to both (they share a name)
+#[test]
+fn a_const_break_beside_its_compatible_interface_is_a_major() {
+    let Some((v, out)) = bump_with_typescript(
+        "interface A { run(): void }\ninterface B { run(): void }\nexport interface X extends A {}\nexport const X: { make(a: string): X } = { make: () => null as any };\n",
+        "interface A { run(): void }\ninterface B { run(): void }\nexport interface X extends B {}\nexport const X: { make(a: number): X } = { make: () => null as any };\n",
+    ) else {
+        return;
+    };
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// A static `message` removed from a class extending `Error`: `Error` has no static of that name - a major
+#[test]
+fn a_static_error_member_removed_is_a_major() {
+    let (v, out) = bump("export class AppError extends Error {\n  static message: string = 'x';\n}\n", "export class AppError extends Error {}\n");
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// The const merged with an interface, its type left to inference: TypeScript compares what it resolves to - a
+/// method's parameter narrowed there is a major
+#[test]
+fn an_inferred_const_merged_with_an_interface_is_compared_by_typescript() {
+    let Some((v, out)) = bump_with_typescript(
+        "function makeX() {\n  return { create(a: string) { return a; } };\n}\nexport interface X { run(): void }\nexport const X = makeX();\n",
+        "function makeX() {\n  return { create(a: number) { return a; } };\n}\nexport interface X { run(): void }\nexport const X = makeX();\n",
+    ) else {
+        return;
+    };
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// A method's overload removed while another stays: calls of the one removed break - a major
+#[test]
+fn a_method_overload_removed_is_a_major() {
+    let (v, out) = bump("export declare class C {\n  foo(a: string): void;\n  foo(a: number): void;\n}\n", "export declare class C {\n  foo(a: string): void;\n}\n");
+    assert_eq!(v, "3.0.0", "{out}");
+    let (v, out) = bump("export declare class C {\n  constructor(a: string);\n  constructor(a: number);\n}\n", "export declare class C {\n  constructor(a: string);\n}\n");
+    assert_eq!(v, "3.0.0", "a constructor's: {out}");
+}
+
+/// An interface and a const of its name that became a class: a key of the const the class has no static for is
+/// removed - a major, without TypeScript
+#[test]
+fn an_interface_and_const_turned_class_lacking_a_key_is_a_major() {
+    let (v, out) = bump(
+        "export interface Schema { parse(v: unknown): unknown }\nexport const Schema: { create(): Schema } = { create: () => null as any };\n",
+        "export class Schema {\n  parse(v: unknown): unknown { return v; }\n}\n",
+    );
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// A class's `_` field changed (internal API: an untyped one holding a function, which the class's text doesn't show)
+/// beside a field typed by an internal type that narrowed: the class's members are still compared through the type
+/// they name - `setConfig`'s callers passing `a: number` break - a major (the export reviewed: TypeScript runs)
+#[test]
+fn a_member_taking_a_narrowed_type_beside_a_changed_underscore_field_is_a_major() {
+    let Some((v, out)) = bump_with_typescript(
+        "export interface _Config { a: string | number }\nexport const version: string = '1';\nexport class Client {\n  _make = (c: _Config): _Config => c;\n  setConfig = (c: _Config): void => {};\n}\n",
+        "export interface _Config { a: string }\nexport const version: string | number = '1';\nexport class Client {\n  _make = (c: _Config, n?: number): _Config => c;\n  setConfig = (c: _Config): void => {};\n}\n",
+    ) else {
+        return;
+    };
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// The const merged with an interface, its type taking an internal type that narrowed while the interface names
+/// none: the const is compared through it - declared before the interface, and exported with it by `export { X }` -
+/// a major
+#[test]
+fn a_const_taking_a_narrowed_type_beside_its_interface_is_a_major() {
+    for shape in ["export const X: (c: _Config) => X = null as any;\nexport interface X { run(): void }\n", "interface X { run(): void }\nconst X: (c: _Config) => X = null as any;\nexport { X };\n"] {
+        let Some((v, out)) = bump_with_typescript(
+            &format!("export interface _Config {{ a: string | number }}\nexport const version: string = '1';\n{shape}"),
+            &format!("export interface _Config {{ a: string }}\nexport const version: string | number = '1';\n{shape}"),
+        ) else {
+            return;
+        };
+        assert_eq!(v, "3.0.0", "{shape}\n{out}");
+    }
+}
+
+/// A dependency's type narrowed, and a dependent (its text the same) whose const - merged with an interface of its
+/// name - takes it: the dependent's API narrowed through it - declared before the interface, exported by
+/// `export { X }`, or after an interface - a major for the auto-tagged dependent
+#[test]
+fn a_dependents_const_beside_its_interface_narrowed_through_a_dependency_is_a_major() {
+    let Some(ts) = typescript() else {
+        common::skipped_without_typescript(module_path!());
+        return;
+    };
+    for shape in [
+        "export const X: (c: Config) => X = null as any;\nexport interface X { run(): void }\n",
+        "interface X { run(): void }\nconst X: (c: Config) => X = null as any;\nexport { X };\n",
+        "export interface X { run(): void }\nexport const X: (c: Config) => X = null as any;\n",
+    ] {
+        let h = Helper::new();
+        std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+        symlink(&ts, &h.ws.join("node_modules").join("typescript")).unwrap();
+        h.write("ui/dep/index.ts", "export interface Config { a: string | number }\n");
+        h.write("ui/schema/index.ts", &format!("import type {{ Config }} from '@my-scope/dep';\n{shape}"));
+        h.bit("add ui/dep");
+        h.bit("add ui/schema");
+        h.bit("link");
+        h.bit("tag --ver 2.0.0 -m first --skip-build");
+        h.write("ui/dep/index.ts", "export interface Config { a: string }\n");
+        let out = h.bit("tag -m changed --skip-build");
+        let b = h.bitmap();
+        assert_eq!(b["dep"]["version"].as_str(), Some("3.0.0"), "{out}");
+        assert_eq!(b["schema"]["version"].as_str(), Some("3.0.0"), "{shape}\n{out}");
+    }
+}
+
+/// A public const removed beside an `@internal` interface of its name: the const is public API - a major
+#[test]
+fn a_public_const_removed_beside_an_internal_interface_is_a_major() {
+    let (v, out) = bump(
+        "/** @internal */\nexport interface X { run(): void }\nexport const X: { make(): X } = null as any;\n",
+        "/** @internal */\nexport interface X { run(): void }\n",
+    );
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// `cause` removed from a class extending `Error`: lib es2022's, which the target may not have - a major
+#[test]
+fn an_error_cause_removed_is_a_major() {
+    let (v, out) = bump("export class AppError extends Error {\n  cause?: unknown;\n}\n", "export class AppError extends Error {}\n");
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// A function declared before the interface of its name, both exported by `export { X }`, removed while the
+/// interface stays: the value is gone - a major
+#[test]
+fn a_function_removed_beside_its_interface_is_a_major() {
+    let (v, out) = bump(
+        "function X(): X { return null as any; }\ninterface X { run(): void }\nexport { X };\n",
+        "interface X { run(): void }\nexport { X };\n",
+    );
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// An interface removed while the const of its name stays (neither has members): the type is gone - a major
+#[test]
+fn an_interface_removed_beside_its_kept_const_is_a_major() {
+    let (v, out) = bump("export interface X {}\nexport const X = 1;\n", "export const X = 1;\n");
+    assert_eq!(v, "3.0.0", "{out}");
+}
+
+/// An interface and the const of its name, a key the interface also declares added to the const (`m`), and an
+/// internal type the interface's method returns changed incompatibly: the key's change is the const's - the
+/// interface, its text the same, is still compared through the type it names - a major
+#[test]
+fn a_const_key_the_interface_also_has_beside_a_type_broken_through_the_interface_is_a_major() {
+    let Some((v, out)) = bump_with_typescript(
+        "export interface _Dep { a: string }\nexport interface X { m: number; get(): _Dep }\nexport const X = { k: 1 };\n",
+        "export interface _Dep { a: number }\nexport interface X { m: number; get(): _Dep }\nexport const X = { k: 1, m: 1 };\n",
+    ) else {
+        return;
+    };
+    assert_eq!(v, "3.0.0", "{out}");
+}
