@@ -119,11 +119,106 @@ pub fn fetch_pending_objects() {
     let _ = import_quiet(wanted);
 }
 
+/// Legacy's install imports first: its importer's pre-install hook runs `importCurrentObjects` - `bit import` with no
+/// ids, objects only, asking each component only for what's newer than the head its remote ref has
+/// (`fetchHeadIfLocalIsBehind`) - so the local scope knows every exported workspace component's remote head (on an
+/// exported lane, the remote lane merged into the local one). Without it, a scope that is behind its remote (a clone
+/// whose .bitmap is at 0.0.1 while another workspace exported 0.0.2) shows nothing outdated, and a snap goes on top of
+/// the old version instead of refusing as legacy does. Nothing is written to the workspace. Then the .bitmap versions
+/// the scope still lacks ([`fetch_bitmap_objects_with`]).
+/// Lean: an unchanged component costs its id in a request and nothing back ([`bit_core::import::refresh_main_heads`]);
+/// a lane's components come with the lane, not asked again. Never stalls: connecting is bounded
+/// ([`Remote::quick`]), a remote that can't be reached is said once and the rest skipped, and one scope or component
+/// that's refused doesn't keep the others' from coming (`BITX_BIT_CLOUD=off`: only the workspace's own remotes). A
+/// manifest-mode workspace's are bit.lock's ([`fetch_pending_objects`]).
+/// The main heads' requests run on a thread (they write nothing) while the install's packages install;
+/// [`HeadRefresh::finish`] writes what came back and says what failed.
+pub fn import_current_objects_start() -> HeadRefresh {
+    start_head_refresh()
+}
+
+/// The head refresh of [`import_current_objects_start`] under way.
+pub struct HeadRefresh {
+    job: Option<(std::path::PathBuf, std::thread::JoinHandle<Option<bit_core::import::HeadDeltas>>, Instant, usize)>,
+}
+
+/// The remote lane merged and the .bitmap versions the scope lacks fetched, then the main heads' requests started.
+fn start_head_refresh() -> HeadRefresh {
+    let none = HeadRefresh { job: None };
+    let Ok(cwd) = std::env::current_dir() else { return none };
+    let Ok(ws) = Workspace::find(&cwd) else { return none };
+    if ws.is_manifest_mode() {
+        fetch_pending_objects();
+        return none;
+    }
+    let remote = Remote::quick();
+    let cloud_off = std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off");
+    // (and with BITX_BIT_CLOUD=off, a loopback scope lookup - a local stand-in for bit.cloud - is the workspace's own)
+    let local_lookup = bit_core::ripple::is_loopback(&bit_core::remote::GlobalConfig::load().symphony_url());
+    let reachable = |id: &bit_core::models::ComponentId| !cloud_off || local_lookup || id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s));
+    let Ok(bitmap) = ws.bitmap() else { return none };
+    // (exported ones only: a component never exported has no remote to come from - legacy's hasScope; nor one kept
+    // local)
+    let all: Vec<bit_core::models::ComponentId> = bitmap.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty() && !e.local_only()).map(|e| e.id()).filter(|id| reachable(id)).collect();
+    if all.is_empty() {
+        fetch_bitmap_objects_with(&remote);
+        return none;
+    }
+    let t = Instant::now();
+    // on an exported lane: the remote lane merged into the local one first (legacy imports with the current remote
+    // lane) - its components came with it, at their lane heads
+    let mut on_lane: std::collections::HashSet<bit_core::models::ComponentId> = Default::default();
+    if bitmap.lane_id().is_some() {
+        match bit_core::checkout::sync_current_lane_fetched(&ws, &remote) {
+            Ok((_, Some(fetched))) => on_lane.extend(fetched.components.into_iter().map(|(id, _)| id)),
+            Ok((_, None)) => {}
+            // (unreachable or not, said; the rest goes on, best effort - the .bitmap versions, main's heads: another
+            // host may answer, and one that can't be reached costs a bounded connect timeout)
+            Err(e) => warn_refresh(&format!("{e:#}").lines().next().unwrap_or_default().to_string()),
+        }
+    }
+    fetch_bitmap_objects_with(&remote);
+    let main: Vec<bit_core::models::ComponentId> = all.into_iter().filter(|id| !on_lane.contains(id)).collect();
+    let count = main.len();
+    let scope_path = ws.scope_path.clone();
+    let path = scope_path.clone();
+    let handle = std::thread::spawn(move || {
+        let repo = bit_core::repo::Repository::open(&path).ok()?;
+        Some(bit_core::import::fetch_main_head_deltas(&repo, &Remote::quick(), &main))
+    });
+    HeadRefresh { job: Some((scope_path, handle, t, count)) }
+}
+
+impl HeadRefresh {
+    /// What the requests brought, written into the local scope (the Components, remote refs and index), and what
+    /// failed said once.
+    pub fn finish(self) {
+        let Some((scope_path, handle, t, count)) = self.job else { return };
+        let Some(deltas) = handle.join().ok().flatten() else { return };
+        let Ok(repo) = bit_core::repo::Repository::open(&scope_path) else { return };
+        let r = bit_core::import::write_main_head_deltas(&repo, &Remote::quick(), deltas);
+        bit_core::progress::log(&format!("head refresh: {count} components in {} requests, {} moved, {} failed{} in {:?}", r.requests, r.updated.len(), r.failed.len(), r.unreachable.as_ref().map(|u| format!(", unreachable ({u})")).unwrap_or_default(), t.elapsed()));
+        if let Some(why) = &r.unreachable {
+            return warn_refresh(why);
+        }
+        if let Some((what, why)) = r.failed.first() {
+            let more = if r.failed.len() > 1 { format!(" and {} more", r.failed.len() - 1) } else { String::new() };
+            warn_refresh(&format!("{what}: {why}{more}"));
+        }
+    }
+}
+
+fn warn_refresh(what: &str) {
+    let st = Style::detect();
+    println!(" {} {}", st.yellow("⚠"), st.dim(&format!("couldn't fetch the workspace's components from their remotes ({what}): status may not show what's outdated - {BIT} import gets them")));
+}
+
 /// Legacy's install imports first (its pre-install `importCurrentObjects`): a .bitmap workspace's exported versions
 /// the local scope lacks - a `git pull` of CI's .bitmap commit - fetched before `bitx install`, so the next status
 /// isn't a list of them. Best effort, like [`fetch_pending_objects`] (`BITX_BIT_CLOUD=off`: only the workspace's own
 /// remotes); a manifest-mode workspace's are bit.lock's ([`fetch_pending_objects`]).
-pub fn fetch_bitmap_objects() {
+/// Through `remote` (install's: [`Remote::quick`]).
+fn fetch_bitmap_objects_with(remote: &Remote) {
     let Ok(cwd) = std::env::current_dir() else { return };
     let Ok(ws) = Workspace::find(&cwd) else { return };
     if ws.is_manifest_mode() {
@@ -131,7 +226,6 @@ pub fn fetch_bitmap_objects() {
     }
     let Ok(missing) = crate::ci_cmds::missing_bitmap_objects() else { return };
     let wanted: Vec<String> = if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
-        let remote = Remote::new();
         missing.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
     } else {
         missing
@@ -141,7 +235,8 @@ pub fn fetch_bitmap_objects() {
     }
     let st = Style::detect();
     println!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} .bitmap names, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
-    if let Err(e) = import_quiet(wanted) {
+    let imported = Workspace::find(&cwd).and_then(|ws| do_import(&ws, remote, &wanted, &ImportOptions { objects_only: true, ..Default::default() }).map(|_| ()));
+    if let Err(e) = imported {
         println!(" {} {}", st.yellow("⚠"), st.dim(&format!("couldn't fetch them ({e:#}): {BIT} import gets them")));
     }
 }
@@ -856,11 +951,26 @@ pub fn add_missing_packages(prefix: &str, skip_unavailable: bool) -> Result<Vec<
     let cfg = ws.config()?.unwrap_or(serde_json::Value::Null);
     let policy = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
     let in_policy = |p: &str| ["dependencies", "peerDependencies"].iter().any(|f| policy[*f].get(p).is_some());
+    // nor is one a component already records with a version (legacy's root manifest has every component's
+    // dependencies hoisted to it): it's only not installed, and `install` installs it at that version - a policy
+    // entry at its latest tag would override the snap the component was built against
+    let recorded: std::collections::HashSet<&str> = status
+        .components
+        .iter()
+        .flat_map(|c| {
+            let o = &c.issues.ordered;
+            o.components
+                .iter()
+                .filter(|d| !d.version.is_empty())
+                .map(|d| d.package_name.as_str())
+                .chain(o.packages.iter().filter(|p| !p.version.is_empty()).map(|p| p.name.as_str()))
+        })
+        .collect();
     let mut missing: Vec<String> = status
         .components
         .iter()
         .flat_map(|c| c.issues.missing_packages.iter().cloned())
-        .filter(|p| !bit_core::deps::core_aspects::is_core_aspect_package(p) && !in_policy(p))
+        .filter(|p| !bit_core::deps::core_aspects::is_core_aspect_package(p) && !in_policy(p) && !recorded.contains(p.as_str()))
         .collect();
     missing.sort();
     missing.dedup();
@@ -995,6 +1105,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.pnpm_lock_unsynced {
         println!(" {} pnpm-lock.yaml isn't updated by bitx: set \"lockfile\": \"pnpm\" in workspace.jsonc to keep it in sync, or delete it", st.yellow("⚠"));
     }
+    lifecycle_lines(&st, &r.lifecycle);
     let total = started.elapsed().as_millis();
     if r.up_to_date {
         println!(" {} {}  {}", st.green("✓"), st.bold("already up to date"), st.dim(&format!("{} packages · {} components · {}", thousands(r.packages), thousands(r.components_linked), duration(total))));
@@ -1287,6 +1398,17 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             if r.scripts_ignored.len() > 8 { format!(" + {} more", r.scripts_ignored.len() - 8) } else { String::new() }
         );
         println!("   {}", st.dim(bit_core::cmds!("allow one: {BIT} install --allow-scripts=<package> (saved to workspace.jsonc allowScripts)")));
+    }
+    if !r.components_without_version.is_empty() {
+        let n = r.components_without_version.len();
+        println!("\n {} {}", st.yellow("⚠"), st.bold(&format!("{n} {} not in the local scope: the dependencies {} not installed", plural(n, "component version", "component versions"), plural(n, "it records are", "they record are"))));
+        for c in r.components_without_version.iter().take(10) {
+            println!("   {c}");
+        }
+        if n > 10 {
+            println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+        }
+        println!("   {}", st.dim(bit_core::cmds!("{BIT} import fetches them, then {BIT} install")));
     }
     if !r.unresolved.is_empty() {
         println!("\n {} {}", st.yellow("⚠"), st.bold(&format!("{} {} the registry couldn't resolve (not installed)", r.unresolved.len(), plural(r.unresolved.len(), "package", "packages"))));
@@ -3258,4 +3380,24 @@ pub fn run_action(name: &str, remote_name: &str, options: Option<&str>) -> Resul
 /// downloads it)
 fn core_aspects_pending_note() -> &'static str {
     bit_core::cmds!("Bit's core aspects are linked once Bit's runtime is installed: the first build, test or lint does it, or `{BIT} link` now (~1 GB, once per machine)")
+}
+
+/// The workspace's own lifecycle scripts that ran (`postinstall`, `prepare` …): one line each; a failed one with the
+/// end of its output - the install stands
+fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRun]) {
+    for r in runs {
+        let what = format!("{} {}", r.dir, r.scripts.join(", "));
+        if r.ok {
+            println!(" {} ran {}  {}", st.green("✓"), what, st.dim(&duration(r.took.as_millis())));
+            continue;
+        }
+        println!(" {} {} failed", st.yellow("⚠"), what);
+        let lines: Vec<&str> = r.output.lines().collect();
+        for l in &lines[lines.len().saturating_sub(15)..] {
+            println!("     {}", st.dim(l));
+        }
+    }
+    if runs.iter().any(|r| !r.ok) {
+        println!("   {}", st.dim(bit_core::cmds!("the install itself is done; the scripts run again on the next {BIT} install (--ignore-scripts skips them)")));
+    }
 }

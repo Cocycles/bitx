@@ -476,6 +476,19 @@ fn failed(key: &str) -> Option<String> {
     FAILED.lock().unwrap().as_ref().and_then(|f| f.get(key).cloned())
 }
 
+/// Envs whose probe was stopped in this process (no answer for [`probe_idle_timeout`], or killed): neither probe
+/// asks them again in this command - what stopped it would stop the next one too - and they count as failed.
+static STOPPED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+fn stopped(key: &str) -> bool {
+    STOPPED.lock().unwrap().as_ref().is_some_and(|s| s.contains(key))
+}
+
+fn mark_stopped(key: &str, why: String) {
+    STOPPED.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string());
+    FAILED.lock().unwrap().get_or_insert_with(Default::default).insert(key.to_string(), why);
+}
+
 /// The env's cached answer. An error recorded by an older bitx (which cached failures) isn't an answer: it's
 /// dropped, so the env is asked again.
 fn cached(root: &Path, key: &str) -> Option<Value> {
@@ -673,11 +686,34 @@ fn probe_envs(node: &Path, script: &Path, bit: &Path, nm: &Path, objects: Option
         let t = std::time::Instant::now();
         let mut cmd = crate::env_host::node_command(node);
         cmd.arg(script).arg(bit).arg(nm).arg(jobs_file).arg(probe_dir).arg(objects.unwrap_or(Path::new(""))).arg(ws_file).arg(&answers_file);
-        let out = cmd.output();
+        if probes_offline(root) {
+            cmd.env("BITX_PROBE_OFFLINE", "1");
+        }
+        let out = run_probe(&mut cmd, &answers_file, probe_idle_timeout(root));
         let _ = std::fs::remove_file(jobs_file);
         crate::progress::log(&format!("env data: {} envs asked in {:?}", jobs.len(), t.elapsed()));
         let out = match out {
-            Ok(out) => out,
+            Ok(ProbeEnd::Exited(out)) => out,
+            // stopped (bitx's watchdog, or killed from outside): not started again for the envs it hadn't answered -
+            // what stopped it (Bit's runtime waiting on a remote it can't reach, offline) would stop the next one too.
+            // They're unavailable (`is_unavailable`): a snap goes on only where the parents recorded exactly that env
+            Ok(ProbeEnd::Stopped { out, why }) => {
+                let answers = std::fs::read_to_string(&answers_file).unwrap_or_default();
+                let _ = std::fs::remove_file(&answers_file);
+                let answered = record_answers(root, &answers, &out.stdout, &fail);
+                log_probe_end(&cmd, &out);
+                crate::progress::log(&format!("env data: the probe stopped ({why}): {} envs left unasked", jobs.iter().filter(|j| !answered.contains(j["key"].as_str().unwrap_or_default())).count()));
+                for j in jobs.drain(..) {
+                    if let Some(key) = j["key"].as_str().filter(|k| !answered.contains(*k)) {
+                        mark_stopped(key, why.clone());
+                    }
+                    // (and the env as the single-env probe knows it)
+                    if let Some(env) = j["env"].as_str().filter(|_| j.get("package").is_none() && !answered.contains(j["key"].as_str().unwrap_or_default())) {
+                        STOPPED.lock().unwrap().get_or_insert_with(Default::default).insert(env.to_string());
+                    }
+                }
+                return;
+            }
             Err(e) => {
                 crate::progress::log(&format!("env data: the probe didn't start ({e}): {}", command_line(&cmd)));
                 for j in jobs.drain(..) {
@@ -690,25 +726,8 @@ fn probe_envs(node: &Path, script: &Path, bit: &Path, nm: &Path, objects: Option
         };
         let answers = std::fs::read_to_string(&answers_file).unwrap_or_default();
         let _ = std::fs::remove_file(&answers_file);
-        let mut answered = std::collections::HashSet::new();
-        let mut errors = false;
-        for line in answers.lines().chain(String::from_utf8_lossy(&out.stdout).lines()) {
-            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
-            let Some(key) = v["key"].as_str() else { continue };
-            if !answered.insert(key.to_string()) {
-                continue;
-            }
-            crate::progress::log(&format!("env data: {key} answered at {} ms (probe ms: {}){}", v["ms"], v["t"], v["data"].get("error").map(|e| format!(" (error: {e})")).unwrap_or_default()));
-            match v["data"]["error"].as_str() {
-                Some(why) => {
-                    errors = true;
-                    fail(key, why.to_string());
-                }
-                None => {
-                    let _ = std::fs::write(env_cache(key), to_cache(root, &v["data"]));
-                }
-            }
-        }
+        let answered = record_answers(root, &answers, &out.stdout, &fail);
+        let errors = jobs.iter().filter_map(|j| j["key"].as_str()).any(|k| answered.contains(k) && failed(k).is_some());
         jobs.retain(|j| !answered.contains(j["key"].as_str().unwrap_or_default()));
         // what the next run needs when an env isn't answered: how the probe was started and how it ended
         if errors || !jobs.is_empty() || !out.status.success() {
@@ -722,6 +741,329 @@ fn probe_envs(node: &Path, script: &Path, bit: &Path, nm: &Path, objects: Option
             }
         }
     }
+}
+
+/// The probe's answers (its answers file's lines, then its stdout's), each cached or recorded as failed. The keys
+/// answered.
+fn record_answers(root: &Path, answers: &str, stdout: &[u8], fail: &dyn Fn(&str, String)) -> std::collections::HashSet<String> {
+    let mut answered = std::collections::HashSet::new();
+    for line in answers.lines().chain(String::from_utf8_lossy(stdout).lines()) {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let Some(key) = v["key"].as_str() else { continue };
+        if !answered.insert(key.to_string()) {
+            continue;
+        }
+        crate::progress::log(&format!("env data: {key} answered at {} ms (probe ms: {}){}", v["ms"], v["t"], v["data"].get("error").map(|e| format!(" (error: {e})")).unwrap_or_default()));
+        match v["data"]["error"].as_str() {
+            Some(why) => fail(key, why.to_string()),
+            None => {
+                let _ = std::fs::write(env_cache(key), to_cache(root, &v["data"]));
+            }
+        }
+    }
+    answered
+}
+
+/// Whether the registries Bit installs from can't be reached now (asked once per command, only when an env is
+/// probed): the probes then refuse to install a scope capsule (deps_cache_guard.js refuseScopeCapsulesOffline) - its
+/// install would never end - and an env that would need one fails, as unavailable ([`is_unavailable`]): a snap
+/// refuses unless its components' parents recorded exactly that env.
+fn probes_offline(root: &Path) -> bool {
+    static OFFLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFLINE.get_or_init(|| match crate::ui::runtime::registry_unreachable(root) {
+        Some(why) => {
+            crate::progress::log(&format!("env data: offline ({why}): scope capsules that aren't installed yet aren't installed"));
+            true
+        }
+        None => false,
+    })
+}
+
+/// In an env's failure (its probe's error): it would have had to install a scope capsule offline
+/// (deps_cache_guard.js's refusal says so).
+pub const OFFLINE_REFUSAL: &str = "would be loaded from a scope capsule not installed yet";
+
+/// In an env's failure: its probe was stopped (the watchdog, or a SIGTERM/SIGKILL from outside).
+pub const PROBE_STOPPED: &str = "the probe was stopped";
+
+/// Whether an env's failure (as [`prewarm`] returns it) means it couldn't be asked at all here and now - offline, or
+/// its probe stopped - rather than an answer from the env (an error it threw, a crash): what it records is unknown, so
+/// a snap only goes on when the components' parents recorded exactly that env.
+pub fn is_unavailable(why: &str) -> bool {
+    why.contains(OFFLINE_REFUSAL) || why.contains(PROBE_STOPPED)
+}
+
+/// How a probe process ended.
+enum ProbeEnd {
+    /// it exited on its own - an env's crash included (SIGSEGV, SIGABRT on running out of memory): the envs it hadn't
+    /// answered are asked again in a new process
+    Exited(std::process::Output),
+    /// it was stopped: by the watchdog (idle for too long), or by SIGTERM/SIGKILL from outside bitx
+    Stopped { out: std::process::Output, why: String },
+}
+
+/// How long a probe may go idle - no answer, nothing on stderr, no CPU used - before it's stopped:
+/// `BITX_ENV_PROBE_TIMEOUT` - minutes, or with a unit (`90s`, `3m`); `0` waits forever - else 15 minutes, or 3
+/// offline (Bit's runtime installing an env's capsule without a network waits for ever without a word, at 0% CPU).
+/// Where the probe's CPU can't be read (Windows, no `ps`), idle can't be told from busy: 30 minutes, 10 offline.
+fn probe_idle_timeout(root: &Path) -> Option<std::time::Duration> {
+    let min = |m: u64| std::time::Duration::from_secs(m * 60);
+    let default = match (probes_offline(root), cpu_liveness()) {
+        (true, true) => min(3),
+        (true, false) => min(10),
+        (false, true) => min(15),
+        (false, false) => min(30),
+    };
+    parse_timeout(std::env::var("BITX_ENV_PROBE_TIMEOUT").ok().as_deref(), default)
+}
+
+/// A timeout setting: minutes, or with a unit (`90s`, `10m`); `0` (or less) is none; unset or unreadable: `default`.
+pub(crate) fn parse_timeout(v: Option<&str>, default: std::time::Duration) -> Option<std::time::Duration> {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(default) };
+    let (num, unit) = match v.strip_suffix('s') {
+        Some(n) => (n, 1.0),
+        None => (v.strip_suffix('m').unwrap_or(v), 60.0),
+    };
+    match num.trim().parse::<f64>() {
+        Ok(n) if n <= 0.0 => None,
+        Ok(n) if n.is_finite() => Some(std::time::Duration::from_secs_f64(n * unit)),
+        _ => Some(default),
+    }
+}
+
+/// CPU time the watchdog counts as progress: any (a probe booting Bit on a busy machine can go minutes without a word
+/// at a sliver of a core; one waiting on the network uses none)
+const CPU_PROGRESS_MS: u64 = 50;
+
+/// Runs a probe with a watchdog: its output collected (as `Command::output`), and the probe stopped - with every
+/// process it started (its process group; on Windows its process tree), so a child holding its pipes can't keep bitx
+/// waiting - once it has answered nothing (its answers file unchanged), printed nothing on stderr and used no CPU for
+/// `idle`. A probe ended by SIGTERM or SIGKILL from outside is [`ProbeEnd::Stopped`] too; one that crashed (any other
+/// signal) has exited. While it runs, a Ctrl-C to bitx stops its whole group ([`crate::children::register_group`]).
+fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::time::Duration>) -> std::io::Result<ProbeEnd> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    // (its own process group, out of the terminal's: bitx's signal handlers stop the group)
+    crate::children::register_group(child.id());
+    let started = std::time::Instant::now();
+    // ms since `started` of the probe's last word on stderr
+    let last_stderr = std::sync::Arc::new(AtomicU64::new(0));
+    let mut stdout = child.stdout.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(o) = stdout.as_mut() {
+            let _ = o.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stderr = child.stderr.take();
+    let seen = last_stderr.clone();
+    let err_thread = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Some(Ok(n)) = stderr.as_mut().map(|e| e.read(&mut chunk)) {
+            if n == 0 {
+                break;
+            }
+            seen.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            all.extend_from_slice(&chunk[..n]);
+            // (the tail is what's logged)
+            if all.len() > 1 << 20 {
+                all.drain(..all.len() - (1 << 19));
+            }
+        }
+        all
+    });
+    let answers_len = || std::fs::metadata(answers).map(|m| m.len()).unwrap_or(0);
+    let (mut last_len, mut last_answer) = (answers_len(), std::time::Instant::now());
+    let (mut last_cpu, mut cpu_checked) = (group_cpu_ms(child.id()), std::time::Instant::now());
+    let cpu_every = idle.map_or(std::time::Duration::from_secs(5), |i| (i / 3).min(std::time::Duration::from_secs(5)));
+    let mut stopped: Option<String> = None;
+    let status = loop {
+        // the leader exited: its group's stragglers (a child holding the pipes) stopped while it's a zombie - not
+        // reaped yet, its pid (and so the group's id) can't be another process's - then reaped
+        #[cfg(unix)]
+        if leader_exited(child.id()) {
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            break child.wait()?;
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let len = answers_len();
+        if len != last_len {
+            (last_len, last_answer) = (len, std::time::Instant::now());
+        }
+        if cpu_checked.elapsed() >= cpu_every {
+            cpu_checked = std::time::Instant::now();
+            let cpu = group_cpu_ms(child.id());
+            if cpu.is_some_and(|c| last_cpu.is_some_and(|l: u64| c >= l + CPU_PROGRESS_MS)) {
+                last_answer = std::time::Instant::now();
+            }
+            last_cpu = cpu.or(last_cpu);
+        }
+        let quiet = last_answer.elapsed().min(started.elapsed().saturating_sub(std::time::Duration::from_millis(last_stderr.load(Ordering::Relaxed))));
+        if let Some(idle) = idle.filter(|i| quiet >= *i) {
+            stopped = Some(format!("{PROBE_STOPPED}: Bit's runtime sat idle for {}s, answering nothing - waiting on a remote it can't reach? BITX_ENV_PROBE_TIMEOUT sets the wait", idle.as_secs()));
+            kill_probe(&mut child);
+            break child.wait()?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    crate::children::unregister_group(child.id());
+    let out = std::process::Output { status, stdout: out_thread.join().unwrap_or_default(), stderr: err_thread.join().unwrap_or_default() };
+    // stopped from outside: SIGTERM or SIGKILL (a user, a CI step's timeout - and Linux's OOM killer). Any other signal
+    // is a crash (SIGSEGV, SIGABRT): the envs it hadn't answered are asked again
+    #[cfg(unix)]
+    if stopped.is_none() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = out.status.signal().filter(|s| *s == libc::SIGTERM || *s == libc::SIGKILL) {
+            stopped = Some(format!("{PROBE_STOPPED} by signal {sig}"));
+        }
+    }
+    Ok(match stopped {
+        Some(why) => ProbeEnd::Stopped { out, why },
+        None => ProbeEnd::Exited(out),
+    })
+}
+
+/// Whether the child `pid` has exited, without reaping it (`waitid` with `WNOWAIT`): it stays a zombie, its pid
+/// reserved, until `wait` reaps it.
+#[cfg(unix)]
+fn leader_exited(pid: u32) -> bool {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) != 0 {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let exited = info.si_pid() != 0;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let exited = info.si_pid != 0;
+        exited
+    }
+}
+
+/// Whether the probes' CPU can be read here ([`group_cpu_ms`]): not on Windows, nor on a Unix with neither /proc nor
+/// `ps`.
+fn cpu_liveness() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| cfg!(unix) && ((cfg!(target_os = "linux") && Path::new("/proc/self/stat").exists()) || ps_group_cpu_ms(0).is_some()))
+}
+
+/// The CPU time (ms) the processes of process group `pgid` have used: from /proc on Linux, else as `ps` reports it.
+/// None: not known (Windows, or neither source).
+fn group_cpu_ms(pgid: u32) -> Option<u64> {
+    if !cfg!(unix) {
+        return None;
+    }
+    proc_group_cpu_ms(pgid).or_else(|| ps_group_cpu_ms(pgid))
+}
+
+/// [`group_cpu_ms`] from /proc/<pid>/stat (Linux: no `ps` needed, nothing forked). None: no /proc, or no process of
+/// the group in it.
+fn proc_group_cpu_ms(pgid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks = if ticks > 0 { ticks as u64 } else { 100 };
+        let mut total = 0u64;
+        let mut found = false;
+        for e in std::fs::read_dir("/proc").ok()?.flatten() {
+            let name = e.file_name();
+            if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+            if let Some((group, cpu_ticks)) = parse_proc_stat(&stat) {
+                if group == pgid {
+                    total += cpu_ticks * 1000 / ticks;
+                    found = true;
+                }
+            }
+        }
+        found.then_some(total)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pgid;
+        None
+    }
+}
+
+/// A /proc/<pid>/stat line's process group and CPU ticks (utime + stime): the fields after the command's `)`, which
+/// may itself hold spaces and parentheses.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_stat(stat: &str) -> Option<(u32, u64)> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime
+    let group = f.get(2)?.parse().ok()?;
+    let cpu = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
+    Some((group, cpu))
+}
+
+/// [`group_cpu_ms`] as `ps` reports it (`pgid` 0: whether `ps` answers at all).
+fn ps_group_cpu_ms(pgid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps").args(["-A", "-o", "pgid=,time="]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    if pgid == 0 {
+        return Some(0);
+    }
+    let mut total = 0u64;
+    let mut found = false;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(g), Some(t)) = (parts.next(), parts.next()) else { continue };
+        if g.parse::<u32>().ok() != Some(pgid) {
+            continue;
+        }
+        if let Some(ms) = parse_cpu_time(t) {
+            total += ms;
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+/// `ps`'s cumulative CPU time - `[[dd-]hh:]mm:ss[.ss]` (Linux: `hh:mm:ss`, macOS: `mm:ss.ss`) - in ms.
+fn parse_cpu_time(t: &str) -> Option<u64> {
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, t),
+    };
+    let mut secs = 0f64;
+    for (i, part) in rest.rsplit(':').enumerate() {
+        let v: f64 = part.parse().ok()?;
+        secs += v * [1.0, 60.0, 3600.0].get(i)?;
+    }
+    Some(days * 86_400_000 + (secs * 1000.0).round() as u64)
+}
+
+/// The probe and every process it started stopped: its process group on Unix, its process tree on Windows
+/// (`taskkill /T`: a grandchild holding the pipes would keep the wait going).
+fn kill_probe(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    let _ = child.kill();
 }
 
 /// A command as it was started, for the log: its program and arguments, each quoted.
@@ -826,7 +1168,9 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     let data: Value = match batch.or_else(|| std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice(&b).ok())) {
         Some(d) => d,
         None => {
-            if !first_time(&format!("probe\n{}\n{env}", root.display())) {
+            // (an env whose probe was stopped in this process - no answer for the watchdog's wait, offline - isn't
+            // asked again: it would stop this one the same way)
+            if !first_time(&format!("probe\n{}\n{env}", root.display())) || stopped(env) {
                 return None;
             }
             let nm = root.join("node_modules");
@@ -840,8 +1184,18 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
             if let Some(objects) = scope_objects(root) {
                 cmd.arg(objects);
             }
-            let out = match cmd.output() {
-                Ok(out) => out,
+            if probes_offline(root) {
+                cmd.env("BITX_PROBE_OFFLINE", "1");
+            }
+            // (it answers on stdout only: the watchdog hears from it on stderr)
+            let out = match run_probe(&mut cmd, Path::new(""), probe_idle_timeout(root)) {
+                Ok(ProbeEnd::Exited(out)) => out,
+                Ok(ProbeEnd::Stopped { out, why }) => {
+                    crate::progress::log(&format!("env data: asking {env}: the probe stopped ({why})"));
+                    log_probe_end(&cmd, &out);
+                    mark_stopped(env, why);
+                    return None;
+                }
                 Err(e) => {
                     crate::progress::log(&format!("env data: asking {env}: the probe didn't start ({e}): {}", command_line(&cmd)));
                     return None;
@@ -1380,5 +1734,162 @@ mod tests {
         assert_eq!(patterns["teambit.defender/tester"], json!(["**/*.spec.+(js|ts|jsx|tsx)", "**/*.test.+(js|ts|jsx|tsx)"]));
         // the env's own patterns are unknown: no guess under its id
         assert!(patterns.get("acme.envs/custom@0.0.1").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod probe_watchdog_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn answers_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("bitx-probe-watchdog-{}-{name}.jsonl", std::process::id()))
+    }
+
+    /// A probe that never answers (Bit's runtime waiting on a remote it can't reach) is stopped after the idle
+    /// timeout, not waited for: a `Stopped` end, its envs then fall back.
+    #[test]
+    fn a_probe_that_never_answers_is_stopped() {
+        let answers = answers_path("silent");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 600"]);
+        let t = Instant::now();
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(1))).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(20), "waited {:?}", t.elapsed());
+        assert!(matches!(end, ProbeEnd::Stopped { ref why, .. } if why.contains("sat idle")));
+    }
+
+    /// A child the probe started that keeps its stdout open (a package manager it spawned) doesn't keep bitx
+    /// waiting either: the probe's whole process group is stopped.
+    #[test]
+    fn a_grandchild_holding_the_pipes_is_stopped_too() {
+        let answers = answers_path("grandchild");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 600 & sleep 600"]);
+        let t = Instant::now();
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(1))).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(20), "waited {:?}", t.elapsed());
+        assert!(matches!(end, ProbeEnd::Stopped { .. }));
+    }
+
+    /// A probe that exits on its own while a child it started still holds its pipes: the child is stopped (the group,
+    /// while the probe isn't reaped yet), the exit collected - not a wait for the child.
+    #[test]
+    fn a_probe_that_exits_leaving_a_child_on_its_pipes_ends() {
+        let answers = answers_path("leaves-child");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 600 & echo bye"]);
+        let t = Instant::now();
+        let end = run_probe(&mut cmd, &answers, None).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(20), "waited {:?}", t.elapsed());
+        match end {
+            ProbeEnd::Exited(out) => assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bye"),
+            ProbeEnd::Stopped { why, .. } => panic!("stopped: {why}"),
+        }
+    }
+
+    /// A probe killed from outside bitx ends the wait as stopped (its envs aren't asked again by a new probe).
+    #[test]
+    fn a_probe_killed_from_outside_is_stopped() {
+        let answers = answers_path("killed");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "kill -9 $$"]);
+        let end = run_probe(&mut cmd, &answers, None).unwrap();
+        assert!(matches!(end, ProbeEnd::Stopped { ref why, .. } if why.contains("signal 9")));
+    }
+
+    /// A probe that crashed - SIGABRT (V8 out of memory), SIGSEGV - has exited, not been stopped: the envs it
+    /// hadn't answered are asked again in a new process, as before the watchdog.
+    #[test]
+    fn a_crashed_probe_has_exited() {
+        for sig in ["ABRT", "SEGV", "BUS"] {
+            let answers = answers_path(&format!("crash-{sig}"));
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &format!("kill -{sig} $$")]);
+            let end = run_probe(&mut cmd, &answers, None).unwrap();
+            assert!(matches!(end, ProbeEnd::Exited(_)), "SIG{sig} counted as stopped");
+        }
+    }
+
+    /// SIGTERM from outside (a CI step's timeout) is a stop: what stopped it would stop a new probe too.
+    #[test]
+    fn a_probe_terminated_from_outside_is_stopped() {
+        let answers = answers_path("terminated");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "kill -TERM $$"]);
+        let end = run_probe(&mut cmd, &answers, None).unwrap();
+        assert!(matches!(end, ProbeEnd::Stopped { ref why, .. } if why.contains(PROBE_STOPPED) && is_unavailable(why)));
+    }
+
+    /// A probe using a sliver of CPU (well under a core, as a slow boot on a loaded machine) is alive.
+    #[test]
+    fn a_little_cpu_is_progress() {
+        if !cpu_liveness() {
+            return;
+        }
+        let answers = answers_path("sliver");
+        // (~0.1s of CPU per second, nothing on stderr, no answers)
+        let mut cmd = std::process::Command::new("bash");
+        // (bash's own loop: CPU spent in short-lived children is gone from `ps` once they exit)
+        cmd.args(["-c", "end=$((SECONDS+9)); while [ $SECONDS -lt $end ]; do i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done; sleep 0.4; done"]);
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(4))).unwrap();
+        assert!(matches!(end, ProbeEnd::Exited(_)), "a probe using a little CPU was stopped");
+    }
+
+    #[test]
+    fn proc_stat_lines_read_with_odd_command_names() {
+        let line = "4242 (node (probe) x) S 1 4200 4200 0 -1 4194560 100 0 0 0 250 37 0 0 20 0 11 0 1 2 3";
+        assert_eq!(parse_proc_stat(line), Some((4200, 287)));
+        assert_eq!(parse_proc_stat("garbage"), None);
+    }
+
+    /// A probe that keeps answering isn't stopped however long it runs in all, and one that exits is an exit, its
+    /// output collected.
+    #[test]
+    fn a_probe_that_answers_runs_to_its_end() {
+        let answers = answers_path("answers");
+        let _ = std::fs::remove_file(&answers);
+        let mut cmd = std::process::Command::new("sh");
+        let a = answers.display();
+        cmd.args(["-c", &format!("for i in 1 2 3 4; do sleep 0.6; echo '{{}}' >> '{a}'; done; echo done")]);
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(1))).unwrap();
+        let _ = std::fs::remove_file(&answers);
+        match end {
+            ProbeEnd::Exited(out) => {
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+            }
+            ProbeEnd::Stopped { why, .. } => panic!("stopped: {why}"),
+        }
+    }
+
+    /// A probe that keeps working (CPU) without a word isn't stopped: a slow boot on a busy machine.
+    #[test]
+    fn a_busy_probe_is_waited_for() {
+        let answers = answers_path("busy");
+        // (bash's own clock: a loop forking `date` would spend its CPU in processes gone before `ps` sees them)
+        let mut cmd = std::process::Command::new("bash");
+        cmd.args(["-c", "while [ $SECONDS -lt 12 ]; do :; done"]);
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(8))).unwrap();
+        assert!(matches!(end, ProbeEnd::Exited(_)));
+    }
+
+    #[test]
+    fn cpu_times_read_both_ps_formats() {
+        assert_eq!(parse_cpu_time("0:01.60"), Some(1600));
+        assert_eq!(parse_cpu_time("276:31.26"), Some(276 * 60_000 + 31_260));
+        assert_eq!(parse_cpu_time("01:02:03"), Some(3_723_000));
+        assert_eq!(parse_cpu_time("1-00:00:01"), Some(86_401_000));
+        assert_eq!(parse_cpu_time("x"), None);
+    }
+
+    #[test]
+    fn timeouts_read_minutes_or_units() {
+        let d = Duration::from_secs(180);
+        assert_eq!(parse_timeout(None, d), Some(d));
+        assert_eq!(parse_timeout(Some("2"), d), Some(Duration::from_secs(120)));
+        assert_eq!(parse_timeout(Some("90s"), d), Some(Duration::from_secs(90)));
+        assert_eq!(parse_timeout(Some("0"), d), None);
+        assert_eq!(parse_timeout(Some("soon"), d), Some(d));
     }
 }

@@ -558,23 +558,74 @@ fn discard_set_aside(project: &Path) {
     }
 }
 
-/// Why the registries Bit's runtime installs from can't be reached now (None: they can) - each answering a TCP
-/// connection within a few seconds: an update isn't started offline.
-fn registry_unreachable(project: &Path) -> Option<String> {
+/// Why the registries Bit's runtime installs from can't be reached now (None: they can) - each accepting a connection
+/// within a few seconds, or the proxy npm and Bit are configured with accepting one when there is one (proxy-only
+/// egress is online): an update isn't started offline.
+pub(crate) fn registry_unreachable(project: &Path) -> Option<String> {
     let regs = Registries::load(project, crate::remote::GlobalConfig::load().token());
     let mut urls = vec![regs.registry_for(crate::install::BIT_RUNTIME), regs.registry_for("typescript")];
     urls.dedup();
-    urls.into_iter().find_map(|url| (!reachable(&url)).then(|| format!("{url} can't be reached (offline?)")))
+    let tls = crate::install::network::tls_config(regs.network());
+    urls.into_iter().find_map(|url| {
+        let proxy = regs.network().proxy_for(&url).map(|(p, _)| p.clone());
+        let ok = match &proxy {
+            Some(p) => reachable_through(&url, p, tls.clone()),
+            None => reachable(&url),
+        };
+        (!ok).then(|| format!("{url} can't be reached{} (offline?)", if proxy.is_some() { " through the configured proxy" } else { "" }))
+    })
 }
 
-/// Whether `url`'s host accepts a TCP connection within 3 s
+/// Whether `url` can be reached through `proxy`: the proxy accepts a TCP connection (its name resolved) within a few
+/// seconds - only that failing, or a connection to it failing, is offline. Then a HEAD through it, with npm's TLS
+/// settings (`tls`: cafile, ca, strict-ssl - what install's clients trust), whose outcome is logged: any answer or
+/// error past the connection to the proxy (a TLS-inspecting proxy whose CA isn't trusted here, a 407, a tunnel
+/// refused, a slow registry) is the network being there.
+fn reachable_through(url: &str, proxy: &str, tls: ureq::tls::TlsConfig) -> bool {
+    if !reachable(proxy) {
+        return false;
+    }
+    let Ok(p) = ureq::Proxy::new(proxy) else { return true };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .proxy(Some(p))
+        .timeout_resolve(Some(std::time::Duration::from_secs(3)))
+        .timeout_connect(Some(std::time::Duration::from_secs(5)))
+        .timeout_global(Some(std::time::Duration::from_secs(8)))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    match agent.head(url).call() {
+        Ok(r) => {
+            crate::progress::log(&format!("offline check: {url} through the proxy: HTTP {}", r.status().as_u16()));
+            true
+        }
+        // (the proxy itself couldn't be connected to after all)
+        Err(e @ (ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)) => {
+            crate::progress::log(&format!("offline check: {url} through the proxy: {e}"));
+            false
+        }
+        Err(e) => {
+            crate::progress::log(&format!("offline check: {url} through the proxy: {e} (the proxy answered: online)"));
+            true
+        }
+    }
+}
+
+/// Whether `url`'s host accepts a TCP connection within 3 s - its name resolved within 3 s too (a resolver that
+/// doesn't answer offline would otherwise hold the command)
 fn reachable(url: &str) -> bool {
     use std::net::ToSocketAddrs;
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let host_port = rest.split('/').next().unwrap_or(rest);
     let host_port = host_port.rsplit_once('@').map_or(host_port, |(_, h)| h);
     let addr = if host_port.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) { host_port.to_string() } else { format!("{host_port}:{}", if scheme == "http" { 80 } else { 443 }) };
-    addr.to_socket_addrs().ok().into_iter().flatten().any(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok())
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(addr.to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+    });
+    let Ok(Ok(addrs)) = rx.recv_timeout(std::time::Duration::from_secs(3)) else { return false };
+    addrs.iter().any(|a| std::net::TcpStream::connect_timeout(a, std::time::Duration::from_secs(3)).is_ok())
 }
 
 /// Written in a workspace's node_modules by an install that wanted Bit's core aspects linked (components on envs and
@@ -989,6 +1040,43 @@ pub fn typescript(root: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A proxy that answers (here: tunnels, then speaks garbage - as a TLS-inspecting proxy whose CA this machine
+    /// doesn't trust looks) is online: only failing to connect to the proxy is offline.
+    #[test]
+    fn a_proxy_that_answers_is_online_whatever_its_tls() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nnot a TLS handshake at all\r\n");
+            }
+        });
+        let tls = ureq::tls::TlsConfig::builder().build();
+        assert!(reachable_through("https://registry.example.invalid/", &format!("http://127.0.0.1:{port}"), tls.clone()));
+        // a proxy nothing listens on: offline
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(!reachable_through("https://registry.example.invalid/", &format!("http://127.0.0.1:{closed_port}"), tls));
+    }
+
+    /// A registry with a self-signed certificate (its CA only in .npmrc's cafile) is online: the check is a
+    /// connection, not a TLS handshake with the system's roots.
+    #[test]
+    fn a_registry_with_its_own_ca_is_online() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!("bitx-offline-check-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join(".npmrc"), format!("registry=https://127.0.0.1:{port}/\n@teambit:registry=https://127.0.0.1:{port}/\ncafile=/nonexistent/corp-ca.pem\n")).unwrap();
+        std::thread::spawn(move || for _c in l.incoming() {});
+        assert_eq!(registry_unreachable(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// The default preview's React: one version for react and react-dom, at the major the prebuilt preview

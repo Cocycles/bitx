@@ -61,6 +61,7 @@ async function main() {
 
     // (deps_cache_guard.js is appended: Bit's dependencies cache as this runtime would write it)
     guardDependenciesCache(bitDir);
+    refuseScopeCapsulesOffline(bitDir);
     const { loadBit } = require(path.join(bitDir, 'dist', 'load-bit.js'));
     const harmony = await loadBit(dir);
     const workspace = harmony.get('teambit.workspace/workspace');
