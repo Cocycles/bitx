@@ -4267,7 +4267,8 @@ pub enum CiCmd {
         /// how a merge to the default branch releases: `pr` keeps a release pull request with the next versions
         /// (merging it tags and exports; nothing is pushed to the default branch), `on-merge` tags, exports and
         /// commits the versions back on every merge (legacy's). Default: workspace.jsonc's
-        /// `teambit.git/ci.release`, else `pr` in manifest mode and `on-merge` with a .bitmap
+        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init` writes it
+        /// there)
         #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode)]
         release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },

@@ -260,7 +260,7 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
     git(&add)?;
     let subject = title(&planned);
     git(&["-c", "user.name=Bit CI", "-c", "user.email=bit-ci[bot]@bit.cloud", "commit", "-q", "--no-verify", "-m", &subject])?;
-    // (over the branch's head as this job fetched it - a push someone else made since isn't overwritten)
+    // (over the branch's head as the remote has it right before this push - one made in between isn't overwritten)
     let lease = match git(&["ls-remote", "origin", &format!("refs/heads/{release_branch}")]) {
         Ok(l) => format!("--force-with-lease=refs/heads/{release_branch}:{}", l.split_whitespace().next().unwrap_or("")),
         Err(_) => format!("--force-with-lease=refs/heads/{release_branch}:"),

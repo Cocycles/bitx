@@ -76,3 +76,38 @@ fn create_in_manifest_mode_follows_the_repository() {
     assert_eq!(kind("billing-api").as_deref(), Some("service"), "{status}");
     assert!(kind("ledger").is_some() && kind("invoices").is_some(), "{status}");
 }
+
+/// A workspace env's own template named like a built-in one (`python-lib`) is the one `create` uses: the built-ins
+/// come after the configured envs' templates, as the core aspects' do.
+#[test]
+fn an_env_template_named_like_a_built_in_one_wins() {
+    let h = Helper::new();
+    let pkg = "node_modules/@gen/generators.py-gen";
+    h.write(&format!("{pkg}/package.json"), r#"{"name":"@gen/generators.py-gen","version":"0.0.1","main":"dist/gen.bit-env.js","componentId":{"scope":"gen.generators","name":"py-gen","version":"0.0.1"}}"#);
+    h.write(
+        &format!("{pkg}/dist/gen.bit-env.js"),
+        r#"class GenEnv {
+  constructor() { this.name = 'py-gen'; }
+  generators() {
+    return [{
+      name: 'python-lib',
+      description: "the workspace's own python-lib",
+      env: 'teambit.harmony/node',
+      generateFiles: (ctx) => [{ relativePath: 'index.ts', content: `export const ${ctx.camelCaseName || 'x'} = 1;\n`, isMain: true }],
+      config: { 'teambit.envs/envs': { env: 'teambit.harmony/node' } },
+    }];
+  }
+}
+module.exports = GenEnv;
+"#,
+    );
+    // (into the generator config `init` wrote: its envs list)
+    let ws = h.read("workspace.jsonc");
+    let at = ws.find("\"teambit.generator/generator\"").expect("init's generator config");
+    let envs = at + ws[at..].find("\"envs\": [").expect("its envs") + "\"envs\": [".len();
+    h.write("workspace.jsonc", &format!("{}\"gen.generators/py-gen\",{}", &ws[..envs], &ws[envs..]));
+    let out = h.run("create python-lib money").out;
+    assert!(h.path("my-scope/money/index.ts").is_file(), "the env's template:\n{out}");
+    assert!(!h.path("my-scope/money/pyproject.toml").exists(), "not the built-in:\n{out}");
+    assert!(!h.read("workspace.jsonc").contains("\"languages\""), "the built-in's workspace edit didn't happen");
+}

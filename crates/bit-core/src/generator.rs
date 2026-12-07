@@ -342,14 +342,20 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     if let Some(scope) = opts.scope.as_deref() {
         crate::models::ensure_valid_scope_name(scope)?;
     }
-    // a core env's template (Python, Rust, Java): written by bitx itself, no runtime
-    if let Some(t) = crate::core_templates::find(template).filter(|t| opts.aspect.as_deref().is_none_or(|a| a == crate::core_envs::env_id(t.toolchain))) {
+    // a core env's template (Python, Rust, Java): written by bitx itself, no runtime - after the workspace envs' own
+    // templates (an env's template of the same name is the one asked for), before the core aspects'
+    let built_in = crate::core_templates::find(template).filter(|t| opts.aspect.as_deref().is_none_or(|a| a == crate::core_envs::env_id(t.toolchain)));
+    let from_envs = sources(ws)?;
+    if let Some(t) = built_in.filter(|_| from_envs.is_empty()) {
         return create_core(ws, t, names, opts);
     }
     let remote = crate::remote::Remote::new();
-    let runtime = crate::ui::runtime::generators()?;
+    let runtime = match crate::ui::runtime::generators() {
+        Ok(r) => r,
+        Err(_) if built_in.is_some() => return create_core(ws, built_in.unwrap(), names, opts),
+        Err(e) => return Err(e),
+    };
     // the template: from the configured envs first, else the core aspects (legacy getComponentTemplate)
-    let from_envs = sources(ws)?;
     let mut source = json!({ "kind": "core" });
     let mut info = None;
     if !from_envs.is_empty() {
@@ -361,6 +367,9 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         }
     }
     if info.is_none() {
+        if let Some(t) = built_in {
+            return create_core(ws, t, names, opts);
+        }
         let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
         info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| aspect_matches(&t.aspect_id, a)));
     }

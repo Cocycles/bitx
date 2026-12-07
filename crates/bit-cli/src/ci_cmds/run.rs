@@ -184,7 +184,7 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
         },
         Action::CloseLane { branch, .. } => close_lane(st, opts, &branch, sum),
         // (the release pull request's branch, deleted after its merge: it never had a lane)
-        Action::DeleteLane { branch } if super::release::branch(&ws()?, &default).is_ok_and(|b| b == branch) => {
+        Action::DeleteLane { branch } if super::release::branch(&ws()?, &default).is_ok_and(|b| b == branch) && super::release::mode(&ws()?, opts.release_mode).is_ok_and(|m| m == super::ReleaseMode::Pr) => {
             sum.status = "no-action";
             sum.set_git(None);
             println!(" {} {branch} is the release pull request's branch: it has no lane", st.dim("·"));
