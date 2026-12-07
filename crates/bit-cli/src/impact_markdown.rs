@@ -279,25 +279,47 @@ fn bump_cell_for(changes: &[ApiChange], preview: Option<&bit_core::snap::TagPrev
 /// The report's one line: how many public API changes, then the ones that need attention and the bump they call
 /// for - `✅ No public API changes`, `🟢 2 API changes · 2 features (minor)`, `⚠️ 2 API changes · 1 to review`,
 /// `🔴 3 API changes · 1 breaking (major)`.
+#[cfg(test)]
 pub fn headline(r: &Impact) -> String {
+    headline_with(r, None)
+}
+
+/// The headline, its bump what the tag does (`next`, the Bump column's previews) when that differs from the
+/// verdict's: below 1.0 a feature bumps the patch - `🟢 1 API change · 1 feature (patch, 0.x)`.
+pub fn headline_with(r: &Impact, next: Option<&std::collections::BTreeMap<String, bit_core::snap::TagPreview>>) -> String {
     if api_error(r).is_some() {
         return "⚠️ API not checked".into();
     }
     let public: Vec<&ApiChange> = r.api_changes.values().flatten().filter(|c| c.verdict != INTERNAL).collect();
     let count = |v: &str| public.iter().filter(|c| c.verdict == v).count();
     let total = plural(public.len(), "API change");
+    // the largest release the tag applies to the changed components, and whether a 0.x reading lowered one
+    let rank = |r: &str| match r {
+        "major" => 3,
+        "minor" => 2,
+        _ => 1,
+    };
+    let applied = next.and_then(|n| {
+        let ps: Vec<&bit_core::snap::TagPreview> = r.api_changes.iter().filter(|(_, c)| c.iter().any(|c| c.verdict != INTERNAL)).filter_map(|(id, _)| n.get(id.as_str())).collect();
+        let top = ps.iter().map(|p| p.release.as_str()).max_by_key(|r| rank(r))?;
+        Some((top.to_string(), ps.iter().any(|p| p.asked != p.release)))
+    });
+    let bump = |verdict: &str| match &applied {
+        Some((top, below_one)) if top != verdict => format!("({top}{})", if *below_one { ", 0.x" } else { "" }),
+        _ => format!("({verdict})"),
+    };
     match level(r) {
-        Level::Breaking => format!("🔴 {total} · {} breaking (major)", count(BREAKING)),
+        Level::Breaking => format!("🔴 {total} · {} breaking {}", count(BREAKING), bump("major")),
         Level::Review => format!("⚠️ {total} · {} to review", count(REVIEW)),
-        Level::Feature => format!("🟢 {total} · {} (minor)", plural(count(FEATURE), "feature")),
-        Level::Compatible => format!("✅ {total} · compatible (patch)"),
+        Level::Feature => format!("🟢 {total} · {} {}", plural(count(FEATURE), "feature"), bump("minor")),
+        Level::Compatible => format!("✅ {total} · compatible {}", bump("patch")),
         Level::None => "✅ No public API changes".into(),
     }
 }
 
 /// `bitx impact --markdown`: the headline as the heading, then the report.
 pub fn document(r: &Impact, o: &Options) -> String {
-    let mut md = format!("### {}\n\n", headline(r));
+    let mut md = format!("### {}\n\n", headline_with(r, o.next));
     md.push_str(&body(r, o));
     md
 }
@@ -490,7 +512,7 @@ fn dependents(r: &Impact, o: &Options) -> Option<String> {
         md.push_str(&format!("**{source}** · {} {} these changes\n\n", plural(r.total, "unit"), if r.total == 1 { "uses" } else { "use" }));
         let mut groups: Vec<(String, &[String])> = Vec::new();
         if !r.components.is_empty() {
-            groups.push((format!("{} (their scope)", code(&r.lane_scope)), &r.components));
+            groups.push((format!("{} (your scope)", code(&r.lane_scope)), &r.components));
         }
         for s in &r.scopes {
             groups.push((code(&s.id), &s.component_ids));
@@ -623,6 +645,20 @@ mod tests {
         let r = base(vec![("acme.shop/cart", vec![ch("applyCoupon", "added", FEATURE, None, Some("export function applyCoupon(code: string): void"), None), ch("Cart.clear", "added", FEATURE, None, Some("clear(): void"), None)])]);
         assert_eq!(headline(&r), "🟢 2 API changes · 2 features (minor)");
         golden("feature-only", &render(&r));
+    }
+
+    /// The headline's bump is what the merge tags, as the Bump column says: below 1.0 a feature is a patch.
+    #[test]
+    fn the_headline_bump_matches_the_bump_column() {
+        let preview = |asked: &str, release: &str| bit_core::snap::TagPreview { asked: asked.into(), release: release.into(), from: Some("0.0.2".into()), to: Some("0.0.3".into()) };
+        let r = base(vec![("acme.shop/cart", vec![ch("applyCoupon", "added", FEATURE, None, Some("export function applyCoupon(code: string): void"), None)])]);
+        let next: BTreeMap<String, bit_core::snap::TagPreview> = [("acme.shop/cart".to_string(), preview("minor", "patch"))].into_iter().collect();
+        assert_eq!(headline_with(&r, Some(&next)), "🟢 1 API change · 1 feature (patch, 0.x)");
+        let next: BTreeMap<String, bit_core::snap::TagPreview> = [("acme.shop/cart".to_string(), preview("minor", "minor"))].into_iter().collect();
+        assert_eq!(headline_with(&r, Some(&next)), "🟢 1 API change · 1 feature (minor)");
+        let r = base(vec![("acme.shop/cart", vec![ch("f", "removed", BREAKING, None, None, Some("export removed"))])]);
+        let next: BTreeMap<String, bit_core::snap::TagPreview> = [("acme.shop/cart".to_string(), preview("major", "minor"))].into_iter().collect();
+        assert_eq!(headline_with(&r, Some(&next)), "🔴 1 API change · 1 breaking (minor, 0.x)");
     }
 
     #[test]

@@ -139,6 +139,17 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
     if let Action::UpdateLane { change_request: Some(p), .. } = &action {
         sum.pull = Some(report::PullTarget { number: p.number, head_sha: p.head_sha.clone() });
     }
+    // GitHub runs the workflow for a push to a pull request's branch twice - the push and the pull request's
+    // `synchronize` - and the pull request's run is the one that reports on it: the push's stops here, before any
+    // install or verify (a branch without a pull request gets its lane from its pushes)
+    if let (Action::UpdateLane { branch, change_request: None }, ci_event::Event::Push { sha: Some(sha), .. }, "github") = (&action, &det.event, det.provider) {
+        if let Some(n) = super::open_pull_of_push(branch, sha) {
+            sum.status = "no-action";
+            sum.set_git(None);
+            println!(" {} nothing to do: pull request #{n}'s own run (its synchronize event) updates the lane for this push and reports on it", st.dim("·"));
+            return Ok(());
+        }
+    }
     // a step that exports to bit.cloud needs a token: none fails now, before the install, verify and snap
     if !opts.dry_run {
         match &action {

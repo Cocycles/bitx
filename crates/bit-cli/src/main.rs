@@ -146,7 +146,10 @@ fn main() {
         if std::env::var_os("BITX_ERROR_TRACE").is_some() {
             eprintln!("{e:?}");
         }
-        eprintln!("error: {e:#}");
+        // (a `ci` run printed its error itself, with its summary)
+        if e.downcast_ref::<ci_cmds::AlreadyPrinted>().is_none() {
+            eprintln!("error: {e:#}");
+        }
         std::process::exit(1);
     }
 }

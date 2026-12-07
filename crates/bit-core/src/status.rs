@@ -510,7 +510,8 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let seeds: HashSet<ComponentId> = components.iter().filter(|c| c.is_modified()).map(|c| c.id.clone()).collect();
     if !seeds.is_empty() {
         for c in components.iter_mut() {
-            if seeds.contains(&c.id) || c.is_new || c.local_only {
+            // (one pending import isn't loaded: nothing to auto-tag until it's imported)
+            if seeds.contains(&c.id) || c.is_new || c.local_only || c.import_pending {
                 continue;
             }
             let mut stack = c.fs_component_deps.clone();
@@ -898,6 +899,23 @@ fn local_state_versions(model: &ModelComponent) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A component's workspace dependencies as its files import them, without its Version (none when they can't be
+/// detected).
+fn fs_deps_without_version(ctx: &WorkspaceContext, ignore: &WorkspaceIgnore, entry: &BitMapEntry, root_dirs: &[String]) -> Vec<ComponentId> {
+    let prefix = format!("{}/", entry.root_dir());
+    let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+    let Ok(files) = component_files(ignore, entry.root_dir(), &nested) else { return Vec::new() };
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
+    let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
+    match from_filesystem(ctx, entry, &files, &hashes, &empty) {
+        Ok((fs_c, _)) => fs_c.dependencies.iter().chain(fs_c.dev_dependencies.iter()).map(|d| ctx.parse_id(d).0).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn component_status(
     ws: &Workspace,
@@ -1011,21 +1029,24 @@ fn component_status(
         }
         return Ok(st);
     }
-    let (Some(repo), Some(refs)) = (repo, refs) else {
+    // its objects aren't in the local scope (a fresh clone not imported yet): still, its dependencies are what its
+    // files import - its dependents (impact, auto-tag) are counted rather than silently none
+    let pending = |mut st: ComponentStatus| -> Result<ComponentStatus> {
         st.import_pending = true;
-        return Ok(st);
+        st.fs_component_deps = fs_deps_without_version(ctx, ignore, entry, root_dirs);
+        Ok(st)
+    };
+    let (Some(repo), Some(refs)) = (repo, refs) else {
+        return pending(st);
     };
     let Some(model) = ModelComponent::load(repo, &st.id)? else {
-        st.import_pending = true;
-        return Ok(st);
+        return pending(st);
     };
     let Some(version_hash) = model.resolve(entry.version()) else {
-        st.import_pending = true;
-        return Ok(st);
+        return pending(st);
     };
     let Some(version) = Version::load(repo, &version_hash)? else {
-        st.import_pending = true;
-        return Ok(st);
+        return pending(st);
     };
 
     st.version_date = version.date_ms();
