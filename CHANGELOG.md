@@ -8,16 +8,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- `status` no longer waits for the workspace's TypeScript. A changed component's API verdict ("+ api feature",
-  "⚠ breaking") comes from the cache of TypeScript's verdicts when nothing that decides it changed since, else from
-  the syntax check, marked "(checking types…)" while TypeScript judges it in a detached background process for the
+- On macOS and Linux, `status` no longer waits for the workspace's TypeScript. A changed component's API verdict
+  ("+ api feature", "⚠ breaking") comes from the cache of TypeScript's verdicts when nothing that decides it changed
+  since, else from the syntax check, marked "(checking types…)" while TypeScript judges it in a detached background process for the
   next status. On a large workspace an edit to an exported function made every status take tens of seconds. The
   background check writes only that cache, doesn't start a second copy while one runs, and never runs in CI (`CI`
   or a CI provider's own variable) or under `BITX_NO_BACKGROUND=1`. In `--json`, a verdict TypeScript hasn't checked
   yet keeps syntax's value (often `"review"`, and always so in CI unless the cache already has the verdict), and its
   `api` object gains `"typesChecked": false`; the existing fields are unchanged. `tag`, `snap`, `ci`, `api --diff`
-  and `impact` still run TypeScript, so bumps are unchanged. `BITX_STATUS_LIVE` is gone, since there's nothing left
-  to wait for.
+  and `impact` still run TypeScript, so bumps are unchanged. On Windows, `status` still runs TypeScript itself, as
+  before. `BITX_STATUS_LIVE` is gone: `status` prints once, with its verdicts.
 - `impact --repo` reports far fewer false breaks on a change that moves a type's members into bases (measured on
   zod 3 → 4 against `tsc`). An interface declared together with a const of the same name (`interface ZodString
   extends _ZodString<…>` plus `const ZodString`) is read as the interface, so members moved into its base interface

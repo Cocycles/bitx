@@ -267,7 +267,7 @@ has no config of its own):
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
-| `BITX_NO_BACKGROUND=1` | `status` doesn't judge the API verdicts its cache lacks with the workspace's TypeScript in the background (it never does in CI): those keep syntax's verdict |
+| `BITX_NO_BACKGROUND=1` | macOS and Linux: `status` doesn't judge the API verdicts its cache lacks with the workspace's TypeScript in the background (it never does in CI): those keep syntax's verdict. On Windows `status` judges them itself |
 | `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
 | `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |

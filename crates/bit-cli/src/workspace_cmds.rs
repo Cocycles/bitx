@@ -66,10 +66,13 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     // TypeScript's verdicts from the cache, syntax's where it has none - status never waits for TypeScript - and those
     // judged in the background for the next status (`api_refresh`)
     let mut pending = std::collections::BTreeSet::new();
-    if !classic {
+    if !classic && crate::api_refresh::SUPPORTED {
         let (r, p) = report.with_cached_api(&ws);
         report = r;
         pending = p;
+    } else if !classic {
+        // (where the background refresh isn't supported yet - Windows: TypeScript judges here, as before)
+        report = report.with_judged_api(&ws);
     }
     let refresh = crate::api_refresh::spawn(&ws, &pending);
     let elapsed = started.elapsed();

@@ -20,6 +20,10 @@ use anyhow::Result;
 use bit_core::models::ComponentId;
 use bit_core::workspace::Workspace;
 
+/// Whether status uses the background refresh on this platform. Not on Windows yet: until it's verified on a Windows
+/// runner, status there judges with TypeScript itself, as before (`StatusReport::with_judged_api`).
+pub const SUPPORTED: bool = cfg!(not(windows));
+
 /// The hidden command the refresh runs as.
 pub const COMMAND: &str = "__api-types-refresh";
 
@@ -42,6 +46,9 @@ fn ids_path(scope: &Path) -> PathBuf {
 /// output alone: an IDE or a script running status still gets the refresh - not under `BITX_NO_BACKGROUND=1`, and not
 /// when the cache is off (`BITX_NO_CACHE=1`: nothing it judges would be kept).
 pub fn enabled() -> bool {
+    if !SUPPORTED {
+        return false;
+    }
     let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
     let ci = bit_core::ci_format::detect_from(|k| std::env::var(k).ok(), true).is_some();
     !ci && !set("BITX_NO_BACKGROUND") && !bit_core::workspace::stat_cache::no_cache() && !bit_core::read_only::on()
@@ -100,7 +107,12 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
     }
     crate::background::detach(&mut cmd);
     match cmd.spawn() {
-        Ok(child) => {
+        #[allow(unused_mut)]
+        Ok(mut child) => {
+            // (not unix: the lock was released for the child to take - status returns once it holds it, so whatever
+            // runs next sees the refresh running, not a moment where none holds the lock)
+            #[cfg(not(unix))]
+            wait_until_taken(&ws.scope_path, &mut child);
             bit_core::progress::log(&format!("status: {} components' API verdicts judged by TypeScript in the background (pid {})", list.len(), child.id()));
             Some(Refresh { covered: list.into_iter().collect() })
         }
@@ -108,6 +120,42 @@ pub fn spawn(ws: &Workspace, ids: &BTreeSet<ComponentId>) -> Option<Refresh> {
             bit_core::progress::log(&format!("status: the API verdicts' background refresh couldn't start: {e}"));
             let _ = std::fs::remove_file(&ids_file);
             none()
+        }
+    }
+}
+
+/// Not unix: wait (up to 5 s) until the refresh just started holds the lock, or has ended.
+#[cfg(not(unix))]
+fn wait_until_taken(scope: &Path, child: &mut std::process::Child) {
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(lock_path(scope)) else { return };
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        match f.try_lock() {
+            Err(TryLockError::WouldBlock) => return,
+            // free: the child hasn't taken it yet (released at once, for it to)
+            Ok(()) => {
+                let _ = f.unlock();
+            }
+            Err(_) => return,
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Not unix: the refresh lock, taken - retrying for a few seconds (the spawning status checks it's taken, briefly
+/// taking it itself) - or None when another refresh holds it.
+#[cfg(not(unix))]
+fn take_lock(scope: &Path) -> Result<Option<File>> {
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(scope))?;
+    let started = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(Some(f)),
+            Err(TryLockError::WouldBlock) if started.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => return Ok(None),
         }
     }
 }
@@ -124,11 +172,10 @@ pub fn run() -> Result<()> {
         }
         #[cfg(not(unix))]
         {
-            let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(&ws.scope_path))?;
-            if f.try_lock().is_err() {
-                return Ok(());
+            match take_lock(&ws.scope_path)? {
+                Some(f) => Some(f),
+                None => return Ok(()),
             }
-            Some(f)
         }
     };
     // behind whatever the user runs next

@@ -93,9 +93,11 @@ fn typescript_case(src: &str, edited: &str) -> Option<Helper> {
 
 const CARD: &str = "type Base = { id: string };\nexport type CardProps = Base & { title?: string };\nexport function Card(p: CardProps): string { return p.id; }\n";
 const CARD_BREAKING: &str = "type Base = { id: string };\nexport type CardProps = Base & { title: number };\nexport function Card(p: CardProps): string { return p.id; }\n";
+#[cfg_attr(windows, allow(dead_code))]
 const CARD_COMPATIBLE: &str = "type Base = { id: string };\nexport type CardProps = Base & { title?: string; onStart?: () => void };\nexport function Card(p: CardProps): string { return p.id; }\n";
 
 /// `bitx status --log` outside CI (where it judges the API verdicts the cache lacks in the background): its output.
+#[cfg(not(windows))]
 fn status_outside_ci(h: &Helper, line: &str) -> String {
     let out = h.command(line).env_remove("CI").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -103,11 +105,13 @@ fn status_outside_ci(h: &Helper, line: &str) -> String {
 }
 
 /// What says the workspace's TypeScript created its programs in this process (`judge_items`' log line).
+#[cfg(not(windows))]
 const TYPESCRIPT_RAN: &str = "programs created in";
 
 /// The change syntax leaves to review: status shows syntax's verdict at once, marked as being checked, without running
 /// TypeScript - which judges it in the background; the next status shows TypeScript's verdict, from the cache.
 #[test]
+#[cfg(not(windows))]
 fn status_never_runs_typescript_and_judges_in_the_background() {
     let Some(h) = typescript_case(CARD, CARD_BREAKING) else { return };
     let first = status_outside_ci(&h, "status --log");
@@ -126,6 +130,7 @@ fn status_never_runs_typescript_and_judges_in_the_background() {
 
 /// A verdict that clears the change: review while TypeScript hasn't judged it, then compatible.
 #[test]
+#[cfg(not(windows))]
 fn status_shows_a_compatible_verdict_once_judged() {
     let Some(h) = typescript_case(CARD, CARD_COMPATIBLE) else { return };
     let first = status_outside_ci(&h, "status");
@@ -138,6 +143,7 @@ fn status_shows_a_compatible_verdict_once_judged() {
 /// In CI status shows syntax's verdict, marked as not checked, and starts nothing in the background (no process left
 /// behind a CI step) - as under `BITX_NO_BACKGROUND=1`.
 #[test]
+#[cfg(not(windows))]
 fn ci_status_keeps_the_syntax_verdict_and_starts_nothing() {
     let Some(h) = typescript_case(CARD, CARD_BREAKING) else { return };
     let ci = h.bit("status --log");
@@ -156,6 +162,7 @@ fn ci_status_keeps_the_syntax_verdict_and_starts_nothing() {
 /// A refresh already running (its lock held) that doesn't cover the component: status starts no second one, and
 /// says a later run checks its types.
 #[test]
+#[cfg(not(windows))]
 fn a_running_refresh_is_not_doubled() {
     let Some(h) = typescript_case(CARD, CARD_BREAKING) else { return };
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(h.ws.join(".bit").join(".bitx-api-refresh.lock")).unwrap();
@@ -168,6 +175,7 @@ fn a_running_refresh_is_not_doubled() {
 
 /// `--json` keeps its shape: syntax's verdict before TypeScript judged the change, TypeScript's after - the same keys.
 #[test]
+#[cfg(not(windows))]
 fn json_shows_the_cached_verdict_in_the_same_shape() {
     let Some(h) = typescript_case(CARD, CARD_BREAKING) else { return };
     let card = |v: &Value| v["modifiedDetails"].as_array().unwrap().iter().find(|d| d["id"] == "my-scope/card").cloned().unwrap_or_else(|| panic!("{v}"));
@@ -183,4 +191,18 @@ fn json_shows_the_cached_verdict_in_the_same_shape() {
     let keys = |v: &Value| v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
     assert_eq!(keys(&before), keys(&after));
     assert_eq!(keys(&card(&before)), keys(&card(&after)));
+}
+
+/// Windows: the background refresh isn't used yet - status judges with TypeScript itself, as before: TypeScript's
+/// verdict at once, no "checking types" hint, `typesChecked` true.
+#[test]
+#[cfg(windows)]
+fn windows_status_judges_with_typescript_inline() {
+    let Some(h) = typescript_case(CARD, CARD_BREAKING) else { return };
+    let out = h.bit("status");
+    assert!(out.contains("⚠ breaking") && !out.contains("checking types") && !out.contains("types not checked"), "{out}");
+    let v = h.status();
+    let card = v["modifiedDetails"].as_array().unwrap().iter().find(|d| d["id"] == "my-scope/card").cloned().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(card["api"]["bump"], "major", "{card}");
+    assert_eq!(card["api"]["typesChecked"], true, "{card}");
 }

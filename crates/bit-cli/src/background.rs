@@ -45,8 +45,9 @@ pub fn spawn(workspace_root: &Path, scope: &Path, args: &[&std::ffi::OsStr]) -> 
     cmd.spawn().map(drop)
 }
 
-/// On Windows, `cmd` detached from this process: no console, its own process group, and none of this process's
-/// standard handles inherited - a caller reading bitx's output through a pipe (`execSync('bitx status --json')`)
+/// On Windows, `cmd` detached from this process: a console of its own, hidden (`CREATE_NO_WINDOW`: the console tools
+/// it runs - node, git - share it instead of each opening a window, as they would under `DETACHED_PROCESS`, which has
+/// none), its own process group, and none of this process's standard handles inherited - a caller reading bitx's output through a pipe (`execSync('bitx status --json')`)
 /// would otherwise wait for the child to end too. (Its own stdio is set explicitly by the caller.) Elsewhere nothing:
 /// the caller sets its process group and stdio.
 pub fn detach(cmd: &mut Command) {
@@ -58,11 +59,10 @@ pub fn detach(cmd: &mut Command) {
             fn GetStdHandle(which: u32) -> Handle;
             fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
         }
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const HANDLE_FLAG_INHERIT: u32 = 0x1;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE: not inheritable (the children bitx starts later still
         // get them - std duplicates an inherited handle for each child)
         for which in [-10i32, -11, -12] {
