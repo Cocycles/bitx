@@ -3431,23 +3431,25 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             nested += 1;
         }
     }
-    // nodeLinker "hoisted": a copy in a component's node_modules this install didn't place is a version it no longer
-    // gets on its own (it takes the root's now): it goes, as npm removes an extraneous nested package - left there, it
-    // shadows the root's version. (Not the root package's: its node_modules is the workspace's.)
+    // nodeLinker "hoisted": a copy an earlier install placed in a component's node_modules (OWN_COPIES) that this one
+    // didn't is a version the component no longer gets on its own (it takes the root's now): it goes, as npm removes
+    // an extraneous nested package - left there, it shadows the root's. Only bitx's own copies: anything else there
+    // (a package placed by hand) stays. The isolated layout's links are the unlink rules' (and dangle when pruned).
     if flat {
         let placed = own_placed.lock().unwrap();
-        for c in &comps {
-            let dir = ws.root.join(&c.root_dir);
-            if dir == ws.root {
-                continue;
-            }
-            for (_, p) in top_level_entries(&dir.join("node_modules")) {
-                let real_package = fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) && p.join("package.json").is_file();
-                if real_package && !placed.contains(&p) && fs::remove_dir_all(&p).is_ok() {
-                    dirs_relinked = true;
-                }
+        let now: BTreeSet<String> = placed.iter().filter_map(|p| p.strip_prefix(&ws.root).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+        for rel in read_own_copies(&nm).difference(&now) {
+            if remove_own_copy(&ws.root, rel) {
+                dirs_relinked = true;
             }
         }
+        write_own_copies(&nm, &now)?;
+    } else if nm.join(OWN_COPIES).exists() {
+        // (the workspace left the hoisted layout: its copies were the hoisted layout's)
+        for rel in read_own_copies(&nm) {
+            remove_own_copy(&ws.root, &rel);
+        }
+        let _ = fs::remove_file(nm.join(OWN_COPIES));
     }
     report.nested_links = nested;
     report.components_linked = comps.len();
@@ -4679,7 +4681,8 @@ fn dedupe_to_root_copies(
 /// A component's own version of a package (`target`, one the root's link isn't), linked under `name` where both its
 /// sides resolve it: its package's `node_modules` (the compiled files in `node_modules/<pkg>`) and its dir's (its
 /// source files: editors, type checks, the build's capsules) - as pnpm links a component importer's dependencies into
-/// `<rootDir>/node_modules`. Something there that isn't a link (a package installed into the dir by hand) stays.
+/// `<rootDir>/node_modules`. Something there that isn't a link (a package installed into the dir by hand) stays; in
+/// the hoisted layout the version is a real copy there, recorded (OWN_COPIES) so a later install removes only its own.
 /// Whether the dir's link changed (what the component's status reads from there).
 /// How a component's own version is laid out: linked into the virtual store (isolated), or - nodeLinker "hoisted",
 /// which has none - a real copy in the component's node_modules, as npm and Yarn nest a version other than the root's
@@ -4752,6 +4755,46 @@ fn remove_dangling_bins(bin_dir: &Path) {
     let _ = fs::remove_dir(bin_dir);
 }
 
+/// node_modules' record of the copies of components' own versions the hoisted layout placed (workspace-relative paths:
+/// `packages/a/node_modules/depish`)
+const OWN_COPIES: &str = ".bitx-own-copies.json";
+
+fn read_own_copies(nm: &Path) -> BTreeSet<String> {
+    fs::read(nm.join(OWN_COPIES)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_own_copies(nm: &Path, copies: &BTreeSet<String>) -> Result<()> {
+    let path = nm.join(OWN_COPIES);
+    if copies.is_empty() {
+        let _ = fs::remove_file(path);
+        return Ok(());
+    }
+    fs::write(path, serde_json::to_string_pretty(copies)?)?;
+    Ok(())
+}
+
+/// A recorded copy removed (`rel`: workspace-relative): only a real package directory inside a component's own
+/// node_modules - never the root's node_modules, and never through a symlink (a linked node_modules or @scope
+/// directory, or the copy's path itself).
+fn remove_own_copy(ws_root: &Path, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some(nm_at) = parts.iter().position(|p| *p == "node_modules") else { return false };
+    // (a component's folder, not the workspace root: `<dir>/node_modules/<name>` with <dir> non-empty)
+    if nm_at == 0 || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return false;
+    }
+    let mut at = ws_root.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        at.push(part);
+        let Ok(meta) = fs::symlink_metadata(&at) else { return false };
+        // every directory from node_modules down is a real one
+        if i >= nm_at && meta.file_type().is_symlink() {
+            return false;
+        }
+    }
+    fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && at.join("package.json").is_file() && fs::remove_dir_all(&at).is_ok()
+}
+
 /// The version of the package installed at `dir` (its package.json), if any
 fn installed_version_at(dir: &Path) -> Option<String> {
     fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from))
@@ -4759,14 +4802,11 @@ fn installed_version_at(dir: &Path) -> Option<String> {
 
 /// A component's own version of `name` unlinked (the root's is its version now): from its package's `node_modules`,
 /// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
-/// hoisted layout, the real copy placed there (npm and Yarn remove a nested copy the root's version replaces; left
-/// there, it shadows the root's). Whether the dir's went.
-fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, layout: &OwnLayout) -> bool {
+/// hoisted layout, a copy it placed there goes with the record of them (OWN_COPIES, after linking). Whether the dir's
+/// went.
+fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, _layout: &OwnLayout) -> bool {
     crate::platform::remove_link(&nm.join(&c.package_name).join("node_modules").join(name));
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
-    if matches!(layout, OwnLayout::Hoisted(..)) && fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) && at.join("package.json").is_file() {
-        return fs::remove_dir_all(&at).is_ok();
-    }
     let Ok(target) = fs::read_link(&at) else { return false };
     let real = if target.is_absolute() { target } else { at.parent().unwrap_or(&at).join(target) };
     let ours = crate::build_store::normalize(&real).starts_with(nm.join(".pnpm"));
