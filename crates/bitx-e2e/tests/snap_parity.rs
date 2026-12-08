@@ -124,7 +124,9 @@ fn planned(h: &Helper) -> Vec<String> {
     ext(&v, "teambit.pipelines/builder")["data"]["plannedTasks"].as_array().unwrap_or(&vec![]).iter().map(|t| t["taskName"].as_str().unwrap_or_default().to_string()).collect()
 }
 
-/// `button` in a second workspace, on [`ENV`] (the first workspace exported it).
+/// `button` in a second workspace, on [`ENV`] (the first workspace exported it). The env isn't installed there (a
+/// stand-in has no package to install): `button`, new, has the NonLoadedEnv issue as any snapped component on it
+/// does, so the cases' snaps ignore it.
 fn on_custom_env() -> Helper {
     let h = Helper::with_remote(R);
     h.write("custom-env/index.js", "module.exports = {};\n");
@@ -149,7 +151,7 @@ fn on_custom_env() -> Helper {
 fn a_cold_env_cache_still_records_the_envs_planned_tasks() {
     let h = on_custom_env();
     fake_bit_runtime(&h, &["Compile", "Lint"]);
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert_eq!(planned(&h), ["Compile", "Lint"], "{}", probe_diag(&h, &out));
     // a cold cache (a fresh CI machine), and the env plans another task now (one the parent's pipeline lacks)
     fs::remove_dir_all(h.root.join("home/.bitx/env-data")).unwrap();
@@ -173,13 +175,13 @@ fn an_env_the_probe_cant_load_is_reported_and_asked_again() {
     let h = on_custom_env();
     fake_bit_runtime(&h, &["Compile"]);
     h.write("node_modules/@teambit/bit/dist/fails", "");
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert!(out.contains(&format!("{ENV} couldn't be asked")), "{}", probe_diag(&h, &out));
     assert!(!env_cache(&h).exists(), "a failure isn't cached");
     // the env loads now: asked again (the snap undone and redone), its answer recorded and cached
     fs::remove_file(h.path("node_modules/@teambit/bit/dist/fails")).unwrap();
     h.bit("reset --all");
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert_eq!(planned(&h), ["Compile"], "{}", probe_diag(&h, &out));
     assert!(env_cache(&h).exists());
 }
@@ -191,7 +193,7 @@ fn a_cached_failure_is_asked_again() {
     fake_bit_runtime(&h, &["Compile", "Lint"]);
     fs::create_dir_all(env_cache(&h).parent().unwrap()).unwrap();
     fs::write(env_cache(&h), r#"{"error":"request to https://api.v2.bit.cloud/graphql failed"}"#).unwrap();
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert_eq!(planned(&h), ["Compile", "Lint"], "{}", probe_diag(&h, &out));
     assert!(fs::read_to_string(env_cache(&h)).unwrap().contains("plannedTasks"));
 }
@@ -220,7 +222,7 @@ fn two_versions_of_an_env_are_probed_at_once_without_colliding() {
     ws.keep(h);
     fake_bit_runtime(&ws, &["Compile", "Lint"]);
     ws.write("node_modules/@teambit/bit/dist/slow", "");
-    let out = ws.bit("snap --skip-build -m first");
+    let out = ws.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert!(!out.contains("couldn't be asked"), "{}", probe_diag(&ws, &out));
     for name in ["button", "card"] {
         let v = version_of(&ws, name);
@@ -248,7 +250,7 @@ fn a_nested_component_directory_doesnt_break_the_probe() {
     h.write(".bitmap", &format!("{}{}", &text[..at], serde_json::to_string_pretty(&bitmap).unwrap()));
     fake_bit_runtime(&h, &["Compile"]);
     let before: Vec<String> = walk(&h.path("x"));
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert!(!out.contains("couldn't be asked"), "{}", probe_diag(&h, &out));
     assert_eq!(planned(&h), ["Compile"], "{}", probe_diag(&h, &out));
     assert_eq!(walk(&h.path("x")), before, "the workspace's component directories are untouched");
@@ -278,7 +280,7 @@ fn a_new_component_records_the_batch_probes_plan_when_the_single_probe_fails() {
     let h = on_custom_env();
     fake_bit_runtime(&h, &["Compile", "Lint"]);
     h.write("node_modules/@teambit/bit/dist/single-fails", "");
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert_eq!(planned(&h), ["Compile", "Lint"], "{}", probe_diag(&h, &out));
 }
 
@@ -289,7 +291,7 @@ fn a_new_component_records_the_batch_probes_plan_when_the_single_probe_fails() {
 fn the_env_probe_reads_the_workspaces_objects_and_node_modules() {
     let h = on_custom_env();
     fake_bit_runtime(&h, &["$objects", "$roots"]);
-    let out = h.bit("snap --skip-build -m first");
+    let out = h.bit("snap --skip-build -m first --ignore-issues NonLoadedEnv");
     assert_eq!(planned(&h), ["true", "true"], "{}", probe_diag(&h, &out));
 }
 
