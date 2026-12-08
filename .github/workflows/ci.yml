@@ -42,8 +42,13 @@ jobs:
       # the runner was shut down mid-job - the preinstalled toolchains bitx never uses go first)
       - name: free disk space (Linux)
         if: runner.os == 'Linux'
+        # (only when short of space: the runners have 145 GB now, ~100 GB free, and a shard uses ~2 GB of it - the
+        # cleanup took 1-2.5 minutes a job; it stays for an image with less)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$free_gb" -lt 20 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          fi
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -125,8 +130,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
         if: runner.os == 'Linux'
+        # (only when short of space: the runners have 145 GB now, ~100 GB free, and a shard uses ~2 GB of it - the
+        # cleanup took 1-2.5 minutes a job; it stays for an image with less)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$free_gb" -lt 20 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          fi
           df -h /
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -165,8 +175,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: free disk space (Linux)
         if: runner.os == 'Linux'
+        # (only when short of space: the runners have 145 GB now, ~100 GB free, and a shard uses ~2 GB of it - the
+        # cleanup took 1-2.5 minutes a job; it stays for an image with less)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          free_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$free_gb" -lt 20 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          fi
           df -h /
       # (cases build Cargo crates: the toolchain, not a build of bitx)
       - uses: dtolnay/rust-toolchain@stable
@@ -183,6 +198,18 @@ jobs:
       # them, as on a developer's machine. Without it each case installed its own (a cold runner has none) - the
       # shards ran past the 2-hour limit - and with bit.cloud off those installs couldn't reach the templates,
       # which only bit.cloud's registry serves (392 Linux failures). bit.cloud is reachable for this step only.
+      # ~/.bitx as the warm step leaves it (Bit's runtime, the templates, the package store), cached: a hit leaves the
+      # warm step little to do (it took ~1 minute a shard). Keyed by the pinned runtime and the install code, exactly -
+      # no partial match: a store laid out by older install code is never reused
+      - name: Bit's runtime version
+        id: runtime
+        shell: bash
+        run: echo "version=$(grep -A1 'pub fn bit_runtime_version' crates/bit-core/src/install/mod.rs | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: bitx-home
+        with:
+          path: ~/.bitx
+          key: bitx-home-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-${{ hashFiles('crates/bit-core/src/install/**', 'crates/bit-pnpm/src/**') }}
       - name: warm Bit's runtime and the core templates
         shell: bash
         env:
@@ -207,6 +234,12 @@ jobs:
           done
           "$BITX" build --skip-tests || true   # (warms the preview's runtime; a build failure here isn't the suite's)
           ls "$HOME/.bitx/runtime"
+      # (saved here, not at the job's end: the cases write into ~/.bitx too)
+      - uses: actions/cache/save@v4
+        if: steps.bitx-home.outputs.cache-hit != 'true'
+        with:
+          path: ~/.bitx
+          key: ${{ steps.bitx-home.outputs.cache-primary-key }}
       - name: end-to-end suite (shard ${{ matrix.shard }}/${{ matrix.of }})
         shell: bash
         run: |
