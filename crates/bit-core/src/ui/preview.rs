@@ -865,12 +865,16 @@ impl Previews {
                             let src = c.root_dir.as_ref().map(|d| self.root.join(d).join(r)).filter(|p| p.is_file())?;
                             let pkg_dir = self.root.join("node_modules").join(&pkg);
                             let real = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-                            if !real(&pkg_dir) || std::fs::symlink_metadata(pkg_dir.join("dist")).is_ok_and(|m| !m.is_dir()) {
+                            if !real(&pkg_dir) {
                                 return None;
                             }
-                            std::fs::create_dir_all(compiled.parent()?).ok()?;
-                            std::fs::copy(&src, &compiled).ok()?;
-                            compiled
+                            // (its dist linked to the repo's own output: the copy beside the package's links instead)
+                            let at = if std::fs::symlink_metadata(pkg_dir.join("dist")).is_ok_and(|m| !m.is_dir()) { pkg_dir.join("README.bitx-src.md") } else { compiled };
+                            std::fs::create_dir_all(at.parent()?).ok()?;
+                            if std::fs::read(&at).ok() != std::fs::read(&src).ok() {
+                                std::fs::copy(&src, &at).ok()?;
+                            }
+                            at
                         };
                         // a README as docs: without its title (the docs page shows the component's)
                         let file = if readme { crate::previews::readme_docs_file(&file) } else { file };
