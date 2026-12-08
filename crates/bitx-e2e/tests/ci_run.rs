@@ -572,6 +572,79 @@ fn push_to_the_default_branch_merges_and_closes_the_change_request_as_merged_onc
     assert_eq!(cloud.count("editChangeRequest"), 1);
 }
 
+/// The merge run's bump keywords are its merged commits', read before it pulls: main moving on meanwhile (another
+/// merge, a commit-back) doesn't lose them, and a merge whose own run never ran (GitHub cancels a pending run when
+/// a newer one queues) has its keyword released by the next run.
+#[test]
+fn the_merge_reads_the_bump_keywords_of_every_commit_it_releases() {
+    let h = repo(true);
+    let cloud = Cloud::start();
+    let gh = github(json!([]));
+    let merge = |h: &Helper| {
+        let sha = git(h, &["rev-parse", "HEAD"]);
+        // (a CI that sets the git author: the commit-back is told by its content, not by bitx's bot author)
+        let r = ci_run_with(h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str()), ("GIT_AUTHOR_EMAIL", "ci@example.com"), ("GIT_COMMITTER_EMAIL", "ci@example.com")]);
+        assert!(r.ok, "{}", r.out);
+        r.out
+    };
+    // a first release: its commit-back marks where the next run starts
+    let f = "comp2/index.js";
+    h.write(f, &format!("{}\n// first\n", h.read(f)));
+    git(&h, &["commit", "-q", "-am", "first"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = merge(&h);
+    assert!(out.contains("tagged 2 components") && out.contains("pushed to main"), "{out}");
+    // a merge asking for a minor whose run never ran, then a plain one
+    change(&h, "minor");
+    git(&h, &["commit", "-q", "-am", "feat: the minor one\n\nBIT-BUMP-MINOR"]);
+    let minor = git(&h, &["rev-parse", "--short=7", "HEAD"]);
+    h.write(f, &format!("{}\n// plain\n", h.read(f)));
+    git(&h, &["commit", "-q", "-am", "fix: a plain one"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    // main moves on before this run pulls: another commit lands
+    let other = h.root.join("other");
+    let origin = h.root.join("origin.git");
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "dev").env("GIT_AUTHOR_EMAIL", "dev@example.com").env("GIT_COMMITTER_NAME", "dev").env("GIT_COMMITTER_EMAIL", "dev@example.com").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&h.root, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+    fs::write(other.join("NOTES.md"), "notes\n").unwrap();
+    run_git(&other, &["add", "NOTES.md"]);
+    run_git(&other, &["commit", "-q", "-m", "docs: notes"]);
+    run_git(&other, &["push", "-q", "origin", "main"]);
+    let out = merge(&h);
+    assert!(out.contains(&format!("found BIT-BUMP-MINOR keyword in commit message {minor} (merged earlier; released by this run)")), "{out}");
+    assert!(out.contains("auto-detected version bump: minor"), "{out}");
+    let bm = h.bitmap().to_string();
+    assert!(bm.contains("0.1.0"), "minor releases: {bm}");
+    // the next run with nothing new merged: the minor isn't applied again
+    let out = merge(&h);
+    assert!(out.contains("no components to tag") || out.contains("nothing to tag"), "{out}");
+}
+
+/// The merged branch's deletion often archives its lane before the merge run gets to it: gone is what the cleanup
+/// wants, not an error.
+#[test]
+fn a_merge_whose_lane_the_branch_deletion_archived_first_says_so_quietly() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    ci_run(&h, &cloud, "push", push("fix/cart"), "--no-verify");
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+    fresh_checkout(&h);
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #7 from acme/fix/cart"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    ci_run(&h, &cloud, "delete", json!({ "ref": "fix/cart", "ref_type": "branch", "repository": { "default_branch": "main" } }), "");
+    assert!(remote_lanes(&h).is_empty());
+    let gh = github(json!([{ "number": 7, "merged_at": "2026-11-01T00:00:00Z", "head": { "ref": "fix/cart" }, "base": { "ref": "main" } }]));
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("tagged 1 component") && r.out.contains("isn't on the remote (already removed)"), "{}", r.out);
+    assert!(!r.out.contains("error archiving") && !r.out.contains("✖"), "{}", r.out);
+}
+
 #[test]
 fn delete_event_deletes_the_branch_lane() {
     let h = on_branch();
@@ -649,6 +722,51 @@ fn a_fresh_ci_checkout_builds_on_the_branch_lane_of_new_components() {
     let out = ci_run(&h, &cloud, "push", push("feature/new"), "--no-verify");
     assert!(out.contains("reusing it") && out.contains("status      success"), "{out}");
     assert_eq!(remote_lanes(&h), vec!["feature-new"]);
+}
+
+/// Two pull requests cut from the same main: A (comp2) merges and is released; B (comp1), behind main now, pushes
+/// again onto its existing lane. B's lane gets only B's change: comp2 isn't snapped with B's older copy of it (a
+/// revert of A's merged change), and comp1's snap builds on the lane's head as before.
+#[test]
+fn a_branch_behind_main_snaps_only_its_own_changes_on_its_lane() {
+    let h = repo(true);
+    let cloud = Cloud::start();
+    let gh = github(json!([]));
+    // B: cut from main, its lane created
+    git(&h, &["checkout", "-q", "-b", "fix/b"]);
+    change(&h, "b one");
+    git(&h, &["commit", "-q", "-am", "b: one"]);
+    let out = ci_run(&h, &cloud, "push", push("fix/b"), "--no-verify");
+    assert!(out.contains("snapped 1 component"), "{out}");
+    // A: merged into main and released there - comp2 0.0.2 (comp1 0.0.2 as its dependent)
+    fresh_checkout(&h);
+    git(&h, &["checkout", "-q", "main"]);
+    let f = "comp2/index.js";
+    h.write(f, &format!("{}\n// a: merged\n", h.read(f)));
+    git(&h, &["commit", "-q", "-am", "a: comp2"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok && r.out.contains("tagged 2 components"), "{}", r.out);
+    let comp2_main = main_head(&h, "comp2");
+    // B pushes again, its branch still on the old main
+    git(&h, &["checkout", "-q", "fix/b"]);
+    fresh_checkout(&h);
+    change(&h, "b two");
+    git(&h, &["commit", "-q", "-am", "b: two"]);
+    let index = remote_index(&h);
+    let lane_hash = index["lanes"].as_array().unwrap().iter().find(|l| l["id"]["name"] == "fix-b").unwrap()["hash"].as_str().unwrap().to_string();
+    let before: Vec<String> = remote_object(&h, &lane_hash)["components"].as_array().unwrap().iter().map(|c| c["head"].as_str().unwrap().to_string()).collect();
+    let out = ci_run(&h, &cloud, "push", push("fix/b"), "--no-verify");
+    assert!(out.contains("reusing it") && out.contains("snapped 1 component"), "{out}");
+    let index = remote_index(&h);
+    let lane_hash = index["lanes"].as_array().unwrap().iter().find(|l| l["id"]["name"] == "fix-b").unwrap()["hash"].as_str().unwrap().to_string();
+    let lane = remote_object(&h, &lane_hash);
+    let heads: std::collections::BTreeMap<String, String> = lane["components"].as_array().unwrap().iter().map(|c| (c["id"]["name"].as_str().unwrap().to_string(), c["head"].as_str().unwrap().to_string())).collect();
+    assert_eq!(heads.keys().collect::<Vec<_>>(), ["comp1"], "only B's component is on its lane: {out}");
+    assert_eq!(parents(&h, &heads["comp1"]), before, "comp1's snap builds on the lane's head: {out}");
+    // main's release of comp2 is untouched
+    assert_eq!(main_head(&h, "comp2"), comp2_main);
 }
 
 // ---------------------------------------------------------------- the lane mirrors the branch through its life
@@ -1276,6 +1394,32 @@ fn ci_pr_build_with_a_failing_test_exports_nothing_and_rolls_back() {
     assert!(h.json("status")["modifiedComponents"].to_string().contains("comp1"), "the snap was reset: comp1 is modified again");
 }
 
+/// A pull request whose tests fail in `ci verify`: the run fails before any export, and still reports - the pull
+/// request's comment and failed check, and the job's summary.
+#[test]
+fn a_failing_test_in_verify_is_reported_on_the_pull_request() {
+    let h = built_branch(FAILING_SPEC);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let summary = h.root.join("step-summary.md");
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "", &[("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())]);
+    assert!(!r.ok, "a failing test fails the run:\n{}", r.out);
+    assert!(r.out.contains("tests failed"), "{}", r.out);
+    // the error is printed once, with the summary: not again by the process on its way out
+    assert!(!r.out.contains("error: tests failed"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "nothing exported: {}", r.out);
+    let comments = gh.comments();
+    assert_eq!(comments.len(), 1, "{}", r.out);
+    let body = comments[0]["body"].as_str().unwrap();
+    assert!(body.contains("❌ `bitx ci run` failed") && body.contains("tests failed"), "{body}");
+    let checks = gh.checks();
+    assert_eq!(checks.len(), 1, "{}", r.out);
+    assert_eq!(checks[0]["conclusion"], "failure", "{}", checks[0]);
+    assert!(r.out.contains("bitx ci run summary"), "{}", r.out);
+    let md = fs::read_to_string(&summary).unwrap_or_else(|e| panic!("no job summary ({e}): {}", r.out));
+    assert!(md.contains("tests failed"), "{md}");
+}
+
 #[test]
 fn ci_pr_build_loose_exports_despite_a_failing_test() {
     let h = built_branch(FAILING_SPEC);
@@ -1436,7 +1580,8 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     assert!(r.ok, "an API change never fails the run itself:\n{}", r.out);
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     let base = git(&h, &["rev-parse", "--short=7", "main"]);
-    assert!(body.contains("### bitx · 🔴 1 API change · 1 breaking (major)"), "{body}");
+    // (comp1 is 0.0.1: below 1.0 a breaking change bumps the minor, in the headline as in the Bump column)
+    assert!(body.contains("### bitx · 🔴 1 API change · 1 breaking (minor, 0.x)") && body.contains("(0.x: a breaking change bumps the minor)"), "{body}");
     assert!(body.contains(&format!("#### API changes · since `main @ {base}`")) && body.contains("| `ci-scope/comp1` | `legacy` "), "{body}");
     assert!(body.contains("🔴 **Breaks [acme/storefront](https://github.com/acme/storefront)** · 2 uses\n\n- `legacy` was removed · 2 uses: "), "{body}");
     assert!(body.contains(&format!("[`src/pay.ts:1`](https://github.com/acme/storefront/blob/{sha}/src/pay.ts#L1), [`src/pay.ts:3`]")), "{body}");
@@ -1446,7 +1591,7 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     // the check run: failed by the policy, the same report, the removed export annotated in the head commit
     let check = &gh.checks()[0];
     assert_eq!((check["name"].as_str(), check["conclusion"].as_str()), (Some("bitx"), Some("failure")), "{check}");
-    assert!(check["output"]["title"].as_str().unwrap().starts_with("🔴 1 API change · 1 breaking (major)"), "{check}");
+    assert!(check["output"]["title"].as_str().unwrap().starts_with("🔴 1 API change · 1 breaking (minor, 0.x)"), "{check}");
     assert_eq!(check["output"]["summary"].as_str().unwrap(), body.replacen("<!-- bitx-ci -->", "", 1).trim_start(), "{check}");
     let sent: Vec<Value> = gh.reqs().iter().filter(|r| r.path.contains("/check-runs")).flat_map(|r| r.body["output"]["annotations"].as_array().cloned().unwrap_or_default()).collect();
     let note = sent.iter().find(|a| a["path"] == "comp1/index.js").unwrap_or_else(|| panic!("no annotation on comp1/index.js: {sent:?}"));
@@ -1454,7 +1599,7 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     assert!(note["title"].as_str().unwrap().contains("Breaking API change") && note["message"].as_str().unwrap().contains("legacy"), "{note}");
     // the job summary: the same report, then the run's table
     let md = fs::read_to_string(&summary).unwrap();
-    assert!(md.starts_with("### bitx · 🔴 1 API change · 1 breaking (major)") && md.contains("| Lane |"), "{md}");
+    assert!(md.starts_with("### bitx · 🔴 1 API change · 1 breaking (minor, 0.x)") && md.contains("| Lane |"), "{md}");
     // --fail-on never: the check doesn't fail on it, the annotation is a warning (a new run: its own check run)
     let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "synchronize", false, "Drop legacy"))), "--no-verify --plain --fail-on never", &env);
     assert!(r.ok, "{}", r.out);

@@ -12,7 +12,7 @@
 
 **Bit Cloud** · 3 units use these changes
 
-- `acme.shop` (their scope) · 1: [`checkout`](https://bit.cloud/acme/shop/checkout)
+- `acme.shop` (your scope) · 1: [`checkout`](https://bit.cloud/acme/shop/checkout)
 - `acme.billing` · 2: [`invoice`](https://bit.cloud/acme/billing/invoice), [`receipt`](https://bit.cloud/acme/billing/receipt)
 
 <details><summary>Signature changes (3)</summary>

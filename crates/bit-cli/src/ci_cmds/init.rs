@@ -539,6 +539,8 @@ fn confirm(input: &mut dyn std::io::BufRead, question: &str) -> Result<bool> {
 /// is only reported.
 fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found: &[Finding]) -> Result<()> {
     let mut problems = Vec::new();
+    // an older template: it works, but isn't what `ci init` writes now
+    let mut outdated = false;
     match target {
         None => problems.push(bit_core::cmds!("missing: no CI file has a bitx ci block - run `{BIT} ci init`").to_string()),
         Some((rel, existing, expected)) => {
@@ -549,6 +551,7 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
                     // an older template keeps working (its token secret, its steps): reported, not a failure - a CI
                     // that runs --check doesn't fail for a bitx upgrade
                     if v < TEMPLATE_VERSION {
+                        outdated = true;
                         println!(" {} outdated: {rel}'s block is template v{v}, bitx writes v{TEMPLATE_VERSION} - it keeps working; `{BIT} ci init` upgrades it", st.yellow("⚠"));
                     }
                     if blocks.iter().any(|b| b.edited) {
@@ -572,7 +575,11 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
     }
     print_findings(st, found);
     if problems.is_empty() {
-        println!(" {} the Bit CI is up to date", st.green("✓"));
+        if outdated {
+            println!(" {} the Bit CI works (an older template: `{BIT} ci init` upgrades it)", st.green("✓"));
+        } else {
+            println!(" {} the Bit CI is up to date", st.green("✓"));
+        }
         return Ok(());
     }
     bail!("{BIT} ci init --check: {} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" })
@@ -727,7 +734,7 @@ mod tests {
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v3) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v4) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

@@ -1693,6 +1693,14 @@ pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
 }
 
 pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
+    if !run_tests(args, unmodified, junit, opts)? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `test`'s run: whether every group passed (the process is left to its caller - `ci verify` reports a failure).
+pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<bool> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let started = Instant::now();
@@ -1703,7 +1711,7 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, 
         } else {
             println!(" {} no spec files in the selected components", st.dim("·"));
         }
-        return Ok(());
+        return Ok(true);
     }
     let mut results: Vec<(String, usize, Option<bool>, String)> = Vec::new();
     // per spec file results, for --junit: each run writes its own file, read back after it
@@ -1789,10 +1797,7 @@ pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, 
         bit_core::ci_format::summary(&test_summary(&results, &failures, started.elapsed()));
         bit_core::ci_format::finish("test");
     }
-    if failed {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(!failed)
 }
 
 /// A test group's failed tests as annotations: each failed test of the runner's results at its stack's frame in the

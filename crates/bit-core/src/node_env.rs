@@ -8,9 +8,14 @@
 //!
 //! - `BITX_NODE_OPTIONS`: Node options bitx puts in front of `NODE_OPTIONS` (once) before it starts anything, so a
 //!   preload (`--require /path/guard.cjs`) runs first in every Node process under bitx, whatever `NODE_OPTIONS` the
-//!   caller set. Without it bitx's processes see `NODE_OPTIONS` exactly as given.
+//!   caller set. Without it bitx's processes see `NODE_OPTIONS` as given (but for the preload below).
 //! - `BITX_COMMAND`: the bitx command running (`run`, `start`, `build`, …) - what a preload checked in legacy's
 //!   `process.argv[2]` (`bit run`), which a Node process under native bitx doesn't have.
+//! - a `--require` preload of bitx's in `NODE_OPTIONS` (after the caller's own) that drops only the `punycode`
+//!   deprecation (DEP0040): Bit's runtime and the envs' tools trigger it through their dependencies, never the user's
+//!   code, and every Node process printed it - ~140 lines of a CI run's log. Every other warning still shows, on
+//!   every Node version (a preload, not a flag an older Node refuses); a `NODE_OPTIONS` that asks for deprecations
+//!   (`--trace-deprecation`, `--throw-deprecation`, `--pending-deprecation`) gets no preload.
 
 use std::ffi::OsString;
 
@@ -57,6 +62,53 @@ pub fn prepare(args: &[OsString]) {
         let current = std::env::var("NODE_OPTIONS").ok();
         std::env::set_var("NODE_OPTIONS", with_prefix(&prefix, current.as_deref()));
     }
+    let current = std::env::var("NODE_OPTIONS").ok();
+    if let Some(options) = without_punycode_warning(current.as_deref(), &punycode_preload) {
+        std::env::set_var("NODE_OPTIONS", options);
+    }
+}
+
+/// The preload: `process.emitWarning` without DEP0040, any other warning passed on as it was.
+const PUNYCODE_PRELOAD: &str = "// written by bitx: drops only Node's `punycode` deprecation (DEP0040), which Bit's runtime and the envs' tools\n// trigger through their dependencies. Every other warning is emitted as it was.\n'use strict';\nconst emit = process.emitWarning;\nprocess.emitWarning = function (warning, ...rest) {\n  const o = rest[0];\n  const code = o && typeof o === 'object' ? o.code : rest[1];\n  if (code === 'DEP0040' || (warning && typeof warning === 'object' && warning.code === 'DEP0040')) return;\n  return emit.call(this, warning, ...rest);\n};\n";
+
+/// The preload's file name, in `~/.bitx/node/`.
+const PUNYCODE_PRELOAD_FILE: &str = "no-punycode-warning.cjs";
+
+/// The preload's `--require` option (its path quoted when it has a space), written when missing or out of date; None
+/// when it can't be written.
+fn punycode_preload() -> Option<String> {
+    let path = crate::platform::bitx_dir().join("node").join(PUNYCODE_PRELOAD_FILE);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(PUNYCODE_PRELOAD) {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        // (another bitx may write it at the same time: written aside, then moved in place)
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, PUNYCODE_PRELOAD).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(require_option(&path.to_string_lossy()))
+}
+
+/// `--require <path>` as `NODE_OPTIONS` reads it: a path with a space or a quote quoted, and inside the quotes `\`
+/// and `"` escaped (Node's parser reads a backslash there as an escape: a Windows path would lose its separators).
+fn require_option(path: &str) -> String {
+    if !path.contains([' ', '"', '\'']) {
+        return format!("--require {path}");
+    }
+    format!("--require \"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// `NODE_OPTIONS` with the preload (`preload`'s option) after the caller's own, unless it's there already (a bitx
+/// started by a bitx process) or the options ask for deprecations; None: left as it is.
+fn without_punycode_warning(current: Option<&str>, preload: &dyn Fn() -> Option<String>) -> Option<String> {
+    let current = current.unwrap_or_default().trim();
+    let wants_deprecations = ["--trace-deprecation", "--throw-deprecation", "--pending-deprecation"].iter().any(|f| current.contains(f));
+    if wants_deprecations || current.contains(PUNYCODE_PRELOAD_FILE) {
+        return None;
+    }
+    let option = preload()?;
+    Some(if current.is_empty() { option } else { format!("{current} {option}") })
 }
 
 #[cfg(test)]
@@ -98,6 +150,58 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "NODE_OPTIONS must reach every Node process bitx starts (see node_env.rs): {offenders:?}");
+    }
+
+    #[test]
+    fn the_punycode_preload_goes_after_the_callers_options_once() {
+        let preload = || Some("--require /h/.bitx/node/no-punycode-warning.cjs".to_string());
+        assert_eq!(without_punycode_warning(None, &preload).as_deref(), Some("--require /h/.bitx/node/no-punycode-warning.cjs"));
+        assert_eq!(without_punycode_warning(Some("--max-old-space-size=4096"), &preload).as_deref(), Some("--max-old-space-size=4096 --require /h/.bitx/node/no-punycode-warning.cjs"));
+        // once (a nested bitx), and not when deprecations are asked for
+        assert_eq!(without_punycode_warning(Some("--require /h/.bitx/node/no-punycode-warning.cjs"), &preload), None);
+        assert_eq!(without_punycode_warning(Some("--trace-deprecation"), &preload), None);
+        assert_eq!(without_punycode_warning(None, &|| None), None);
+    }
+
+    #[test]
+    fn a_preload_path_with_a_space_or_a_quote_is_quoted_and_escaped() {
+        assert_eq!(require_option("/home/dev/.bitx/node/p.cjs"), "--require /home/dev/.bitx/node/p.cjs");
+        // a Windows path needs no quoting without a space: NODE_OPTIONS reads its backslashes as they are
+        assert_eq!(require_option(r"C:\Users\dev\.bitx\node\p.cjs"), r"--require C:\Users\dev\.bitx\node\p.cjs");
+        assert_eq!(require_option(r"C:\Users\John Doe\.bitx\node\p.cjs"), r#"--require "C:\\Users\\John Doe\\.bitx\\node\\p.cjs""#);
+        assert_eq!(require_option(r#"/home/a"b c/p.cjs"#), r#"--require "/home/a\"b c/p.cjs""#);
+    }
+
+    /// Node reads the quoted, escaped option back as the path it was (Windows-style separators and a space).
+    #[test]
+    fn node_reads_the_escaped_option_back() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let dir = std::env::temp_dir().join(format!("bitx punycode {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join("p\"q.cjs");
+        if std::fs::write(&preload, "process.stdout.write('loaded');").is_err() {
+            return;
+        }
+        let out = std::process::Command::new(node).env("NODE_OPTIONS", require_option(&preload.to_string_lossy())).args(["-e", ""]).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded", "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Node runs the preload: DEP0040 is gone, any other deprecation still shows.
+    #[test]
+    fn the_preload_drops_only_dep0040() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let dir = std::env::temp_dir().join(format!("bitx-punycode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join(PUNYCODE_PRELOAD_FILE);
+        std::fs::write(&preload, PUNYCODE_PRELOAD).unwrap();
+        let out = std::process::Command::new(node)
+            .args(["--require", preload.to_str().unwrap(), "-e", "process.emitWarning('gone', 'DeprecationWarning', 'DEP0040'); process.emitWarning('also gone', { type: 'DeprecationWarning', code: 'DEP0040' }); process.emitWarning('kept', 'DeprecationWarning', 'DEP9999')"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!err.contains("gone") && err.contains("kept") && err.contains("DEP9999"), "{err}");
     }
 
     #[test]

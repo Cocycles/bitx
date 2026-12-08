@@ -100,7 +100,9 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     // getComponentsByUserInput with includeDependents: a change is tested where it's used too)
     let dependents: std::collections::BTreeSet<ComponentId> = if changed {
         let seeds: Vec<ComponentId> = report.components.iter().filter(|st| st.is_new || st.is_modified()).map(|st| st.id.clone()).collect();
-        crate::impact::workspace_dependents(&report, &seeds).into_keys().collect()
+        // (a component pending import isn't loaded: its dependents only count for `impact`, not here)
+        let pending: std::collections::HashSet<&ComponentId> = report.components.iter().filter(|st| st.import_pending).map(|st| &st.id).collect();
+        crate::impact::workspace_dependents(&report, &seeds).into_keys().filter(|id| !pending.contains(id)).collect()
     } else {
         Default::default()
     };

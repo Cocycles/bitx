@@ -169,7 +169,8 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
     // reverse edges: dependency → its workspace dependents (the component dependencies status works with)
     let mut users: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
     for c in &st.components {
-        for d in &c.fs_component_deps {
+        // (a component pending import has its files' dependencies aside: it isn't loaded, but its dependents count)
+        for d in c.fs_component_deps.iter().chain(c.pending_import_deps.iter()) {
             users.entry(d.clone()).or_default().push(c.id.clone());
         }
     }
