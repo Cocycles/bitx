@@ -19,8 +19,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`locallySoftRemoved` in `--json`), `impact` counts it as a change, and the next snap or tag records the removal
   (`teambit.component/remove`), on a pull request's lane and on the merge to main. Export then marks it deleted in
   its scope, and the pull request's report shows it as deleted. Before, bit.lock dropped the entry silently and the
-  last version stayed live. A package moved or renamed to another directory, one a sparse checkout leaves out, and
-  one that was never exported aren't treated as deleted.
+  last version stayed live. Only git's evidence counts: the directory had tracked files, git has none of them now,
+  and it isn't in a submodule or ignored. A package git shows moved or renamed (even with a new package name or a
+  bit.lock id of its own) keeps its id at its new path. A sparse checkout, a submodule that isn't checked out, files
+  deleted without git, a copy without git, and a package never exported aren't treated as deleted: bit.lock keeps
+  them, and `status` lists them. A package deleted on a lane and then restored is recovered by the next snap, as
+  legacy's `bit recover` does, and `ci pr` snaps that recovery onto the pull request's lane, so merging the lane
+  doesn't delete it. Switching lanes in such a workspace no longer brings back an older copy of bit.lock's component
+  versions with the lane's installed packages: the versions are the ones the switch checked out.
 - `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
   so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
   login. Before, `whoami` still reported you as logged in right after `logout`.

@@ -2,8 +2,11 @@
 //! - a tagged package is clean afterwards: status shows nothing modified and the next tag tags nothing, whether its
 //!   package name is the one Bit derives from its id (left out of the Version) or one of its own (kept);
 //! - a package deleted from the repo after its export is soft-removed, like legacy `bit delete`: status says so, the
-//!   next tag records the removal and export marks it deleted in its scope. A package moved to another directory, or
-//!   one a sparse checkout leaves out, isn't deleted.
+//!   next tag records the removal and export marks it deleted in its scope. Only on git's positive evidence: a package
+//!   moved or renamed (even with a new id or package name), one a sparse checkout or a submodule not checked out
+//!   leaves out, files removed without git, and a copy without git aren't deleted - bit.lock keeps them;
+//! - a package deleted on a lane and then restored is recovered by the next snap (legacy `bit recover`), so the lane
+//!   doesn't carry the deletion to main.
 
 mod common;
 
@@ -21,7 +24,7 @@ fn pretty(v: &Value) -> String {
 fn kitchen() -> Helper {
     let h = Helper::with_remote(R);
     h.remove(".bitmap");
-    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*", "libs/*"] })));
+    h.write("package.json", &pretty(&json!({ "name": "root", "private": true, "workspaces": ["packages/*", "libs/*", "vendor/kit/packages/*"] })));
     h.write(".gitignore", "node_modules\n.bit/\n");
     h.write("packages/dough/package.json", &pretty(&json!({ "name": "@acme/dough", "version": "1.0.0", "main": "index.js" })));
     h.write("packages/dough/index.js", "export const knead = (n) => n * 2;\n");
@@ -202,4 +205,184 @@ fn ci_records_a_deleted_package_on_the_lane_and_on_main_and_tags_nothing_else() 
 
     let out = h.bit("ci merge");
     assert!(out.contains("no components to tag"), "{out}");
+}
+
+fn released() -> Helper {
+    let h = kitchen();
+    h.bit("tag -m first");
+    h.bit("export");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "released"]);
+    h
+}
+
+fn unit_at(h: &Helper, path: &str) -> Option<String> {
+    h.json("status")["units"].as_array()?.iter().find(|u| u["path"] == path).and_then(|u| u["id"].as_str().map(String::from))
+}
+
+fn lock_id(h: &Helper, path: &str) -> Option<String> {
+    lock_components(h)[path]["id"].as_str().map(String::from)
+}
+
+#[test]
+fn a_package_in_a_submodule_not_checked_out_is_not_deleted() {
+    let h = kitchen();
+    let kit = h.root.join("kit-src");
+    std::fs::create_dir_all(kit.join("packages/pepper")).unwrap();
+    std::fs::write(kit.join("packages/pepper/package.json"), pretty(&json!({ "name": "@acme/pepper", "version": "0.1.0", "main": "index.js" }))).unwrap();
+    std::fs::write(kit.join("packages/pepper/index.js"), "export const grind = 1;\n").unwrap();
+    let g = |dir: &std::path::Path, args: &[&str]| {
+        let o = std::process::Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "d").env("GIT_AUTHOR_EMAIL", "d@e").env("GIT_COMMITTER_NAME", "d").env("GIT_COMMITTER_EMAIL", "d@e").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    g(&kit, &["init", "-q", "-b", "main"]);
+    g(&kit, &["add", "-A"]);
+    g(&kit, &["commit", "-qm", "kit"]);
+    g(&h.ws, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", kit.to_str().unwrap(), "vendor/kit"]);
+    g(&h.ws, &["commit", "-qm", "kit added"]);
+    h.bit("tag -m first");
+    h.bit("export");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "released"]);
+    assert_eq!(lock_id(&h, "vendor/kit/packages/pepper").as_deref(), Some("acme/pepper"), "{}", h.read("bit.lock"));
+    // a checkout without its submodules (actions/checkout's default)
+    h.git(&["submodule", "deinit", "-f", "vendor/kit"]);
+    assert!(!h.path("vendor/kit/packages/pepper").exists());
+    assert_eq!(soft_removed(&h), Vec::<String>::new());
+    let status = h.bit("status");
+    assert!(status.contains("not on disk") && status.contains("acme/pepper"), "{status}");
+    let out = h.run("tag -m nothing").out;
+    assert!(!out.contains("pepper"), "{out}");
+    // bit.lock keeps it, through a command that writes it
+    h.bit("tag -m change --unmodified");
+    assert_eq!(lock_id(&h, "vendor/kit/packages/pepper").as_deref(), Some("acme/pepper"), "{}", h.read("bit.lock"));
+}
+
+/// renamed in its package.json earlier (bit.lock keeps the id), later moved: the same component at its new path
+#[test]
+fn a_package_renamed_earlier_then_moved_keeps_its_id_and_is_not_deleted() {
+    let h = released();
+    h.write("packages/sauce/package.json", &pretty(&json!({ "name": "@acme/tomato-sauce", "version": "0.0.2", "main": "index.js" })));
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "renamed"]);
+    assert_eq!(lock_id(&h, "packages/sauce").as_deref(), Some("acme/sauce"));
+    std::fs::create_dir_all(h.path("libs")).unwrap();
+    h.git(&["mv", "packages/sauce", "libs/sauce"]);
+    h.git(&["commit", "-qm", "moved"]);
+    assert_eq!(soft_removed(&h), Vec::<String>::new());
+    assert_eq!(unit_at(&h, "libs/sauce"), Some(format!("{R}/sauce")));
+    let out = h.bit("tag -m moved --unmodified");
+    assert!(!out.contains("deleted") && out.contains("◆ acme/sauce"), "{out}");
+    assert_eq!(lock_id(&h, "libs/sauce").as_deref(), Some("acme/sauce"), "{}", h.read("bit.lock"));
+    assert!(lock_components(&h).get("packages/sauce").is_none(), "{}", h.read("bit.lock"));
+}
+
+/// moved and renamed in one commit (git sees the rename): the same component, not a deletion
+#[test]
+fn a_package_moved_and_renamed_in_one_commit_is_not_deleted() {
+    let h = released();
+    std::fs::create_dir_all(h.path("libs")).unwrap();
+    h.git(&["mv", "packages/sauce", "libs/tomato"]);
+    h.write("libs/tomato/package.json", &pretty(&json!({ "name": "@acme/tomato", "version": "0.0.2", "main": "index.js" })));
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "moved and renamed"]);
+    assert_eq!(soft_removed(&h), Vec::<String>::new());
+    assert_eq!(unit_at(&h, "libs/tomato"), Some(format!("{R}/sauce")));
+    h.bit("tag -m renamed --unmodified");
+    assert_eq!(lock_id(&h, "libs/tomato").as_deref(), Some("acme/sauce"), "{}", h.read("bit.lock"));
+    assert!(lock_components(&h).get("packages/sauce").is_none(), "{}", h.read("bit.lock"));
+    h.bit("export");
+    assert!(remote_list(&h).contains(&format!("{R}/sauce")), "{:?}", remote_list(&h));
+}
+
+/// a copy of the workspace without git (a container build's context with part of the packages): nothing deleted
+#[test]
+fn without_git_a_missing_package_is_not_deleted() {
+    let h = released();
+    std::fs::remove_dir_all(h.path(".git")).unwrap();
+    h.remove("packages/sauce");
+    assert_eq!(soft_removed(&h), Vec::<String>::new());
+    // bit.lock keeps it, through a command that writes it
+    h.bit("tag -m change --unmodified");
+    assert_eq!(lock_id(&h, "packages/sauce").as_deref(), Some("acme/sauce"), "{}", h.read("bit.lock"));
+}
+
+/// files removed without git (still in its index): not a deletion git vouches for - said, kept
+#[test]
+fn files_removed_without_git_are_not_a_deletion() {
+    let h = released();
+    h.remove("packages/sauce");
+    assert_eq!(soft_removed(&h), Vec::<String>::new());
+    let status = h.bit("status");
+    assert!(status.contains("not on disk") && status.contains("acme/sauce"), "{status}");
+    // once git removes them too, it is
+    h.git(&["rm", "-rq", "--cached", "packages/sauce"]);
+    assert_eq!(soft_removed(&h), vec![format!("{R}/sauce")]);
+}
+
+/// deleted on a lane, then restored: the next snap recovers it (legacy `bit recover`)
+#[test]
+fn a_package_deleted_on_a_lane_then_restored_is_recovered_by_the_next_snap() {
+    let h = released();
+    h.git(&["checkout", "-q", "-b", "wip"]);
+    h.git(&["rm", "-rq", "packages/sauce"]);
+    h.git(&["commit", "-qm", "sauce: removed"]);
+    h.bit("lane create wip");
+    let out = h.bit("snap -m removal");
+    assert!(out.contains("sauce"), "{out}");
+    h.git(&["revert", "--no-edit", "HEAD"]);
+    assert!(h.path("packages/sauce/index.js").exists());
+    let units = h.json("status")["units"].clone();
+    let sauce = units.as_array().and_then(|a| a.iter().find(|u| u["id"] == format!("{R}/sauce")).cloned()).unwrap_or_else(|| panic!("{units}"));
+    assert_eq!(sauce["restored"], true, "{sauce}");
+    assert!(h.bit("status").contains("restored"), "restored shown");
+    let out = h.bit("snap -m restore");
+    assert!(out.contains("sauce"), "{out}");
+    let units = h.json("status")["units"].clone();
+    let sauce = units.as_array().and_then(|a| a.iter().find(|u| u["id"] == format!("{R}/sauce")).cloned()).unwrap();
+    assert_eq!(sauce["restored"], false, "{sauce}");
+    assert_eq!(modified(&h), Vec::<String>::new());
+    assert!(!h.read("bit.lock").contains("\"removed\""), "{}", h.read("bit.lock"));
+}
+
+/// a pull request deleting a package and then restoring it: the second `ci pr` recovers it on the lane, and the merge
+/// leaves it live
+#[test]
+fn ci_a_package_deleted_and_restored_in_one_pull_request_stays_live() {
+    let h = kitchen();
+    h.bit("tag -m first");
+    h.bit("export");
+    let origin = h.root.join("origin.git");
+    std::process::Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    h.git(&["checkout", "-q", "-B", "main"]);
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "released"]);
+    h.git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    h.git(&["push", "-q", "-u", "origin", "main"]);
+    h.git(&["remote", "set-head", "origin", "main"]);
+    h.git(&["checkout", "-q", "-b", "flip"]);
+    h.git(&["rm", "-rq", "packages/sauce"]);
+    h.git(&["commit", "-qm", "sauce: removed"]);
+    let out = h.bit("ci pr");
+    assert!(out.contains("(deleted)"), "{out}");
+    h.git(&["checkout", "-q", "flip"]);
+    h.git(&["revert", "--no-edit", "HEAD"]);
+    let out = h.bit("ci pr");
+    assert!(out.contains("snapped 1 component") && out.contains("acme/sauce") && !out.contains("(deleted)"), "{out}");
+    // the lane's head of the package is no deletion
+    let lane = h.json(&format!("lane show {R}/flip --remote"));
+    let head = lane["components"].as_array().into_iter().flatten().find(|c| c["id"].as_str().is_some_and(|i| i.contains("sauce"))).and_then(|c| c["head"].as_str().map(String::from)).unwrap_or_else(|| panic!("{lane}"));
+    let b = h.another_workspace("lane-check", R);
+    b.bit(&format!("import {R}/sauce@{head} -x"));
+    let st = b.json("status");
+    assert_eq!(st["remotelySoftRemoved"].as_array().map(|a| a.len()).unwrap_or(0), 0, "the lane's head is a deletion: {st}");
+    h.git(&["checkout", "-q", "main"]);
+    h.git(&["merge", "-q", "--no-ff", "flip", "-m", "Merge branch 'flip'"]);
+    let out = h.bit("ci merge");
+    assert!(!out.contains("(deleted)"), "{out}");
+    assert!(remote_list(&h).contains(&format!("{R}/sauce")), "{:?}", remote_list(&h));
+    let c = h.another_workspace("ws2", R);
+    c.bit(&format!("import {R}/sauce -x"));
+    let st = c.json("status");
+    assert_eq!(st["remotelySoftRemoved"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{st}");
 }

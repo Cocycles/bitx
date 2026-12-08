@@ -4075,7 +4075,16 @@ pub fn swap_lock_for_lane(root: &Path, from: &str, to: &str) -> Result<bool> {
         restored = true;
     }
     if key(to).exists() {
-        fs::copy(key(to), &lock)?;
+        // the packages install resolved on that lane; the components' versions are the ones the switch just wrote
+        // (manifest mode keeps them in bit.lock too): never the copy's, saved before that lane's last snaps
+        let saved = fs::read_to_string(key(to))?;
+        let components = crate::workspace::manifest::read_lock_value(root)?["components"].clone();
+        if components.is_object() {
+            let saved = crate::workspace::jsonc::parse(&saved.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).unwrap_or(serde_json::Value::Null);
+            crate::workspace::manifest::write_packages(root, &saved["packages"])?;
+        } else {
+            fs::copy(key(to), &lock)?;
+        }
         restored = true;
     }
     Ok(restored)

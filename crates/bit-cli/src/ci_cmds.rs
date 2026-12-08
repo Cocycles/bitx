@@ -1463,6 +1463,32 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     note(st, &format!("created temporary lane {} (hash: {})", c.id, c.hash));
     sum.phase("snap");
     let Some(snapped) = snap_all(st, message, sum, guard)? else {
+        // the remote lane deletes a package this branch has again (deleted in an earlier commit, restored since): left
+        // as it is, merging the lane would delete it. Its recovery is snapped on that lane (legacy `bit recover`)
+        if !opts.dry_run && remote_has_lane(lane)? {
+            guard.capture_sources(&ws()?)?;
+            ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
+            bit_core::lanes::remove(&ws()?, &[temp_id.to_string()], true)?;
+            let w = ws()?;
+            let restored = w.is_manifest_mode()
+                && w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false));
+            if restored {
+                note(st, &format!("lane {lane} deletes a package this branch has again: snapping its recovery"));
+                if let Some(snapped) = snap_all(st, message, sum, guard)? {
+                    build_in_ci(st, sum, &snapped, opts.build, bit_core::build_pipeline::Deploy::Snap)?;
+                    sum.phase("export");
+                    export_with_adopt_on_conflict(st, lane, &snapped, git, None, sum, guard)?;
+                    sum.phase("cleanup");
+                    restore(st, original, opts.skip_cleanup);
+                    return Ok(());
+                }
+            }
+            sum.status = "no-changes";
+            note(st, "no changes detected");
+            sum.phase("cleanup");
+            restore(st, original, opts.skip_cleanup);
+            return Ok(());
+        }
         sum.status = "no-changes";
         note(st, "no changes detected, removing the temporary lane");
         sum.phase("cleanup");

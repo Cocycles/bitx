@@ -238,6 +238,8 @@ pub struct Unit {
     /// deleted from the repo (its directory gone, its last version exported): the next snap or tag records the
     /// removal, and export marks it deleted in its scope
     pub deleted: bool,
+    /// back in the repo while its version records its deletion: the next snap or tag recovers it
+    pub restored: bool,
 }
 
 /// The units view: every unit, and the git branch.
@@ -245,6 +247,8 @@ pub struct Unit {
 pub struct UnitsView {
     pub units: Vec<Unit>,
     pub branch: Option<String>,
+    /// bit.lock's packages not on disk for a reason git can't vouch for (path, id): kept, never treated as deleted
+    pub missing: Vec<(String, String)>,
 }
 
 /// One `git status` of the workspace: the branch, and the paths (relative to the workspace root) that differ from
@@ -331,7 +335,8 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed() && !dir.is_dir();
                 let version = if deleted { Some(e.version().to_string()).filter(|v| !v.is_empty()) } else { version };
-                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted }
+                let restored = dir.is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted, restored }
             })
             .collect();
         let git = git.join().ok().flatten();
@@ -349,7 +354,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         for u in units.iter_mut() {
             // tagged by bitx: changed since that version (status compared the files); never tagged: since git's HEAD
             u.modified = match by_id.get(&u.id) {
-                _ if u.deleted => false,
+                _ if u.deleted || u.restored => false,
                 Some(s) if !s.is_new => s.has_own_changes(),
                 _ => git_dirty.contains(&u.path),
             };
@@ -357,7 +362,8 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
         }
         units.sort_by(|a, b| a.id.to_string().cmp(&b.id.to_string()));
         crate::progress::log(&format!("status: {} units at {} ms", units.len(), t0.elapsed().as_millis()));
-        Ok(UnitsView { units, branch: git.and_then(|g| g.0) })
+        let missing = crate::workspace::manifest::uncertain_gone(&ws.root, ws.config().ok().flatten().as_ref());
+        Ok(UnitsView { units, branch: git.and_then(|g| g.0), missing })
     })
 }
 

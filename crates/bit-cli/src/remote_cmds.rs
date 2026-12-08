@@ -2146,7 +2146,7 @@ fn print_build_task(st: &Style, t: &bit_core::local_build::TaskRun, loose: bool,
 /// snapped along with them as a count per scope - `bitx log` / `bitx export --dry-run` list them all.
 fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, change: impl Fn(&bit_core::snap::Snapped) -> String) {
     // dependents snapped along change no files (a component whose only change is config shows with them)
-    let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0);
+    let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0 || s.removed);
     let mut counts = vec![format!("{} changed", direct.len())];
     if !auto.is_empty() {
         counts.push(format!("{} dependent{}", auto.len(), if auto.len() == 1 { "" } else { "s" }));

@@ -2,6 +2,7 @@
 
 pub mod bitmap;
 pub mod files;
+pub mod gone;
 pub mod init;
 pub mod jsonc;
 pub mod manifest;
