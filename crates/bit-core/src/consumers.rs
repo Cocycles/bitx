@@ -545,7 +545,8 @@ fn run_judge(j: &Judge, dir: &Path, files: &[PathBuf]) -> Result<JudgeOut, Strin
         return Ok(JudgeOut::default());
     }
     let node = crate::env_host::node_binary().ok_or("node isn't installed")?;
-    let abs = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    // (without Windows' verbatim prefix: Node can't take one)
+    let abs = |p: &Path| crate::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let root = abs(dir);
     let ws_root = abs(&j.ws_root);
     let input = serde_json::json!({

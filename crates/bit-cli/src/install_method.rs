@@ -88,11 +88,14 @@ fn installer_command(dir: &Path, source: Option<&str>, default_dir: bool) -> Str
     }
 }
 
-/// The installer's default directory: `~/.bitx/bin`, `%LOCALAPPDATA%\bitx\bin` on Windows.
+/// The installer's default directory: `~/.bitx/bin`, `%LOCALAPPDATA%\bitx\bin` on Windows (there canonical when it
+/// exists, as the running binary's own path is: a LOCALAPPDATA spelled with a short `RUNNER~1` name or `/`
+/// separators is still the same directory).
 pub fn default_installer_dir() -> PathBuf {
     if cfg!(windows) {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join("bitx").join("bin");
+            let dir = PathBuf::from(local).join("bitx").join("bin");
+            return bit_core::platform::canonicalize(&dir).unwrap_or(dir);
         }
     }
     bit_core::platform::bitx_dir().join("bin")

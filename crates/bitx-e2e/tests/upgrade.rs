@@ -12,12 +12,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-/// A case's directory (canonical, as bitx sees its own path), with a HOME in it.
+/// A case's directory (canonical, as bitx sees its own path), with a HOME in it. On Windows without the verbatim
+/// `\\?\` prefix `fs::canonicalize` adds: bitx drops it from its own path (and so from the commands it prints), and a
+/// LOCALAPPDATA with it would be another spelling of the same directory.
 fn case_dir() -> PathBuf {
     let d = std::env::temp_dir().join(format!("bitx-e2e-upgrade-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join("home")).unwrap();
-    std::fs::canonicalize(&d).unwrap()
+    let c = std::fs::canonicalize(&d).unwrap();
+    match c.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with("UNC") => PathBuf::from(plain),
+        _ => c,
+    }
 }
 
 fn exe_name() -> &'static str {
@@ -150,7 +156,8 @@ fn homebrew_upgrades_with_its_own_brew() {
 fn the_installer_reruns_into_the_same_directory() {
     let root = case_dir();
     // its default directory
-    let default_dir = if cfg!(windows) { root.join("home/AppData/Local/bitx/bin") } else { root.join("home/.bitx/bin") };
+    // (joined per component: on Windows bitx prints it with `\` throughout)
+    let default_dir = if cfg!(windows) { root.join("home").join("AppData").join("Local").join("bitx").join("bin") } else { root.join("home/.bitx/bin") };
     let exe = place(&default_dir, exe_name());
     assert_eq!(installed_by(&root, &exe), "installer");
     let line = would_run(&ok(&root, &exe, &["upgrade", "--dry-run"], &[]));
