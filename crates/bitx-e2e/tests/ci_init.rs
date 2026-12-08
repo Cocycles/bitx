@@ -93,6 +93,8 @@ fn writes_the_github_workflow_for_ci_run() {
     // triggers
     let on = &y["on"];
     assert!(!on["push"].is_badvalue(), "{text}");
+    // pushes only to the default branch (merges); a pull request's branch runs through its pull_request events
+    assert_eq!(strs(&on["push"]["branches"]), ["trunk"], "{text}");
     assert_eq!(strs(&on["pull_request"]["types"]), ["opened", "synchronize", "reopened", "closed"]);
     assert!(on.as_hash().unwrap().contains_key(&Yaml::String("delete".into())), "{text}");
     // permissions: the .bitmap commit, the comment, the check

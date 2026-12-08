@@ -1,6 +1,6 @@
 # Bit CI, written by `bitx ci init`. `bitx ci run` reads the GitHub event and runs the matching step:
-#   - a push to a branch, a pull request opened / synchronized / reopened: the branch's lane snapped and exported
-#     (a push to a branch with an open pull request is left to the pull request's run: one run per change);
+#   - a pull request opened / synchronized / reopened: its branch's lane snapped and exported (one run per change:
+#     a push to a branch without a pull request runs nothing and gets no lane, as with legacy's template);
 #     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
 #     (the "bitx" comment and check run)
 #   - with --change-request, add `edited` to the pull_request types: an edited title or description updates it
@@ -10,8 +10,7 @@ name: Bit
 
 on:
   push:
-    branches: ['**']
-    tags-ignore: ['**']
+    branches: ['{{default-branch}}']
   pull_request:
     types: [opened, synchronize, reopened, closed]
   delete:
@@ -22,9 +21,9 @@ permissions:
   checks: write # the "bitx" check run
 
 concurrency:
-  # one run per branch at a time (a pull request's push and its pull_request event share it); a running one is
-  # never cancelled mid-export. GitHub keeps one pending run per group and cancels an older pending one: on
-  # {{default-branch}}, the next run releases its merge too (the bump keywords of every commit since the last release)
+  # one run per branch at a time; a running one is never cancelled mid-export. GitHub keeps one pending run per
+  # group and cancels an older pending one: on {{default-branch}}, the next run releases its merge too (the bump
+  # keywords of every commit since the last .bitmap commit-back)
   group: bit-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
   cancel-in-progress: false
 
