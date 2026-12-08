@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+# bitx: its tests drive a built bitx binary (BITX_E2E_BIN) - the repository's CI runs them (scripts/e2e.sh)
+[package.metadata.bit]
+test = false
+
 [dev-dependencies]
 serde_json.workspace = true
 # (to write a scope object as an older bitx did)

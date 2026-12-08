@@ -348,6 +348,116 @@ pub fn lay_out_from_versions(repo: &crate::repo::Repository, targets: &[(crate::
     Ok(LaidOut { dir: out.to_path_buf(), targets: laid_targets, locked })
 }
 
+/// The crates at `dirs` (workspace-relative) laid out together in one isolated Cargo workspace under `out`, from the
+/// working tree - what `bitx build` builds, as sign lays them out from their versions: each crate (and every workspace
+/// crate they depend on by path) with its files and its Cargo.toml as it builds outside the repository (workspace
+/// inheritance resolved, path dependencies at their folders here), the root's `[patch]` and `[profile]` (a path patch
+/// at its crate's folder here when it's laid out too, else its folder in the repository), and the repository's lock.
+pub fn lay_out_from_tree(root: &Path, dirs: &[String], out: &Path) -> Result<LaidOut> {
+    std::fs::create_dir_all(out)?;
+    // the closure over path dependencies: dir → crate name
+    let mut todo: Vec<String> = dirs.to_vec();
+    let mut laid: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(dir) = todo.pop() {
+        if laid.contains_key(&dir) {
+            continue;
+        }
+        let name = crate_name(&root.join(&dir)).with_context(|| format!("{dir} is not a Cargo package"))?;
+        let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(root.join(&dir).join("Cargo.toml"))?)?;
+        todo.extend(path_deps(&manifest, root, &dir));
+        laid.insert(dir, name);
+    }
+    // each laid-out crate's version (its own, workspace inheritance resolved): a path dependency on it pins it, as
+    // packaging needs (cargo package refuses a path dependency without a version)
+    let versions: BTreeMap<String, String> = laid
+        .iter()
+        .filter_map(|(dir, name)| {
+            let m: toml::Table = toml::from_str(&resolved_manifest(root, &root.join(dir)).or_else(|| std::fs::read_to_string(root.join(dir).join("Cargo.toml")).ok())?).ok()?;
+            Some((name.clone(), m.get("package")?.get("version")?.as_str()?.to_string()))
+        })
+        .collect();
+    for (dir, name) in &laid {
+        let cap = out.join(name);
+        // fresh sources each time (no target/ here: the build's target directory is the repository's)
+        let _ = std::fs::remove_dir_all(&cap);
+        copy_package(&root.join(dir), &cap)?;
+        let resolved = resolved_manifest(root, &root.join(dir)).unwrap_or(std::fs::read_to_string(root.join(dir).join("Cargo.toml"))?);
+        let mut m: toml::Table = toml::from_str(&resolved)?;
+        let point = |t: &mut toml::Table| {
+            for (key, spec) in t.iter_mut() {
+                let Some(spec) = spec.as_table_mut() else { continue };
+                let Some(p) = spec.get("path").and_then(|p| p.as_str()).map(String::from) else { continue };
+                let target = normalize(&root.join(dir).join(&p), root).and_then(|rel| laid.get(&rel).cloned()).unwrap_or_else(|| spec.get("package").and_then(|x| x.as_str()).unwrap_or(key).to_string());
+                spec.insert("path".into(), toml::Value::String(format!("../{target}")));
+                if !spec.contains_key("version") {
+                    if let Some(v) = versions.get(&target) {
+                        spec.insert("version".into(), toml::Value::String(format!("={v}")));
+                    }
+                }
+            }
+        };
+        for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = m.get_mut(k).and_then(|t| t.as_table_mut()) {
+                point(t);
+            }
+        }
+        if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
+            for (_, t) in targets.iter_mut() {
+                for k in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(t) = t.get_mut(k).and_then(|t| t.as_table_mut()) {
+                        point(t);
+                    }
+                }
+            }
+        }
+        std::fs::write(cap.join("Cargo.toml"), toml::to_string(&m)?)?;
+    }
+    // the workspace: these crates, and the root's [patch] / [profile]
+    let names: Vec<&String> = laid.values().collect();
+    let mut ws = format!("[workspace]\nresolver = \"2\"\nmembers = [{}]\n", names.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(", "));
+    let root_manifest: toml::Table = std::fs::read_to_string(root.join("Cargo.toml")).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+    let mut cfg = toml::Table::new();
+    for k in ["patch", "profile"] {
+        let Some(v) = root_manifest.get(k) else { continue };
+        let mut v = v.clone();
+        if k == "patch" {
+            for (_, reg) in v.as_table_mut().into_iter().flatten() {
+                for (_, spec) in reg.as_table_mut().into_iter().flatten() {
+                    let Some(spec) = spec.as_table_mut() else { continue };
+                    let Some(p) = spec.get("path").and_then(|p| p.as_str()).map(String::from) else { continue };
+                    let target = match normalize(&root.join(&p), root).and_then(|rel| laid.get(&rel).cloned()) {
+                        Some(name) => name,
+                        None => root.join(&p).to_string_lossy().replace('\\', "/"),
+                    };
+                    spec.insert("path".into(), toml::Value::String(target));
+                }
+            }
+        }
+        cfg.insert(k.into(), v);
+    }
+    if !cfg.is_empty() {
+        ws.push('\n');
+        ws.push_str(&toml::to_string(&cfg)?);
+    }
+    std::fs::write(out.join("Cargo.toml"), ws)?;
+    if let Ok(lock) = std::fs::read(root.join("Cargo.lock")) {
+        std::fs::write(out.join("Cargo.lock"), lock)?;
+    }
+    let targets = dirs.iter().filter_map(|d| laid.get(d).map(|n| (crate::models::ComponentId::new("", n), n.clone()))).collect();
+    Ok(LaidOut { dir: out.to_path_buf(), targets, locked: Default::default() })
+}
+
+/// The target directory cargo builds the workspace at `root` into (CARGO_TARGET_DIR, `.cargo/config.toml`'s
+/// `build.target-dir`, else `target/`): where an isolated build in a repository reuses what's compiled already.
+pub fn target_dir(root: &Path) -> std::path::PathBuf {
+    let out = Command::new("cargo").args(["metadata", "--format-version", "1", "--no-deps"]).current_dir(root).stderr(std::process::Stdio::null()).output();
+    out.ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v["target_directory"].as_str().map(std::path::PathBuf::from))
+        .unwrap_or_else(|| root.join("target"))
+}
+
 /// A Cargo.lock from graph nodes (purl → node): every package sorted by name and version; the laid-out crates
 /// (`crates`: name → version) without a source; registry ones with crates.io's (or their recorded) source and
 /// checksum; each dependency by name, with its version (and source) only where several are locked.
@@ -415,11 +525,13 @@ fn relative_path(from: &Path, to: &Path) -> String {
 /// `cargo <args>` in a crate laid out on its own (an isolated build), in its own `target/`: a CARGO_TARGET_DIR the
 /// caller set (CI, a test harness) would send its build and package elsewhere.
 pub fn run_isolated(dir: &Path, args: &[String]) -> Result<bool> {
+    // (`cargo metadata`'s answer is its JSON on stdout: not for the terminal - its errors are on stderr)
+    let quiet = args.first().is_some_and(|a| a == "metadata");
     let status = Command::new("cargo")
         .args(args)
         .current_dir(dir)
         .env("CARGO_TARGET_DIR", dir.join("target"))
-        .stdout(std::process::Stdio::inherit())
+        .stdout(if quiet { std::process::Stdio::null() } else { std::process::Stdio::inherit() })
         .stderr(std::process::Stdio::inherit())
         .status()
         .context("running cargo (is the Rust toolchain installed?)")?;
@@ -441,86 +553,6 @@ pub fn run(root: &Path, args: &[String]) -> Result<bool> {
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-
-/// A crate as a standalone package: its files, a self-contained `Cargo.toml` (workspace inheritance
-/// resolved, like `cargo package`), path dependencies on other workspace crates pointing at their own
-/// standalone copies (siblings), and the workspace's `Cargo.lock`. This is what an isolated build (CI,
-/// Ripple) needs: nothing from the repo root.
-pub struct Isolated {
-    pub crate_name: String,
-    pub dir: PathBuf,
-}
-
-/// Standalone copies of `crates` (workspace-relative dirs) and every workspace crate they depend on, under `out`.
-pub fn isolate(root: &Path, crates: &[String], out: &Path) -> Result<Vec<Isolated>> {
-    let root_manifest: toml::Table = toml::from_str(&std::fs::read_to_string(root.join("Cargo.toml")).context("reading the workspace Cargo.toml")?)?;
-    let ws = root_manifest.get("workspace").and_then(|w| w.as_table()).cloned().unwrap_or_default();
-    // every workspace member by its directory
-    let members: BTreeMap<String, String> = crate::workspace::manifest::discover(root, None)?
-        .into_iter()
-        .filter(|d| d.source == "cargo")
-        .filter_map(|d| crate_name(&root.join(&d.path)).map(|n| (d.path, n)))
-        .collect();
-    // closure over path dependencies
-    let mut todo: Vec<String> = crates.to_vec();
-    let mut done: BTreeMap<String, String> = BTreeMap::new();
-    while let Some(dir) = todo.pop() {
-        if done.contains_key(&dir) {
-            continue;
-        }
-        let name = members.get(&dir).cloned().or_else(|| crate_name(&root.join(&dir))).with_context(|| format!("{dir} is not a Cargo package"))?;
-        let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(root.join(&dir).join("Cargo.toml"))?)?;
-        for dep_dir in path_deps(&manifest, root, &dir) {
-            todo.push(dep_dir);
-        }
-        done.insert(dir, name);
-    }
-    std::fs::create_dir_all(out)?;
-    let lock = std::fs::read(root.join("Cargo.lock")).ok();
-    let mut isolated = Vec::new();
-    for (dir, name) in &done {
-        let cap = out.join(name);
-        // fresh sources every time; the package's own `target/` stays, so rebuilds are incremental
-        if let Ok(rd) = std::fs::read_dir(&cap) {
-            for e in rd.flatten() {
-                if e.file_name() == "target" {
-                    continue;
-                }
-                let p = e.path();
-                if p.is_dir() { std::fs::remove_dir_all(&p)? } else { std::fs::remove_file(&p)? }
-            }
-        }
-        copy_package(&root.join(dir), &cap)?;
-        let manifest: toml::Table = toml::from_str(&std::fs::read_to_string(root.join(dir).join("Cargo.toml"))?)?;
-        let mut standalone = standalone_manifest(manifest, &ws, root, dir, &done)?;
-        // the root's `[patch]` and `[profile]`, as the workspace builds with them (bitx patches dashmap, tar and
-        // node-semver to pnpm's forks): a path patch at the crate's copy when it's built here too, else its folder
-        for k in ["patch", "profile"] {
-            let Some(v) = root_manifest.get(k) else { continue };
-            let mut v = v.clone();
-            if k == "patch" {
-                for (_, reg) in v.as_table_mut().into_iter().flatten() {
-                    for (_, spec) in reg.as_table_mut().into_iter().flatten() {
-                        let Some(spec) = spec.as_table_mut() else { continue };
-                        let Some(p) = spec.get("path").and_then(|p| p.as_str()).map(String::from) else { continue };
-                        let target = match normalize(&root.join(&p), root).and_then(|rel| done.get(&rel).cloned()) {
-                            Some(sibling) => format!("../{sibling}"),
-                            None => root.join(&p).to_string_lossy().replace('\\', "/"),
-                        };
-                        spec.insert("path".into(), toml::Value::String(target));
-                    }
-                }
-            }
-            standalone.insert(k.into(), v);
-        }
-        std::fs::write(cap.join("Cargo.toml"), toml::to_string_pretty(&standalone)?)?;
-        if let Some(l) = &lock {
-            std::fs::write(cap.join("Cargo.lock"), l)?;
-        }
-        isolated.push(Isolated { crate_name: name.clone(), dir: cap });
-    }
-    Ok(isolated)
-}
 
 /// Workspace-relative dirs of the crate's path dependencies.
 fn path_deps(manifest: &toml::Table, root: &Path, dir: &str) -> Vec<String> {
@@ -573,98 +605,6 @@ fn normalize(p: &Path, root: &Path) -> Option<String> {
     abs.strip_prefix(root).ok().map(|r| r.to_string_lossy().replace('\\', "/"))
 }
 
-/// Resolve `workspace = true` (package fields and dependencies) and point workspace path deps at their sibling copies.
-fn standalone_manifest(mut m: toml::Table, ws: &toml::Table, root: &Path, dir: &str, siblings: &BTreeMap<String, String>) -> Result<toml::Table> {
-    let ws_pkg = ws.get("package").and_then(|p| p.as_table()).cloned().unwrap_or_default();
-    let ws_deps = ws.get("dependencies").and_then(|p| p.as_table()).cloned().unwrap_or_default();
-    if let Some(pkg) = m.get_mut("package").and_then(|p| p.as_table_mut()) {
-        let keys: Vec<String> = pkg.keys().cloned().collect();
-        for k in keys {
-            if pkg[&k].get("workspace").and_then(|w| w.as_bool()) == Some(true) {
-                match ws_pkg.get(&k) {
-                    Some(v) => {
-                        pkg.insert(k, v.clone());
-                    }
-                    None => anyhow::bail!("{dir}: package.{k} inherits from the workspace, which doesn't set it"),
-                }
-            }
-        }
-    }
-    let fix_section = |t: &mut toml::Table| -> Result<()> {
-        let names: Vec<String> = t.keys().cloned().collect();
-        for name in names {
-            let spec = t[&name].clone();
-            // `dep.workspace = true` (+ extra features / optional)
-            if spec.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
-                let base = ws_deps.get(&name).cloned().with_context(|| format!("{dir}: dependency {name} inherits from the workspace, which doesn't declare it"))?;
-                let mut merged = match base {
-                    toml::Value::String(v) => {
-                        let mut tb = toml::Table::new();
-                        tb.insert("version".into(), toml::Value::String(v));
-                        tb
-                    }
-                    toml::Value::Table(tb) => tb,
-                    other => anyhow::bail!("{dir}: unexpected workspace dependency {name} = {other}"),
-                };
-                if let Some(extra) = spec.get("features").and_then(|f| f.as_array()) {
-                    let mut feats = merged.get("features").and_then(|f| f.as_array()).cloned().unwrap_or_default();
-                    for f in extra {
-                        if !feats.contains(f) {
-                            feats.push(f.clone());
-                        }
-                    }
-                    merged.insert("features".into(), toml::Value::Array(feats));
-                }
-                for k in ["optional", "default-features"] {
-                    if let Some(v) = spec.get(k) {
-                        merged.insert(k.into(), v.clone());
-                    }
-                }
-                t.insert(name.clone(), toml::Value::Table(merged));
-            }
-            // path deps on workspace crates → the sibling copy
-            if let Some(p) = t[&name].get("path").and_then(|p| p.as_str()).map(String::from) {
-                if let Some(rel) = normalize(&root.join(dir).join(&p), root) {
-                    if let Some(dep_crate) = siblings.get(&rel) {
-                        if let Some(tb) = t.get_mut(&name).and_then(|v| v.as_table_mut()) {
-                            tb.insert("path".into(), toml::Value::String(format!("../{dep_crate}")));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    };
-    for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(t) = m.get_mut(key).and_then(|t| t.as_table_mut()) {
-            fix_section(t)?;
-        }
-    }
-    if let Some(targets) = m.get_mut("target").and_then(|t| t.as_table_mut()) {
-        for (_, t) in targets.iter_mut() {
-            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(t) = t.get_mut(key).and_then(|t| t.as_table_mut()) {
-                    fix_section(t)?;
-                }
-            }
-        }
-    }
-    // a standalone package is its own workspace root (and keeps the workspace's release profile)
-    let mut own = toml::Table::new();
-    if let Some(r) = ws.get("resolver") {
-        own.insert("resolver".into(), r.clone());
-    }
-    own.insert("members".into(), toml::Value::Array(vec![]));
-    m.insert("workspace".into(), toml::Value::Table(own));
-    if let Ok(src) = std::fs::read_to_string(root.join("Cargo.toml")) {
-        if let Ok(rt) = toml::from_str::<toml::Table>(&src) {
-            if let Some(p) = rt.get("profile") {
-                m.insert("profile".into(), p.clone());
-            }
-        }
-    }
-    Ok(m)
-}
 
 /// The package's own files (no build output).
 fn copy_package(src: &Path, dest: &Path) -> Result<()> {

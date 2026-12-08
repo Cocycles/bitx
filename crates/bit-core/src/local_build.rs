@@ -1464,6 +1464,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                         .iter()
                         .filter_map(|(id, _, d)| {
                             let krate = crate_of(id)?;
+                            // (`test = false` in its manifest: its tests are the repository's CI's)
+                            if name == "test" && env.tests_off(&ws.root.join(d)) {
+                                return None;
+                            }
                             // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
                             let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
                             (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
@@ -1707,6 +1711,10 @@ fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Opti
 /// A core env component's test files (relative to it): its env's patterns, and what it recognizes by content.
 fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
     let Some(patterns) = env.test_patterns() else { return Vec::new() };
+    // (`test = false` in its manifest: its tests are the repository's own CI's)
+    if env.tests_off(dir) {
+        return Vec::new();
+    }
     let set = crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .build()
