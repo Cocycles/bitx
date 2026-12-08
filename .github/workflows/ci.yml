@@ -29,6 +29,13 @@ concurrency:
   # (not on main: each merge gets its whole run - four merges in an hour cancelled each other's, and none finished)
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+# CI's builds without the release profile's link-time optimization (lto = "thin", codegen-units = 1): it made the
+# release binary smaller and faster, but CI links ~240 e2e test binaries with it - the e2e build took 24 minutes and the
+# unit tests 13, most of it compiling. Tests don't need the optimized binary; the published one keeps it (release-npm)
+env:
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
 jobs:
   test:
     strategy:
