@@ -68,6 +68,9 @@ pub struct ComponentStatus {
     pub no_files: bool,
     /// workspace-detected component deps (runtime, dev, peer, extensions), without versions
     pub fs_component_deps: Vec<ComponentId>,
+    /// a component pending import (`import_pending`, its `fs_component_deps` empty): the component deps its files
+    /// import, for `impact`'s dependents only - nothing else reads a component that isn't loaded
+    pub pending_import_deps: Vec<ComponentId>,
     pub auto_tag_pending: bool,
     /// env not resolvable (not a workspace component, not core, not installed)
     pub env_not_loaded: Option<String>,
@@ -510,8 +513,7 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
     let seeds: HashSet<ComponentId> = components.iter().filter(|c| c.is_modified()).map(|c| c.id.clone()).collect();
     if !seeds.is_empty() {
         for c in components.iter_mut() {
-            // (one pending import isn't loaded: nothing to auto-tag until it's imported)
-            if seeds.contains(&c.id) || c.is_new || c.local_only || c.import_pending {
+            if seeds.contains(&c.id) || c.is_new || c.local_only {
                 continue;
             }
             let mut stack = c.fs_component_deps.clone();
@@ -1029,11 +1031,11 @@ fn component_status(
         }
         return Ok(st);
     }
-    // its objects aren't in the local scope (a fresh clone not imported yet): still, its dependencies are what its
-    // files import - its dependents (impact, auto-tag) are counted rather than silently none
+    // its objects aren't in the local scope (a fresh clone not imported yet): still, the dependencies its files import
+    // are kept aside for `impact`, which counts its dependents rather than silently none
     let pending = |mut st: ComponentStatus| -> Result<ComponentStatus> {
         st.import_pending = true;
-        st.fs_component_deps = fs_deps_without_version(ctx, ignore, entry, root_dirs);
+        st.pending_import_deps = fs_deps_without_version(ctx, ignore, entry, root_dirs);
         Ok(st)
     };
     let (Some(repo), Some(refs)) = (repo, refs) else {

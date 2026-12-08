@@ -1787,7 +1787,8 @@ fn keep_branch_versions_off_lane(st: &Style, lane: &LaneId, branch: &std::collec
     }
     if !kept.is_empty() {
         w.write_bitmap(&bitmap)?;
-        note(st, &format!("{} component(s) main moved since the branch forked stay at the branch's versions (the branch doesn't change them): {}", kept.len(), kept.join(", ")));
+        let shown = if kept.len() > 10 { format!("{} and {} more", kept[..10].join(", "), kept.len() - 10) } else { kept.join(", ") };
+        note(st, &format!("{} component(s) main moved since the branch forked stay at the branch's versions (the branch doesn't change them): {shown}", kept.len()));
     }
     Ok(())
 }
@@ -1979,52 +1980,67 @@ fn bump_from_messages(st: &Style, cfg: &Value, commits: &[(String, String)]) -> 
     Some(bump)
 }
 
-/// The author email of `ci merge`'s `.bitmap` commit-back (legacy's too).
-const COMMIT_BACK_EMAIL: &str = "bit-ci[bot]@bit.cloud";
-
 /// How far back `merged_commits` looks for the last commit-back.
 const MERGED_COMMITS_MAX: usize = 100;
+
+/// The files a `.bitmap` commit-back changes: what `ci merge` (and legacy's) commits after a release - `.bitmap` or
+/// bit.lock, and the lockfiles beside them.
+const COMMIT_BACK_FILES: [&str; 7] = [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"];
 
 /// The commits this merge run releases, newest first: `head` (the merged commit), and the default branch's commits
 /// since the last release's `.bitmap` commit-back - merges whose own run never ran (GitHub keeps one pending run
 /// per concurrency group and cancels the one before it), so their bump keywords count too. An earlier commit counts
-/// only when it changed files in the workspace (`changed_files`). Only `head` when no commit-back is found (a first
-/// release, or one made without the commit-back): an older commit's keyword may have been released already.
-/// `log`: first-parent `(sha, author email, message)` from `head` back.
-fn merged_commits(log: &[(String, String, String)], changed_files: &dyn Fn(&str) -> bool) -> Vec<(String, String)> {
+/// only when it changed files in the workspace (`changed_files`). A commit-back is told by its content, not its
+/// author (`commit_back`: a `[skip ci]` message, only `.bitmap` / bit.lock and lockfiles changed). Only `head` when
+/// none is found in the history read (a first release, a shallow clone): an older commit's keyword may have been
+/// released already. `log`: first-parent `(sha, message)` from `head` back.
+fn merged_commits(log: &[(String, String)], changed_files: &dyn Fn(&str) -> bool, commit_back: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String)> {
     let Some((head, rest)) = log.split_first() else { return Vec::new() };
-    let mut out = vec![(head.0.clone(), head.2.clone())];
+    let out = vec![head.clone()];
     // (a run on a commit-back itself - a local rerun - releases nothing merged before it)
-    if head.1 == COMMIT_BACK_EMAIL {
+    if commit_back(&head.0, &head.1) {
         return out;
     }
-    let Some(back) = rest.iter().position(|(_, email, _)| email == COMMIT_BACK_EMAIL) else { return out };
-    out.extend(rest[..back].iter().filter(|(sha, _, _)| changed_files(sha)).map(|(sha, _, m)| (sha.clone(), m.clone())));
-    out
+    let Some(back) = rest.iter().position(|(sha, m)| commit_back(sha, m)) else { return out };
+    out.into_iter().chain(rest[..back].iter().filter(|(sha, _)| changed_files(sha)).cloned()).collect()
 }
 
-/// `merged_commits` from git: the first-parent history of `head`, and whether a commit changed files under the
-/// workspace (other than `.bitmap`).
-fn merged_commits_of(head: &str) -> Vec<(String, String, String)> {
-    let Ok(out) = git(&["log", "--first-parent", &format!("--max-count={MERGED_COMMITS_MAX}"), "--format=%H%x1f%ae%x1f%B%x1e", head]) else {
-        return commit_message(head).map(|m| vec![(head.to_string(), String::new(), m)]).unwrap_or_default();
+/// `merged_commits`'s log from git: the first-parent history of `head`.
+fn merged_commits_of(head: &str) -> Vec<(String, String)> {
+    let Ok(out) = git(&["log", "--first-parent", &format!("--max-count={MERGED_COMMITS_MAX}"), "--format=%H%x1f%B%x1e", head]) else {
+        return commit_message(head).map(|m| vec![(head.to_string(), m)]).unwrap_or_default();
     };
     out.split('\u{1e}')
         .filter_map(|rec| {
-            let mut f = rec.trim_start_matches('\n').splitn(3, '\u{1f}');
-            let sha = f.next()?.trim().to_string();
-            let email = f.next()?.trim().to_string();
-            let message = f.next().unwrap_or("").trim().to_string();
-            (!sha.is_empty()).then_some((sha, email, message))
+            let (sha, message) = rec.trim_start_matches('\n').split_once('\u{1f}')?;
+            let sha = sha.trim().to_string();
+            (!sha.is_empty()).then(|| (sha, message.trim().to_string()))
         })
         .collect()
 }
 
-/// Whether a commit changed files under the current directory (the workspace) other than `.bitmap`, against its
-/// first parent. Unknown (a root commit, git failing): yes.
+/// The files a commit changed against its first parent (paths from the repository root); None for a root commit or
+/// when git can't tell.
+fn commit_files(sha: &str) -> Option<Vec<String>> {
+    git(&["diff", "--name-only", &format!("{sha}^1"), sha]).ok().map(|f| f.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+}
+
+/// Whether a commit's files are only a commit-back's, `.bitmap` or bit.lock among them.
+fn only_commit_back_files(files: &[String]) -> bool {
+    let name = |f: &String| f.rsplit('/').next().unwrap_or(f).to_string();
+    !files.is_empty() && files.iter().all(|f| COMMIT_BACK_FILES.contains(&name(f).as_str())) && files.iter().any(|f| matches!(name(f).as_str(), ".bitmap" | "bit.lock"))
+}
+
+/// A release's `.bitmap` commit-back: a `[skip ci]` message, and only `.bitmap` / bit.lock and lockfiles changed.
+fn is_commit_back(sha: &str, message: &str) -> bool {
+    message.contains("[skip ci]") && commit_files(sha).is_some_and(|f| only_commit_back_files(&f))
+}
+
+/// Whether a commit changed files under the current directory (the workspace) other than a commit-back's, against
+/// its first parent. Unknown (a root commit, git failing): yes.
 fn commit_changes_workspace(sha: &str) -> bool {
     match git(&["diff", "--name-only", "--relative", &format!("{sha}^1"), sha]) {
-        Ok(files) => files.lines().any(|f| !f.is_empty() && f != bit_core::workspace::BITMAP),
+        Ok(files) => files.lines().any(|f| !f.is_empty() && !COMMIT_BACK_FILES.contains(&f.rsplit('/').next().unwrap_or(f))),
         Err(_) => true,
     }
 }
@@ -2061,9 +2077,14 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         Some(m) => m.clone(),
         None => commit_message("HEAD").ok_or_else(|| anyhow!("Failed to get commit message from git. Please provide a message using --message option."))?,
     };
-    // the commits this run releases, for their bump keywords: the merged one and those merged since the last
-    // release whose own runs didn't run
-    let bump_commits = merged_commits(&merged_commits_of(&initial_sha), &commit_changes_workspace);
+    // the commits this run releases, for their bump keywords: the merged one, and - when releases commit `.bitmap`
+    // back, which marks where the last one was - those merged since it whose own runs didn't run. Without the
+    // commit-back (--no-bitmap-commit, --skip-push) nothing marks it: the merged commit only
+    let bump_commits = if opts.no_bitmap_commit || opts.skip_push {
+        vec![(initial_sha.clone(), commit_message(&initial_sha).unwrap_or_default())]
+    } else {
+        merged_commits(&merged_commits_of(&initial_sha), &commit_changes_workspace, &is_commit_back)
+    };
     let current_lane = ws()?.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l));
     // the lane's components and heads, read before leaving it: their lane-only config is restored on main below
     let mut lane_components = std::collections::HashMap::new();
@@ -2464,13 +2485,6 @@ fn source_branch_from_github(sha: &str) -> Option<String> {
 /// The pull request that merged a commit (else the first one containing it), from GitHub's
 /// `/repos/{repo}/commits/{sha}/pulls` (GITHUB_TOKEN; GITHUB_API_URL for an enterprise host).
 fn merged_pull_from_github(repo: &str, sha: &str) -> Option<Value> {
-    let pulls = commit_pulls_from_github(repo, sha)?;
-    pulls.iter().find(|p| !p["merged_at"].is_null()).or_else(|| pulls.first()).cloned()
-}
-
-/// The pull requests a commit is in, from GitHub's `/repos/{repo}/commits/{sha}/pulls` (GITHUB_TOKEN;
-/// GITHUB_API_URL for an enterprise host).
-fn commit_pulls_from_github(repo: &str, sha: &str) -> Option<Vec<Value>> {
     let token = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())?;
     let api = std::env::var("GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".into());
     let agent: ureq::Agent = bit_core::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(10))).http_status_as_error(false).build().into();
@@ -2485,36 +2499,7 @@ fn commit_pulls_from_github(repo: &str, sha: &str) -> Option<Vec<Value>> {
         return None;
     }
     let pulls: Value = serde_json::from_str(&resp.body_mut().read_to_string().ok()?).ok()?;
-    pulls.as_array().cloned()
-}
-
-/// Whether the running workflow (GITHUB_WORKFLOW_REF's file, in the checkout) also runs for a pull request's
-/// `synchronize`: only then does a pull request's run follow a push to its branch. Unknown: no.
-fn workflow_runs_on_synchronize(repo: &str) -> bool {
-    let Some(file) = std::env::var("GITHUB_WORKFLOW_REF").ok().and_then(|r| r.strip_prefix(&format!("{repo}/")).and_then(|p| p.split('@').next()).map(String::from)) else { return false };
-    let Some(root) = git(&["rev-parse", "--show-toplevel"]).ok() else { return false };
-    let Ok(text) = std::fs::read_to_string(std::path::Path::new(&root).join(&file)) else { return false };
-    triggers_on_synchronize(&text)
-}
-
-/// A workflow's text triggers on `pull_request` (not `pull_request_target`) with `synchronize` among its types, or
-/// with no types (GitHub's default includes it).
-fn triggers_on_synchronize(workflow: &str) -> bool {
-    let text: String = workflow.lines().map(|l| l.split(" #").next().unwrap_or(l)).filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
-    let pull_request = text.match_indices("pull_request").any(|(i, _)| !text[i..].starts_with("pull_request_target"));
-    pull_request && (text.contains("synchronize") || !text.contains("types:"))
-}
-
-/// A GitHub Actions push's open pull request from the same branch, whose own run (`pull_request` synchronize) updates
-/// the lane and reports on it: its number. None outside GitHub Actions, without GITHUB_TOKEN, or when GitHub can't
-/// tell.
-fn open_pull_of_push(branch: &str, sha: &str) -> Option<u64> {
-    let repo = std::env::var("GITHUB_REPOSITORY").ok().filter(|r| r.contains('/'))?;
-    if !workflow_runs_on_synchronize(&repo) {
-        return None;
-    }
-    let pulls = commit_pulls_from_github(&repo, sha)?;
-    pulls.iter().find(|p| p["state"] == "open" && p["head"]["ref"] == branch && p["head"]["repo"]["full_name"].as_str().is_none_or(|r| r == repo)).and_then(|p| p["number"].as_u64())
+    pulls.as_array()?.iter().find(|p| !p["merged_at"].is_null()).or_else(|| pulls.as_array()?.first()).cloned()
 }
 
 /// An Azure Pipelines build's GitHub repository (`owner/name`), whose pull requests GitHub's API has.
@@ -2617,9 +2602,15 @@ fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::H
     match archive_lane(st, &lane) {
         Ok(true) => println!(" {} lane '{lane}' archived", st.green("✓")),
         Ok(false) => gone(),
-        Err(e) if format!("{e:#}").contains("not found") => gone(),
+        // (the lane's own "not found" only: a scope that isn't found, or an auth error, is an error)
+        Err(e) if is_lane_not_found(&format!("{e:#}"), &lane) => gone(),
         Err(e) => println!(" {} error archiving lane '{lane}': {e:#}", st.red("✖")),
     }
+}
+
+/// A remote's answer that `lane` itself isn't there (bit.cloud: "lane with id: <lane> was not found").
+fn is_lane_not_found(msg: &str, lane: &LaneId) -> bool {
+    msg.contains(&format!("{lane} was not found"))
 }
 
 /// Why the lane must stay (None: archive it): components of scopes other than the workspace's whose lane head isn't
@@ -2670,18 +2661,26 @@ mod tests {
 
     #[test]
     fn the_merged_commits_run_back_to_the_last_commit_back() {
-        let c = |sha: &str, email: &str, msg: &str| (sha.to_string(), email.to_string(), msg.to_string());
+        let c = |sha: &str, msg: &str| (sha.to_string(), msg.to_string());
         let all = |_: &str| true;
+        // a commit-back is told by its content: here, "ccc"
+        let back = |sha: &str, msg: &str| msg.contains("[skip ci]") && sha == "ccc";
         // the merged commit, then one whose run was cancelled, then the last release's commit-back
-        let log = vec![c("aaa", "dev@x", "Merge #9"), c("bbb", "dev@x", "Merge #8\n\nBIT-BUMP-MINOR"), c("ccc", COMMIT_BACK_EMAIL, "chore: update .bitmap [skip ci]"), c("ddd", "dev@x", "BIT-BUMP-MAJOR")];
-        let got = merged_commits(&log, &all);
+        let log = vec![c("aaa", "Merge #9"), c("bbb", "Merge #8\n\nBIT-BUMP-MINOR"), c("ccc", "chore: update .bitmap [skip ci]"), c("ddd", "BIT-BUMP-MAJOR")];
+        let got = merged_commits(&log, &all, &back);
         assert_eq!(got.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["aaa", "bbb"]);
         // an earlier commit that changed nothing in the workspace doesn't count
-        assert_eq!(merged_commits(&log, &|s: &str| s != "bbb").len(), 1);
-        // no commit-back found: only the merged commit (an older keyword may be released already)
-        let log = vec![c("aaa", "dev@x", "Merge #9"), c("bbb", "dev@x", "BIT-BUMP-MAJOR")];
-        assert_eq!(merged_commits(&log, &all).len(), 1);
-        assert!(merged_commits(&[], &all).is_empty());
+        assert_eq!(merged_commits(&log, &|s: &str| s != "bbb", &back).len(), 1);
+        // no commit-back found (a `[skip ci]` message that changed more isn't one): only the merged commit
+        let log = vec![c("aaa", "Merge #9"), c("bbb", "docs [skip ci]"), c("ddd", "BIT-BUMP-MAJOR")];
+        assert_eq!(merged_commits(&log, &all, &back).len(), 1);
+        // a run on the commit-back itself
+        let log = vec![c("ccc", "chore [skip ci]"), c("bbb", "BIT-BUMP-MAJOR")];
+        assert_eq!(merged_commits(&log, &all, &back).len(), 1);
+        assert!(merged_commits(&[], &all, &back).is_empty());
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(only_commit_back_files(&f(&[".bitmap"])) && only_commit_back_files(&f(&["apps/web/bit.lock", "pnpm-lock.yaml"])));
+        assert!(!only_commit_back_files(&f(&["pnpm-lock.yaml"])) && !only_commit_back_files(&f(&[".bitmap", "src/a.ts"])) && !only_commit_back_files(&[]));
     }
 
     #[test]
@@ -2701,13 +2700,12 @@ mod tests {
     }
 
     #[test]
-    fn a_workflow_that_runs_for_a_pull_requests_synchronize() {
-        assert!(triggers_on_synchronize("on:\n  push:\n  pull_request:\n    types: [opened, synchronize, closed]\n"));
-        assert!(triggers_on_synchronize("on: [push, pull_request]\n"));
-        assert!(!triggers_on_synchronize("on:\n  push:\n    branches: ['**']\n"));
-        assert!(!triggers_on_synchronize("on:\n  push:\n  pull_request_target:\n"));
-        assert!(!triggers_on_synchronize("on:\n  push:\n  pull_request:\n    types: [closed]\n"));
-        assert!(!triggers_on_synchronize("on:\n  push:\n  # pull_request:\n"));
+    fn only_the_lanes_own_not_found_is_already_removed() {
+        let lane = LaneId::parse("acme.shop/fix-cart").unwrap();
+        assert!(is_lane_not_found("Failed to delete remote lane 'acme.shop/fix-cart': bit.cloud didn't delete the lanes: lane with id: acme.shop/fix-cart was not found", &lane));
+        assert!(!is_lane_not_found("scope acme.shop was not found", &lane));
+        assert!(!is_lane_not_found("lane with id: acme.shop/other was not found", &lane));
+        assert!(!is_lane_not_found("access denied: token not found", &lane));
     }
 
     #[test]

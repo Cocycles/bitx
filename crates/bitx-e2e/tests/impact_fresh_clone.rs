@@ -41,3 +41,29 @@ fn a_fresh_clone_counts_the_dependents_its_files_import() {
     assert!(out.contains("1 component uses it") && !out.contains("nothing outside these changes uses"), "{out}");
     assert!(out.contains("comp1"), "{out}");
 }
+
+/// The dependencies read from a pending component's files are `impact`'s only: in a workspace with a pending and a
+/// local component, status reports no cycle through the pending ones and nothing else changes.
+#[test]
+fn a_pending_components_file_dependencies_stay_out_of_status() {
+    let h = Helper::with_remote("mixed-scope");
+    h.populate_in("mixed-scope", 2);
+    h.bit("compile");
+    h.bit("tag -m initial");
+    h.bit("export");
+    std::fs::remove_dir_all(h.ws.join(".bit")).unwrap();
+    // comp2 now requires comp1 (which requires comp2): a cycle, but only through components pending import
+    h.write("comp2/index.js", "const comp1 = require('@mixed-scope/comp1');\nmodule.exports = () => 'comp2' + typeof comp1;\n");
+    // a local component next to them
+    h.write("comp3/index.js", "const comp2 = require('@mixed-scope/comp2');\nmodule.exports = () => 'comp3 and ' + comp2();\n");
+    h.bit("add comp3");
+    let st = common::strip_ansi(&h.run("status").out);
+    assert!(!st.to_lowercase().contains("circular"), "{st}");
+    let json = h.json("status");
+    assert!(json["circularDependencies"].as_array().is_some_and(|a| a.is_empty()) && !json.to_string().contains("CircularDependencies"), "{json}");
+    assert_eq!(json["importPendingComponents"].as_array().map(|a| a.len()), Some(2), "{json}");
+    // impact still counts comp1 as using comp2
+    let out = common::strip_ansi(&h.bit("impact mixed-scope/comp2 --offline"));
+    assert!(out.contains("comp1"), "{out}");
+    assert!(json["autoTagPendingComponents"].as_array().is_none_or(|a| a.is_empty()), "{json}");
+}

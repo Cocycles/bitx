@@ -9,11 +9,13 @@ mod common;
 use common::*;
 use std::path::PathBuf;
 
-/// A process's NODE_OPTIONS as given: without the punycode deprecation's silencing bitx appends (node_env.rs) when
-/// the Node on PATH takes it.
+/// A process's NODE_OPTIONS as given: without the preload bitx appends to drop the punycode deprecation (node_env.rs).
 fn given(rec: &Value) -> String {
     let o = rec["nodeOptions"].as_str().unwrap_or_default();
-    o.strip_suffix(" --disable-warning=DEP0040").unwrap_or(o).to_string()
+    match o.rfind(" --require ") {
+        Some(i) if o[i..].contains("no-punycode-warning.cjs") => o[..i].to_string(),
+        _ => o.to_string(),
+    }
 }
 
 /// A preload appending `{ preload, pid, command, script, nodeOptions }` to `$PRELOAD_LOG` (outside the workspace).

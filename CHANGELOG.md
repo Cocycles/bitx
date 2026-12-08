@@ -15,10 +15,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the branch's `.bitmap` versions, as on a lane created from the branch, and the lane gets only the branch's changes.
 - `ci merge` reads the BIT-BUMP-MAJOR / BIT-BUMP-MINOR keywords (and conventional commits) from the merged commit,
   before it pulls. Before, it read them from the default branch's head after the pull: when main had moved on (another
-  merge, a commit-back), the keyword was lost and the release was a patch. A merge also takes the keywords of every
-  commit merged since the last release's `.bitmap` commit-back (those that changed the workspace): GitHub cancels a
-  pending run when a newer one queues for the same branch, and that merge's keyword was lost with its run. The
-  `ci init` GitHub workflow's comment no longer claims runs are never cancelled.
+  merge, a commit-back), the keyword was lost and the release was a patch. When releases commit `.bitmap` back, a
+  merge also takes the keywords of every commit merged since the last commit-back (those that changed the
+  workspace): GitHub cancels a pending run when a newer one queues for the same branch, and that merge's keyword was
+  lost with its run. The commit-back is told by its content (a `[skip ci]` commit changing only `.bitmap` / bit.lock
+  and lockfiles), not its author; with `--no-bitmap-commit` or `--skip-push`, or when none is found in the history
+  the checkout has, only the merged commit counts. A keyword in a merge that tagged nothing (and so made no
+  commit-back) carries into the next release. The `ci init` GitHub workflow's comment no longer claims runs are
+  never cancelled.
 - The merge run's lane cleanup no longer prints "error archiving lane … was not found" when the merged branch's
   deletion archived the lane first: a lane already gone is said as such.
 - A failed test in `ci verify` (and `ci run`'s verify) no longer exits the process on the spot: the pull request gets
@@ -34,14 +38,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   says (below 1.0 a feature is a patch: "1 feature (patch, 0.x)"); the changes' own scope is labelled "your scope", as
   `impact` says, not "their scope"; a branch that changes no component says so instead of "the lane already has this
   pull request's changes".
-- The `ci init` GitHub workflow (template v3) runs once per change: a push to a branch with an open pull request is
-  left to the pull request's own run when the workflow runs for its `synchronize` too (`ci run` stops before
-  installing anything), and the `edited` event is no longer a trigger (it only updates change requests, which are
-  opt-in). Workflows from an older `ci init` without the
+- The `ci init` GitHub workflow (template v3) runs once per change, as legacy's template does: pushes trigger it on
+  the default branch only (merges), and a pull request's branch through its `pull_request` events. A push to a
+  branch without a pull request no longer runs anything and gets no lane. The `edited` event is no longer a trigger
+  (it only updates change requests, which are opt-in). Workflows from an older `ci init` without the
   runtime cache download Bit's runtime on every run: `bitx ci init` upgrades them.
 - The Node processes bitx starts no longer print the `punycode` deprecation (DEP0040), which Bit's runtime and the
-  envs' tools trigger through their dependencies: ~140 lines of every CI run's log. bitx adds
-  `--disable-warning=DEP0040` to `NODE_OPTIONS` when the Node on PATH takes it; every other warning still shows.
+  envs' tools trigger through their dependencies: ~140 lines of every CI run's log. A preload bitx adds to
+  `NODE_OPTIONS` (`~/.bitx/node/no-punycode-warning.cjs`) drops that warning only, on every Node version; every
+  other warning still shows.
 
 - `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
   so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new

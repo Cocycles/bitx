@@ -8,13 +8,14 @@
 //!
 //! - `BITX_NODE_OPTIONS`: Node options bitx puts in front of `NODE_OPTIONS` (once) before it starts anything, so a
 //!   preload (`--require /path/guard.cjs`) runs first in every Node process under bitx, whatever `NODE_OPTIONS` the
-//!   caller set. Without it bitx's processes see `NODE_OPTIONS` as given (but for the flag below).
+//!   caller set. Without it bitx's processes see `NODE_OPTIONS` as given (but for the preload below).
 //! - `BITX_COMMAND`: the bitx command running (`run`, `start`, `build`, …) - what a preload checked in legacy's
 //!   `process.argv[2]` (`bit run`), which a Node process under native bitx doesn't have.
-//! - `--disable-warning=DEP0040` in `NODE_OPTIONS`, when the Node on PATH takes it (20.11+, 21.3+): the `punycode`
-//!   deprecation Bit's runtime and the envs' tools trigger (through their dependencies, never the user's code) printed
-//!   by every Node process - ~140 lines of a CI run's log. Every other warning still shows; a `NODE_OPTIONS` that asks
-//!   for deprecations (`--trace-deprecation`, `--throw-deprecation`, `--pending-deprecation`) keeps this one too.
+//! - a `--require` preload of bitx's in `NODE_OPTIONS` (after the caller's own) that drops only the `punycode`
+//!   deprecation (DEP0040): Bit's runtime and the envs' tools trigger it through their dependencies, never the user's
+//!   code, and every Node process printed it - ~140 lines of a CI run's log. Every other warning still shows, on
+//!   every Node version (a preload, not a flag an older Node refuses); a `NODE_OPTIONS` that asks for deprecations
+//!   (`--trace-deprecation`, `--throw-deprecation`, `--pending-deprecation`) gets no preload.
 
 use std::ffi::OsString;
 
@@ -62,56 +63,42 @@ pub fn prepare(args: &[OsString]) {
         std::env::set_var("NODE_OPTIONS", with_prefix(&prefix, current.as_deref()));
     }
     let current = std::env::var("NODE_OPTIONS").ok();
-    if let Some(options) = without_punycode_warning(current.as_deref(), &node_takes_disable_warning) {
+    if let Some(options) = without_punycode_warning(current.as_deref(), &punycode_preload) {
         std::env::set_var("NODE_OPTIONS", options);
     }
 }
 
-/// The flag that silences the `punycode` deprecation (DEP0040).
-const PUNYCODE_WARNING_OFF: &str = "--disable-warning=DEP0040";
+/// The preload: `process.emitWarning` without DEP0040, any other warning passed on as it was.
+const PUNYCODE_PRELOAD: &str = "// written by bitx: drops only Node's `punycode` deprecation (DEP0040), which Bit's runtime and the envs' tools\n// trigger through their dependencies. Every other warning is emitted as it was.\n'use strict';\nconst emit = process.emitWarning;\nprocess.emitWarning = function (warning, ...rest) {\n  const o = rest[0];\n  const code = o && typeof o === 'object' ? o.code : rest[1];\n  if (code === 'DEP0040' || (warning && typeof warning === 'object' && warning.code === 'DEP0040')) return;\n  return emit.call(this, warning, ...rest);\n};\n";
 
-/// `NODE_OPTIONS` with the punycode deprecation silenced (appended), when Node takes the flag and nothing in it asks
-/// for deprecations; None: left as it is.
-fn without_punycode_warning(current: Option<&str>, node_takes_it: &dyn Fn() -> bool) -> Option<String> {
+/// The preload's file name, in `~/.bitx/node/`.
+const PUNYCODE_PRELOAD_FILE: &str = "no-punycode-warning.cjs";
+
+/// The preload's `--require` option (its path quoted when it has a space), written when missing or out of date; None
+/// when it can't be written.
+fn punycode_preload() -> Option<String> {
+    let path = crate::platform::bitx_dir().join("node").join(PUNYCODE_PRELOAD_FILE);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(PUNYCODE_PRELOAD) {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        // (another bitx may write it at the same time: written aside, then moved in place)
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&tmp, PUNYCODE_PRELOAD).ok()?;
+        std::fs::rename(&tmp, &path).ok()?;
+    }
+    let p = path.to_string_lossy().to_string();
+    Some(if p.contains(' ') { format!("--require \"{p}\"") } else { format!("--require {p}") })
+}
+
+/// `NODE_OPTIONS` with the preload (`preload`'s option) after the caller's own, unless it's there already (a bitx
+/// started by a bitx process) or the options ask for deprecations; None: left as it is.
+fn without_punycode_warning(current: Option<&str>, preload: &dyn Fn() -> Option<String>) -> Option<String> {
     let current = current.unwrap_or_default().trim();
-    let wants_deprecations = ["--trace-deprecation", "--throw-deprecation", "--pending-deprecation", "DEP0040"].iter().any(|f| current.contains(f));
-    if wants_deprecations || !node_takes_it() {
+    let wants_deprecations = ["--trace-deprecation", "--throw-deprecation", "--pending-deprecation"].iter().any(|f| current.contains(f));
+    if wants_deprecations || current.contains(PUNYCODE_PRELOAD_FILE) {
         return None;
     }
-    Some(if current.is_empty() { PUNYCODE_WARNING_OFF.to_string() } else { format!("{current} {PUNYCODE_WARNING_OFF}") })
-}
-
-/// Whether the Node on PATH takes `--disable-warning` (20.11+, 21.3+; an older one refuses to start with it in
-/// `NODE_OPTIONS`). Its version is asked once per Node binary (its path, size and time), then read from
-/// `~/.bitx/cache/node-versions`.
-fn node_takes_disable_warning() -> bool {
-    let Some(node) = crate::platform::which("node") else { return false };
-    let Ok(meta) = std::fs::metadata(&node) else { return false };
-    let stamp = format!("{}\t{}\t{}", node.display(), meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0));
-    let cache = crate::platform::bitx_dir().join("cache").join("node-versions");
-    let known = std::fs::read_to_string(&cache).unwrap_or_default();
-    let version = match known.lines().find_map(|l| l.strip_prefix(&format!("{stamp}\t"))) {
-        Some(v) => v.to_string(),
-        None => {
-            let Ok(out) = std::process::Command::new(&node).arg("--version").stderr(std::process::Stdio::null()).output() else { return false };
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !out.status.success() || v.is_empty() {
-                return false;
-            }
-            let kept: Vec<&str> = known.lines().filter(|l| !l.starts_with(&format!("{}\t", node.display()))).collect();
-            let _ = std::fs::create_dir_all(cache.parent().unwrap_or(std::path::Path::new(".")));
-            let _ = std::fs::write(&cache, format!("{}{stamp}\t{v}\n", kept.iter().map(|l| format!("{l}\n")).collect::<String>()));
-            v
-        }
-    };
-    takes_disable_warning(&version)
-}
-
-/// `v20.11.0`, `v21.3.0` and later take `--disable-warning`.
-fn takes_disable_warning(version: &str) -> bool {
-    let mut parts = version.trim().trim_start_matches('v').split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    major >= 22 || (major == 21 && minor >= 3) || (major == 20 && minor >= 11)
+    let option = preload()?;
+    Some(if current.is_empty() { option } else { format!("{current} {option}") })
 }
 
 #[cfg(test)]
@@ -156,17 +143,31 @@ mod tests {
     }
 
     #[test]
-    fn the_punycode_deprecation_is_silenced_unless_deprecations_are_asked_for() {
-        let yes = || true;
-        let no = || false;
-        assert_eq!(without_punycode_warning(None, &yes).as_deref(), Some("--disable-warning=DEP0040"));
-        assert_eq!(without_punycode_warning(Some("--max-old-space-size=4096"), &yes).as_deref(), Some("--max-old-space-size=4096 --disable-warning=DEP0040"));
-        // once (a nested bitx), never with an older Node, nor when deprecations are asked for
-        assert_eq!(without_punycode_warning(Some("--disable-warning=DEP0040"), &yes), None);
-        assert_eq!(without_punycode_warning(None, &no), None);
-        assert_eq!(without_punycode_warning(Some("--trace-deprecation"), &yes), None);
-        assert!(takes_disable_warning("v20.11.0") && takes_disable_warning("v21.3.0") && takes_disable_warning("v24.15.0"));
-        assert!(!takes_disable_warning("v20.10.0") && !takes_disable_warning("v21.2.0") && !takes_disable_warning("v18.19.1") && !takes_disable_warning(""));
+    fn the_punycode_preload_goes_after_the_callers_options_once() {
+        let preload = || Some("--require /h/.bitx/node/no-punycode-warning.cjs".to_string());
+        assert_eq!(without_punycode_warning(None, &preload).as_deref(), Some("--require /h/.bitx/node/no-punycode-warning.cjs"));
+        assert_eq!(without_punycode_warning(Some("--max-old-space-size=4096"), &preload).as_deref(), Some("--max-old-space-size=4096 --require /h/.bitx/node/no-punycode-warning.cjs"));
+        // once (a nested bitx), and not when deprecations are asked for
+        assert_eq!(without_punycode_warning(Some("--require /h/.bitx/node/no-punycode-warning.cjs"), &preload), None);
+        assert_eq!(without_punycode_warning(Some("--trace-deprecation"), &preload), None);
+        assert_eq!(without_punycode_warning(None, &|| None), None);
+    }
+
+    /// Node runs the preload: DEP0040 is gone, any other deprecation still shows.
+    #[test]
+    fn the_preload_drops_only_dep0040() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let dir = std::env::temp_dir().join(format!("bitx-punycode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join(PUNYCODE_PRELOAD_FILE);
+        std::fs::write(&preload, PUNYCODE_PRELOAD).unwrap();
+        let out = std::process::Command::new(node)
+            .args(["--require", preload.to_str().unwrap(), "-e", "process.emitWarning('gone', 'DeprecationWarning', 'DEP0040'); process.emitWarning('also gone', { type: 'DeprecationWarning', code: 'DEP0040' }); process.emitWarning('kept', 'DeprecationWarning', 'DEP9999')"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!err.contains("gone") && err.contains("kept") && err.contains("DEP9999"), "{err}");
     }
 
     #[test]

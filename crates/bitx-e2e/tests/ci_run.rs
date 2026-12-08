@@ -432,33 +432,6 @@ fn push_to_a_branch_verifies_and_keeps_one_lane_with_its_history() {
     assert!(log.contains("fix: the cart total") && log.contains("fix: again"), "{log}");
 }
 
-/// A push to a pull request's branch runs twice on GitHub (the push, the pull request's synchronize): the push's run
-/// leaves the lane to the pull request's, before any install or verify. A merged pull request of the branch doesn't
-/// count.
-#[test]
-fn a_push_to_a_pull_requests_branch_leaves_the_lane_to_the_pull_requests_run() {
-    let h = on_branch();
-    let cloud = Cloud::start();
-    let sha = git(&h, &["rev-parse", "HEAD"]);
-    // the workflow runs for the pull request's synchronize too
-    h.write(".github/workflows/bit.yml", "on:\n  push:\n  pull_request:\n    types: [opened, synchronize, reopened, closed]\n");
-    let env = [("GITHUB_SHA", sha.as_str()), ("GITHUB_WORKFLOW_REF", "acme/shop/.github/workflows/bit.yml@refs/heads/fix/cart")];
-    let gh = github(json!([{ "number": 7, "state": "open", "head": { "ref": "fix/cart", "repo": { "full_name": "acme/shop" } } }]));
-    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("fix/cart"))), "", &env);
-    assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("nothing to do: pull request #7's own run"), "{}", r.out);
-    assert!(!r.out.contains("verified") && remote_lanes(&h).is_empty(), "{}", r.out);
-    // a workflow that runs on pushes only: the push's run is the lane's
-    h.write(".github/workflows/bit.yml", "on:\n  push:\n");
-    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("fix/cart"))), "--no-verify --dry-run", &env);
-    assert!(r.ok && !r.out.contains("nothing to do") && r.out.contains("dry-run"), "{}", r.out);
-    h.write(".github/workflows/bit.yml", "on:\n  push:\n  pull_request:\n");
-    let gh = github(json!([{ "number": 6, "state": "closed", "merged_at": "2026-11-01T00:00:00Z", "head": { "ref": "fix/cart" } }]));
-    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("fix/cart"))), "--no-verify", &env);
-    assert!(r.ok && r.out.contains("snapped 1 component"), "{}", r.out);
-    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
-}
-
 #[test]
 fn without_change_request_a_pull_request_exports_its_lane_and_touches_no_change_request() {
     let h = on_branch();
@@ -609,7 +582,8 @@ fn the_merge_reads_the_bump_keywords_of_every_commit_it_releases() {
     let gh = github(json!([]));
     let merge = |h: &Helper| {
         let sha = git(h, &["rev-parse", "HEAD"]);
-        let r = ci_run_with(h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
+        // (a CI that sets the git author: the commit-back is told by its content, not by bitx's bot author)
+        let r = ci_run_with(h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str()), ("GIT_AUTHOR_EMAIL", "ci@example.com"), ("GIT_COMMITTER_EMAIL", "ci@example.com")]);
         assert!(r.ok, "{}", r.out);
         r.out
     };
