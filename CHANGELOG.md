@@ -8,6 +8,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- The Java templates name their package from the group as a Java identifier (`myscope.pricing` for the default
+  scope `my-scope`, which doesn't compile as a package).
+- A Python project created or added in a repository of independent projects is found before it's committed (git's
+  untracked files count, its ignored ones don't), instead of being tracked with a JavaScript main file.
+- `add` of a crate, a Python project or a Java module in a `.bitmap` workspace finds its main file as manifest mode
+  does (`src/lib.rs`, the package's `__init__.py`, the module's main class), instead of asking for a JavaScript index.
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
   company network), or that answers 404 or 410 for it. It downloads the same name and version from the configured
@@ -36,6 +42,44 @@ version this file doesn't describe, and the section becomes the GitHub release's
   envs and tasks it counted, not only the time ("nothing to build" when nothing was).
 - A build's progress shows a status Bit's runtime repeats (`ensuring N capsule(s) …`, once per env) once, not a line
   each time without a terminal.
+
+### Added
+
+- `sign` builds a Java module from its version alone, with Maven or Gradle: each version of a module records the
+  workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
+  settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them
+  out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
+  apache/maven, its modules sign under the repository's own checks (license headers included).
+- `import` of a Java module into another workspace: the modules it builds with come along, its parent pom is
+  written next to it and pointed at, and the modules join the workspace's Maven or Gradle build (an aggregator pom
+  when it has none).
+- A Java repository whose root is only its build (an aggregator pom, Gradle settings) tracks the root as its
+  workspace-root component (legacy's `bit add . --root`): the root pom, `.mvn`, settings, build-logic and the shared
+  files its modules build with (apache/maven's modello templates). Each module's version records the root's, and
+  sign lays it out under the module; editing a root file tags the root, not every module.
+- A Java build doesn't have to be at the workspace root: each module builds through the nearest root pom or Gradle
+  settings above it (a `backend/` folder in a polyglot repository).
+- `run` runs Python, Rust and Java apps with their own toolchain: a binary crate with `cargo run`, a Python project's
+  `[project.scripts]` entry (`uv run`, else installed into the workspace venv first), a Java module's main class
+  (Gradle's `run` with the application plugin; Maven's compile and runtime classpath, then `java`). A Java module
+  with a main method nothing imports is an app.
+- Kotlin Multiplatform modules: their API and the classes they provide are read from every main source set
+  (`src/commonMain`, `src/jvmMain`, …), an `expect`/`actual` pair once. A Gradle module's version also comes from the
+  root build script, or the one version the build's convention plugins set (okhttp's `build-logic`).
+- `lint` lints crates, Python projects and Java/Kotlin modules with their languages' own linters, as the
+  repository configures them: `cargo clippy`; ruff - its findings errors when the repository configures it
+  (`[tool.ruff]`, `ruff.toml`), its default rules as warnings when it's only installed; the checkstyle, ktlint or
+  detekt plugin the module's Maven or Gradle build applies. `--fix` runs their fixes (ruff's, clippy's). A component
+  no linter ran for is named with the reason (none configured, one not installed and how to get it); a build tool
+  that failed before linting shows its last lines. Nothing is installed.
+- The Python, Rust and Java templates write a README (their docs page in `start` and on bit.cloud).
+
+### Changed
+
+- A missing tool says what needs it and how to get it on this OS (Node, cargo, Python, uv, Maven, Gradle, a JDK -
+  checked before Maven or Gradle run, macOS's java stub not counted). Installing a uv workspace without uv says so,
+  instead of pip failing on its workspace sources. A repository's `./gradlew` or `./mvnw` without its executable bit
+  (checked out from a version) runs through `sh`.
 
 ## [0.1.0-beta.0] - 2026-12-14
 
