@@ -3,7 +3,7 @@
 //! (change requests) and GitHub's API (a commit's pull requests). Nothing reaches bit.cloud or GitHub: every run sets
 //! BITX_BIT_CLOUD=off (bitx then talks only to a loopback API), a fake token and a private HOME.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

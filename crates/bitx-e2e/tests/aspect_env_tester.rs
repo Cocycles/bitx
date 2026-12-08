@@ -6,8 +6,8 @@
 //! node_modules with the published package's shape (its dist), so nothing is fetched.
 
 #[allow(unused_imports)]
-mod common;
-mod harmony_helpers;
+use crate::common;
+use crate::harmony_helpers;
 
 use common::*;
 use harmony_helpers::*;

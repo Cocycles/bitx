@@ -6,7 +6,7 @@
 //!
 //! The envs are plain-JS workspace components (their own env the core empty-env), with stand-in compilers.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

@@ -2,7 +2,7 @@
 //! units view - each unit's kind, manifest version, exports and workspace dependents, which ones changed - and no
 //! Bit workflow (snap, tag, export).
 
-mod common;
+use crate::common;
 
 use common::{strip_ansi, symlink, Helper};
 use serde_json::{json, Value};

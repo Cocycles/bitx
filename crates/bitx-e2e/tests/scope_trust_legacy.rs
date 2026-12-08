@@ -20,7 +20,7 @@
 //! - `process.env[MARKER_ENV_VAR]` (inherited by every spawned bit): the variable set on each bitx run of the case.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::{Path, PathBuf};

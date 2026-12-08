@@ -18,7 +18,7 @@
 //! - `setPackageManager('teambit.dependencies/pnpm')`: dropped (one package manager).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

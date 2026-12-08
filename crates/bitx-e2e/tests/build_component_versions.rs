@@ -8,7 +8,7 @@
 //! published package, never through its source under the dependent's compiler options.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

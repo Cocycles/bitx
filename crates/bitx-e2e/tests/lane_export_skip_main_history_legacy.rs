@@ -23,7 +23,7 @@
 //! - "bit checkout HEAD~N … should not crash" asserts legacy's crash signatures are absent from the output; here: the
 //!   command either succeeds, or fails without a panic.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

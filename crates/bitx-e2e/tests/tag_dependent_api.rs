@@ -4,7 +4,7 @@
 //! renderer) says the version the tag gives. An API that couldn't be worked out stops a tag bumping by it, never
 //! reading as "no API change".
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::{Path, PathBuf};

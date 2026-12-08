@@ -10,7 +10,7 @@
 //!
 //! Translation notes: `catComponent(id)` is `cat-component <id>` (JSON output).
 
-mod common;
+use crate::common;
 
 use common::*;
 

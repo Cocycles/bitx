@@ -7,7 +7,7 @@
 //! `removeComponentFromRemote` is `bit delete <id> --silent --hard` with `BIT_FEATURES=hard-delete` (as its helper runs it). Output assertions ("found 1 components",
 //! "bar/foo") are on `list --json` / `show --json`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

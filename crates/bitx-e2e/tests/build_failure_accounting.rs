@@ -6,7 +6,7 @@
 //! to its `.ts` source; comp2 is on lib-env, whose compile copies its files and checks nothing. A type error in
 //! comp2's source is comp1's compile failure - lib-env's own compile never reports it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

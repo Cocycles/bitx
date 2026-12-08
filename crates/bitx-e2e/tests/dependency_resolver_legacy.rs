@@ -41,7 +41,7 @@
 
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

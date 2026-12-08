@@ -2,7 +2,7 @@
 //! still makes a major - an overload removed that wasn't a reduction, the const merged with an interface removed, a
 //! class's static or constructor its new const visibly lacks, an `Error` member that may not come back the same type.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::{Path, PathBuf};

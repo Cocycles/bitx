@@ -5,7 +5,7 @@
 //! 'interactive mode' > 'should run interactive mode by default in git repository' (a TTY prompt) is in
 //! init_agents_legacy.rs, which runs init on a pseudo-terminal.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

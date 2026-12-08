@@ -4,7 +4,7 @@
 //! with every task run by its own code (`BITX_BUILD_RUNTIME_ONLY=1`, legacy's builder end to end) records the same
 //! pipeline and artifacts as bitx's (whose ExtractSchema is native).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

@@ -19,7 +19,7 @@
 //!   runtime), placed where legacy places it - after the dev files, before the compositions on a new component, appended
 //!   to a Version an older bitx made without it, and given to a new component whose sibling's Version lacks it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

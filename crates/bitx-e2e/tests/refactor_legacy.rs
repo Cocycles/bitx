@@ -7,7 +7,7 @@
 //! fork without `--target-id` is checked as a failing exit (legacy throws "you can't use the --refactor flag").
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

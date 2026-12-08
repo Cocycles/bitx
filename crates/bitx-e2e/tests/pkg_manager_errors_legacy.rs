@@ -9,7 +9,7 @@
 //! package); legacy's goes to node-registry.bit.cloud, same answer.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

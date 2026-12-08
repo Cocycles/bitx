@@ -21,7 +21,7 @@
 //! - `snapAllComponents` / `snapAllComponentsWithoutBuild` are `snap`; `dependenciesSet` is `deps set`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

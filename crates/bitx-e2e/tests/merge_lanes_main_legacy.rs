@@ -16,8 +16,8 @@
 //! `importComponent('comp1 --objects')` runs `import <remote>/comp1 --objects`: bitx refuses a workspace component's
 //! bare name ("comp1" has no scope; use the full id), legacy resolves it from `.bitmap`.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

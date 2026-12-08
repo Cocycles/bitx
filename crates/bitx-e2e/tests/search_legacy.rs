@@ -3,7 +3,7 @@
 //!
 //! Only `--local-only` cases exist in the legacy suite, so none needs bit.cloud.
 
-mod common;
+use crate::common;
 
 use common::*;
 

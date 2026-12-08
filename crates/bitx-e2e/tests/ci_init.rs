@@ -6,7 +6,7 @@
 //! Existing Bit CI (legacy bit-tasks workflows) is migrated, kept, or an error. Nothing here talks to a network: init
 //! only writes files (the test repositories' origins are local bare repositories; a host URL is only a remote's name).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

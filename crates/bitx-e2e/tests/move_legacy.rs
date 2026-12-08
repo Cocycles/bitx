@@ -5,7 +5,7 @@
 //! Translation notes: "should not recognize the component as modified" is asserted on `status --json`
 //! (`modifiedComponents` empty); `moved component` output is asserted as a successful exit plus the new `rootDir`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::Path;

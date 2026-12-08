@@ -7,7 +7,7 @@
 //! Offline: the registries are `bitx scope serve` npm registries on 127.0.0.1, each behind a recording `Front`; npm's
 //! registry (`BITX_NPM_REGISTRY_URL`) is a server that cuts every connection and counts them.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{Read, Write};
