@@ -911,10 +911,13 @@ fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
     tasks
 }
 
-/// An error on a file of another component's capsule goes to that component. An env's compiler type-checks its
-/// components' dependencies too, and an older one files a dependency's error under whichever of its own components
-/// it was compiling (a dependency's type error shown on a component that doesn't even import it). The owner's own
-/// env reports the same error under the same task: then it's dropped here; else it moves to the owner, in this task.
+/// An error on a file of another component's capsule, filed under a component the task ran on: an env's compiler
+/// type-checks its components' dependencies too, and an older one files a dependency's error under whichever of its
+/// own components it was compiling (a dependency's type error shown on a component that doesn't even import it).
+/// It moves to the owner only when the owner has a row in the same task (still printed under the failing task); it's
+/// dropped only when the owner's own env already reports that exact error in this run (printed once); else it stays
+/// where the compile reported it - the owner's env may not check types at all, and a failed task always shows its
+/// error.
 fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
     let dirs: Vec<(String, &ComponentId)> = capsules
         .iter()
@@ -928,34 +931,30 @@ fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
         let t = error.trim_start();
         dirs.iter().filter(|(d, _)| !d.is_empty() && t.starts_with(d.as_str()) && t[d.len()..].starts_with(['/', '\\'])).max_by_key(|(d, _)| d.len()).map(|(_, id)| (*id).clone())
     };
-    // (task index, owner, error) of every misfiled error
-    let mut moved: Vec<(usize, ComponentId, String)> = Vec::new();
+    // what each task reports, as the host gave it: the "already reported by the owner's env" check reads these
+    let reported: Vec<Vec<(ComponentId, Vec<String>)>> = tasks.iter().map(|t| t.components.clone()).collect();
     for (i, t) in tasks.iter_mut().enumerate() {
+        let rows: Vec<ComponentId> = t.components.iter().map(|(id, _)| id.clone()).collect();
+        let mut moves: Vec<(ComponentId, String)> = Vec::new();
         for (id, errors) in t.components.iter_mut() {
             let mut keep = Vec::new();
             for e in errors.drain(..) {
-                match owner(&e) {
-                    Some(o) if o != *id => moved.push((i, o, e)),
+                match owner(&e).filter(|o| o != id) {
+                    // the owner's row in this task: printed there
+                    Some(o) if rows.contains(&o) => moves.push((o, e)),
+                    // the owner's own env reports it already: printed once, there
+                    Some(o) if reported.iter().enumerate().any(|(j, r)| j != i && r.iter().any(|(rid, errs)| *rid == o && errs.contains(&e))) => {}
                     _ => keep.push(e),
                 }
             }
             *errors = keep;
         }
-    }
-    for (i, o, e) in moved {
-        let (aspect, name) = (tasks[i].aspect.clone(), tasks[i].name.clone());
-        let reported = tasks.iter().enumerate().any(|(j, t)| j != i && t.aspect == aspect && t.name == name && t.components.iter().any(|(id, errs)| *id == o && errs.contains(&e)));
-        if reported {
-            continue;
-        }
-        let t = &mut tasks[i];
-        match t.components.iter_mut().find(|(id, _)| *id == o) {
-            Some((_, errs)) => {
+        for (o, e) in moves {
+            if let Some((_, errs)) = t.components.iter_mut().find(|(id, _)| *id == o) {
                 if !errs.contains(&e) {
-                    errs.push(e)
+                    errs.push(e);
                 }
             }
-            None => t.components.push((o, vec![e])),
         }
     }
 }
@@ -1058,10 +1057,16 @@ mod tests {
         reattribute_errors(&mut tasks, &capsules);
         assert!(tasks[0].failed().next().is_none(), "{:?}", tasks[0].components);
         assert_eq!(tasks[1].failed().count(), 1);
-        // reported nowhere else: moved to its owner in the same task; the component's own errors stay
-        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()])])];
+        // the owner has a row in the same task: moved there; the component's own errors stay
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()]), (id("acme.shop/utils/format-price"), vec![])])];
         reattribute_errors(&mut tasks, &capsules);
-        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![own]), (id("acme.shop/utils/format-price"), vec![err])]);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![own.clone()]), (id("acme.shop/utils/format-price"), vec![err.clone()])]);
+        // reported nowhere else and no row of the owner's (its env checks no types): kept where the compile reported
+        // it - a failed task always shows its error
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![err, own])]);
+        assert!(tasks[1].failed().next().is_none());
     }
 
     /// The source of a top-level `function <name>` of the build host (up to its closing brace at column 0).
