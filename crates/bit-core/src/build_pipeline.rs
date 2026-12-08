@@ -906,6 +906,60 @@ impl std::error::Error for PipelineThrew {}
 
 /// The tasks of a host message (a result, or an error's completed ones), as bitx reads them.
 fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
+    let mut tasks = read_tasks_as_reported(msg, capsules);
+    reattribute_errors(&mut tasks, capsules);
+    tasks
+}
+
+/// An error on a file of another component's capsule, filed under a component the task ran on: an env's compiler
+/// type-checks its components' dependencies too, and an older one files a dependency's error under whichever of its
+/// own components it was compiling (a dependency's type error shown on a component that doesn't even import it).
+/// It moves to the owner only when the owner has a row in the same task (still printed under the failing task); it's
+/// dropped only when the owner's own env already reports that exact error in this run (printed once); else it stays
+/// where the compile reported it - the owner's env may not check types at all, and a failed task always shows its
+/// error.
+fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
+    let dirs: Vec<(String, &ComponentId)> = capsules
+        .iter()
+        .flat_map(|c| {
+            let raw = c.dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+            let canonical = c.dir.canonicalize().ok().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_string());
+            std::iter::once((raw, &c.id)).chain(canonical.map(|d| (d, &c.id)))
+        })
+        .collect();
+    let owner = |error: &str| -> Option<ComponentId> {
+        let t = error.trim_start();
+        dirs.iter().filter(|(d, _)| !d.is_empty() && t.starts_with(d.as_str()) && t[d.len()..].starts_with(['/', '\\'])).max_by_key(|(d, _)| d.len()).map(|(_, id)| (*id).clone())
+    };
+    // what each task reports, as the host gave it: the "already reported by the owner's env" check reads these
+    let reported: Vec<Vec<(ComponentId, Vec<String>)>> = tasks.iter().map(|t| t.components.clone()).collect();
+    for (i, t) in tasks.iter_mut().enumerate() {
+        let rows: Vec<ComponentId> = t.components.iter().map(|(id, _)| id.clone()).collect();
+        let mut moves: Vec<(ComponentId, String)> = Vec::new();
+        for (id, errors) in t.components.iter_mut() {
+            let mut keep = Vec::new();
+            for e in errors.drain(..) {
+                match owner(&e).filter(|o| o != id) {
+                    // the owner's row in this task: printed there
+                    Some(o) if rows.contains(&o) => moves.push((o, e)),
+                    // the owner's own env reports it already: printed once, there
+                    Some(o) if reported.iter().enumerate().any(|(j, r)| j != i && r.iter().any(|(rid, errs)| *rid == o && errs.contains(&e))) => {}
+                    _ => keep.push(e),
+                }
+            }
+            *errors = keep;
+        }
+        for (o, e) in moves {
+            if let Some((_, errs)) = t.components.iter_mut().find(|(id, _)| *id == o) {
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+}
+
+fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
     let id_of = |s: &str| capsules.iter().find(|c| c.id.to_string() == s).map(|c| c.id.clone());
     msg["tasks"]
         .as_array()
@@ -989,6 +1043,31 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn a_dependencys_error_filed_under_another_component_goes_to_its_owner() {
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let cap = |s: &str, dir: &str| Capsule { id: id(s), dir: PathBuf::from(dir), package: String::new() };
+        let capsules = vec![cap("acme.shop/hooks/use-cart", "/caps/hooks.use-cart"), cap("acme.shop/utils/format-price", "/caps/utils.format-price"), cap("acme.shop/ui/tag", "/caps/ui.tag")];
+        let err = "/caps/utils.format-price/format-price.ts(13,9): error TS2322: Type 'string' is not assignable to type 'number'.".to_string();
+        let own = "/caps/hooks.use-cart/use-cart.ts(1,1): error TS1: own".to_string();
+        let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false };
+        // the owner's env reports it too: dropped from the other env's component
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone()]), (id("acme.shop/ui/tag"), vec![])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![err.clone()])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert!(tasks[0].failed().next().is_none(), "{:?}", tasks[0].components);
+        assert_eq!(tasks[1].failed().count(), 1);
+        // the owner has a row in the same task: moved there; the component's own errors stay
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()]), (id("acme.shop/utils/format-price"), vec![])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![own.clone()]), (id("acme.shop/utils/format-price"), vec![err.clone()])]);
+        // reported nowhere else and no row of the owner's (its env checks no types): kept where the compile reported
+        // it - a failed task always shows its error
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![err, own])]);
+        assert!(tasks[1].failed().next().is_none());
+    }
 
     /// The source of a top-level `function <name>` of the build host (up to its closing brace at column 0).
     fn host_function(name: &str) -> String {

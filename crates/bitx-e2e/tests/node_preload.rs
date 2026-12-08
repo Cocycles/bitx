@@ -9,6 +9,15 @@ mod common;
 use common::*;
 use std::path::PathBuf;
 
+/// A process's NODE_OPTIONS as given: without the preload bitx appends to drop the punycode deprecation (node_env.rs).
+fn given(rec: &Value) -> String {
+    let o = rec["nodeOptions"].as_str().unwrap_or_default();
+    match o.rfind(" --require ") {
+        Some(i) if o[i..].contains("no-punycode-warning.cjs") => o[..i].to_string(),
+        _ => o.to_string(),
+    }
+}
+
 /// A preload appending `{ preload, pid, command, script, nodeOptions }` to `$PRELOAD_LOG` (outside the workspace).
 fn preload(h: &Helper, name: &str) -> PathBuf {
     let p = h.path("..").join(format!("{name}.cjs"));
@@ -63,7 +72,7 @@ fn bitx_run_apps_get_the_preload_first_and_the_command() {
     assert!(scripts.iter().any(|s| s.ends_with("server.js")), "what the app forked: {recs:?}\n{}", r.out);
     for rec in &recs {
         assert_eq!(rec["command"], "run", "{rec}");
-        assert_eq!(rec["nodeOptions"], format!("{prefix} {users}"), "{rec}");
+        assert_eq!(given(rec), format!("{prefix} {users}"), "{rec}");
     }
     // per process: the guard ran before the caller's preload
     for pid in recs.iter().filter_map(|r| r["pid"].as_u64()).collect::<std::collections::BTreeSet<_>>() {
@@ -107,7 +116,7 @@ fn node_options_reach_a_package_script_apps_processes_unchanged() {
     assert!(recs.iter().any(|r| r["script"].as_str().is_some_and(|s| s.ends_with("serve.js"))), "{recs:?}");
     assert!(recs.len() >= 2, "predev's node and dev's: {recs:?}");
     for rec in &recs {
-        assert_eq!(rec["nodeOptions"], opts, "{rec}");
+        assert_eq!(given(rec), opts, "{rec}");
         assert_eq!(rec["command"], "run", "{rec}");
     }
 }

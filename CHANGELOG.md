@@ -8,6 +8,48 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `ci run` on a pull request branch that is behind main no longer snaps, on its existing lane, components the branch
+  doesn't change. The switch to the lane checked out main's newer heads of the components the lane doesn't have,
+  keeping the branch's older files, so they looked modified: the lane got snaps of the old content, reverting work
+  main had merged since the branch forked, and merging the lane would have undone it. Those components now stay at
+  the branch's `.bitmap` versions, as on a lane created from the branch, and the lane gets only the branch's changes.
+- `ci merge` reads the BIT-BUMP-MAJOR / BIT-BUMP-MINOR keywords (and conventional commits) from the merged commit,
+  before it pulls. Before, it read them from the default branch's head after the pull: when main had moved on (another
+  merge, a commit-back), the keyword was lost and the release was a patch. When releases commit `.bitmap` back, a
+  merge also takes the keywords of every commit merged since the last commit-back (those that changed the
+  workspace): GitHub cancels a pending run when a newer one queues for the same branch, and that merge's keyword was
+  lost with its run. The commit-back is told by its content (the default commit-back message, or a `[skip ci]`
+  commit changing only `.bitmap` / bit.lock and lockfiles), not its author; with `--no-bitmap-commit` or
+  `--skip-push`, in manifest mode (its commit-backs bump the manifests' versions too), in a workspace releasing
+  through the release pull request (which commits nothing back, and bumps by API change), or when none is found in
+  the history the checkout has, only the merged commit counts. A keyword in a merge that tagged nothing (and so made no
+  commit-back) carries into the next release. The `ci init` GitHub workflow's comment no longer claims runs are
+  never cancelled.
+- The merge run's lane cleanup no longer prints "error archiving lane … was not found" when the merged branch's
+  deletion archived the lane first: a lane already gone is said as such.
+- A failed test in `ci verify` (and `ci run`'s verify) no longer exits the process on the spot: the pull request gets
+  its comment and failed `bitx` check, and the job its summary, as for any other failure. A failed `ci` command's
+  error is printed once, with its summary, not again on the way out.
+- A build error on a file of another component's capsule is reported on that component, not on whichever component
+  the env's compiler was compiling: a dependency's type error was shown on a component that doesn't import it (and
+  twice when the dependency's own env reported it too).
+- `impact` in a fresh clone whose local scope doesn't have the components' objects yet (a CI checkout, `--offline`)
+  counts the dependents their files import, instead of "0 components use them" (the `ci` report and the IDE's
+  impact view too). Status, tag, build and `bitx test`'s selection still treat such a component as not loaded.
+- The pull request comment's wording matches its data: the headline's bump is what merging tags, as the Bump column
+  says (below 1.0 a feature is a patch: "1 feature (patch, 0.x)"); the changes' own scope is labelled "your scope", as
+  `impact` says, not "their scope"; a branch that changes no component says so instead of "the lane already has this
+  pull request's changes".
+- The `ci init` GitHub workflow (template v4) runs once per change, as legacy's template does: pushes trigger it on
+  the default branch only (merges), and a pull request's branch through its `pull_request` events. A push to a
+  branch without a pull request no longer runs anything and gets no lane. The `edited` event is no longer a trigger
+  (it only updates change requests, which are opt-in). Workflows from an older `ci init` without the
+  runtime cache download Bit's runtime on every run: `bitx ci init` upgrades them.
+- The Node processes bitx starts no longer print the `punycode` deprecation (DEP0040), which Bit's runtime and the
+  envs' tools trigger through their dependencies: ~140 lines of every CI run's log. A preload bitx adds to
+  `NODE_OPTIONS` (`~/.bitx/node/no-punycode-warning.cjs`) drops that warning only, on every Node version; every
+  other warning still shows.
+
 - On macOS and Linux, `status` no longer waits for the workspace's TypeScript. A changed component's API verdict
   ("+ api feature", "⚠ breaking") comes from the cache of TypeScript's verdicts when nothing that decides it changed
   since, else from the syntax check, marked "(checking types…)" while TypeScript judges it in a detached background process for the

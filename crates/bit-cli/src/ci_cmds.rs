@@ -1132,7 +1132,9 @@ pub fn verify() -> Result<()> {
     crate::remote_cmds::build(&[], None, true, None, None, true, false)?;
     section(&st, "🧪 Tests");
     // every component's tests, like legacy's pipeline (not only the changed ones)
-    crate::remote_cmds::test(&[], true, None, &Default::default())?;
+    if !crate::remote_cmds::run_tests(&[], true, None, &Default::default())? {
+        bail!("tests failed: their output is above");
+    }
     println!("\n {} {}  {}", st.green("✓"), st.bold("verified"), st.dim(&crate::progress_view::duration(started.elapsed())));
     Ok(())
 }
@@ -1259,6 +1261,8 @@ fn pull_target(sum: &Summary) -> report::PullTarget {
 /// The run's error printed and rolled back, then its summary; the run's result.
 fn finish_run(st: &Style, r: Result<()>, sum: &mut Summary, guard: Option<&Rollback>, redirect: Option<StdoutToStderr>, json_out: bool) -> Result<()> {
     if let Err(e) = &r {
+        // (outside any collapsed CI group)
+        bit_core::ci_format::end_group();
         println!(" {} {e:#}", st.red("✖"));
         if let Some(g) = guard {
             sum.phase("rollback");
@@ -1272,8 +1276,21 @@ fn finish_run(st: &Style, r: Result<()>, sum: &mut Summary, guard: Option<&Rollb
     if json_out {
         println!("{}", serde_json::to_string_pretty(&sum.to_json())?);
     }
-    r
+    // printed above, and in the summary: main doesn't print it again
+    r.map_err(|e| anyhow::Error::new(AlreadyPrinted(format!("{e:#}"))))
 }
+
+/// A failed command's error it printed itself: the process exits 1 without printing it again.
+#[derive(Debug)]
+pub struct AlreadyPrinted(pub String);
+
+impl std::fmt::Display for AlreadyPrinted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AlreadyPrinted {}
 
 fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
     let started = Instant::now();
@@ -1524,8 +1541,11 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
         note(st, &format!("lane {lane} exists on the remote, reusing it"));
         // the switch checks the lane's files out: a failure puts the workspace's back
         guard.capture_sources(&ws()?)?;
+        // the branch's versions of the components, before the switch moves the ones off the lane to main's heads
+        let branch_versions: std::collections::HashMap<bit_core::models::ComponentId, String> = ws()?.bitmap()?.entries.iter().filter(|e| !e.is_new()).map(|e| (e.id(), e.version().to_string())).collect();
         ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
         adopt_new_components_of_lane(st, lane)?;
+        keep_branch_versions_off_lane(st, lane, &branch_versions)?;
         // config tagged on main since the lane forked comes onto the lane - unless the PR branch hasn't merged
         // main in git yet (its sources are still the older fork point's)
         if branch_behind_default(st) {
@@ -1649,7 +1669,7 @@ fn pr_resetting_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
         bit_core::lanes::remove(&ws()?, &[lane.to_string()], true)?;
         // the branch changes no component: its mirror is no lane at all
         let previous = sum.lane_sync.as_ref().and_then(|l| l.previous.clone());
-        sum.lane_sync = Some(LaneSync { mode: "none", text: "no lane: the branch changes no component".into(), mirrors: Some(target.commit.clone()), previous: previous.clone() });
+        sum.lane_sync = Some(LaneSync { mode: "none", text: "not created: the branch changes no component".into(), mirrors: Some(target.commit.clone()), previous: previous.clone() });
         if !opts.dry_run && remote_has_lane(lane)? {
             section(st, "🧹 Lane Cleanup");
             if !archive_lane(st, lane)? && remote_has_lane(lane)? {
@@ -1743,6 +1763,36 @@ fn adopt_new_components_of_lane(st: &Style, lane: &LaneId) -> Result<()> {
     if adopted > 0 {
         w.write_bitmap(&bitmap)?;
         note(st, &format!("{adopted} new component(s) are on lane {lane} already: tracked at its heads"));
+    }
+    Ok(())
+}
+
+/// The switch to the lane checks out main's head of each component the lane doesn't have, keeping the branch's
+/// files (forceOurs). On a branch behind main those files are an older version than main's head: snapped, they'd
+/// revert what main released since the branch forked. Each such component stays at the version the branch's
+/// `.bitmap` has - unchanged by the branch, nothing to snap - as on a lane created from the branch's `.bitmap`.
+fn keep_branch_versions_off_lane(st: &Style, lane: &LaneId, branch: &std::collections::HashMap<bit_core::models::ComponentId, String>) -> Result<()> {
+    let w = ws()?;
+    let on_lane: std::collections::HashSet<bit_core::models::ComponentId> = match bit_core::heads::Lane::load(&bit_core::repo::Repository::open(&w.scope_path)?, lane)? {
+        Some(l) => l.components.into_keys().collect(),
+        None => return Ok(()),
+    };
+    let mut bitmap = w.bitmap()?;
+    let mut kept = Vec::new();
+    for e in bitmap.entries.iter_mut() {
+        let id = e.id();
+        if on_lane.contains(&id) || e.is_new() {
+            continue;
+        }
+        let Some(version) = branch.get(&id).filter(|v| !v.is_empty() && v.as_str() != e.version()) else { continue };
+        let Some(o) = e.value.as_object_mut() else { continue };
+        o.insert("version".into(), version.clone().into());
+        kept.push(id.to_string());
+    }
+    if !kept.is_empty() {
+        w.write_bitmap(&bitmap)?;
+        let shown = if kept.len() > 10 { format!("{} and {} more", kept[..10].join(", "), kept.len() - 10) } else { kept.join(", ") };
+        note(st, &format!("{} component(s) main moved since the branch forked stay at the branch's versions (the branch doesn't change them): {shown}", kept.len()));
     }
     Ok(())
 }
@@ -1868,17 +1918,15 @@ fn ci_config(ws: &Workspace) -> Value {
     ws.config().ok().flatten().map(|c| c["teambit.git/ci"].clone()).unwrap_or(Value::Null)
 }
 
-/// The version bump a commit message asks for: BIT-BUMP-MAJOR / BIT-BUMP-MINOR (unless `useExplicitBumpKeywords:
-/// false`), and conventional commits when `useConventionalCommitsForVersionBump` is on.
-fn bump_from_message(st: &Style, cfg: &Value, message: &str) -> Option<&'static str> {
+/// The version bump a commit message asks for, and what in it asks: BIT-BUMP-MAJOR / BIT-BUMP-MINOR (unless
+/// `useExplicitBumpKeywords: false`), and conventional commits when `useConventionalCommitsForVersionBump` is on.
+fn bump_in_message(cfg: &Value, message: &str) -> Option<(&'static str, &'static str)> {
     if cfg["useExplicitBumpKeywords"].as_bool() != Some(false) {
         if message.contains("BIT-BUMP-MAJOR") {
-            note(st, "found BIT-BUMP-MAJOR keyword in commit message");
-            return Some("major");
+            return Some(("major", "found BIT-BUMP-MAJOR keyword in commit message"));
         }
         if message.contains("BIT-BUMP-MINOR") {
-            note(st, "found BIT-BUMP-MINOR keyword in commit message");
-            return Some("minor");
+            return Some(("minor", "found BIT-BUMP-MINOR keyword in commit message"));
         }
     }
     if cfg["useConventionalCommitsForVersionBump"].as_bool() == Some(true) {
@@ -1895,19 +1943,114 @@ fn bump_from_message(st: &Style, cfg: &Value, message: &str) -> Option<&'static 
             })
         };
         if starts("feat", true) || starts("fix", true) || message.contains("BREAKING CHANGE") {
-            note(st, "found breaking changes in commit message (conventional commits)");
-            return Some("major");
+            return Some(("major", "found breaking changes in commit message (conventional commits)"));
         }
         if starts("feat", false) {
-            note(st, "found feature commits (conventional commits)");
-            return Some("minor");
+            return Some(("minor", "found feature commits (conventional commits)"));
         }
         if starts("fix", false) {
-            note(st, "found fix commits (conventional commits) - using default patch");
-            return Some("patch");
+            return Some(("patch", "found fix commits (conventional commits) - using default patch"));
         }
     }
     None
+}
+
+fn bump_rank(bump: &str) -> u8 {
+    match bump {
+        "major" => 3,
+        "minor" => 2,
+        _ => 1,
+    }
+}
+
+/// The version bump the merged commits ask for: the largest of their messages' (`commits`: sha and message, the
+/// merged commit first). Said, with the commit it came from when that's an earlier one.
+fn bump_from_messages(st: &Style, cfg: &Value, commits: &[(String, String)]) -> Option<&'static str> {
+    let mut best: Option<(&'static str, &'static str, usize)> = None;
+    for (i, (_, message)) in commits.iter().enumerate() {
+        if let Some((bump, why)) = bump_in_message(cfg, message) {
+            if best.is_none_or(|(b, _, _)| bump_rank(bump) > bump_rank(b)) {
+                best = Some((bump, why, i));
+            }
+        }
+    }
+    let (bump, why, i) = best?;
+    if i == 0 {
+        note(st, why);
+    } else {
+        let sha = &commits[i].0;
+        note(st, &format!("{why} {} (merged earlier; released by this run)", &sha[..7.min(sha.len())]));
+    }
+    Some(bump)
+}
+
+/// How far back `merged_commits` looks for the last commit-back.
+const MERGED_COMMITS_MAX: usize = 100;
+
+/// The files a `.bitmap` commit-back changes: what `ci merge` (and legacy's) commits after a release - `.bitmap` or
+/// bit.lock, and the lockfiles beside them.
+const COMMIT_BACK_FILES: [&str; 11] = [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", "Cargo.lock", "uv.lock", "deno.lock"];
+
+/// The message `ci merge` commits `.bitmap` back with (legacy's too) when no `commitMessageScript` sets one.
+const COMMIT_BACK_MESSAGE: &str = "chore: update .bitmap and lockfiles as needed [skip ci]";
+
+/// The commits this merge run releases, newest first: `head` (the merged commit), and the default branch's commits
+/// since the last release's `.bitmap` commit-back - merges whose own run never ran (GitHub keeps one pending run
+/// per concurrency group and cancels the one before it), so their bump keywords count too. An earlier commit counts
+/// only when it changed files in the workspace (`changed_files`). A commit-back is told by its content, not its
+/// author (`commit_back`: a `[skip ci]` message, only `.bitmap` / bit.lock and lockfiles changed). Only `head` when
+/// none is found in the history read (a first release, a shallow clone): an older commit's keyword may have been
+/// released already. `log`: first-parent `(sha, message)` from `head` back.
+fn merged_commits(log: &[(String, String)], changed_files: &dyn Fn(&str) -> bool, commit_back: &dyn Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+    let Some((head, rest)) = log.split_first() else { return Vec::new() };
+    let out = vec![head.clone()];
+    // (a run on a commit-back itself - a local rerun - releases nothing merged before it)
+    if commit_back(&head.0, &head.1) {
+        return out;
+    }
+    let Some(back) = rest.iter().position(|(sha, m)| commit_back(sha, m)) else { return out };
+    out.into_iter().chain(rest[..back].iter().filter(|(sha, _)| changed_files(sha)).cloned()).collect()
+}
+
+/// `merged_commits`'s log from git: the first-parent history of `head`.
+fn merged_commits_of(head: &str) -> Vec<(String, String)> {
+    let Ok(out) = git(&["log", "--first-parent", &format!("--max-count={MERGED_COMMITS_MAX}"), "--format=%H%x1f%B%x1e", head]) else {
+        return commit_message(head).map(|m| vec![(head.to_string(), m)]).unwrap_or_default();
+    };
+    out.split('\u{1e}')
+        .filter_map(|rec| {
+            let (sha, message) = rec.trim_start_matches('\n').split_once('\u{1f}')?;
+            let sha = sha.trim().to_string();
+            (!sha.is_empty()).then(|| (sha, message.trim().to_string()))
+        })
+        .collect()
+}
+
+/// The files a commit changed against its first parent (paths from the repository root); None for a root commit or
+/// when git can't tell.
+fn commit_files(sha: &str) -> Option<Vec<String>> {
+    git(&["diff", "--name-only", &format!("{sha}^1"), sha]).ok().map(|f| f.lines().filter(|l| !l.is_empty()).map(String::from).collect())
+}
+
+/// Whether a commit's files are only a commit-back's, `.bitmap` or bit.lock among them.
+fn only_commit_back_files(files: &[String]) -> bool {
+    let name = |f: &String| f.rsplit('/').next().unwrap_or(f).to_string();
+    !files.is_empty() && files.iter().all(|f| COMMIT_BACK_FILES.contains(&name(f).as_str())) && files.iter().any(|f| matches!(name(f).as_str(), ".bitmap" | "bit.lock"))
+}
+
+/// A release's `.bitmap` commit-back: the default commit-back message (whatever it changed), or another `[skip ci]`
+/// message with only `.bitmap` / bit.lock and lockfiles changed.
+fn is_commit_back(sha: &str, message: &str) -> bool {
+    message.trim() == COMMIT_BACK_MESSAGE || (message.contains("[skip ci]") && commit_files(sha).is_some_and(|f| only_commit_back_files(&f)))
+}
+
+/// Whether a commit changed files under the current directory (the workspace) other than a commit-back's, against
+/// its first parent. Unknown (a root commit, git failing): yes.
+fn commit_changes_workspace(sha: &str) -> bool {
+    match git(&["diff", "--name-only", "--relative", &format!("{sha}^1"), sha]) {
+        Ok(files) => files.lines().any(|f| !f.is_empty() && !COMMIT_BACK_FILES.contains(&f.rsplit('/').next().unwrap_or(f))),
+        Err(_) => true,
+    }
 }
 
 /// `ci merge`: the run, then - on a failure before its export - its rollback, and the summary.
@@ -1941,6 +2084,18 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     let message = match &opts.message {
         Some(m) => m.clone(),
         None => commit_message("HEAD").ok_or_else(|| anyhow!("Failed to get commit message from git. Please provide a message using --message option."))?,
+    };
+    // the commits this run releases, for their bump keywords: the merged one, and - when releases commit `.bitmap`
+    // back, which marks where the last one was - those merged since it whose own runs didn't run. Without the
+    // commit-back (--no-bitmap-commit, --skip-push, a workspace releasing through the release pull request, which
+    // commits nothing back) or one that can't be told apart (manifest mode) nothing marks it: the merged commit only
+    // a manifest-mode workspace's commit-backs change its manifests' versions too: not told apart from a merge
+    let manifest = ws().is_ok_and(|w| w.is_manifest_mode());
+    let release_pr = ws().ok().and_then(|w| release::mode(&w, None).ok()) == Some(ReleaseMode::Pr);
+    let bump_commits = if opts.no_bitmap_commit || opts.skip_push || release_pr || manifest {
+        vec![(initial_sha.clone(), commit_message(&initial_sha).unwrap_or_default())]
+    } else {
+        merged_commits(&merged_commits_of(&initial_sha), &commit_changes_workspace, &is_commit_back)
     };
     let current_lane = ws()?.bitmap()?.lane_id().and_then(|l| LaneId::parse(&l));
     // the lane's components and heads, read before leaving it: their lane-only config is restored on main below
@@ -2041,7 +2196,9 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     section(st, "📦 Component Operations");
     let cfg = ci_config(&w);
     // the commit message's bump, read once (it says what it found)
-    let message_bump = if opts.release.is_none() { bump_from_message(&st, &cfg, &commit_message("HEAD").unwrap_or_default()) } else { None };
+    // (from the merged commits, read before the pull: after it HEAD is the default branch's newest commit - another
+    // merge, or a commit-back)
+    let message_bump = if opts.release.is_none() { bump_from_messages(&st, &cfg, &bump_commits) } else { None };
     let release = match &opts.release {
         Some(r) => {
             note(&st, &format!("using explicit version bump: {r}"));
@@ -2300,7 +2457,7 @@ fn custom_commit_message(st: &Style, cfg: &Value) -> String {
             }
         }
     }
-    "chore: update .bitmap and lockfiles as needed [skip ci]".into()
+    COMMIT_BACK_MESSAGE.into()
 }
 
 /// The merged pull request's branch: the git host's API for the commit (GitHub's with GITHUB_TOKEN; GitLab's,
@@ -2442,6 +2599,12 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
 /// repositories release them; the last release archives). Never fails the merge.
 fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::HashMap<String, String>) {
     let Some(lane) = lane else { return };
+    // the branch's deletion runs too, and often archives the lane first: gone is what the cleanup wants
+    let gone = || println!(" {} lane '{lane}' isn't on the remote (already removed)", st.dim("·"));
+    if matches!(remote_has_lane(&lane), Ok(false)) {
+        gone();
+        return;
+    }
     match lane_releasable(&lane, released) {
         Ok(None) => {}
         Ok(Some(why)) => {
@@ -2455,9 +2618,16 @@ fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::H
     }
     match archive_lane(st, &lane) {
         Ok(true) => println!(" {} lane '{lane}' archived", st.green("✓")),
-        Ok(false) => println!(" {} lane '{lane}' was not found on the remote", st.yellow("⚠")),
+        Ok(false) => gone(),
+        // (the lane's own "not found" only: a scope that isn't found, or an auth error, is an error)
+        Err(e) if is_lane_not_found(&format!("{e:#}"), &lane) => gone(),
         Err(e) => println!(" {} error archiving lane '{lane}': {e:#}", st.red("✖")),
     }
+}
+
+/// A remote's answer that `lane` itself isn't there (bit.cloud: "lane with id: <lane> was not found").
+fn is_lane_not_found(msg: &str, lane: &LaneId) -> bool {
+    msg.contains(&format!("{lane} was not found"))
 }
 
 /// Why the lane must stay (None: archive it): components of scopes other than the workspace's whose lane head isn't
@@ -2504,6 +2674,58 @@ mod tests {
         let (t, m) = extract_skip_tasks("no token");
         assert!(t.is_empty());
         assert_eq!(m, "no token");
+    }
+
+    #[test]
+    fn the_merged_commits_run_back_to_the_last_commit_back() {
+        let c = |sha: &str, msg: &str| (sha.to_string(), msg.to_string());
+        let all = |_: &str| true;
+        // a commit-back is told by its content: here, "ccc"
+        let back = |sha: &str, msg: &str| msg.contains("[skip ci]") && sha == "ccc";
+        // the merged commit, then one whose run was cancelled, then the last release's commit-back
+        let log = vec![c("aaa", "Merge #9"), c("bbb", "Merge #8\n\nBIT-BUMP-MINOR"), c("ccc", "chore: update .bitmap [skip ci]"), c("ddd", "BIT-BUMP-MAJOR")];
+        let got = merged_commits(&log, &all, &back);
+        assert_eq!(got.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["aaa", "bbb"]);
+        // an earlier commit that changed nothing in the workspace doesn't count
+        assert_eq!(merged_commits(&log, &|s: &str| s != "bbb", &back).len(), 1);
+        // no commit-back found (a `[skip ci]` message that changed more isn't one): only the merged commit
+        let log = vec![c("aaa", "Merge #9"), c("bbb", "docs [skip ci]"), c("ddd", "BIT-BUMP-MAJOR")];
+        assert_eq!(merged_commits(&log, &all, &back).len(), 1);
+        // a run on the commit-back itself
+        let log = vec![c("ccc", "chore [skip ci]"), c("bbb", "BIT-BUMP-MAJOR")];
+        assert_eq!(merged_commits(&log, &all, &back).len(), 1);
+        assert!(merged_commits(&[], &all, &back).is_empty());
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(only_commit_back_files(&f(&[".bitmap"])) && only_commit_back_files(&f(&["apps/web/bit.lock", "pnpm-lock.yaml"])));
+        assert!(!only_commit_back_files(&f(&["pnpm-lock.yaml"])) && !only_commit_back_files(&f(&[".bitmap", "src/a.ts"])) && !only_commit_back_files(&[]));
+        assert!(only_commit_back_files(&f(&["bit.lock", "Cargo.lock", "uv.lock", "deno.lock", "npm-shrinkwrap.json"])));
+        // the default commit-back message is one whatever it changed (a sha git can't read: no files to check)
+        assert!(is_commit_back("not-a-commit", COMMIT_BACK_MESSAGE) && !is_commit_back("not-a-commit", "docs [skip ci]"));
+    }
+
+    #[test]
+    fn the_largest_bump_of_the_merged_commits_wins() {
+        let st = Style::detect();
+        let cfg = Value::Null;
+        let m = |pairs: &[(&str, &str)]| pairs.iter().map(|(s, m)| (s.to_string(), m.to_string())).collect::<Vec<_>>();
+        assert_eq!(bump_from_messages(&st, &cfg, &m(&[("a", "fix"), ("b", "x BIT-BUMP-MINOR")])), Some("minor"));
+        assert_eq!(bump_from_messages(&st, &cfg, &m(&[("a", "BIT-BUMP-MINOR"), ("b", "BIT-BUMP-MAJOR")])), Some("major"));
+        assert_eq!(bump_from_messages(&st, &cfg, &m(&[("a", "fix"), ("b", "chore")])), None);
+        // keywords off
+        let off = serde_json::json!({ "useExplicitBumpKeywords": false });
+        assert_eq!(bump_from_messages(&st, &off, &m(&[("a", "BIT-BUMP-MAJOR")])), None);
+        // conventional commits
+        let cc = serde_json::json!({ "useConventionalCommitsForVersionBump": true });
+        assert_eq!(bump_from_messages(&st, &cc, &m(&[("a", "fix: x"), ("b", "feat(ui): y")])), Some("minor"));
+    }
+
+    #[test]
+    fn only_the_lanes_own_not_found_is_already_removed() {
+        let lane = LaneId::parse("acme.shop/fix-cart").unwrap();
+        assert!(is_lane_not_found("Failed to delete remote lane 'acme.shop/fix-cart': bit.cloud didn't delete the lanes: lane with id: acme.shop/fix-cart was not found", &lane));
+        assert!(!is_lane_not_found("scope acme.shop was not found", &lane));
+        assert!(!is_lane_not_found("lane with id: acme.shop/other was not found", &lane));
+        assert!(!is_lane_not_found("access denied: token not found", &lane));
     }
 
     #[test]

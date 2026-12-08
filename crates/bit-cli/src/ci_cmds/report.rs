@@ -691,7 +691,8 @@ fn build_headline(sum: &Summary, b: &Build) -> String {
 
 /// The comment's heading after `Bit · `: what the change does to the API, and its build - a failure first.
 fn heading(sum: &Summary, b: &Build, run_error: Option<&str>) -> String {
-    let api = sum.impact.as_ref().map(imd::headline);
+    // (its bump what merging tags, as the Bump column says)
+    let api = sum.impact.as_ref().map(|i| imd::headline_with(i, ws().ok().map(|w| imd::tag_previews(&w, i)).as_ref()));
     if run_error.is_some() {
         return [Some(format!("❌ `bitx ci {}` failed", sum.command)), api].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     }
@@ -811,6 +812,15 @@ fn impact_section(sum: &Summary) -> String {
     md
 }
 
+/// A run that snapped nothing, said as the lane's state is: the branch changes no component (no lane), or the lane
+/// has its changes already.
+fn nothing_to_snap(sum: &Summary) -> &'static str {
+    match sum.lane_sync.as_ref().map(|l| l.mode) {
+        Some("none" | "emptied") => "Nothing to snap: this pull request changes no component.\n\n",
+        _ => "Nothing new to snap: the lane already has this pull request's changes.\n\n",
+    }
+}
+
 /// What was snapped and how it built: in this job (`--build`), on Ripple CI, or both.
 fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
     let local = sum.local_build.as_ref();
@@ -818,7 +828,7 @@ fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
     let local_only = local.is_some() && b.build.job.is_none();
     let ripple = b.build.job.is_some() || b.build.report.is_some();
     if sum.components.is_empty() && local.is_none() && !ripple && b.simulation.is_none() {
-        return if sum.status == "no-changes" { "Nothing new to snap: the lane already has this pull request's changes.\n\n".into() } else { String::new() };
+        return if sum.status == "no-changes" { nothing_to_snap(sum).into() } else { String::new() };
     }
     let mut md = "#### Build\n\n".to_string();
     if let Some(l) = local {
@@ -846,7 +856,7 @@ fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
         }
         md.push('\n');
     } else if sum.status == "no-changes" {
-        md.push_str("Nothing new to snap: the lane already has this pull request's changes.\n\n");
+        md.push_str(nothing_to_snap(sum));
     }
     if !sum.dependents.is_empty() {
         let deps: Vec<String> = sum.dependents.iter().map(|r| imd::code(&r.label())).collect();
@@ -1403,15 +1413,33 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_snapped_nothing_says_it_as_the_lane_is() {
+        let none = || Build { build: Job::none(BuildState::NoJob, "nothing exported"), simulation: None, comment: None, check: None };
+        let mut s = summary();
+        s.components.clear();
+        s.status = "no-changes";
+        // the branch changes no component: no lane, and nothing said of one having the changes
+        s.lane_sync = Some(LaneSync { mode: "none", text: "not created: the branch changes no component".into(), mirrors: Some("2222222".into()), previous: None });
+        let md = markdown(&s, &none(), None);
+        assert!(md.contains("Nothing to snap: this pull request changes no component."), "{md}");
+        assert!(!md.contains("already has") && !md.contains("no lane"), "{md}");
+        // the lane has the branch's commit already
+        s.lane_sync = Some(LaneSync { mode: "already-mirrors", text: "already mirrors `2222222`: nothing new to snap".into(), mirrors: Some("2222222".into()), previous: Some("2222222".into()) });
+        let md = markdown(&s, &none(), None);
+        assert!(md.contains("Nothing new to snap: the lane already has this pull request's changes."), "{md}");
+    }
+
+    #[test]
     fn the_impact_leads_the_report_and_the_heading() {
         let s = with_api(vec![change("formatPrice", bit_core::api::BREAKING, "required parameter `b` added")]);
         let b = with_job(job("SUCCESS", "SUCCESS"), None);
         let md = markdown(&s, &b, None);
-        assert!(md.contains(&format!("### {PRODUCT} · 🔴 1 API change · 1 breaking (major) · ✅ Ripple CI passed")), "{md}");
+        // (the headline's bump is the Bump column's: a never-tagged unit's first version is 0.x, a breaking change a minor)
+        assert!(md.contains(&format!("### {PRODUCT} · 🔴 1 API change · 1 breaking (minor, 0.x) · ✅ Ripple CI passed")) && md.contains("| minor · 0.1.0 (0.x: a breaking change bumps the minor) |"), "{md}");
         assert!(md.contains("#### API changes · since `main @ 0123456`") && md.contains("| Unit | Change | Verdict | Bump |"), "{md}");
         assert!(md.find("#### API changes").unwrap() < md.find("#### Build").unwrap(), "{md}");
         assert!(md.contains("```diff\n- export function formatPrice(a: number): string\n+ export function formatPrice(a: number, b: string): string\n```"), "{md}");
-        assert_eq!(check_title(&s, &b, None), "🔴 1 API change · 1 breaking (major) · ✅ Ripple CI passed");
+        assert_eq!(check_title(&s, &b, None), "🔴 1 API change · 1 breaking (minor, 0.x) · ✅ Ripple CI passed");
         // a failed build comes first
         let md = markdown(&s, &with_job(job("FAILURE", "FAILURE"), None), None);
         assert!(md.contains(&format!("### {PRODUCT} · ❌ Ripple CI failed · 🔴 1 API change")), "{md}");
