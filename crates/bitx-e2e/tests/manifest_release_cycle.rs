@@ -386,3 +386,35 @@ fn ci_a_package_deleted_and_restored_in_one_pull_request_stays_live() {
     let st = c.json("status");
     assert_eq!(st["remotelySoftRemoved"].as_array().map(|a| a.len()).unwrap_or(0), 0, "{st}");
 }
+
+/// `git rm -r` leaves what git ignores (the node_modules a package manager or a CI cache keeps): still a deletion,
+/// and the tag records it
+#[test]
+fn a_package_removed_with_its_node_modules_left_behind_is_deleted() {
+    let h = released();
+    h.git(&["rm", "-rq", "packages/sauce"]);
+    h.write("packages/sauce/node_modules/left/index.js", "module.exports = 1;\n");
+    h.git(&["commit", "-qm", "sauce: removed"]);
+    assert_eq!(soft_removed(&h), vec![format!("{R}/sauce")]);
+    let out = h.bit("tag -m removal");
+    assert!(out.contains("sauce") && out.contains("(deleted)"), "{out}");
+    h.bit("export");
+    assert!(!remote_list(&h).contains(&format!("{R}/sauce")), "{:?}", remote_list(&h));
+}
+
+/// a leftover directory (only ignored files) never recovers a package a lane deletes
+#[test]
+fn a_leftover_directory_does_not_recover_a_deleted_package() {
+    let h = released();
+    h.git(&["checkout", "-q", "-b", "wip"]);
+    h.git(&["rm", "-rq", "packages/sauce"]);
+    h.git(&["commit", "-qm", "sauce: removed"]);
+    h.bit("lane create wip");
+    h.bit("snap -m removal");
+    h.write("packages/sauce/node_modules/left/index.js", "module.exports = 1;\n");
+    let units = h.json("status")["units"].clone();
+    let restored = units.as_array().into_iter().flatten().any(|u| u["id"] == format!("{R}/sauce") && u["restored"] == true);
+    assert!(!restored, "{units}");
+    let out = h.run("snap -m nothing").out;
+    assert!(!out.contains("◆ acme/sauce"), "{out}");
+}

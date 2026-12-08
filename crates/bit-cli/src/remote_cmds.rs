@@ -2301,7 +2301,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
                 format!("  {}", st.dim(&n))
             }
         });
-        println!("   {} {}  {} → {}{auto}{}", st.cyan("◆"), s.id, st.dim(&from), version, note.unwrap_or_default());
+        let deleted = if s.removed { st.dim(" (deleted)") } else { String::new() };
+        println!("   {} {}  {} → {}{auto}{deleted}{}", st.cyan("◆"), s.id, st.dim(&from), version, note.unwrap_or_default());
     }
     // manifest mode: the versions went into the manifests too
     if !r.manifests.is_empty() {

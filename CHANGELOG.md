@@ -21,7 +21,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   its scope, and the pull request's report shows it as deleted. Before, bit.lock dropped the entry silently and the
   last version stayed live. Only git's evidence counts: the directory had tracked files, git has none of them now,
   and it isn't in a submodule or ignored. A package git shows moved or renamed (even with a new package name or a
-  bit.lock id of its own) keeps its id at its new path. A sparse checkout, a submodule that isn't checked out, files
+  bit.lock id of its own) keeps its id at its new path; a move that rewrites every file and changes the package
+  name too is one git can't follow, and reads as a deletion plus a new package. A directory where only what git
+  ignores is left (the node_modules a package manager or a CI cache leaves behind) counts as gone. A sparse checkout, a submodule that isn't checked out, files
   deleted without git, a copy without git, and a package never exported aren't treated as deleted: bit.lock keeps
   them, and `status` lists them. A package deleted on a lane and then restored is recovered by the next snap, as
   legacy's `bit recover` does, and `ci pr` snaps that recovery onto the pull request's lane, so merging the lane

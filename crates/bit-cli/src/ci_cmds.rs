@@ -1467,31 +1467,42 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     note(st, &format!("created temporary lane {} (hash: {})", c.id, c.hash));
     sum.phase("snap");
     let Some(snapped) = snap_all(st, message, sum, guard)? else {
-        // the remote lane deletes a package this branch has again (deleted in an earlier commit, restored since): left
-        // as it is, merging the lane would delete it. Its recovery is snapped on that lane (legacy `bit recover`)
-        if !opts.dry_run && remote_has_lane(lane)? {
-            guard.capture_sources(&ws()?)?;
-            ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
-            bit_core::lanes::remove(&ws()?, &[temp_id.to_string()], true)?;
-            let w = ws()?;
-            let restored = w.is_manifest_mode()
-                && w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false));
-            if restored {
-                note(st, &format!("lane {lane} deletes a package this branch has again: snapping its recovery"));
-                if let Some(snapped) = snap_all(st, message, sum, guard)? {
-                    build_in_ci(st, sum, &snapped, opts.build, bit_core::build_pipeline::Deploy::Snap)?;
-                    sum.phase("export");
-                    export_with_adopt_on_conflict(st, lane, &snapped, git, None, sum, guard)?;
+        // manifest mode: the remote lane deletes a package this branch has again (deleted in an earlier commit,
+        // restored since). Left as it is, merging the lane would delete it: its recovery is snapped on that lane
+        // (legacy `bit recover`). Looking for it never fails the run: a problem is said, and the run goes on as before
+        if !opts.dry_run && ws()?.is_manifest_mode() {
+            match lane_with_restored_packages(st, lane, &temp_id, guard) {
+                Ok(None) => {}
+                Ok(Some(restored)) => {
+                    if restored {
+                        note(st, &format!("lane {lane} deletes a package this branch has again: snapping its recovery"));
+                        if let Some(snapped) = snap_all(st, message, sum, guard)? {
+                            build_in_ci(st, sum, &snapped, opts.build, bit_core::build_pipeline::Deploy::Snap)?;
+                            sum.phase("export");
+                            export_with_adopt_on_conflict(st, lane, &snapped, git, None, sum, guard)?;
+                            sum.phase("cleanup");
+                            restore(st, original, opts.skip_cleanup);
+                            return Ok(());
+                        }
+                    }
+                    sum.status = "no-changes";
+                    note(st, "no changes detected");
                     sum.phase("cleanup");
                     restore(st, original, opts.skip_cleanup);
                     return Ok(());
                 }
+                Err(e) => {
+                    println!(" {} couldn't check lane {lane} for deleted packages this branch restored: {}", st.yellow("⚠"), short_reason(&format!("{e:#}")));
+                    // back where the run started, the temporary lane gone, whichever step it stopped at
+                    sum.status = "no-changes";
+                    sum.phase("cleanup");
+                    restore(st, original, opts.skip_cleanup);
+                    if let Ok(w) = ws() {
+                        let _ = bit_core::lanes::remove(&w, &[temp_id.to_string()], true);
+                    }
+                    return Ok(());
+                }
             }
-            sum.status = "no-changes";
-            note(st, "no changes detected");
-            sum.phase("cleanup");
-            restore(st, original, opts.skip_cleanup);
-            return Ok(());
         }
         sum.status = "no-changes";
         note(st, "no changes detected, removing the temporary lane");
@@ -1538,6 +1549,20 @@ fn pr_with_temp_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions,
     sum.phase("cleanup");
     restore(st, original, opts.skip_cleanup);
     Ok(())
+}
+
+/// Manifest mode, nothing new to snap: whether the branch's remote lane deletes a package the branch has again. None:
+/// there's no remote lane (nothing changed); else the run is on that lane now (the temporary lane removed).
+fn lane_with_restored_packages(st: &Style, lane: &LaneId, temp_id: &LaneId, guard: &mut Rollback) -> Result<Option<bool>> {
+    if !remote_has_lane(lane)? {
+        return Ok(None);
+    }
+    guard.capture_sources(&ws()?)?;
+    ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
+    bit_core::lanes::remove(&ws()?, &[temp_id.to_string()], true)?;
+    let w = ws()?;
+    let restored = w.bitmap()?.entries.iter().any(|e| w.root.join(e.root_dir()).is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false));
+    Ok(Some(restored))
 }
 
 /// A local rerun after an earlier run exported components new on main: back on main, `.bitmap` has them at that

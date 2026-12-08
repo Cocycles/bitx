@@ -1254,26 +1254,26 @@ fn recovered_config() -> Value {
     json!({ "teambit.component/remove": { "removed": false } })
 }
 
-/// Of the tracked packages on disk, those whose version records their deletion.
-fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, root: &Path) -> HashSet<String> {
+/// Of the tracked packages in the workspace (not `absent`), those whose version records their deletion. Only on a lane:
+/// there a package's version is the lane's head, which a snap of its deletion moved (bit.lock has main's). On main a
+/// tag of a deletion takes the package out of bit.lock, so no entry is on one.
+fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<String>) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Ok(repo) = crate::repo::Repository::open(scope_path) else { return out };
-    // on a lane, a component's version there is the lane's head (bit.lock has main's)
-    let lane = read_state(scope_path).ok().and_then(|s| {
+    let Some(lane) = read_state(scope_path).ok().and_then(|s| {
         let id = &s["lane"]["id"];
         Some(crate::heads::LaneId { scope: id["scope"].as_str()?.to_string(), name: id["name"].as_str()?.to_string() })
-    });
-    let lane = lane.and_then(|l| crate::heads::Lane::load(&repo, &l).ok().flatten());
+    }) else {
+        return out;
+    };
+    let Ok(repo) = crate::repo::Repository::open(scope_path) else { return out };
+    let Some(lane) = crate::heads::Lane::load(&repo, &lane).ok().flatten() else { return out };
     for (path, l) in lock {
-        let Some(version) = l["version"].as_str().filter(|v| !v.is_empty()) else { continue };
-        if !root.join(path).is_dir() {
+        if absent.contains(path) {
             continue;
         }
         let Some(id) = l["id"].as_str() else { continue };
         let cid = crate::models::ComponentId::parse_scoped(id).0;
-        let Ok(Some(model)) = crate::models::ModelComponent::load(&repo, &cid) else { continue };
-        let hash = lane.as_ref().and_then(|ln| ln.head_of(&cid).cloned()).or_else(|| model.resolve(version));
-        if hash.is_some_and(|h| crate::import::head_is_deleted(&repo, &h)) {
+        if lane.head_of(&cid).is_some_and(|h| crate::import::head_is_deleted(&repo, h)) {
             out.insert(path.clone());
         }
     }
@@ -1283,7 +1283,8 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, root: &Path) -> H
 /// bit.lock's packages whose directory is gone for a reason git can't vouch for (not deleted, not moved): (path, id).
 pub fn uncertain_gone(root: &Path, ws_config: Option<&Value>) -> Vec<(String, String)> {
     let Ok(lock) = read_lock(root) else { return Vec::new() };
-    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| !root.join(p).is_dir()).collect();
+    let absent = super::gone::absent(root, &lock.keys().collect::<Vec<_>>());
+    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| absent.contains(*p)).collect();
     if gone.is_empty() {
         return Vec::new();
     }
@@ -1304,7 +1305,9 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     let discovered = discover(root, ws_config)?;
     // tracked paths whose directory is gone: moved (the entry goes with the package), deleted (soft-removed, legacy
     // `bit delete`), or uncertain (left out here, bit.lock keeps it)
-    let gone_entries: Vec<(String, Value)> = lock.iter().filter(|(p, _)| !root.join(p).is_dir()).map(|(p, l)| (p.clone(), l.clone())).collect();
+    // (a directory with only what git ignores left in it - a package manager's node_modules - is gone too)
+    let absent = super::gone::absent(root, &lock.keys().collect::<Vec<_>>());
+    let gone_entries: Vec<(String, Value)> = lock.iter().filter(|(p, _)| absent.contains(*p)).map(|(p, l)| (p.clone(), l.clone())).collect();
     let gone_refs: Vec<(&String, &Value)> = gone_entries.iter().map(|(p, l)| (p, l)).collect();
     let gone = super::gone::classify(root, &gone_refs, &lock, &discovered, default_scope);
     for (path, l) in &gone_entries {
@@ -1313,7 +1316,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
             lock.insert(to.clone(), l.clone());
         }
     }
-    let restored = restored(scope_path, &lock, root);
+    let restored = restored(scope_path, &lock, &absent);
     let mut entries: BTreeMap<String, BitMapEntry> = BTreeMap::new();
     // ids two tracked paths share (a bit.lock written before ids were kept distinct)
     let mut lock_ids: HashMap<&str, usize> = HashMap::new();
@@ -1322,7 +1325,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     }
     let on_lane = gone.values().any(|g| *g == super::gone::Gone::Deleted) && read_state(scope_path)?["lane"]["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main");
     for (path, l) in &lock {
-        if !root.join(path).is_dir() {
+        if absent.contains(path) {
             if gone.get(path) == Some(&super::gone::Gone::Deleted) {
                 if let Some(e) = deleted_entry(path, l, on_lane) {
                     entries.insert(path.clone(), e);
@@ -1426,6 +1429,11 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
 /// The files that persist a `BitMap` in manifest mode: `bit.lock` and the local lane state.
 pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Option<&Value>) -> Result<Vec<(PathBuf, String)>> {
     let discovered = discover(root, ws_config)?;
+    let lock = read_lock(root)?;
+    let mut paths: Vec<&String> = lock.keys().collect();
+    let entry_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    paths.extend(entry_dirs.iter());
+    let absent = super::gone::absent(root, &paths);
     let mut components = Map::new();
     let mut sorted: Vec<&BitMapEntry> = bitmap.entries.iter().collect();
     sorted.sort_by(|a, b| a.root_dir().cmp(b.root_dir()));
@@ -1465,7 +1473,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                     }
                     // (a package restored while its version records its deletion: derived on every load, as is
                     // a deletion)
-                    if root.join(e.root_dir()).is_dir() {
+                    if !absent.contains(e.root_dir()) {
                         for (dk, dv) in recovered_config().as_object().into_iter().flatten() {
                             if m.get(dk) == Some(dv) {
                                 m.shift_remove(dk);
@@ -1473,7 +1481,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                         }
                     }
                     // (a package deleted from the repo: its directory being gone says so, not bit.lock)
-                    if !root.join(e.root_dir()).is_dir() {
+                    if absent.contains(e.root_dir()) {
                         for on_lane in [false, true] {
                             for (dk, dv) in deleted_config(on_lane).as_object().into_iter().flatten() {
                                 if m.get(dk) == Some(dv) {
@@ -1495,8 +1503,7 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
     }
     // a tracked package whose directory is gone for a reason git can't vouch for (a sparse checkout, a submodule not
     // checked out, no git): kept as bit.lock has it - neither deleted nor forgotten
-    let lock = read_lock(root)?;
-    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| !components.contains_key(p.as_str()) && !root.join(p).is_dir()).collect();
+    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| !components.contains_key(p.as_str()) && absent.contains(*p)).collect();
     if !gone.is_empty() {
         let default_scope = ws_config.and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str()).map(String::from).or_else(|| bitmap.entries.iter().map(|e| e.default_scope().to_string()).find(|s| !s.is_empty())).unwrap_or_default();
         let classes = super::gone::classify(root, &gone, &lock, &discovered, &default_scope);

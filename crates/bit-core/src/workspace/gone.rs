@@ -23,6 +23,71 @@ pub enum Gone {
     Uncertain,
 }
 
+/// A key for what git knows of the repo at `root` right now: the index's and HEAD's stamps (memoized answers are
+/// recomputed after a commit, a checkout, a pull or a staging change in the same process).
+fn git_stamp(root: &Path) -> Option<String> {
+    let dot = root.ancestors().map(|d| d.join(".git")).find(|g| g.exists())?;
+    let dir = if dot.is_file() {
+        let s = std::fs::read_to_string(&dot).ok()?;
+        let g = s.trim().strip_prefix("gitdir:")?.trim().to_string();
+        let g = Path::new(&g);
+        if g.is_absolute() { g.to_path_buf() } else { dot.parent()?.join(g) }
+    } else {
+        dot
+    };
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| format!("{:?}:{}", m.modified().ok(), m.len()));
+    Some(format!("{}|{:?}|{:?}|{:?}", dir.display(), stamp(&dir.join("index")), stamp(&dir.join("HEAD")), std::fs::read_to_string(dir.join("HEAD")).ok()))
+}
+
+static MEMO: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// `f()`, memoized for this process under `key` (with git's stamp of `root`): None when git's state can't be read.
+fn memo<T: serde::Serialize + serde::de::DeserializeOwned>(root: &Path, key: &str, f: impl FnOnce() -> T) -> T {
+    let Some(stamp) = git_stamp(root) else { return f() };
+    let full = format!("{}\0{stamp}\0{key}", root.display());
+    if let Some(hit) = MEMO.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&full).cloned())) {
+        if let Ok(v) = serde_json::from_str(&hit) {
+            return v;
+        }
+    }
+    let v = f();
+    if let (Ok(text), Ok(mut m)) = (serde_json::to_string(&v), MEMO.lock()) {
+        m.get_or_insert_with(HashMap::new).insert(full, text);
+    }
+    v
+}
+
+/// Manifest files a package directory holds (one is enough to call it a package still there).
+const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml", "setup.py", "setup.cfg", "pom.xml", "build.gradle", "build.gradle.kts"];
+
+/// Of bit.lock's `paths`, those not in the workspace: no directory, or only what git ignores is left in it (a
+/// node_modules a package manager or a CI cache leaves behind after `git rm -r`) - no manifest, and no file git
+/// tracks or would add. Without git, a directory that's there is there.
+pub fn absent(root: &Path, paths: &[&String]) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    let mut check: Vec<&str> = Vec::new();
+    for p in paths {
+        let dir = root.join(p.as_str());
+        if !dir.is_dir() {
+            out.insert(p.to_string());
+        } else if !MANIFESTS.iter().any(|m| dir.join(m).is_file()) {
+            check.push(p.as_str());
+        }
+    }
+    if check.is_empty() {
+        return out;
+    }
+    let key = format!("absent\0{}", check.join("\0"));
+    let left: Vec<String> = memo(root, &key, || {
+        let mut args = vec!["ls-files", "--cached", "--others", "--exclude-standard", "--"];
+        args.extend(check.iter());
+        let Some(files) = git(root, &args) else { return Vec::new() };
+        check.iter().filter(|p| !files.lines().any(|f| under(f, p))).map(|p| p.to_string()).collect()
+    });
+    out.extend(left);
+    out
+}
+
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git").arg("-C").arg(root).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -57,6 +122,36 @@ fn renames(out: &str) -> Vec<(String, String)> {
 /// What happened to each of `gone` (bit.lock path → its entry; paths relative to `root`, whose directories aren't
 /// there). `lock` is every tracked path: a package moves only to a path bit.lock doesn't track already.
 pub fn classify(root: &Path, gone: &[(&String, &Value)], lock: &BTreeMap<String, Value>, discovered: &[Discovered], default_scope: &str) -> HashMap<String, Gone> {
+    if gone.is_empty() {
+        return HashMap::new();
+    }
+    // (memoized for the process: status, units and persist all ask, and the answers need git)
+    let free: Vec<String> = discovered.iter().filter(|d| !lock.contains_key(&d.path)).map(|d| format!("{}|{}|{:?}|{:?}", d.path, d.name, d.scope, d.package)).collect();
+    let key = format!("classify\0{}\0{}\0{default_scope}", serde_json::to_string(&gone).unwrap_or_default(), free.join("\0"));
+    let found: Vec<(String, Option<String>, bool)> = memo(root, &key, || {
+        classify_uncached(root, gone, lock, discovered, default_scope)
+            .into_iter()
+            .map(|(p, g)| match g {
+                Gone::Deleted => (p, None, true),
+                Gone::Moved(to) => (p, Some(to), false),
+                Gone::Uncertain => (p, None, false),
+            })
+            .collect()
+    });
+    found
+        .into_iter()
+        .map(|(p, to, deleted)| {
+            let g = match (to, deleted) {
+                (Some(to), _) => Gone::Moved(to),
+                (None, true) => Gone::Deleted,
+                (None, false) => Gone::Uncertain,
+            };
+            (p, g)
+        })
+        .collect()
+}
+
+fn classify_uncached(root: &Path, gone: &[(&String, &Value)], lock: &BTreeMap<String, Value>, discovered: &[Discovered], default_scope: &str) -> HashMap<String, Gone> {
     let mut out: HashMap<String, Gone> = HashMap::new();
     if gone.is_empty() {
         return out;

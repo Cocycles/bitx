@@ -4077,13 +4077,16 @@ pub fn swap_lock_for_lane(root: &Path, from: &str, to: &str) -> Result<bool> {
     if key(to).exists() {
         // the packages install resolved on that lane; the components' versions are the ones the switch just wrote
         // (manifest mode keeps them in bit.lock too): never the copy's, saved before that lane's last snaps
-        let saved = fs::read_to_string(key(to))?;
-        let components = crate::workspace::manifest::read_lock_value(root)?["components"].clone();
-        if components.is_object() {
-            let saved = crate::workspace::jsonc::parse(&saved.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).unwrap_or(serde_json::Value::Null);
-            crate::workspace::manifest::write_packages(root, &saved["packages"])?;
-        } else {
-            fs::copy(key(to), &lock)?;
+        // (manifest mode only, and only when both copies read: a .bitmap workspace, or a bit.lock that doesn't
+        // parse - conflict markers - gets the saved copy as before)
+        let manifest = !root.join(crate::workspace::BITMAP).exists();
+        let current = if manifest { crate::workspace::manifest::read_lock_value(root).ok() } else { None };
+        let saved = fs::read_to_string(key(to)).ok().and_then(|s| crate::workspace::jsonc::parse(&s.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).ok());
+        match (current.filter(|c| c["components"].is_object()), saved) {
+            (Some(_), Some(saved)) => crate::workspace::manifest::write_packages(root, &saved["packages"])?,
+            _ => {
+                fs::copy(key(to), &lock)?;
+            }
         }
         restored = true;
     }
