@@ -36,7 +36,24 @@ fn git_stamp(root: &Path) -> Option<String> {
         dot
     };
     let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| format!("{:?}:{}", m.modified().ok(), m.len()));
-    Some(format!("{}|{:?}|{:?}|{:?}", dir.display(), stamp(&dir.join("index")), stamp(&dir.join("HEAD")), std::fs::read_to_string(dir.join("HEAD")).ok()))
+    let head = std::fs::read_to_string(dir.join("HEAD")).ok();
+    // the branch HEAD names moves on a commit: its ref file (in the common directory for a worktree), and packed-refs
+    let common = std::fs::read_to_string(dir.join("commondir")).ok().map(|c| {
+        let c = Path::new(c.trim());
+        if c.is_absolute() { c.to_path_buf() } else { dir.join(c) }
+    });
+    let refs_dir = common.as_deref().unwrap_or(&dir);
+    let branch = head.as_deref().and_then(|h| h.trim().strip_prefix("ref:")).map(|r| r.trim().to_string());
+    let branch_stamp = branch.as_ref().map(|r| (stamp(&dir.join(r)), stamp(&refs_dir.join(r))));
+    Some(format!(
+        "{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        dir.display(),
+        stamp(&dir.join("index")),
+        stamp(&dir.join("HEAD")),
+        head,
+        branch_stamp,
+        stamp(&refs_dir.join("packed-refs"))
+    ))
 }
 
 static MEMO: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -79,13 +96,30 @@ pub fn absent(root: &Path, paths: &[&String]) -> HashSet<String> {
     }
     let key = format!("absent\0{}", check.join("\0"));
     let left: Vec<String> = memo(root, &key, || {
-        let mut args = vec!["ls-files", "--cached", "--others", "--exclude-standard", "--"];
+        let mut args = vec!["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"];
         args.extend(check.iter());
         let Some(files) = git(root, &args) else { return Vec::new() };
-        check.iter().filter(|p| !files.lines().any(|f| under(f, p))).map(|p| p.to_string()).collect()
+        check.iter().filter(|p| !files.split('\0').any(|f| !f.is_empty() && under(f, p))).map(|p| p.to_string()).collect()
     });
     out.extend(left);
     out
+}
+
+/// A directory still there holding files besides node_modules (ignored ones: a package taken out of git that a build
+/// regenerates, before it has): not a deletion git vouches for. A package manager's node_modules alone is.
+fn holds_more_than_node_modules(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| {
+        let name = e.file_name();
+        if name == "node_modules" {
+            return false;
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            holds_more_than_node_modules(&e.path()) || std::fs::read_dir(e.path()).is_err()
+        } else {
+            true
+        }
+    })
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -214,9 +248,9 @@ fn classify_uncached(root: &Path, gone: &[(&String, &Value)], lock: &BTreeMap<St
         }
     }
     // files still in the index (a sparse checkout's skip-worktree ones, files deleted without git)
-    let mut args = vec!["ls-files", "--"];
+    let mut args = vec!["ls-files", "-z", "--"];
     args.extend(paths.iter());
-    let indexed: Vec<String> = git(root, &args).map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
+    let indexed: Vec<String> = git(root, &args).map(|s| s.split('\0').filter(|f| !f.is_empty()).map(String::from).collect()).unwrap_or_default();
     // ignored by git (a generated package)
     let mut args = vec!["check-ignore", "--no-index", "--"];
     args.extend(paths.iter());
@@ -226,7 +260,7 @@ fn classify_uncached(root: &Path, gone: &[(&String, &Value)], lock: &BTreeMap<St
     for (path, _) in &pending {
         let path = path.as_str();
         let in_submodule = submodules.iter().any(|s| under(path, s) || under(s, path));
-        if in_submodule || indexed.iter().any(|f| under(f, path)) || ignored.contains(path) {
+        if in_submodule || indexed.iter().any(|f| under(f, path)) || ignored.contains(path) || holds_more_than_node_modules(&root.join(path)) {
             out.insert(path.to_string(), Gone::Uncertain);
             continue;
         }
