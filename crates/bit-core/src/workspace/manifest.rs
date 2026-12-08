@@ -5,7 +5,7 @@
 //! is checked out at — lives in the generated `bit.lock`; the current lane is local state in the scope
 //! directory (like git's HEAD). Everything else in bitx keeps working on the same in-memory `BitMap`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1211,17 +1211,126 @@ impl BuildLayout {
     }
 }
 
+/// The `teambit.component/remove` config a package deleted from the repo gets (legacy `bit delete`): its next snap or
+/// tag records the removal, which export sends, so its scope marks it deleted. On a lane (a pull request's), as legacy
+/// `bit delete --update-main`: the lane records it, and the package stays marked until main records it too.
+fn deleted_config(on_lane: bool) -> Value {
+    if on_lane {
+        json!({ "teambit.component/remove": { "removed": true, "removeOnMain": true } })
+    } else {
+        json!({ "teambit.component/remove": { "removed": true } })
+    }
+}
+
+/// A bit.lock entry git shows deleted from the repo ([`super::gone`]), as a deleted component: only an exported one,
+/// with a version, that isn't a lane-only entry (whose files aren't expected here) or the package root.
+fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
+    let version = l["version"].as_str().filter(|v| !v.is_empty())?;
+    if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
+        return None;
+    }
+    let id = l["id"].as_str()?;
+    let (scope, name) = id.split_once('/')?;
+    let mut value = Map::new();
+    value.insert("name".into(), json!(name));
+    value.insert("scope".into(), json!(scope));
+    value.insert("version".into(), json!(version));
+    value.insert("mainFile".into(), json!(l["mainFile"].as_str().unwrap_or("index.ts")));
+    value.insert("rootDir".into(), json!(path));
+    for (k, v) in l.as_object().into_iter().flatten() {
+        if !matches!(k.as_str(), "id" | "version" | "exported" | "mainFile" | "config") {
+            value.insert(k.clone(), v.clone());
+        }
+    }
+    let mut config = l["config"].as_object().cloned().unwrap_or_default();
+    config.extend(deleted_config(on_lane).as_object().cloned().unwrap_or_default());
+    value.insert("config".into(), Value::Object(config));
+    Some(BitMapEntry { key: name.to_string(), value: Value::Object(value) })
+}
+
+/// The recovery a package back in the repo gets when the version it's on records its deletion (deleted on a lane,
+/// then restored; legacy `bit recover`): the next snap or tag records `removed: false`.
+fn recovered_config() -> Value {
+    json!({ "teambit.component/remove": { "removed": false } })
+}
+
+/// Of the tracked packages in the workspace (not `absent`), those whose version records their deletion. Only on a lane:
+/// there a package's version is the lane's head, which a snap of its deletion moved (bit.lock has main's). On main a
+/// tag of a deletion takes the package out of bit.lock, so no entry is on one.
+fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(lane) = read_state(scope_path).ok().and_then(|s| {
+        let id = &s["lane"]["id"];
+        Some(crate::heads::LaneId { scope: id["scope"].as_str()?.to_string(), name: id["name"].as_str()?.to_string() })
+    }) else {
+        return out;
+    };
+    let Ok(repo) = crate::repo::Repository::open(scope_path) else { return out };
+    let Some(lane) = crate::heads::Lane::load(&repo, &lane).ok().flatten() else { return out };
+    for (path, l) in lock {
+        if absent.contains(path) {
+            continue;
+        }
+        let Some(id) = l["id"].as_str() else { continue };
+        let cid = crate::models::ComponentId::parse_scoped(id).0;
+        if lane.head_of(&cid).is_some_and(|h| crate::import::head_is_deleted(&repo, h)) {
+            out.insert(path.clone());
+        }
+    }
+    out
+}
+
+/// bit.lock's packages whose directory is gone for a reason git can't vouch for (not deleted, not moved): (path, id).
+pub fn uncertain_gone(root: &Path, ws_config: Option<&Value>) -> Vec<(String, String)> {
+    let Ok(lock) = read_lock(root) else { return Vec::new() };
+    let absent = super::gone::absent(root, &lock.keys().collect::<Vec<_>>());
+    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| absent.contains(*p)).collect();
+    if gone.is_empty() {
+        return Vec::new();
+    }
+    let Ok(discovered) = discover(root, ws_config) else { return Vec::new() };
+    let default_scope = ws_config.and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str()).unwrap_or_default();
+    let classes = super::gone::classify(root, &gone, &lock, &discovered, default_scope);
+    let mut out: Vec<(String, String)> = gone
+        .iter()
+        .filter(|(p, _)| classes.get(*p) == Some(&super::gone::Gone::Uncertain))
+        .map(|(p, l)| (p.to_string(), l["id"].as_str().unwrap_or_default().to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
 pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config: Option<&Value>) -> Result<BitMap> {
-    let lock = read_lock(root)?;
+    let mut lock = read_lock(root)?;
     let discovered = discover(root, ws_config)?;
+    // tracked paths whose directory is gone: moved (the entry goes with the package), deleted (soft-removed, legacy
+    // `bit delete`), or uncertain (left out here, bit.lock keeps it)
+    // (a directory with only what git ignores left in it - a package manager's node_modules - is gone too)
+    let absent = super::gone::absent(root, &lock.keys().collect::<Vec<_>>());
+    let gone_entries: Vec<(String, Value)> = lock.iter().filter(|(p, _)| absent.contains(*p)).map(|(p, l)| (p.clone(), l.clone())).collect();
+    let gone_refs: Vec<(&String, &Value)> = gone_entries.iter().map(|(p, l)| (p, l)).collect();
+    let gone = super::gone::classify(root, &gone_refs, &lock, &discovered, default_scope);
+    for (path, l) in &gone_entries {
+        if let Some(super::gone::Gone::Moved(to)) = gone.get(path) {
+            lock.remove(path);
+            lock.insert(to.clone(), l.clone());
+        }
+    }
+    let restored = restored(scope_path, &lock, &absent);
     let mut entries: BTreeMap<String, BitMapEntry> = BTreeMap::new();
     // ids two tracked paths share (a bit.lock written before ids were kept distinct)
     let mut lock_ids: HashMap<&str, usize> = HashMap::new();
     for l in lock.values() {
         *lock_ids.entry(l["id"].as_str().unwrap_or_default()).or_default() += 1;
     }
+    let on_lane = gone.values().any(|g| *g == super::gone::Gone::Deleted) && read_state(scope_path)?["lane"]["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main");
     for (path, l) in &lock {
-        if !root.join(path).is_dir() {
+        if absent.contains(path) {
+            if gone.get(path) == Some(&super::gone::Gone::Deleted) {
+                if let Some(e) = deleted_entry(path, l, on_lane) {
+                    entries.insert(path.clone(), e);
+                }
+            }
             continue;
         }
         let id = l["id"].as_str().unwrap_or_default();
@@ -1249,6 +1358,13 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         for (k, v) in l.as_object().into_iter().flatten() {
             if !matches!(k.as_str(), "id" | "version" | "exported" | "mainFile") {
                 value.insert(k.clone(), v.clone());
+            }
+        }
+        // back in the repo while its version records its deletion: recovered by the next snap or tag
+        if restored.contains(path) {
+            let config = value.entry("config").or_insert_with(|| json!({}));
+            if let Some(c) = config.as_object_mut().filter(|c| !c.contains_key("teambit.component/remove")) {
+                c.extend(recovered_config().as_object().cloned().unwrap_or_default());
             }
         }
         entries.insert(path.clone(), BitMapEntry { key: name.to_string(), value: Value::Object(value) });
@@ -1313,6 +1429,11 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
 /// The files that persist a `BitMap` in manifest mode: `bit.lock` and the local lane state.
 pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Option<&Value>) -> Result<Vec<(PathBuf, String)>> {
     let discovered = discover(root, ws_config)?;
+    let lock = read_lock(root)?;
+    let mut paths: Vec<&String> = lock.keys().collect();
+    let entry_dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).collect();
+    paths.extend(entry_dirs.iter());
+    let absent = super::gone::absent(root, &paths);
     let mut components = Map::new();
     let mut sorted: Vec<&BitMapEntry> = bitmap.entries.iter().collect();
     sorted.sort_by(|a, b| a.root_dir().cmp(b.root_dir()));
@@ -1350,6 +1471,25 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                             m.shift_remove(ik);
                         }
                     }
+                    // (a package restored while its version records its deletion: derived on every load, as is
+                    // a deletion)
+                    if !absent.contains(e.root_dir()) {
+                        for (dk, dv) in recovered_config().as_object().into_iter().flatten() {
+                            if m.get(dk) == Some(dv) {
+                                m.shift_remove(dk);
+                            }
+                        }
+                    }
+                    // (a package deleted from the repo: its directory being gone says so, not bit.lock)
+                    if absent.contains(e.root_dir()) {
+                        for on_lane in [false, true] {
+                            for (dk, dv) in deleted_config(on_lane).as_object().into_iter().flatten() {
+                                if m.get(dk) == Some(dv) {
+                                    m.shift_remove(dk);
+                                }
+                            }
+                        }
+                    }
                 }
                 if c.as_object().is_some_and(|m| m.is_empty()) {
                     continue;
@@ -1360,6 +1500,20 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
             l.insert(k.clone(), v.clone());
         }
         components.insert(e.root_dir().to_string(), Value::Object(l));
+    }
+    // a tracked package whose directory is gone for a reason git can't vouch for (a sparse checkout, a submodule not
+    // checked out, no git): kept as bit.lock has it - neither deleted nor forgotten
+    let gone: Vec<(&String, &Value)> = lock.iter().filter(|(p, _)| !components.contains_key(p.as_str()) && absent.contains(*p)).collect();
+    if !gone.is_empty() {
+        let default_scope = ws_config.and_then(|c| c["teambit.workspace/workspace"]["defaultScope"].as_str()).map(String::from).or_else(|| bitmap.entries.iter().map(|e| e.default_scope().to_string()).find(|s| !s.is_empty())).unwrap_or_default();
+        let classes = super::gone::classify(root, &gone, &lock, &discovered, &default_scope);
+        let ids: HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
+        for (p, l) in gone {
+            if classes.get(p) == Some(&super::gone::Gone::Uncertain) && !l["id"].as_str().is_some_and(|id| ids.contains(id)) {
+                components.insert(p.clone(), l.clone());
+            }
+        }
+        components.sort_keys();
     }
     // the packages section is install's: kept as is
     let packages = read_lock_value(root)?["packages"].clone();

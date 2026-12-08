@@ -8,6 +8,27 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- In a workspace without a .bitmap (package.json, Cargo, Python or Java packages), a package is clean again after it's
+  tagged. A tag leaves a package name Bit derives from the id out of the Version (0.1.0-alpha.18), but status still
+  compared the package.json name with it, so every tagged package read as `config ~ teambit.pkg/pkg` modified. Each
+  pull request's lane snapped it again, and each merge tagged it again with no change. Status, snap, tag, `ci` and
+  auto-tag now compare the name the same way the tag records it. A version tagged before alpha.18, which recorded
+  the derived name, still compares equal. .bitmap workspaces are unchanged.
+- In a workspace without a .bitmap, a package deleted from the repo after it was exported is now soft-removed, as
+  legacy's `bit delete` does. bit.lock keeps its entry until the removal is recorded. `status` lists it as deleted
+  (`locallySoftRemoved` in `--json`), `impact` counts it as a change, and the next snap or tag records the removal
+  (`teambit.component/remove`), on a pull request's lane and on the merge to main. Export then marks it deleted in
+  its scope, and the pull request's report shows it as deleted. Before, bit.lock dropped the entry silently and the
+  last version stayed live. Only git's evidence counts: the directory had tracked files, git has none of them now,
+  and it isn't in a submodule or ignored. A package git shows moved or renamed (even with a new package name or a
+  bit.lock id of its own) keeps its id at its new path; a move that rewrites every file and changes the package
+  name too is one git can't follow, and reads as a deletion plus a new package. A directory where only what git
+  ignores is left (the node_modules a package manager or a CI cache leaves behind) counts as gone. A sparse checkout, a submodule that isn't checked out, files
+  deleted without git, a copy without git, and a package never exported aren't treated as deleted: bit.lock keeps
+  them, and `status` lists them. A package deleted on a lane and then restored is recovered by the next snap, as
+  legacy's `bit recover` does, and `ci pr` snaps that recovery onto the pull request's lane, so merging the lane
+  doesn't delete it. Switching lanes in such a workspace no longer brings back an older copy of bit.lock's component
+  versions with the lane's installed packages: the versions are the ones the switch checked out.
 - `ci run` on a pull request branch that is behind main no longer snaps, on its existing lane, components the branch
   doesn't change. The switch to the lane checked out main's newer heads of the components the lane doesn't have,
   keeping the branch's older files, so they looked modified: the lane got snaps of the old content, reverting work

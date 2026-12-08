@@ -37,6 +37,8 @@ pub struct Snapped {
     pub files_changed: usize,
     /// snapped/tagged because a dependency was (auto-tag)
     pub auto: bool,
+    /// the version records its deletion (`teambit.component/remove`): export marks it deleted
+    pub removed: bool,
 }
 
 /// How `bitx tag` names the new versions (legacy tag-cmd options).
@@ -647,7 +649,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 previous_version = be.version().to_string();
                 be.value["nextVersion"] = nv.clone();
             }
-            soft.push(Snapped { id: s.id.clone(), hash: String::new(), tag: Some(version), previous: String::new(), previous_version, files_changed: s.file_changes.len(), auto: !explicit_one });
+            soft.push(Snapped { id: s.id.clone(), hash: String::new(), tag: Some(version), previous: String::new(), previous_version, files_changed: s.file_changes.len(), auto: !explicit_one, removed: false });
         }
         ws.write_bitmap(&bitmap)?;
         // manifest mode: the versions written where the packages declare theirs (and the pins on them), as the tag
@@ -1651,7 +1653,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             _ if p.tag.is_some() => bases.get(&p.s.id).map(|v| v.to_string()).unwrap_or_default(),
             _ => String::new(),
         };
-        snapped.push(Snapped { id: p.s.id.clone(), hash: p.hash.clone(), tag: p.tag.clone(), previous, previous_version, files_changed, auto });
+        snapped.push(Snapped { id: p.s.id.clone(), hash: p.hash.clone(), tag: p.tag.clone(), previous, previous_version, files_changed, auto, removed: p.s.pending_delete });
     }
     crate::progress::log(&format!("snap: {} components in {:?} (versions {t_versions:?}, flattened graphs {t_graphs:?})", snapped.len(), t_all.elapsed()));
     // lane + lane history (on a lane); on main the Component head moves

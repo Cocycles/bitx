@@ -1158,7 +1158,13 @@ pub fn from_filesystem(
                 None => eid.clone(),
             });
         }
-        if let Some(clean) = clean_config(cfg) {
+        if let Some(mut clean) = clean_config(cfg) {
+            // (manifest mode: the snap leaves out a package name Bit derives anyway, so the comparison does too -
+            // else every tagged package reads as modified. A Version tagged before that, which recorded the derived
+            // name, still compares equal: the name is the same either way)
+            if eid == "teambit.pkg/pkg" && !ctx.root.join(crate::workspace::BITMAP).exists() && !model_c.extensions.get(eid).is_some_and(|m| m["packageJson"]["name"] == clean["packageJson"]["name"]) {
+                crate::version_builder::drop_derived_package_name(&mut clean, &id);
+            }
             c.extensions.insert(eid.clone(), clean);
         }
     }

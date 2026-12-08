@@ -1963,7 +1963,8 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
     let file_scopes = bit_core::file_remote::remotes_at(&ws.root);
     let versions: Vec<(bit_core::models::ComponentId, String)> = snapped
         .iter()
-        .filter(|s| explicit || (!opts.skip_build && file_scopes.contains_key(&s.id.scope)))
+        // (a deletion has nothing to build)
+        .filter(|s| !s.removed && (explicit || (!opts.skip_build && file_scopes.contains_key(&s.id.scope))))
         .map(|s| (s.id.clone(), s.hash.clone()))
         .collect();
     if versions.is_empty() {
@@ -2150,7 +2151,7 @@ fn print_build_task(st: &Style, t: &bit_core::local_build::TaskRun, loose: bool,
 /// snapped along with them as a count per scope - `bitx log` / `bitx export --dry-run` list them all.
 fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, change: impl Fn(&bit_core::snap::Snapped) -> String) {
     // dependents snapped along change no files (a component whose only change is config shows with them)
-    let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0);
+    let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0 || s.removed);
     let mut counts = vec![format!("{} changed", direct.len())];
     if !auto.is_empty() {
         counts.push(format!("{} dependent{}", auto.len(), if auto.len() == 1 { "" } else { "s" }));
@@ -2159,7 +2160,7 @@ fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snappe
     println!(" {} {}  {}", st.green("✓"), st.bold(title), st.dim(&counts.join(" · ")));
     const SHOWN: usize = 12;
     for s in direct.iter().take(SHOWN) {
-        println!("   {} {}  {}", st.cyan("◆"), s.id, change(s));
+        println!("   {} {}  {}{}", st.cyan("◆"), s.id, change(s), if s.removed { st.dim(" (deleted)") } else { String::new() });
     }
     if direct.len() > SHOWN {
         println!("   {}", st.dim(&format!("… {} more changed", direct.len() - SHOWN)));
@@ -2305,7 +2306,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
                 format!("  {}", st.dim(&n))
             }
         });
-        println!("   {} {}  {} → {}{auto}{}", st.cyan("◆"), s.id, st.dim(&from), version, note.unwrap_or_default());
+        let deleted = if s.removed { st.dim(" (deleted)") } else { String::new() };
+        println!("   {} {}  {} → {}{auto}{deleted}{}", st.cyan("◆"), s.id, st.dim(&from), version, note.unwrap_or_default());
     }
     // manifest mode: the versions went into the manifests too
     if !r.manifests.is_empty() {
