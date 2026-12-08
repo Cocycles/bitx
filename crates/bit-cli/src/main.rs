@@ -2,6 +2,7 @@ use anyhow::Result;
 use bit_core::program::BIT;
 
 mod agents_view;
+mod api_refresh;
 mod background;
 mod ci_cmds;
 mod clone_cmds;

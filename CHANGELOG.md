@@ -19,7 +19,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   merge also takes the keywords of every commit merged since the last commit-back (those that changed the
   workspace): GitHub cancels a pending run when a newer one queues for the same branch, and that merge's keyword was
   lost with its run. The commit-back is told by its content (a `[skip ci]` commit changing only `.bitmap` / bit.lock
-  and lockfiles), not its author; with `--no-bitmap-commit` or `--skip-push`, or when none is found in the history
+  and lockfiles), not its author; with `--no-bitmap-commit` or `--skip-push`, in a workspace releasing through the
+  release pull request (which commits nothing back, and bumps by API change), or when none is found in the history
   the checkout has, only the merged commit counts. A keyword in a merge that tagged nothing (and so made no
   commit-back) carries into the next release. The `ci init` GitHub workflow's comment no longer claims runs are
   never cancelled.
@@ -38,7 +39,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   says (below 1.0 a feature is a patch: "1 feature (patch, 0.x)"); the changes' own scope is labelled "your scope", as
   `impact` says, not "their scope"; a branch that changes no component says so instead of "the lane already has this
   pull request's changes".
-- The `ci init` GitHub workflow (template v3) runs once per change, as legacy's template does: pushes trigger it on
+- The `ci init` GitHub workflow (template v4) runs once per change, as legacy's template does: pushes trigger it on
   the default branch only (merges), and a pull request's branch through its `pull_request` events. A push to a
   branch without a pull request no longer runs anything and gets no lane. The `edited` event is no longer a trigger
   (it only updates change requests, which are opt-in). Workflows from an older `ci init` without the
@@ -48,6 +49,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `NODE_OPTIONS` (`~/.bitx/node/no-punycode-warning.cjs`) drops that warning only, on every Node version; every
   other warning still shows.
 
+- On macOS and Linux, `status` no longer waits for the workspace's TypeScript. A changed component's API verdict
+  ("+ api feature", "⚠ breaking") comes from the cache of TypeScript's verdicts when nothing that decides it changed
+  since, else from the syntax check, marked "(checking types…)" while TypeScript judges it in a detached background process for the
+  next status. On a large workspace an edit to an exported function made every status take tens of seconds. The
+  background check writes only that cache, doesn't start a second copy while one runs, and never runs in CI (`CI`
+  or a CI provider's own variable) or under `BITX_NO_BACKGROUND=1`. In `--json`, a verdict TypeScript hasn't checked
+  yet keeps syntax's value (often `"review"`, and always so in CI unless the cache already has the verdict), and its
+  `api` object gains `"typesChecked": false`; the existing fields are unchanged. `tag`, `snap`, `ci`, `api --diff`
+  and `impact` still run TypeScript, so bumps are unchanged. `BITX_STATUS_LIVE` no longer applies there: `status`
+  prints once, with its verdicts. On Windows, `status` is unchanged: it still runs TypeScript itself.
 - `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
   so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
   login. Before, `whoami` still reported you as logged in right after `logout`.
@@ -117,6 +128,48 @@ version this file doesn't describe, and the section becomes the GitHub release's
   stopped), a component whose previous version recorded exactly that env keeps that version's build plan (said),
   and any other - a new component, a changed env - refuses the snap ("env X couldn't be loaded offline … connect and
   retry"), as legacy fails to load the env.
+
+### Added
+
+- `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
+  `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
+  repository builds). The component is written as the repository writes its others and where it keeps them,
+  registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
+- `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
+  `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
+- **Release pull request** (`ci run --release-mode pr`, or `teambit.git/ci.release: "pr"`; manifest mode only): a
+  merge to the default branch tags nothing and pushes nothing to it. CI keeps one pull request from `bitx/release`
+  (`teambit.git/ci.releaseBranch`, never the default branch) with the next versions - each component's bump from its
+  API change since its last release, its dependents patched - written in `bit.lock` and the manifests, and a table
+  of them with their API changes; every merge regenerates it (pushed `--force-with-lease`). Merging it tags exactly
+  those versions, builds with `--build`, exports and archives the merged lane. Nothing is left to release: an open
+  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `bitx ci init` writes `--release-mode pr` into a
+  manifest-mode workspace's CI file (GitHub: allow Actions to create pull requests); a CI file written before keeps
+  releasing on merge until `bitx ci init` runs again (which switches a manifest-mode repository's to the release
+  pull request), as does every `.bitmap` workspace. The CI templates are version 3: `ci init` upgrades an
+  unedited earlier block, and `ci init --check` reports it as outdated.
+  (Known gap: a dependent's own API-driven bump isn't applied in the release pull request - it's patched.)
+- `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
+  request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
+  bitx in CI before it exports.
+
+### Changed
+
+- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`, with
+  `--increment-by`) and writes them into the manifests, so a release pull request shows its numbers. In manifest mode
+  `tag` settles a soft tag whose version is already released (the lock wasn't committed back after its release)
+  instead of tagging it again; a `.bitmap` workspace's soft tags are legacy's.
+- `ci run --build` in manifest mode builds once: its verify step only checks the status, and the build pipeline
+  before the export builds and tests what the run exports (it built everything twice before). With `--skip-tests`,
+  in a `.bitmap` workspace, or when the run snaps nothing, verify builds and tests as before.
+- `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
+  out from their versions) and build it once, with the repository's feature set and target directory: its compiled
+  dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
+  unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
+  bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
+- `test` and `ci verify` run the repository's own test command when its root manifest declares one
+  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml) and every component of
+  that language is tested; `bitx test <id>`, or the changed components and their dependents, run their own tests.
 
 ## [0.1.0-alpha.18] - 2026-12-06
 

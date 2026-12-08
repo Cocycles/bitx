@@ -924,6 +924,7 @@ fn marker_atom(t: &[MarkerToken], at: &mut usize, env: &MarkerEnv, extras: &[Str
 /// The packages of `graphs` an install for `env` needs, as uv installs from its lock: from each graph's root (the
 /// component - its dependencies, every optional one and every dependency group, for its build and tests), following
 /// only edges whose markers hold, a package's optional dependencies only for the extras asked of it.
+#[cfg(test)]
 fn reachable_packages(graphs: &[serde_json::Value], env: &MarkerEnv) -> std::collections::HashSet<String> {
     reachable(graphs, env, true)
 }

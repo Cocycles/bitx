@@ -51,6 +51,8 @@ fn an_added_optional_prop_is_compatible_in_api_diff_and_status() {
     assert!(diff.contains("judged by the workspace's TypeScript") || diff.contains("checked by the workspace's TypeScript"), "{diff}");
     assert!(diff.contains("compatible · patch"), "{diff}");
     assert!(!diff.contains("review ·") && !diff.contains("breaking"), "{diff}");
+    // status shows syntax's verdict and judges it in the background; then api --diff's verdict, from the cache
+    h.judge_status_api();
     let status = h.bit("status");
     assert!(status.contains("card"), "{status}");
     assert!(!status.contains("api review") && !status.contains("breaking"), "status gives api --diff's verdict: {status}");
@@ -70,6 +72,7 @@ fn an_incompatible_type_change_is_breaking_in_api_diff_and_status() {
     assert!(syntax.contains("review"), "{syntax}");
     let diff = h.bit("api --diff");
     assert!(diff.contains("breaking · major"), "{diff}");
+    h.judge_status_api();
     let status = h.bit("status");
     assert!(status.contains("⚠ breaking"), "{status}");
 }
