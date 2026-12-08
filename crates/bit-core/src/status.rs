@@ -256,6 +256,22 @@ impl StatusReport {
         self.with_judged_api_live(ws, &mut |_, _| {})
     }
 
+    /// `with_api`, with the verdicts TypeScript gave an earlier run where nothing that decides them changed since (the
+    /// cache `with_judged_api` and `refine_reviews_for_cache` write), and syntax's for the rest - never running
+    /// TypeScript. Returns the components whose verdicts are syntax's pending TypeScript (`refine_reviews_cached`):
+    /// what `bitx status` judges behind itself, for the next run.
+    pub fn with_cached_api(self, ws: &Workspace) -> (Self, std::collections::BTreeSet<ComponentId>) {
+        let mut me = self.with_api(ws);
+        let mut pending = std::collections::BTreeSet::new();
+        if let Some(api) = me.api.take() {
+            let mut list: Vec<(ComponentId, Option<Vec<crate::api::ApiChange>>)> = api.into_iter().map(|(id, c)| (id, Some(c))).collect();
+            let pass = crate::api::refine_reviews_cached(ws, &mut list);
+            pending = list.iter().filter(|(id, _)| pass.pending.contains(&id.to_string())).map(|(id, _)| id.clone()).collect();
+            me.api = Some(list.into_iter().filter_map(|(id, c)| c.map(|c| (id, c))).collect());
+        }
+        (me, pending)
+    }
+
     /// `with_judged_api`, showing the report to `before_judging` once the verdicts that are ready are in (the cached
     /// ones, and syntax's where it settles them) and before TypeScript judges the rest - with the components it's
     /// about to judge, whose verdicts are syntax's until then. Not called when there's nothing to judge. The report

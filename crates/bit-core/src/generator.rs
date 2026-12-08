@@ -191,7 +191,44 @@ fn infos(v: &Value) -> Vec<TemplateInfo> {
 
 /// The component templates of the workspace (legacy listTemplates): the configured envs', else the core
 /// aspects'; `aspect` keeps one aspect's. Outside a workspace: the workspace starters (`bitx new`).
+/// The core envs' templates (Python, Rust, Java), built into bitx: grouped under their env.
+fn core_templates(aspect: Option<&str>) -> Vec<TemplateInfo> {
+    crate::core_templates::TEMPLATES
+        .iter()
+        .map(|t| {
+            let env = crate::core_envs::env_id(t.toolchain);
+            let title = match t.toolchain {
+                crate::toolchain::Toolchain::Python => "Python",
+                crate::toolchain::Toolchain::Cargo => "Rust",
+                crate::toolchain::Toolchain::Java => "Java",
+            };
+            TemplateInfo { aspect_id: env.clone(), title: Some(title.into()), name: t.name.into(), description: t.description.into(), hidden: false, env: Some(env), install_missing_dependencies: None }
+        })
+        .filter(|t| aspect.is_none_or(|a| t.aspect_id == a))
+        .collect()
+}
+
 pub fn templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<TemplateInfo>> {
+    // the JavaScript envs' templates (Bit's runtime generators), then the core envs' (bitx's own: listed even when
+    // the runtime can't be had)
+    let js = js_templates(ws, aspect);
+    // (component templates: in a workspace only - outside one, `templates` lists the starters, as legacy's)
+    let core = if ws.is_some() { core_templates(aspect) } else { Vec::new() };
+    match js {
+        Ok(mut list) => {
+            list.extend(core);
+            Ok(list)
+        }
+        // (the core envs' templates still listed - said why the JavaScript ones aren't)
+        Err(e) if !core.is_empty() => {
+            eprintln!(" ⚠ the JavaScript envs' templates aren't listed: {}", format!("{e:#}").lines().next().unwrap_or_default());
+            Ok(core)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn js_templates(ws: Option<&Workspace>, aspect: Option<&str>) -> Result<Vec<TemplateInfo>> {
     let runtime = crate::ui::runtime::generators()?;
     let Some(ws) = ws else {
         // (legacy lists every starter here, `--aspect` or not: outside a workspace it has no host to load an env's)
@@ -305,10 +342,20 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     if let Some(scope) = opts.scope.as_deref() {
         crate::models::ensure_valid_scope_name(scope)?;
     }
-    let remote = crate::remote::Remote::new();
-    let runtime = crate::ui::runtime::generators()?;
-    // the template: from the configured envs first, else the core aspects (legacy getComponentTemplate)
+    // a core env's template (Python, Rust, Java): written by bitx itself, no runtime - after the workspace envs' own
+    // templates (an env's template of the same name is the one asked for), before the core aspects'
+    let built_in = crate::core_templates::find(template).filter(|t| opts.aspect.as_deref().is_none_or(|a| a == crate::core_envs::env_id(t.toolchain)));
     let from_envs = sources(ws)?;
+    if let Some(t) = built_in.filter(|_| from_envs.is_empty()) {
+        return create_core(ws, t, names, opts);
+    }
+    let remote = crate::remote::Remote::new();
+    let runtime = match crate::ui::runtime::generators() {
+        Ok(r) => r,
+        Err(_) if built_in.is_some() => return create_core(ws, built_in.unwrap(), names, opts),
+        Err(e) => return Err(e),
+    };
+    // the template: from the configured envs first, else the core aspects (legacy getComponentTemplate)
     let mut source = json!({ "kind": "core" });
     let mut info = None;
     if !from_envs.is_empty() {
@@ -320,6 +367,9 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
         }
     }
     if info.is_none() {
+        if let Some(t) = built_in {
+            return create_core(ws, t, names, opts);
+        }
         let core = infos(&run_host(json!({ "mode": "list", "runtime": runtime, "sources": [{ "kind": "core" }] }))?);
         info = core.into_iter().find(|t| t.name == template && opts.aspect.as_deref().is_none_or(|a| aspect_matches(&t.aspect_id, a)));
     }
@@ -487,6 +537,71 @@ pub fn create(ws: &Workspace, template: &str, names: &[String], opts: &CreateOpt
     }
     let dependencies = tpl["dependencies"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect();
     Ok(CreateReport { created, dependencies, workspace_declared })
+}
+
+/// `bitx create` from a core env's template: each component's files written as the repository writes its others,
+/// registered with its language's tool (uv, Cargo, Maven or Gradle) and tracked (`bitx add`, in manifest and bitmap
+/// mode alike); the workspace takes the language when it didn't yet.
+fn create_core(ws: &Workspace, t: &crate::core_templates::CoreTemplate, names: &[String], opts: &CreateOptions) -> Result<CreateReport> {
+    let default_scope = ws.default_scope()?;
+    let env = crate::core_envs::env_id(t.toolchain);
+    if opts.env.as_deref().is_some_and(|e| e.split('@').next() != Some(env.as_str())) {
+        bail!("a {} component's env is {env}: --env doesn't apply to it", t.toolchain.language());
+    }
+    // the workspace takes the language (Python and Java are opt-in: `languages` in workspace.jsonc)
+    if !crate::toolchain::enabled(&ws.root, t.toolchain) {
+        let file = ws.root.join(crate::workspace::WORKSPACE_JSONC);
+        let src = std::fs::read_to_string(&file)?;
+        let mut langs = crate::toolchain::languages(&ws.root).unwrap_or_default();
+        langs.push(t.toolchain.name().to_string());
+        std::fs::write(&file, crate::workspace::jsonc::set_value(&src, &["teambit.workspace/workspace", "languages"], &json!(langs))?)?;
+    }
+    let mut created = Vec::new();
+    for raw in names {
+        let (scope, name) = split_scope(raw);
+        let scope = scope.or_else(|| opts.scope.clone()).or_else(|| default_scope.clone()).ok_or_else(|| anyhow!("failed finding defaultScope: pass --scope"))?;
+        let name = match &opts.namespace {
+            Some(ns) => format!("{}/{name}", ns.trim_matches('/')),
+            None => name,
+        };
+        let id = ComponentId { scope, name };
+        let n = crate::core_templates::Names::of(&id.name).in_scope(&id.scope);
+        let dir = match opts.path.as_deref() {
+            Some(_) => component_path(ws, &id, opts.path.as_deref(), names.len())?,
+            None => crate::core_templates::preferred_dir(&ws.root, t.toolchain, &n.package).map(Ok).unwrap_or_else(|| component_path(ws, &id, None, names.len()))?,
+        };
+        if !opts.force && ws.root.join(&dir).exists() {
+            bail!("unable to create a component at \"{dir}\", this path already exists, please use \"--path\" to create the component in a different path");
+        }
+        // (Java: the root build its modules build through, when the workspace has none yet)
+        if t.toolchain == crate::toolchain::Toolchain::Java {
+            let ws_name = ws.root.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "workspace".into());
+            crate::core_templates::ensure_java_root(&ws.root, &id.scope, &ws_name)?;
+        }
+        let files = crate::core_templates::files(&ws.root, t, &n, &dir);
+        let base = ws.root.join(&dir);
+        for (rel, content) in &files {
+            let p = base.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&p, content)?;
+        }
+        crate::core_templates::register(&ws.root, t.toolchain, &dir)?;
+        let main = files.first().map(|(p, _)| p.clone());
+        let added = crate::add::add(ws, &crate::add::AddOptions { paths: vec![dir.clone()], cwd: ws.root.clone(), id: Some(id.name.clone()), main, scope: Some(id.scope.clone()), ..Default::default() });
+        let added = match added {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&base);
+                return Err(e);
+            }
+        };
+        let root_dir = added.first().map(|a| a.root_dir.clone()).unwrap_or_else(|| dir.clone());
+        created.push(Created { id: id.to_string(), dir: root_dir, files: files.len(), env: Some(env.clone()), env_set_by: "template", package: n.package.clone() });
+    }
+    // (a core env's component registers with its language's tool: no npm workspace declared for it)
+    Ok(CreateReport { created, dependencies: Vec::new(), workspace_declared: None })
 }
 
 #[derive(Default)]

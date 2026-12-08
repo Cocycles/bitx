@@ -6105,7 +6105,7 @@ pub fn dependent_changes(ws: &crate::workspace::Workspace, seeds: Option<&HashSe
         return Default::default();
     }
     crate::progress::log(&format!("api types: comparing {} dependent(s) through their changed dependencies", list.len()));
-    let pass = refine(ws, &mut list, true, &mut |_, _| {});
+    let pass = refine(ws, &mut list, true, Judge::Run, &mut |_, _| {});
     crate::progress::log("api types: dependents compared");
     if debug_enabled() {
         debug_record("dependents", &(list.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>(), &pass));
@@ -6153,6 +6153,10 @@ pub struct TypesPass {
     /// components TypeScript failed on (their changes keep syntax's verdicts, in `partial` too): not cached
     #[serde(skip)]
     pub failed: std::collections::BTreeSet<String>,
+    /// `refine_reviews_cached`: the components with a change to review the cache had no TypeScript verdict for - their
+    /// verdicts are syntax's until TypeScript judges them (`refine_reviews_for_cache`)
+    #[serde(skip)]
+    pub pending: std::collections::BTreeSet<String>,
     /// the API changes couldn't be worked out at all (status failed, a version couldn't be read): what was found is
     /// nothing, and that isn't "no API change" - a tag or merge bumping by the API stops, a report says it
     #[serde(rename = "apiError", skip_serializing_if = "Option::is_none")]
@@ -6179,7 +6183,7 @@ fn tsconfig_above(root: &Path, dir: &Path) -> Option<PathBuf> {
 /// exports left to inference compared through the types TypeScript infers for them. Needs node and the workspace
 /// installed; without them the syntax verdicts stand, and the pass says why. What `bitx api --diff` runs.
 pub fn refine_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    let pass = refine(ws, changes, true, &mut |_, _| {});
+    let pass = refine(ws, changes, true, Judge::Run, &mut |_, _| {});
     if debug_enabled() {
         debug_record("typescript", &(changes.iter().map(|(id, c)| (id.to_string(), c)).collect::<Vec<_>>(), &pass));
     }
@@ -6190,8 +6194,37 @@ pub fn refine_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(
 /// the components that have one (no inferred exports probed: a component whose syntax verdict is settled costs
 /// nothing), and from the cache when nothing that decides them changed since the last run.
 pub fn refine_reviews_with_typescript(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
-    refine(ws, changes, false, &mut |_, _| {})
+    refine(ws, changes, false, Judge::Run, &mut |_, _| {})
 }
+
+/// `refine_reviews_with_typescript` without TypeScript: the verdicts the cache has (an earlier run judged them, nothing
+/// that decides them changed since), syntax's for the rest - those components in the pass's `pending`, for
+/// `refine_reviews_for_cache` to judge behind the command. What `bitx status` shows: it never waits for TypeScript.
+pub fn refine_reviews_cached(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
+    refine(ws, changes, false, Judge::CachedOnly, &mut |_, _| {})
+}
+
+/// `refine_reviews_with_typescript`, for the cache: what `refine_reviews_cached` left pending judged and cached - and
+/// what TypeScript couldn't judge (it failed, timed out, a version couldn't be written) marked as tried, so the next
+/// status doesn't start it again on the same workspace state.
+pub fn refine_reviews_for_cache(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
+    refine(ws, changes, false, Judge::Refresh, &mut |_, _| {})
+}
+
+/// How `refine` gets the verdicts it has no cached one for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Judge {
+    /// the workspace's TypeScript judges them
+    Run,
+    /// not at all: syntax's stand, the components listed as pending
+    CachedOnly,
+    /// TypeScript judges them, and what it couldn't is marked as tried (`TRIED_DIR`)
+    Refresh,
+}
+
+/// Under the cached verdicts' directory: the keys TypeScript was run for in the background and couldn't judge - not
+/// pending for `refine_reviews_cached` (a status doesn't restart a run that fails), still judged by a tag.
+const TRIED_DIR: &str = "tried";
 
 /// The verdicts as they stand before TypeScript runs, and the components it's about to judge (`refine_reviews_live`).
 pub type BeforeJudging<'a> = dyn FnMut(&std::collections::BTreeMap<crate::models::ComponentId, Vec<ApiChange>>, &std::collections::BTreeSet<crate::models::ComponentId>) + 'a;
@@ -6201,7 +6234,7 @@ pub type BeforeJudging<'a> = dyn FnMut(&std::collections::BTreeMap<crate::models
 /// TypeScript is about to judge: what a terminal shows while it runs. Not called when there's nothing to judge. The
 /// verdicts it ends with are `refine_reviews_with_typescript`'s.
 pub fn refine_reviews_live(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], before_judging: &mut BeforeJudging) -> TypesPass {
-    refine(ws, changes, false, before_judging)
+    refine(ws, changes, false, Judge::Run, before_judging)
 }
 
 /// What a component's TypeScript verdicts were, cached under `<scope>/cache/api-types/`.
@@ -6438,7 +6471,7 @@ fn write_old_trees(repo: &crate::repo::Repository, packages: &WorkspacePackages,
         .collect()
 }
 
-fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, before_judging: &mut BeforeJudging) -> TypesPass {
+fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)], probes: bool, judge: Judge, before_judging: &mut BeforeJudging) -> TypesPass {
     if changes.iter().all(|(_, c)| c.is_none()) {
         return TypesPass::default();
     }
@@ -6536,6 +6569,10 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
             hits.insert(id.to_string(), entry);
             continue;
         }
+        // (a background run that couldn't judge it: syntax's verdict stands for status, not tried again)
+        if judge == Judge::CachedOnly && !crate::workspace::stat_cache::no_cache() && judged_dir.join(TRIED_DIR).join(&key).is_file() {
+            continue;
+        }
         keys.push((id.to_string(), key, list.clone()));
         todo.push(Todo { id, e, list, new_dir, now, deps, v });
     }
@@ -6548,6 +6585,13 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
             })
             .collect();
         let judging: std::collections::BTreeSet<crate::models::ComponentId> = todo.iter().map(|t| t.id.clone()).collect();
+        if judge == Judge::CachedOnly {
+            // no TypeScript: the cached verdicts in, syntax's for the rest - which are pending
+            crate::progress::log(&format!("api types: {} from the cache, {} pending TypeScript (not run here)", hits.len(), judging.len()));
+            let pending = judging.iter().map(|i| i.to_string()).collect();
+            drop(todo);
+            return TypesPass { pending, ..cached_pass(hits, TypesPass::default(), changes) };
+        }
         before_judging(&standing, &judging);
     }
     // each one's current API (read in parallel: a parse of its files each) and the changed workspace packages its old
@@ -6611,8 +6655,26 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
     crate::progress::log(&format!("api types: TypeScript over {n_items} items in {:?} ({} from the cache)", t.elapsed(), hits.len()));
     remove_old_trees(&cache);
     settle_probes(&mut by_id, &mut pass);
+    // (in the background: an edit made while TypeScript read the files isn't cached under the fingerprint taken
+    // before it - the next status sees the new one, and judges it again)
+    let stale = judge == Judge::Refresh && fingerprint.is_some() && ws.bitmap().ok().map(|b| types_fingerprint(ws, &b, probes)) != fingerprint;
+    if stale {
+        crate::progress::log("api types: the workspace changed while TypeScript judged it - its verdicts aren't cached");
+    }
+    if judge == Judge::Refresh && !stale && !crate::workspace::stat_cache::no_cache() {
+        // what couldn't be judged (TypeScript failed or didn't run, a version couldn't be written): tried, for status
+        let tried = judged_dir.join(TRIED_DIR);
+        let judged = pass.ran || (n_items == 0 && pass.skipped.is_none());
+        for (id, key, _) in &keys {
+            if !judged || pass.failed.contains(id) || unwritten.contains_key(id) {
+                let _ = std::fs::create_dir_all(&tried);
+                let _ = std::fs::write(tried.join(key), b"");
+            }
+        }
+        prune_judged(&tried);
+    }
     // what this run judged, for the next one (not when TypeScript failed: the next run tries again)
-    if pass.ran || (n_items == 0 && pass.skipped.is_none()) {
+    if !stale && (pass.ran || (n_items == 0 && pass.skipped.is_none())) {
         // (not a component TypeScript failed on, or one read in part: the next run tries again)
         for (id, key, original) in keys.into_iter().filter(|(id, _, _)| !pass.failed.contains(id) && !unwritten.contains_key(id)) {
             let entry = JudgedEntry {
@@ -6631,6 +6693,16 @@ fn refine(ws: &crate::workspace::Workspace, changes: &mut [(crate::models::Compo
         pass.uncompared.extend(not_installed);
         pass.skipped.get_or_insert_with(|| crate::cmds!("the workspace isn't installed ({BIT} install)").into());
     }
+    apply_judged(hits, pass, by_id, changes)
+}
+
+/// `apply_judged` with only the cached verdicts (`hits`): what `refine` gives without running TypeScript.
+fn cached_pass(hits: std::collections::BTreeMap<String, JudgedEntry>, pass: TypesPass, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
+    apply_judged(hits, pass, std::collections::BTreeMap::new(), changes)
+}
+
+/// The cached verdicts (`hits`) and this run's (`by_id`) given to `changes`, the probes TypeScript didn't settle left out.
+fn apply_judged(hits: std::collections::BTreeMap<String, JudgedEntry>, mut pass: TypesPass, mut by_id: std::collections::BTreeMap<String, Vec<ApiChange>>, changes: &mut [(crate::models::ComponentId, Option<Vec<ApiChange>>)]) -> TypesPass {
     for (id, entry) in hits {
         if !entry.version.is_empty() {
             pass.ran = true;

@@ -1488,7 +1488,7 @@ enum Cmd {
     /// Show workspace component status
     #[command(
         alias = "s",
-        after_help = "Environment:\n  BITX_NO_CACHE=1     don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_STATUS_LIVE=0  in a terminal, print once with the API verdicts instead of adding them when they're ready"
+        after_help = "Environment:\n  BITX_NO_CACHE=1       don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_NO_BACKGROUND=1  macOS, Linux: don't judge the API verdicts the cache lacks with TypeScript in the background (never in CI)\n  BITX_STATUS_LIVE=0    Windows: in a terminal, print once with the API verdicts instead of adding them when they're ready"
     )]
     Status {
         /// output JSON
@@ -2119,6 +2119,9 @@ enum Cmd {
     /// (internal) complete a lean import in the background
     #[command(hide = true, name = "__complete-fetch")]
     InternalCompleteFetch { list: PathBuf },
+    /// (internal) judge and cache the API verdicts `status` showed syntax's for, in the background
+    #[command(hide = true, name = "__api-types-refresh")]
+    InternalApiTypesRefresh,
     /// An IDE's request (the VS Code extension's): one call of legacy's bit-server API, without a server. Prints the
     /// JSON the server responds with; what the call prints along the way goes to stderr
     #[command(hide = true)]
@@ -3005,10 +3008,10 @@ impl Cli {
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None })
             }
-            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes }) => {
+            Cmd::Ci(CiCmd::Run { lane, dry_run, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes, release_mode }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo })
+                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run: dry_run || no_export, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo, release_mode })
             }
             Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
                 use crate::ci_cmds::CiProvider as P;
@@ -3419,6 +3422,7 @@ impl Cli {
             }
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
+            Cmd::InternalApiTypesRefresh => crate::api_refresh::run(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
                 // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
@@ -3700,6 +3704,7 @@ impl Cmd {
                 | Cmd::RunAction { .. }
                 | Cmd::Scope(ScopeCmd::Serve { .. })
                 | Cmd::InternalCompleteFetch { .. }
+                | Cmd::InternalApiTypesRefresh
                 | Cmd::External(_)
         )
     }
@@ -4221,6 +4226,10 @@ pub enum CiCmd {
         /// show what the event would do; a lane update snaps but doesn't export
         #[arg(short, long)]
         dry_run: bool,
+        /// as --dry-run - nothing reaches bit.cloud, no tag, no release pull request - but a pull request still gets
+        /// its comment and check: the impact, and with --build this job's build (a repository trying bitx in CI)
+        #[arg(long, conflicts_with = "dry_run")]
+        no_export: bool,
         /// the result as JSON on stdout (the run's output on stderr)
         #[arg(long)]
         json: bool,
@@ -4271,6 +4280,13 @@ pub enum CiCmd {
         /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
         #[arg(long)]
         create_scopes: bool,
+        /// how a merge to the default branch releases: `pr` keeps a release pull request with the next versions
+        /// (merging it tags and exports; nothing is pushed to the default branch), `on-merge` tags, exports and
+        /// commits the versions back on every merge (legacy's). Default: workspace.jsonc's
+        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init` writes it
+        /// there)
+        #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode)]
+        release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
     /// Writes the CI file that installs @cocycles/bitx and runs its ci run step (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps - the bit.cloud token is the BIT_CLOUD_TOKEN secret
     Init {

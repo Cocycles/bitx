@@ -32,11 +32,13 @@ use crate::pretty::Style;
 mod annotate;
 mod hosts;
 mod init;
+mod release;
 mod report;
 mod run;
 mod token;
 pub use init::{init, InitOptions, Provider as CiProvider};
 pub use report::{parse_duration, parse_fail_on, FailOn, ReportOptions};
+pub use release::{parse_release_mode, ReleaseMode};
 pub use run::{run, RunOptions};
 
 /// The product's name where a pull request shows it: the comment's heading, the check run (and other hosts'
@@ -1136,6 +1138,8 @@ pub fn verify() -> Result<()> {
     // legacy's build pipeline: each component built on its own, and its tests
     section(&st, "🔨 Build Process");
     // (its tests run in the next section, every component's)
+    // (each component built on its own, as CI and Ripple build it: crates, Python projects and Java modules laid out
+    // together in one isolated workspace reusing what the repository compiled; JS components in their capsules)
     crate::remote_cmds::build(&[], None, true, None, None, true, false)?;
     section(&st, "🧪 Tests");
     // every component's tests, like legacy's pipeline (not only the changed ones)
@@ -1248,7 +1252,7 @@ pub fn pr(opts: PrOptions) -> Result<()> {
     let ran = r.is_ok();
     if opts.wait {
         sum.pull = Some(pull_target(&sum));
-        let report_opts = ReportOptions { wait: true, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: opts.simulate, dry_run: opts.dry_run };
+        let report_opts = ReportOptions { wait: true, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: opts.simulate, dry_run: opts.dry_run, no_export: false };
         r = report::report(&st, r, &mut sum, &report_opts);
     }
     // a failed Ripple CI build fails the run after the export: nothing to roll back
@@ -2065,6 +2069,11 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
 
     sum.phase("status");
     verify_status(st, opts.strict)?;
+    // (manifest mode: a soft tag already released - the lock not committed back after it - settled first, so what
+    // `--persist` finds below is what's still to tag)
+    if ws()?.is_manifest_mode() {
+        bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
+    }
     let w = ws()?;
     let soft_tagged = bit_core::status::status(&w)?.components.iter().any(|c| c.soft_tagged);
 

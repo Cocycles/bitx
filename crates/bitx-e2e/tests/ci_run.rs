@@ -925,9 +925,13 @@ struct GitHubApi {
     reqs: Arc<Mutex<Vec<GhReq>>>,
     comments: Arc<Mutex<Vec<Value>>>,
     checks: Arc<Mutex<Vec<Value>>>,
+    /// pull requests opened through the API (the release pull request): number, head, base, title, body, state
+    pulls: Arc<Mutex<Vec<Value>>>,
 }
 
-fn github_answer(comments: &Mutex<Vec<Value>>, checks: &Mutex<Vec<Value>>, r: &GhReq) -> (u16, Value) {
+fn github_answer(comments: &Mutex<Vec<Value>>, checks: &Mutex<Vec<Value>>, pulls: &Mutex<Vec<Value>>, r: &GhReq) -> (u16, Value) {
+    let query = r.path.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    let param = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{k}="))).map(String::from);
     let path = r.path.split('?').next().unwrap_or_default();
     let Some(rest) = path.strip_prefix("/repos/acme/shop/") else { return (404, json!({ "message": "Not Found" })) };
     let parts: Vec<&str> = rest.split('/').collect();
@@ -969,6 +973,29 @@ fn github_answer(comments: &Mutex<Vec<Value>>, checks: &Mutex<Vec<Value>>, r: &G
             }
         }
         ("GET", ["commits", _, "pulls"]) => (200, json!([])),
+        ("GET", ["pulls"]) => {
+            let head = param("head").map(|h| h.split_once(':').map(|(_, b)| b.to_string()).unwrap_or(h));
+            let list: Vec<Value> = pulls.lock().unwrap().iter().filter(|p| p["state"] == "open" && head.as_ref().is_none_or(|h| p["head"] == h.as_str()) && param("base").is_none_or(|b| p["base"] == b.as_str())).cloned().collect();
+            (200, Value::Array(list))
+        }
+        ("POST", ["pulls"]) => {
+            let mut l = pulls.lock().unwrap();
+            let pull = json!({ "number": 40 + l.len() as u64, "head": r.body["head"], "base": r.body["base"], "title": r.body["title"], "body": r.body["body"], "state": "open", "html_url": format!("https://github.com/acme/shop/pull/{}", 40 + l.len()) });
+            l.push(pull.clone());
+            (201, pull)
+        }
+        ("PATCH", ["pulls", n]) => {
+            let mut l = pulls.lock().unwrap();
+            match l.iter_mut().find(|p| p["number"].to_string() == *n) {
+                Some(p) => {
+                    for (k, v) in r.body.as_object().unwrap() {
+                        p[k] = v.clone();
+                    }
+                    (200, p.clone())
+                }
+                None => (404, json!({ "message": "Not Found" })),
+            }
+        }
         _ => (404, json!({ "message": "Not Found" })),
     }
 }
@@ -977,8 +1004,8 @@ impl GitHubApi {
     fn start() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let (reqs, comments, checks) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
-        let (rec, cs, ks) = (reqs.clone(), comments.clone(), checks.clone());
+        let (reqs, comments, checks, pulls) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (rec, cs, ks, ps) = (reqs.clone(), comments.clone(), checks.clone(), pulls.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -999,13 +1026,13 @@ impl GitHubApi {
                 let mut parts = first.split_whitespace();
                 let req = GhReq { method: parts.next().unwrap_or_default().into(), path: parts.next().unwrap_or_default().into(), body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
                 rec.lock().unwrap().push(req.clone());
-                let (status, resp) = github_answer(&cs, &ks, &req);
+                let (status, resp) = github_answer(&cs, &ks, &ps, &req);
                 let resp = resp.to_string();
                 let mut out = stream;
                 let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
             }
         });
-        GitHubApi { url, reqs, comments, checks }
+        GitHubApi { url, reqs, comments, checks, pulls }
     }
 
     fn reqs(&self) -> Vec<GhReq> {
@@ -1023,6 +1050,10 @@ impl GitHubApi {
 
     fn checks(&self) -> Vec<Value> {
         self.checks.lock().unwrap().clone()
+    }
+
+    fn pulls(&self) -> Vec<Value> {
+        self.pulls.lock().unwrap().clone()
     }
 }
 
@@ -1829,4 +1860,176 @@ fn bitbucket_pull_request_reports_and_the_push_to_main_merges() {
     let job = |sha: &str| bitbucket_job(&api, &[("BITBUCKET_BRANCH", "main"), ("BITBUCKET_COMMIT", sha)]);
     merges_on_the_push_to_main(&h, &cloud, "bitbucket", &job);
     assert!(api.count("GET", "/pullrequests") >= 1 && api.count("GET", "/commit/") >= 1, "{:?}", api.reqs());
+}
+
+// ---------------------------------------------------------------- manifest mode: the release pull request
+
+/// A manifest-mode npm workspace (no .bitmap) with a bare origin: `a` and `b` (on `a`), tagged and exported once,
+/// committed and pushed.
+fn manifest_repo() -> Helper {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap() + "\n";
+    h.write("package.json", &pretty(json!({ "name": "root", "private": true, "workspaces": ["packages/*"] })));
+    h.write("packages/a/package.json", &pretty(json!({ "name": "a", "version": "1.0.0", "main": "index.ts" })));
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\n");
+    h.write("packages/b/package.json", &pretty(json!({ "name": "b", "version": "1.0.0", "main": "index.ts", "dependencies": { "a": "^1.0.0" } })));
+    h.write("packages/b/index.ts", "import { add } from 'a';\nexport const b = (): number => add(1, 2);\n");
+    h.write(".gitignore", ".bit/\nnode_modules/\n");
+    let origin = h.root.join("origin.git");
+    Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    git(&h, &["init", "-q", "-b", "main"]);
+    git(&h, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    h.bit("tag -m initial");
+    h.bit("export");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "initial"]);
+    git(&h, &["push", "-q", "-u", "origin", "main"]);
+    git(&h, &["remote", "set-head", "origin", "main"]);
+    h
+}
+
+fn lock_entry(lock: &str, dir: &str) -> Value {
+    let v: Value = serde_json::from_str(&lock[lock.find('{').unwrap()..]).unwrap();
+    v["components"][dir].clone()
+}
+
+/// Manifest mode releases through a release pull request: a merge opens it with the next versions in the files
+/// (nothing tagged, nothing pushed to main); merging it tags exactly those versions and exports, still pushing
+/// nothing to main; the next merge's release pull request carries the lock settled.
+#[test]
+fn manifest_mode_releases_through_a_release_pull_request() {
+    let h = manifest_repo();
+    let initial = lock_entry(&h.read("bit.lock"), "packages/a")["version"].as_str().unwrap().to_string();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let run = |what: &str| {
+        let sha = git(&h, &["rev-parse", "HEAD"]);
+        let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
+        assert!(r.ok, "{what}:\n{}", r.out);
+        eprintln!("==== {what}\n{}", r.out);
+        // each CI job starts from a clean checkout of the pushed commit
+        git(&h, &["reset", "-q", "--hard"]);
+        r.out
+    };
+
+    // a feature merged: new API in a
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport function sub(x: number, y: number): number { return x - y; }\n");
+    git(&h, &["commit", "-q", "-am", "feat: sub"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let merged = git(&h, &["rev-parse", "HEAD"]);
+    let out = run("the feature's merge");
+    assert!(!out.contains("tagged"), "a merge tags nothing:\n{out}");
+    assert_eq!(git(&h, &["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next(), Some(merged.as_str()), "nothing pushed to main:\n{out}");
+    let pulls = gh.pulls();
+    assert_eq!(pulls.len(), 1, "{out}");
+    assert_eq!((pulls[0]["head"].as_str(), pulls[0]["base"].as_str()), (Some("bitx/release"), Some("main")));
+    let next_a = lock_entry(&git(&h, &["show", "origin/bitx/release:bit.lock"]), "packages/a")["nextVersion"]["version"].as_str().unwrap().to_string();
+    let next_b = lock_entry(&git(&h, &["show", "origin/bitx/release:bit.lock"]), "packages/b")["nextVersion"]["version"].as_str().unwrap().to_string();
+    assert_ne!(next_a, initial);
+    assert!(git(&h, &["show", "origin/bitx/release:packages/a/package.json"]).contains(&format!("\"version\": \"{next_a}\"")));
+    assert!(git(&h, &["show", "origin/bitx/release:packages/b/package.json"]).contains(&format!("\"version\": \"{next_b}\"")));
+    let title = pulls[0]["title"].as_str().unwrap();
+    assert!(title.contains(&format!("a {next_a}")) && title.contains(&format!("b {next_b}")), "{title}");
+    eprintln!("==== the release pull request\n{}\n\n{}", pulls[0]["title"].as_str().unwrap(), pulls[0]["body"].as_str().unwrap());
+    assert!(pulls[0]["body"].as_str().unwrap().contains("dependency bumped"), "{}", pulls[0]["body"]);
+
+    // a second merge before releasing: the same pull request, regenerated
+    h.write("packages/a/README.md", "# a\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "docs: a readme"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = run("the second merge");
+    assert_eq!(gh.pulls().len(), 1, "one release pull request:\n{out}");
+    assert!(out.contains("pull request #40 updated"), "{out}");
+
+    // merging the release pull request releases exactly its versions
+    git(&h, &["fetch", "-q", "origin"]);
+    git(&h, &["merge", "-q", "--no-ff", "-m", "release (#40)", "origin/bitx/release"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let release = git(&h, &["rev-parse", "HEAD"]);
+    let out = run("the release pull request's merge");
+    assert!(out.contains("tagged 2 components"), "{out}");
+    assert!(out.contains(&format!("a@{next_a}")) && out.contains(&format!("b@{next_b}")), "{out}");
+    assert!(out.contains("exported 2 components"), "{out}");
+    assert_eq!(git(&h, &["ls-remote", "origin", "refs/heads/main"]).split_whitespace().next(), Some(release.as_str()), "nothing pushed to main:\n{out}");
+    assert_eq!(gh.pulls()[0]["state"], "closed", "nothing left to release closes it:\n{out}");
+
+    // a rerun of the same push releases nothing twice
+    let out = run("the rerun");
+    assert!(!out.contains("tagged"), "{out}");
+    assert!(out.contains("2 soft tag(s) already released"), "{out}");
+
+    // a developer who pulled the release: a local tag settles the released soft tags, tagging nothing again
+    let local = h.bit("tag -m again");
+    assert!(!local.contains(&format!("a@{next_a}")) && !local.contains("→ "), "{local}");
+    git(&h, &["reset", "-q", "--hard"]);
+
+    // the next merge: its release pull request carries the lock settled (a's released version, no soft tag)
+    h.write("packages/b/index.ts", "import { add, sub } from 'a';\nexport const b = (): number => add(1, 2);\nexport const c = (): number => sub(3, 2);\n");
+    git(&h, &["commit", "-q", "-am", "feat: c"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = run("the next merge");
+    git(&h, &["fetch", "-q", "origin"]);
+    let lock = git(&h, &["show", "origin/bitx/release:bit.lock"]);
+    assert_eq!(lock_entry(&lock, "packages/a")["version"], next_a.as_str(), "{lock}\n{out}");
+    assert!(lock_entry(&lock, "packages/a")["nextVersion"].is_null(), "{lock}");
+    assert!(lock_entry(&lock, "packages/b")["nextVersion"]["version"].is_string(), "{lock}");
+    assert_eq!(gh.pulls().len(), 2, "a new release pull request:\n{out}");
+}
+
+/// `--release-mode on-merge` in manifest mode: legacy's merge (tag, export, commit back) instead of a release PR.
+#[test]
+fn manifest_mode_release_on_merge_tags_and_commits_back() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport const one = 1;\n");
+    git(&h, &["commit", "-q", "-am", "feat: one"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode on-merge", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("tagged") && r.out.contains("pushed to main"), "{}", r.out);
+    assert!(gh.pulls().is_empty(), "{}", r.out);
+}
+
+/// `--no-export`: a pull request's run exports nothing (no lane on the remote, nothing asked of Ripple CI) but
+/// still posts its comment and check - a repository trying bitx in CI before it exports.
+#[test]
+fn no_export_posts_the_pull_requests_report_and_exports_nothing() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--no-export");
+    assert!(r.ok, "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "nothing exported:\n{}", r.out);
+    assert_eq!(gh.comments().len(), 1, "{}", r.out);
+    assert_eq!(gh.checks().len(), 1, "{}", r.out);
+    assert_ne!(gh.checks()[0]["conclusion"], "failure", "{:?}", gh.checks());
+    assert_eq!(cloud.count("getJob") + cloud.count("listJobs"), 0, "Ripple CI isn't asked:\n{}", r.out);
+}
+
+/// The release pull request is manifest mode's: a `.bitmap` workspace asking for it (its soft tags record release
+/// types, not versions) is refused - it releases on merge; and its branch is never the default branch.
+#[test]
+fn the_release_pull_request_refuses_a_bitmap_workspace_and_the_default_branch() {
+    let h = repo(true);
+    change(&h, "direct");
+    git(&h, &["commit", "-q", "-am", "fix: straight to main"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(!r.ok && r.out.contains("needs a manifest-mode workspace"), "{}", r.out);
+    assert!(gh.pulls().is_empty(), "{}", r.out);
+    let m = manifest_repo();
+    let ws = m.read("workspace.jsonc");
+    m.write("workspace.jsonc", &ws.replacen("{", "{\n  \"teambit.git/ci\": { \"releaseBranch\": \"main\" },", 1));
+    git(&m, &["commit", "-q", "-am", "chore: the release branch"]);
+    git(&m, &["push", "-q", "origin", "main"]);
+    let sha = git(&m, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&m, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(!r.ok && r.out.contains("is a default branch"), "{}", r.out);
 }

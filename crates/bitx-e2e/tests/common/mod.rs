@@ -46,14 +46,17 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Wait until bitx's detached background work (`refresh-heads` after a switch, `__complete-fetch` after a lane
-/// import) no longer writes the workspace `ws`: it holds `.bit/.bitx-background.lock` while it runs, which bitx's own
-/// commands wait on the same way. Before copying or removing a workspace, which bitx doesn't see.
+/// import, `__api-types-refresh` after a status) no longer writes the workspace `ws`: it holds
+/// `.bit/.bitx-background.lock` (the API verdicts' refresh `.bit/.bitx-api-refresh.lock`) while it runs, which
+/// bitx's own commands wait on the same way. Before copying or removing a workspace, which bitx doesn't see.
 pub fn wait_for_background(ws: &Path) {
-    let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(ws.join(".bit").join(".bitx-background.lock")) else { return };
-    let started = std::time::Instant::now();
-    while let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
-        assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    for lock in [ws.join(".bit").join(".bitx-background.lock"), ws.join(".bit").join(".bitx-api-refresh.lock")] {
+        let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&lock) else { continue };
+        let started = std::time::Instant::now();
+        while let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
@@ -322,6 +325,17 @@ impl Helper {
     /// Wait for bitx's background work in this workspace ([`wait_for_background`]).
     pub fn settle(&self) {
         wait_for_background(&self.ws);
+    }
+
+    /// `bit status` outside CI - the API verdicts the cache lacks judged by the workspace's TypeScript in the background
+    /// (`__api-types-refresh`) - and that judging waited for: the next status shows TypeScript's verdicts. (In CI, as
+    /// the cases run, status shows syntax's and judges nothing.)
+    pub fn judge_status_api(&self) -> Run {
+        let Output { status, stdout, stderr } = self.command("status --log").env_remove("CI").output().unwrap();
+        let r = Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() };
+        assert!(r.ok, "{}", r.out);
+        self.settle();
+        r
     }
 
     /// Keep `v` (a server) running until the case ends.

@@ -3,7 +3,10 @@
 #     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
 #     (the "bitx" comment and check run)
 #   - a pull request's title or description edited: its change request updated
-#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap committed back [skip ci]
+#   - a push to {{default-branch}} (a merge): with a .bitmap, the components tagged and exported, .bitmap committed back
+#     [skip ci]; in manifest mode, the release pull request (bitx/release) updated with the next versions - merging
+#     it tags and exports (it needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull
+#     requests")
 #   - a pull request closed without merging, a branch deleted: its lane archived
 name: Bit
 
@@ -16,8 +19,8 @@ on:
   delete:
 
 permissions:
-  contents: write # the .bitmap commit `bitx ci merge` pushes to {{default-branch}}
-  pull-requests: write # the "bitx" comment on the pull request
+  contents: write # the .bitmap commit pushed to {{default-branch}}, or the release pull request's branch
+  pull-requests: write # the "bitx" comment on the pull request, and the release pull request
   checks: write # the "bitx" check run
 
 concurrency:
@@ -59,7 +62,7 @@ jobs:
           restore-keys: bitx-runtime-${{ runner.os }}-
       - name: bitx ci run
         # --wait: the pull request's "bitx" check waits for the Ripple CI build and fails with it
-        run: bitx ci run --wait
+        run: bitx ci run --wait{{release-flags}}
         env:
           # a bit.cloud access token with write access to the workspace's scopes (the repository secret)
           {{token-env}}: ${{ secrets.{{token-secret}} }}

@@ -31,18 +31,30 @@ fn remove_caches(h: &Helper) {
 }
 
 /// `status --json` and `api --diff --json`: warm (twice: the second all from the caches), with the caches removed,
-/// and under BITX_NO_CACHE=1 - the same each time.
+/// and under BITX_NO_CACHE=1 - the same each time. (status never runs TypeScript: its verdicts are TypeScript's once
+/// the background judging cached them - `judge_status_api` - and syntax's before that, as under BITX_NO_CACHE=1.)
 fn assert_consistent(h: &Helper, after: &str) {
     for cmd in ["status --json", "api --diff --json"] {
+        let status = cmd.starts_with("status");
+        if status {
+            h.judge_status_api();
+        }
         let warm = out(h, cmd, &[]);
         let again = out(h, cmd, &[]);
         let bypassed = out(h, cmd, &[("BITX_NO_CACHE", "1")]);
         remove_caches(h);
+        if status {
+            let unjudged = out(h, cmd, &[]);
+            assert_eq!(bypassed, unjudged, "{cmd} after {after}: BITX_NO_CACHE vs not judged yet");
+            h.judge_status_api();
+        }
         let cold = out(h, cmd, &[]);
         let warm_after_cold = out(h, cmd, &[]);
         assert_eq!(warm, cold, "{cmd} after {after}: warm vs cold");
         assert_eq!(again, cold, "{cmd} after {after}: cached vs cold");
-        assert_eq!(bypassed, cold, "{cmd} after {after}: BITX_NO_CACHE vs cold");
+        if !status {
+            assert_eq!(bypassed, cold, "{cmd} after {after}: BITX_NO_CACHE vs cold");
+        }
         assert_eq!(warm_after_cold, cold, "{cmd} after {after}: re-warmed vs cold");
     }
 }
@@ -82,6 +94,7 @@ fn cached_status_and_api_diff_match_a_full_recomputation_after_every_kind_of_edi
     assert_consistent(&h, "a source change");
     // an API change: TypeScript judges it
     h.write("comps/card/index.ts", &CARD.replace("title?: string", "title: number"));
+    h.judge_status_api();
     let status = h.status();
     assert!(status["modifiedDetails"].to_string().contains("(TypeScript)"), "the API change is judged: {status}");
     assert_consistent(&h, "an API-changing edit");

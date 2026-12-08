@@ -47,10 +47,10 @@ fn step<'a>(job: &'a Yaml, uses: &str) -> &'a Yaml {
 
 /// What the GitHub template renders to for a default branch and a workspace prefix (the expected block).
 fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
-    include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN")
+    include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN").replace("{{release-flags}}", "")
 }
 
-const START: &str = "# >>> bitx ci (managed, template v2) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v3) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -492,13 +492,13 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     assert!(out.contains(".gitlab-ci.yml is up to date"), "{out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v2)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v3)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
     // (reported, not a failure: an older block keeps working)
     let out = h.bit("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v2") && out.contains("keeps working"), "{out}");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v3") && out.contains("keeps working"), "{out}");
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v2)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v2)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v3)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v3)"), "{out}");
     let upgraded = h.read(".gitlab-ci.yml");
     assert_eq!(upgraded, current.clone() + "late:\n  script: [make late]\n", "upgraded where it is, the rest untouched");
     h.bit("ci init --check");
@@ -563,4 +563,19 @@ fn migrate_replaces_a_legacy_gitlab_job_inside_the_pipeline() {
     assert!(y["bit-export"].is_badvalue() && y["bit"]["stage"].as_str() == Some("release"), "{text}");
     let out = h.bit("ci init --check");
     assert!(out.contains("up to date"), "{out}");
+}
+
+/// A manifest-mode workspace's CI file opts its merges into the release pull request (`--release-mode pr`); a
+/// `.bitmap` one's releases on merge, as before.
+#[test]
+fn a_manifest_mode_workspace_releases_through_a_release_pull_request() {
+    let h = Helper::new();
+    repo_at(&h, &h.ws, "main");
+    h.bit("ci init --github");
+    assert!(!fs::read_to_string(h.ws.join(WORKFLOW)).unwrap().contains("--release-mode"), ".bitmap: on merge");
+    let m = Helper::new();
+    m.remove(".bitmap");
+    repo_at(&m, &m.ws, "main");
+    m.bit("ci init --github");
+    assert!(fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("bitx ci run --wait --release-mode pr"));
 }
