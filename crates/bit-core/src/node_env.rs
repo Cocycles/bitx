@@ -82,11 +82,21 @@ fn punycode_preload() -> Option<String> {
         std::fs::create_dir_all(path.parent()?).ok()?;
         // (another bitx may write it at the same time: written aside, then moved in place)
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&tmp, PUNYCODE_PRELOAD).ok()?;
-        std::fs::rename(&tmp, &path).ok()?;
+        if std::fs::write(&tmp, PUNYCODE_PRELOAD).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
     }
-    let p = path.to_string_lossy().to_string();
-    Some(if p.contains(' ') { format!("--require \"{p}\"") } else { format!("--require {p}") })
+    Some(require_option(&path.to_string_lossy()))
+}
+
+/// `--require <path>` as `NODE_OPTIONS` reads it: a path with a space or a quote quoted, and inside the quotes `\`
+/// and `"` escaped (Node's parser reads a backslash there as an escape: a Windows path would lose its separators).
+fn require_option(path: &str) -> String {
+    if !path.contains([' ', '"', '\'']) {
+        return format!("--require {path}");
+    }
+    format!("--require \"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// `NODE_OPTIONS` with the preload (`preload`'s option) after the caller's own, unless it's there already (a bitx
@@ -151,6 +161,30 @@ mod tests {
         assert_eq!(without_punycode_warning(Some("--require /h/.bitx/node/no-punycode-warning.cjs"), &preload), None);
         assert_eq!(without_punycode_warning(Some("--trace-deprecation"), &preload), None);
         assert_eq!(without_punycode_warning(None, &|| None), None);
+    }
+
+    #[test]
+    fn a_preload_path_with_a_space_or_a_quote_is_quoted_and_escaped() {
+        assert_eq!(require_option("/home/dev/.bitx/node/p.cjs"), "--require /home/dev/.bitx/node/p.cjs");
+        // a Windows path needs no quoting without a space: NODE_OPTIONS reads its backslashes as they are
+        assert_eq!(require_option(r"C:\Users\dev\.bitx\node\p.cjs"), r"--require C:\Users\dev\.bitx\node\p.cjs");
+        assert_eq!(require_option(r"C:\Users\John Doe\.bitx\node\p.cjs"), r#"--require "C:\\Users\\John Doe\\.bitx\\node\\p.cjs""#);
+        assert_eq!(require_option(r#"/home/a"b c/p.cjs"#), r#"--require "/home/a\"b c/p.cjs""#);
+    }
+
+    /// Node reads the quoted, escaped option back as the path it was (Windows-style separators and a space).
+    #[test]
+    fn node_reads_the_escaped_option_back() {
+        let Some(node) = crate::platform::which("node") else { return };
+        let dir = std::env::temp_dir().join(format!("bitx punycode {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preload = dir.join("p\"q.cjs");
+        if std::fs::write(&preload, "process.stdout.write('loaded');").is_err() {
+            return;
+        }
+        let out = std::process::Command::new(node).env("NODE_OPTIONS", require_option(&preload.to_string_lossy())).args(["-e", ""]).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "loaded", "{}", String::from_utf8_lossy(&out.stderr));
     }
 
     /// Node runs the preload: DEP0040 is gone, any other deprecation still shows.

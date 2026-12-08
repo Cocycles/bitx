@@ -69,7 +69,7 @@ pub struct ComponentStatus {
     /// workspace-detected component deps (runtime, dev, peer, extensions), without versions
     pub fs_component_deps: Vec<ComponentId>,
     /// a component pending import (`import_pending`, its `fs_component_deps` empty): the component deps its files
-    /// import, for `impact`'s dependents only - nothing else reads a component that isn't loaded
+    /// import, for impact views only (`impact`, `ci` reports, the IDE's impact) - not status, tag, build or `test`
     pub pending_import_deps: Vec<ComponentId>,
     pub auto_tag_pending: bool,
     /// env not resolvable (not a workspace component, not core, not installed)

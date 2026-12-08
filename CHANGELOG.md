@@ -18,10 +18,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   merge, a commit-back), the keyword was lost and the release was a patch. When releases commit `.bitmap` back, a
   merge also takes the keywords of every commit merged since the last commit-back (those that changed the
   workspace): GitHub cancels a pending run when a newer one queues for the same branch, and that merge's keyword was
-  lost with its run. The commit-back is told by its content (a `[skip ci]` commit changing only `.bitmap` / bit.lock
-  and lockfiles), not its author; with `--no-bitmap-commit` or `--skip-push`, in a workspace releasing through the
-  release pull request (which commits nothing back, and bumps by API change), or when none is found in the history
-  the checkout has, only the merged commit counts. A keyword in a merge that tagged nothing (and so made no
+  lost with its run. The commit-back is told by its content (the default commit-back message, or a `[skip ci]`
+  commit changing only `.bitmap` / bit.lock and lockfiles), not its author; with `--no-bitmap-commit` or
+  `--skip-push`, in manifest mode (its commit-backs bump the manifests' versions too), in a workspace releasing
+  through the release pull request (which commits nothing back, and bumps by API change), or when none is found in
+  the history the checkout has, only the merged commit counts. A keyword in a merge that tagged nothing (and so made no
   commit-back) carries into the next release. The `ci init` GitHub workflow's comment no longer claims runs are
   never cancelled.
 - The merge run's lane cleanup no longer prints "error archiving lane … was not found" when the merged branch's
@@ -33,8 +34,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the env's compiler was compiling: a dependency's type error was shown on a component that doesn't import it (and
   twice when the dependency's own env reported it too).
 - `impact` in a fresh clone whose local scope doesn't have the components' objects yet (a CI checkout, `--offline`)
-  counts the dependents their files import, instead of "0 components use them". `status` no longer leaves such a
-  component without dependencies.
+  counts the dependents their files import, instead of "0 components use them" (the `ci` report and the IDE's
+  impact view too). Status, tag, build and `bitx test`'s selection still treat such a component as not loaded.
 - The pull request comment's wording matches its data: the headline's bump is what merging tags, as the Bump column
   says (below 1.0 a feature is a patch: "1 feature (patch, 0.x)"); the changes' own scope is labelled "your scope", as
   `impact` says, not "their scope"; a branch that changes no component says so instead of "the lane already has this

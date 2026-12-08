@@ -718,7 +718,8 @@ fn api_impact(options: &Value) -> Result<Value> {
         return Ok(json!({ "components": [], "base": base_label }));
     }
     let seeds: Vec<ComponentId> = api.keys().cloned().collect();
-    // dependent → the changed components it reaches; and each changed component's direct users (they import it:
+    // dependent → the changed components it reaches (components pending import included: an impact view, as
+    // `impact` counts them); and each changed component's direct users (they import it:
     // the ones whose code can use what changed)
     let dependents = bit_core::impact::workspace_dependents(&st, &seeds);
     let mut direct: BTreeMap<ComponentId, Vec<ComponentId>> = BTreeMap::new();

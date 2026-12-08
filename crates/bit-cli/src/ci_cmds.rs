@@ -1989,7 +1989,10 @@ const MERGED_COMMITS_MAX: usize = 100;
 
 /// The files a `.bitmap` commit-back changes: what `ci merge` (and legacy's) commits after a release - `.bitmap` or
 /// bit.lock, and the lockfiles beside them.
-const COMMIT_BACK_FILES: [&str; 7] = [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb"];
+const COMMIT_BACK_FILES: [&str; 11] = [".bitmap", "bit.lock", "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", "Cargo.lock", "uv.lock", "deno.lock"];
+
+/// The message `ci merge` commits `.bitmap` back with (legacy's too) when no `commitMessageScript` sets one.
+const COMMIT_BACK_MESSAGE: &str = "chore: update .bitmap and lockfiles as needed [skip ci]";
 
 /// The commits this merge run releases, newest first: `head` (the merged commit), and the default branch's commits
 /// since the last release's `.bitmap` commit-back - merges whose own run never ran (GitHub keeps one pending run
@@ -2035,9 +2038,10 @@ fn only_commit_back_files(files: &[String]) -> bool {
     !files.is_empty() && files.iter().all(|f| COMMIT_BACK_FILES.contains(&name(f).as_str())) && files.iter().any(|f| matches!(name(f).as_str(), ".bitmap" | "bit.lock"))
 }
 
-/// A release's `.bitmap` commit-back: a `[skip ci]` message, and only `.bitmap` / bit.lock and lockfiles changed.
+/// A release's `.bitmap` commit-back: the default commit-back message (whatever it changed), or another `[skip ci]`
+/// message with only `.bitmap` / bit.lock and lockfiles changed.
 fn is_commit_back(sha: &str, message: &str) -> bool {
-    message.contains("[skip ci]") && commit_files(sha).is_some_and(|f| only_commit_back_files(&f))
+    message.trim() == COMMIT_BACK_MESSAGE || (message.contains("[skip ci]") && commit_files(sha).is_some_and(|f| only_commit_back_files(&f)))
 }
 
 /// Whether a commit changed files under the current directory (the workspace) other than a commit-back's, against
@@ -2084,9 +2088,11 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     // the commits this run releases, for their bump keywords: the merged one, and - when releases commit `.bitmap`
     // back, which marks where the last one was - those merged since it whose own runs didn't run. Without the
     // commit-back (--no-bitmap-commit, --skip-push, a workspace releasing through the release pull request, which
-    // commits nothing back) nothing marks it: the merged commit only
+    // commits nothing back) or one that can't be told apart (manifest mode) nothing marks it: the merged commit only
+    // a manifest-mode workspace's commit-backs change its manifests' versions too: not told apart from a merge
+    let manifest = ws().is_ok_and(|w| w.is_manifest_mode());
     let release_pr = ws().ok().and_then(|w| release::mode(&w, None).ok()) == Some(ReleaseMode::Pr);
-    let bump_commits = if opts.no_bitmap_commit || opts.skip_push || release_pr {
+    let bump_commits = if opts.no_bitmap_commit || opts.skip_push || release_pr || manifest {
         vec![(initial_sha.clone(), commit_message(&initial_sha).unwrap_or_default())]
     } else {
         merged_commits(&merged_commits_of(&initial_sha), &commit_changes_workspace, &is_commit_back)
@@ -2451,7 +2457,7 @@ fn custom_commit_message(st: &Style, cfg: &Value) -> String {
             }
         }
     }
-    "chore: update .bitmap and lockfiles as needed [skip ci]".into()
+    COMMIT_BACK_MESSAGE.into()
 }
 
 /// The merged pull request's branch: the git host's API for the commit (GitHub's with GITHUB_TOKEN; GitLab's,
@@ -2692,6 +2698,9 @@ mod tests {
         let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(only_commit_back_files(&f(&[".bitmap"])) && only_commit_back_files(&f(&["apps/web/bit.lock", "pnpm-lock.yaml"])));
         assert!(!only_commit_back_files(&f(&["pnpm-lock.yaml"])) && !only_commit_back_files(&f(&[".bitmap", "src/a.ts"])) && !only_commit_back_files(&[]));
+        assert!(only_commit_back_files(&f(&["bit.lock", "Cargo.lock", "uv.lock", "deno.lock", "npm-shrinkwrap.json"])));
+        // the default commit-back message is one whatever it changed (a sha git can't read: no files to check)
+        assert!(is_commit_back("not-a-commit", COMMIT_BACK_MESSAGE) && !is_commit_back("not-a-commit", "docs [skip ci]"));
     }
 
     #[test]
