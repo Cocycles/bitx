@@ -258,6 +258,17 @@ jobs:
         with:
           name: e2e-logs-${{ matrix.os }}-${{ matrix.shard }}
           path: target/e2e-logs/
+      # each file's seconds on this runner: the shards' files together refresh scripts/e2e-timings.tsv, which deals the
+      # files out (a file missing from it counts as 60s - 72 were, and the shard that got the slow ones ran twice as
+      # long as the rest). Merged with: gh run download <run> -p 'e2e-timings-ubuntu-latest-*' and a sort
+      - name: test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-timings-${{ matrix.os }}-${{ matrix.shard }}
+          path: target/e2e-timings.tsv
+          retention-days: 7
+          if-no-files-found: ignore
 
   # the nightly run's failures go to Slack (SLACK_WEBHOOK_URL: an incoming webhook of the channel), not only to the
   # Actions tab, where nobody looks at a run nobody started
