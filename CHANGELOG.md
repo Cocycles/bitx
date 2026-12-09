@@ -150,6 +150,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   stopped), a component whose previous version recorded exactly that env keeps that version's build plan (said),
   and any other - a new component, a changed env - refuses the snap ("env X couldn't be loaded offline … connect and
   retry"), as legacy fails to load the env.
+- `install` no longer sits silent while it checks the components' remote heads: on a terminal, a
+  "checking remote heads (N scopes)" line shows while that check runs before the install starts (on a lane) or is
+  still being waited on after it. Output that isn't a terminal is unchanged, without the stray "fetching files" line
+  the lane's fetch left. The main heads' requests now start before the lane's sync and the .bitmap versions' fetch,
+  not after them, so less of the check is left to wait on once the packages are installed.
+- `install` in a .bitmap workspace installs the root package.json's `dependencies` and `devDependencies` at the
+  root, as legacy's does (they're part of its workspace policy), including packages no component imports, such as an
+  app's native modules or fonts. When workspace.jsonc's policy also lists a package, the package.json's range wins,
+  as in legacy. Editing the root package.json makes the next install run again instead of reporting "already up to
+  date".
 
 ### Added
 

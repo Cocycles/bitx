@@ -476,6 +476,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     });
     // (the generator's envs are the root's too, as legacy installs them)
     let policy_packages = policy_packages || ws.config()?.is_some_and(|c| !generator_env_packages(ws, &c).is_empty());
+    // (and a .bitmap workspace's root package.json: legacy's root policy)
+    let policy_packages = policy_packages || !root_package_json_policy(ws).is_empty();
     if comps.is_empty() && !policy_packages {
         report.up_to_date = true;
         lock.node_modules_unchanged();
@@ -502,6 +504,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // (nodeLinker: switching layouts lays node_modules out again)
             h.push_str(&format!("{}\n{}\n{}\n{}\n", dr["policy"], dr["overrides"], dr["aspectsAsPeers"], dr["nodeLinker"]));
             h.push_str(&format!("{}\n", cfg["teambit.generator/generator"]["envs"]));
+        }
+        // (a .bitmap workspace's root package.json is policy too)
+        for (name, range) in root_package_json_policy(ws) {
+            h.push_str(&format!("root package.json {name}@{range}\n"));
         }
         for c in &comps {
             let graph = c.version.as_ref().and_then(|v| v.value["dependenciesGraphRef"].as_str()).unwrap_or("");
@@ -1828,6 +1834,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                         }
                     }
                 }
+            }
+        }
+        for (name, r) in root_package_json_policy(ws) {
+            if peer_names.contains(&name) {
+                constraints.entry(name).or_default().push(("package.json".into(), r));
             }
         }
         peer_names.retain(|n| !ws_packages.contains_key(n) && !aspect_rule.is_aspect(n));
@@ -3698,6 +3709,11 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
             inp.root_policy.push((name.clone(), version, lifecycle.to_string()));
         }
     }
+    // a .bitmap workspace's root package.json, runtime, over workspace.jsonc's (legacy's mergeWorkspacePolices)
+    for (name, version) in root_package_json_policy(ws) {
+        inp.root_policy.retain(|(n, _, l)| *n != name || l == "peer");
+        inp.root_policy.push((name, version, "runtime".to_string()));
+    }
     if let Some(o) = dr["overrides"].as_object() {
         inp.overrides = o.clone();
     }
@@ -5566,9 +5582,9 @@ pub fn env_with_version(v: &Version) -> Option<(String, String)> {
 /// What needs resolving: each component's declared packages (name, range) that nothing installed
 /// provides, and imports with no version anywhere (`latest`; also returned per component dir, to record).
 #[allow(clippy::type_complexity)]
-/// Dependencies of the workspace itself: workspace.jsonc's dependency-resolver policy, and in manifest
-/// mode the root package.json (tools like typescript or eslint). Components and workspace links aren't
-/// packages to install.
+/// Dependencies of the workspace itself: workspace.jsonc's dependency-resolver policy and the root package.json
+/// (in a .bitmap workspace as legacy's root policy, [`root_package_json_policy`]; in manifest mode the repo's tools,
+/// like typescript or eslint). Components and workspace links aren't packages to install.
 fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponent>) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     if let Some(cfg) = ws.config()? {
@@ -5585,6 +5601,12 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
             }
         }
     }
+    // a .bitmap workspace's root package.json is policy too, over workspace.jsonc's (legacy's root policy)
+    for (name, range) in root_package_json_policy(ws) {
+        if !ws_packages.contains_key(&name) {
+            out.insert(name, range);
+        }
+    }
     if ws.is_manifest_mode() {
         if let Some(pj) = fs::read_to_string(ws.root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
             for key in ["dependencies", "devDependencies", "optionalDependencies"] {
@@ -5599,6 +5621,30 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
         }
     }
     Ok(out)
+}
+
+/// A .bitmap workspace's root package.json as legacy's workspace policy has it (the workspace aspect's root policy,
+/// `getWorkspacePolicyFromPackageJson`: devDependencies, then dependencies over them, all runtime) - merged over
+/// workspace.jsonc's policy (`mergeWorkspacePolices`: the later policy wins), so a package both name gets the
+/// package.json's range. Installed at the root whether a component imports it or not, as legacy's install does.
+/// Ranges only: `workspace:`, `link:` and `file:` specs aren't packages to install. Not in manifest mode, whose root
+/// package.json is the repo's own ([`workspace_root_deps`]).
+pub(crate) fn root_package_json_policy(ws: &Workspace) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if ws.is_manifest_mode() {
+        return out;
+    }
+    let Some(pj) = fs::read_to_string(ws.root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return out };
+    for key in ["devDependencies", "dependencies"] {
+        for (name, range) in pj[key].as_object().into_iter().flatten() {
+            let Some(r) = range.as_str().map(str::trim).filter(|r| !r.is_empty()) else { continue };
+            if ["workspace:", "link:", "file:"].iter().any(|p| r.starts_with(p)) {
+                continue;
+            }
+            out.insert(name.clone(), r.to_string());
+        }
+    }
+    out
 }
 
 /// The packages of the envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`) and
