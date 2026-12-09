@@ -8,7 +8,7 @@ members = ["crates/bit-core", "crates/bit-cli", "crates/bit-pnpm",
 test = "cargo test --workspace --exclude bitx-e2e"
 
 [workspace.package]
-version = "0.1.0-alpha.18"
+version = "0.1.0-alpha.19"
 edition = "2021"
 license = "Apache-2.0"
 
