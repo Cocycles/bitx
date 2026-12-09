@@ -1851,8 +1851,9 @@ mod probe_watchdog_tests {
         let _ = std::fs::remove_file(&answers);
         let mut cmd = std::process::Command::new("sh");
         let a = answers.display();
-        cmd.args(["-c", &format!("for i in 1 2 3 4; do sleep 0.6; echo '{{}}' >> '{a}'; done; echo done")]);
-        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(1))).unwrap();
+        // (answers every 0.4s against a 2s watchdog, 3.2s in all: wide enough for a loaded machine)
+        cmd.args(["-c", &format!("for i in 1 2 3 4 5 6 7 8; do sleep 0.4; echo '{{}}' >> '{a}'; done; echo done")]);
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(2))).unwrap();
         let _ = std::fs::remove_file(&answers);
         match end {
             ProbeEnd::Exited(out) => {

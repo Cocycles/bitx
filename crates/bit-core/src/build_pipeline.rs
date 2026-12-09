@@ -319,14 +319,41 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         }
         at_root.insert(p, target);
     }
-    for (pkg, dir) in own {
+    for (pkg, dir) in &own {
         crate::platform::link_dir_absolute(dir, &nm.join(pkg))?;
     }
     if let Some(store) = &store {
         link_capsule_versions(ws, capsules, store, &at_root)?;
+        for (pkg, dir) in components_reached(&ws_nm, capsules, &own) {
+            store.materialize(&dir, &nm.join(&pkg))?;
+        }
     }
     crate::progress::log(&format!("capsules root node_modules linked in {} ms", started.elapsed().as_millis()));
     Ok(())
+}
+
+/// The workspace components outside the build that its capsules reach (by package name: their dependencies, and
+/// those components' own, transitively) and their package dirs in the workspace's node_modules (bitx's component
+/// links, real dirs): what the build root gets a copy of ([`crate::build_store::StoreMap::materialize`]) rather
+/// than a link. Only those reached: a workspace has hundreds of components, a build needs few of them.
+fn components_reached(ws_nm: &Path, capsules: &[Capsule], own: &HashMap<&str, &Path>) -> Vec<(String, PathBuf)> {
+    let names = |pj: &Path| -> Vec<String> {
+        let Some(v) = std::fs::read(pj).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
+        ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().flat_map(|k| v[*k].as_object().into_iter().flat_map(|o| o.keys().cloned())).collect()
+    };
+    let mut queue: Vec<String> = capsules.iter().flat_map(|c| names(&c.dir.join("package.json"))).collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while let Some(name) = queue.pop() {
+        if own.contains_key(name.as_str()) || !seen.insert(name.clone()) || !crate::compile::is_component_link_dir(ws_nm, &name) {
+            continue;
+        }
+        let dir = ws_nm.join(&name);
+        queue.extend(names(&dir.join("package.json")));
+        out.push((name, dir));
+    }
+    out.sort();
+    out
 }
 
 /// The packages the workspace's install put at its root (bitx records them with the install); None when it doesn't
@@ -1078,7 +1105,7 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics"];
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "importsTsExtensions", "versionAtLeast", "entryIsTsSource", "allowTsExtensionSources"];
         let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\n");
         for n in names {
             out.push_str(&host_function(n));
@@ -1290,6 +1317,92 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
 "#;
         let Some(out) = run_host_script("other-env", body) else { return };
         assert_eq!(out, "[[1],[0],[1]]");
+    }
+
+    /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't
+    /// TypeScript's: a no-op compiler copying sources for Node's type stripping) is dropped: TypeScript stops the
+    /// whole compile on it ("TS5083: Cannot read file"). References to a tsconfig that's there stay.
+    #[test]
+    fn a_reference_to_a_capsule_without_a_tsconfig_is_dropped() {
+        let root = std::env::temp_dir().join(format!("bitx-refs-{}", uuid::Uuid::new_v4().simple()));
+        for d in ["app", "ts-lib", "plain-lib", "esm-lib"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("ts-lib/tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("esm-lib/tsconfig.esm.json"), "{}").unwrap();
+        let refs = |r: &[&str]| r.iter().map(|p| serde_json::json!({ "path": root.join(p).to_string_lossy() })).collect::<Vec<_>>();
+        let config = serde_json::json!({ "compilerOptions": { "composite": true }, "references": refs(&["ts-lib", "plain-lib", "esm-lib/tsconfig.esm.json", "missing/tsconfig.json"]) });
+        std::fs::write(root.join("app/tsconfig.json"), config.to_string()).unwrap();
+        std::fs::write(root.join("ts-lib/tsconfig.build.json"), serde_json::json!({ "references": refs(&["ts-lib"]) }).to_string()).unwrap();
+        let body = format!(
+            "const root = {root:?};\n\
+             const changed = dropMissingReferences(['app', 'ts-lib', 'plain-lib'].map((d) => path.join(root, d)));\n\
+             const app = JSON.parse(fs.readFileSync(path.join(root, 'app/tsconfig.json'), 'utf8'));\n\
+             const rel = (f) => path.relative(root, f).split(path.sep).join('/');\n\
+             console.log(JSON.stringify([changed.map(rel), app.references.map((r) => rel(r.path)), app.compilerOptions]));\n",
+            root = root.to_string_lossy(),
+        );
+        let out = run_host_script("refs", &body);
+        let _ = std::fs::remove_dir_all(&root);
+        let Some(out) = out else { return };
+        assert_eq!(out, r#"[["app/tsconfig.json"],["ts-lib","esm-lib/tsconfig.esm.json"],{"composite":true}]"#);
+    }
+
+    /// A TypeScript compile whose program reads a dependency's TypeScript source importing by `.ts` paths (a package
+    /// for Node's type stripping, not referenced as a project) gets `rewriteRelativeImportExtensions` - from
+    /// TypeScript 5.7, and only where the tsconfig sets neither it nor `allowImportingTsExtensions`; a dependency
+    /// importing by `.js` paths, a referenced one, one TypeScript resolves to declarations (shipped or compiled), or an
+    /// older TypeScript leave the tsconfig as it is.
+    #[test]
+    fn a_dependency_importing_by_ts_paths_gets_the_dependent_rewrite_relative_import_extensions() {
+        let root = std::env::temp_dir().join(format!("bitx-tsext-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("dough/src/index.ts", "export type { Dough } from \"./dough.ts\";\nexport { knead } from './knead.ts';\n");
+        write("dough/package.json", r#"{"name":"@s/dough","main":"src/index.ts","exports":"./src/index.ts"}"#);
+        // the same source, but the package resolves to declarations it ships: its source isn't in the program
+        write("typed/src/index.ts", "export { knead } from './knead.ts';\n");
+        write("typed/package.json", r#"{"name":"@s/typed","main":"dist/index.js","exports":{".":{"types":"./dist/index.d.ts","default":"./dist/index.js"}}}"#);
+        write("typed/dist/index.d.ts", "export declare const knead: number;\n");
+        // a compiled entry with its declarations beside it
+        write("built/src/index.ts", "export { knead } from './knead.ts';\n");
+        write("built/package.json", r#"{"name":"@s/built","main":"dist/index.js"}"#);
+        write("built/dist/index.d.ts", "export declare const knead: number;\n");
+        write("money/src/index.ts", "export { add } from './add.js';\n");
+        write("money/package.json", r#"{"name":"@s/money","types":"src/index.ts","main":"src/index.ts"}"#);
+        write("money/dist/index.ts", "export { add } from './add.ts';\n");
+        write("money/types/x.d.ts", "import './y.ts';\n");
+        write("oven/src/index.ts", "import { knead } from '@s/dough';\n");
+        for app in ["menu", "set", "old", "refd", "plain", "decl"] {
+            write(&format!("{app}/src/index.ts", ), "export const a = 1;\n");
+        }
+        let tsconfig = |extra: serde_json::Value| serde_json::json!({ "compilerOptions": extra, "references": [] }).to_string();
+        write("menu/tsconfig.json", &tsconfig(serde_json::json!({ "outDir": "dist" })));
+        write("set/tsconfig.json", &tsconfig(serde_json::json!({ "allowImportingTsExtensions": true, "noEmit": true })));
+        write("old/tsconfig.json", &tsconfig(serde_json::json!({})));
+        write("plain/tsconfig.json", &tsconfig(serde_json::json!({})));
+        write("decl/tsconfig.json", &tsconfig(serde_json::json!({})));
+        write("refd/tsconfig.json", &serde_json::json!({ "compilerOptions": {}, "references": [{ "path": root.join("dough").to_string_lossy() }, { "path": root.join("oven").to_string_lossy() }] }).to_string());
+        let body = format!(
+            "const root = {root:?};\n\
+             const deps = {{ menu: ['oven'], oven: ['dough'], set: ['dough'], old: ['dough'], plain: ['money'], refd: ['oven'], decl: ['typed', 'built'] }};\n\
+             const reaches = (id) => {{ const seen = new Set([id]); const stack = [id]; while (stack.length) for (const d of deps[stack.pop()] || []) if (!seen.has(d)) seen.add(d), stack.push(d); return [...seen]; }};\n\
+             const dirOf = (id) => path.join(root, id);\n\
+             const seeders = (ids) => ids.map((id) => ({{ id, dir: dirOf(id) }}));\n\
+             const changed = allowTsExtensionSources(seeders(['menu', 'set', 'plain', 'refd', 'decl']), reaches, dirOf, '5.9.3');\n\
+             const older = allowTsExtensionSources(seeders(['old']), reaches, dirOf, '5.6.2');\n\
+             const menu = JSON.parse(fs.readFileSync(path.join(root, 'menu/tsconfig.json'), 'utf8')).compilerOptions;\n\
+             const entries = ['dough', 'money', 'typed', 'built'].map((id) => entryIsTsSource(dirOf(id)));\n\
+             console.log(JSON.stringify([changed.map((f) => path.basename(path.dirname(f))), older.length, menu, importsTsExtensions(dirOf('money')), entries]));\n",
+            root = root.to_string_lossy(),
+        );
+        let out = run_host_script("tsext", &body);
+        let _ = std::fs::remove_dir_all(&root);
+        let Some(out) = out else { return };
+        assert_eq!(out, r#"[["menu"],0,{"outDir":"dist","rewriteRelativeImportExtensions":true},false,[true,true,false,false]]"#);
     }
 
     /// The end of a pipeline in which a task failed or threw says it failed (legacy's builder says "Succeeded"
