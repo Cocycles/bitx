@@ -6,6 +6,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- A component set to another version of an env than the rest of the workspace (`bitx env set x env@<older>` and
+  `bitx install`, not snapped yet) now builds with that version. The install laid out only the env roots
+  (`node_modules/.bit_roots/<env>@<version>`) of the versions the components' last snaps recorded, so Bit's runtime
+  couldn't load the version the component was set to, built it with teambit.harmony/node, and every task failed for
+  it. The env roots, legacy roots and the envs' peer policies now follow each component's env as configured, as legacy
+  loads each env version a component uses from its own root. An older or a newer version works the same way.
+- `install` resolves a package again when a component's declared range no longer allows the version the workspace
+  has, as pnpm does with a lockfile whose specifier changed. A component moving to `react ^19.3.0` kept the env's
+  React 19.2.4 and reported it as a peer conflict: when components declared different ranges, the env's peer version
+  replaced their merged range. The workspace now takes a version every range and the env's supportedRange allow.
+- On Linux, `install` tells glibc from musl the way Node's tooling does, from the ELF interpreter of the `node` it
+  runs (then `/bin/sh`'s, then `/usr/bin/ldd`), never from `/lib/ld-musl-*.so.1` being there. A glibc host with
+  musl-tools installed, common on CI images, got musl builds of native packages, and every env failed to load
+  ("Failed to load the pnpm Rust engine", "Failed to load SWC binary"). bitx's own static musl binary isn't asked.
+
 ## [0.1.0-alpha.19] - 2026-12-09
 
 A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` stays on 0.1.0-alpha.18 until 0.1.0-beta.0.
