@@ -131,18 +131,43 @@ pub fn fetch_pending_objects() {
 /// ([`Remote::quick`]), a remote that can't be reached is said once and the rest skipped, and one scope or component
 /// that's refused doesn't keep the others' from coming (`BITX_BIT_CLOUD=off`: only the workspace's own remotes). A
 /// manifest-mode workspace's are bit.lock's ([`fetch_pending_objects`]).
-/// The main heads' requests run on a thread (they write nothing) while the install's packages install;
-/// [`HeadRefresh::finish`] writes what came back and says what failed.
+/// The main heads' requests run on a thread (they write nothing) from the start - beside the lane's sync and the
+/// .bitmap versions' fetch, then the install's packages; [`HeadRefresh::finish`] writes what came back and says what
+/// failed. On a terminal a line says what's waited on while nothing else is drawn ([`HeadsLine`]).
 pub fn import_current_objects_start() -> HeadRefresh {
     start_head_refresh()
 }
 
 /// The head refresh of [`import_current_objects_start`] under way.
 pub struct HeadRefresh {
-    job: Option<(std::path::PathBuf, std::thread::JoinHandle<Option<bit_core::import::HeadDeltas>>, Instant, usize)>,
+    job: Option<(std::path::PathBuf, std::thread::JoinHandle<Option<bit_core::import::HeadDeltas>>, Instant, usize, usize)>,
 }
 
-/// The remote lane merged and the .bitmap versions the scope lacks fetched, then the main heads' requests started.
+/// "checking remote heads (N scopes)" as install's live line, on a terminal only (elsewhere, nothing: the refresh
+/// says only what failed), while the refresh is waited on before the install or after it. Gone when dropped.
+struct HeadsLine(Option<crate::progress_view::Progress>);
+
+impl HeadsLine {
+    fn show(scopes: usize) -> Self {
+        use std::io::IsTerminal;
+        if !std::io::stderr().is_terminal() || std::env::var_os("CI").is_some() {
+            return HeadsLine(None);
+        }
+        // (the label stays: what the lane's fetch is doing meanwhile shows after it)
+        bit_core::progress::clear();
+        HeadsLine(Some(crate::progress_view::Progress::start(&format!("install · checking remote heads ({scopes} scope{})", if scopes == 1 { "" } else { "s" }))))
+    }
+}
+
+impl Drop for HeadsLine {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            p.finish();
+        }
+    }
+}
+
+/// The main heads' requests started, then the remote lane merged and the .bitmap versions the scope lacks fetched.
 fn start_head_refresh() -> HeadRefresh {
     let none = HeadRefresh { job: None };
     let Ok(cwd) = std::env::current_dir() else { return none };
@@ -165,19 +190,25 @@ fn start_head_refresh() -> HeadRefresh {
         return none;
     }
     let t = Instant::now();
-    // on an exported lane: the remote lane merged into the local one first (legacy imports with the current remote
-    // lane) - its components came with it, at their lane heads
+    let scopes = all.iter().map(|id| id.scope.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    let line = HeadsLine::show(scopes);
+    // main's heads asked for right away, on a thread (it writes nothing): beside the lane's sync and the .bitmap
+    // versions' fetch below, then the install. On an exported lane, its components aren't asked: they come with the
+    // lane - those of the local lane, and the .bitmap entries only on lanes (a component new on the lane, pulled with
+    // .bitmap). A lane not exported yet syncs nothing: its components are asked on main, as legacy's
     let mut on_lane: std::collections::HashSet<bit_core::models::ComponentId> = Default::default();
-    if bitmap.lane_id().is_some() {
-        match bit_core::checkout::sync_current_lane_fetched(&ws, &remote) {
-            Ok((_, Some(fetched))) => on_lane.extend(fetched.components.into_iter().map(|(id, _)| id)),
-            Ok((_, None)) => {}
-            // (unreachable or not, said; the rest goes on, best effort - the .bitmap versions, main's heads: another
-            // host may answer, and one that can't be reached costs a bounded connect timeout)
-            Err(e) => warn_refresh(&format!("{e:#}").lines().next().unwrap_or_default().to_string()),
+    if let Some(id) = bitmap.lane_id().and_then(|l| bit_core::heads::LaneId::parse(&l)) {
+        let local = bit_core::repo::Repository::open(&ws.scope_path).ok().and_then(|r| bit_core::heads::Lane::load(&r, &id).ok().flatten());
+        // (as the sync below decides: a local lane that isn't new, or one the scope lost that .bitmap says is exported)
+        let exported = match &local {
+            Some(lane) => !lane.is_new,
+            None => bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false),
+        };
+        if exported {
+            on_lane.extend(bitmap.entries.iter().filter(|e| e.value["onLanesOnly"] == true).map(|e| e.id()));
+            on_lane.extend(local.into_iter().flat_map(|lane| lane.components.into_keys()));
         }
     }
-    fetch_bitmap_objects_with(&remote);
     let main: Vec<bit_core::models::ComponentId> = all.into_iter().filter(|id| !on_lane.contains(id)).collect();
     let count = main.len();
     let scope_path = ws.scope_path.clone();
@@ -186,15 +217,35 @@ fn start_head_refresh() -> HeadRefresh {
         let repo = bit_core::repo::Repository::open(&path).ok()?;
         Some(bit_core::import::fetch_main_head_deltas(&repo, &Remote::quick(), &main))
     });
-    HeadRefresh { job: Some((scope_path, handle, t, count)) }
+    // on an exported lane: the remote lane merged into the local one (legacy imports with the current remote lane)
+    let lane_failed = match bitmap.lane_id() {
+        Some(_) => bit_core::checkout::sync_current_lane_fetched(&ws, &remote).err(),
+        None => None,
+    };
+    drop(line);
+    // (the lane fetch's phases are done: the install's live line starts with its own)
+    bit_core::progress::clear();
+    // (unreachable or not, said; the rest goes on, best effort - the .bitmap versions, main's heads: another host may
+    // answer, and one that can't be reached costs a bounded connect timeout)
+    if let Some(e) = lane_failed {
+        warn_refresh(&format!("{e:#}").lines().next().unwrap_or_default().to_string());
+    }
+    fetch_bitmap_objects_with(&remote);
+    HeadRefresh { job: Some((scope_path, handle, t, count, scopes)) }
 }
 
 impl HeadRefresh {
     /// What the requests brought, written into the local scope (the Components, remote refs and index), and what
     /// failed said once.
     pub fn finish(self) {
-        let Some((scope_path, handle, t, count)) = self.job else { return };
-        let Some(deltas) = handle.join().ok().flatten() else { return };
+        let Some((scope_path, handle, t, count, scopes)) = self.job else { return };
+        // (still answering after the install: said on a terminal, not a silent wait)
+        let waited = Instant::now();
+        let line = (!handle.is_finished()).then(|| HeadsLine::show(scopes));
+        let deltas = handle.join().ok().flatten();
+        drop(line);
+        bit_core::progress::log(&format!("head refresh: waited {:?} for it after the install", waited.elapsed()));
+        let Some(deltas) = deltas else { return };
         let Ok(repo) = bit_core::repo::Repository::open(&scope_path) else { return };
         let r = bit_core::import::write_main_head_deltas(&repo, &Remote::quick(), deltas);
         bit_core::progress::log(&format!("head refresh: {count} components in {} requests, {} moved, {} failed{} in {:?}", r.requests, r.updated.len(), r.failed.len(), r.unreachable.as_ref().map(|u| format!(", unreachable ({u})")).unwrap_or_default(), t.elapsed()));

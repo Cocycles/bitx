@@ -172,6 +172,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
   stopped), a component whose previous version recorded exactly that env keeps that version's build plan (said),
   and any other - a new component, a changed env - refuses the snap ("env X couldn't be loaded offline … connect and
   retry"), as legacy fails to load the env.
+- `install` no longer sits silent while it checks the components' remote heads: on a terminal, a
+  "checking remote heads (N scopes)" line shows while that check runs before the install starts (on a lane) or is
+  still being waited on after it. Output that isn't a terminal is unchanged, without the stray "fetching files" line
+  the lane's fetch left. The main heads' requests now start before the lane's sync and the .bitmap versions' fetch,
+  not after them, so less of the check is left to wait on once the packages are installed.
+- A .bitmap workspace's root package.json is part of its workspace policy, as in legacy: `install` installs its
+  `dependencies` and `devDependencies` at the root, including packages no component imports, such as an app's native
+  modules or fonts, and its `peerDependencies` are peer policy. When workspace.jsonc's policy also lists a package,
+  the package.json's range wins, as in legacy, and `status`, `snap` and `tag` record that range as the components'
+  dependency version. Editing the root package.json makes the next install run again instead of reporting "already
+  up to date". In a workspace whose root package.json lists dependencies, components that import them may show as
+  modified once after upgrading, since they now record the package.json's range; workspaces without root
+  dependencies are unchanged.
+- `install` links a new root dependency that the dependency graph already has (another package's dependency, such
+  as react or lodash) in the install that adds it, whether it's added to workspace.jsonc's policy or the root
+  package.json. It used to report "already up to date" without the root link, and only the next install laid it
+  out.
 
 ### Added
 
