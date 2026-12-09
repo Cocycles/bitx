@@ -8,6 +8,27 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `build` passes for a TypeScript component that depends on packages shipping their TypeScript source (a no-op
+  compiler, as for Node's type stripping, whose files import each other as `./a.ts`). The TypeScript compiler's
+  project references named the dependency's capsule, which has no tsconfig, and the compile stopped with "TS5083:
+  Cannot read file '<dep>/tsconfig.json'". Without the reference, every `.ts` import in the dependency's source was
+  "TS5097: An import path can only end with a '.ts' extension". References to a capsule without a tsconfig are now
+  dropped, and a compile that reads such a source gets `rewriteRelativeImportExtensions` (TypeScript 5.7 or newer,
+  only when its tsconfig sets neither that nor `allowImportingTsExtensions`). The component's own output doesn't
+  change.
+- `start` previews components whose env copies TypeScript to dist without compiling it (`.tsx` files in `dist`), and
+  components their env doesn't compile at all. The preview imported the copied file from node_modules, which the dev
+  server's loaders skip, and showed "Module parse failed" on `type`, `import type` and JSX. It now imports the source
+  file, as legacy's `--use-source` does, and the dev server transpiles it. A README used as docs for a package
+  without a dist (an app built by its own script) comes from the package's dir instead of a missing `dist/README.md`.
+- In a `build`, a workspace component outside the build that a built component depends on now resolves its own
+  dependencies from the build's package store. Before, the build root linked to the component's directory in the
+  workspace, so its compiled code loaded packages from the workspace's store while the capsule loaded the build's
+  copies. That meant two Reacts in one test ("Invalid hook call", "more than one copy of React") and a capsule's
+  Jest test failing where the workspace's `bitx test` passed. Such components are now copied into the build root
+  (a copy-on-write clone where the filesystem supports it), with their dependency links pointing into the build's
+  store, as legacy's capsules resolve them. Only the components the build reaches are copied.
+
 - In a workspace without a .bitmap (package.json, Cargo, Python or Java packages), a package is clean again after it's
   tagged. A tag leaves a package name Bit derives from the id out of the Version (0.1.0-alpha.18), but status still
   compared the package.json name with it, so every tagged package read as `config ~ teambit.pkg/pkg` modified. Each

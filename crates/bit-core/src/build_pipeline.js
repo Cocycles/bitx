@@ -528,6 +528,128 @@ function uncoveredDependencies(contexts, deps, singleProgramEnvs) {
   };
 }
 
+/** A capsule's own tsconfig files (`tsconfig.json`, `tsconfig.<x>.json`), by path. */
+function capsuleTsconfigs(dir) {
+  try {
+    return fs.readdirSync(dir).filter((f) => /^tsconfig.*\.json$/.test(f)).map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The project references of the capsules' tsconfigs that name no tsconfig, left out. A TypeScript compiler's
+ * pre-build references every dependency capsule of the build, and a dependency whose own tsconfig it can't find yet
+ * by its dir (legacy's comment: "a dependency from another env, its tsconfig.json wasn't written yet"). An env whose
+ * compiler isn't TypeScript's never writes one (a no-op compiler copying TypeScript sources, as for Node's type
+ * stripping; Babel), and TypeScript stops the whole compile on such a reference: "TS5083: Cannot read file
+ * '<dep>/tsconfig.json'". Run once every pre-build has written its tsconfigs (the builder runs them all before the
+ * first task): a reference missing then stays missing. Such a dependency is then an ordinary one, compiled before
+ * its dependents (`uncoveredDependencies`). Returns the tsconfigs changed.
+ */
+function dropMissingReferences(dirs) {
+  const changed = [];
+  for (const dir of dirs) {
+    for (const file of capsuleTsconfigs(dir)) {
+      let config;
+      try {
+        config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(config.references)) continue;
+      const kept = config.references.filter((r) => {
+        if (!r || typeof r.path !== 'string') return true;
+        const p = path.resolve(dir, r.path);
+        return fs.existsSync(/\.json$/.test(p) ? p : path.join(p, 'tsconfig.json'));
+      });
+      if (kept.length === config.references.length) continue;
+      config.references = kept;
+      fs.writeFileSync(file, JSON.stringify(config, null, 2));
+      changed.push(file);
+    }
+  }
+  return changed;
+}
+
+/** Whether a capsule's TypeScript sources (not its dist, node_modules, or declarations) import each other by `.ts` paths. */
+function importsTsExtensions(dir) {
+  // a relative import or re-export naming a TypeScript file (`./a.ts`, `../b.tsx`, `./c.mts`; not `.d.ts`)
+  const TS_EXTENSION_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"](\.{1,2}\/[^'"\n]*?(?<!\.d)\.[cm]?tsx?)['"]/;
+  const walk = (d, depth) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const e of entries) {
+      if (e.isDirectory()) {
+        if (depth > 8 || e.name === 'node_modules' || e.name === 'dist' || e.name.startsWith('.')) continue;
+        if (walk(path.join(d, e.name), depth + 1)) return true;
+      } else if (/\.[cm]?tsx?$/.test(e.name) && !/\.d\.[cm]?tsx?$/.test(e.name)) {
+        try {
+          if (TS_EXTENSION_IMPORT.test(fs.readFileSync(path.join(d, e.name), 'utf8'))) return true;
+        } catch {}
+      }
+    }
+    return false;
+  };
+  return walk(dir, 0);
+}
+
+/** `major.minor` of a version at least `min` (`[5, 7]`). */
+function versionAtLeast(version, min) {
+  const m = /^(\d+)\.(\d+)/.exec(String(version || ''));
+  if (!m) return false;
+  const [major, minor] = [Number(m[1]), Number(m[2])];
+  return major > min[0] || (major === min[0] && minor >= min[1]);
+}
+
+/**
+ * A TypeScript compile whose program reads a dependency's TypeScript source (a package whose entry is its `.ts`
+ * source - one written for Node's type stripping, whose files import each other as `./a.ts` - not referenced as a
+ * project) gets `rewriteRelativeImportExtensions`, as TypeScript asks of a program emitting JavaScript that imports
+ * by `.ts` paths: without it every such import is "TS5097: An import path can only end with a '.ts' extension when
+ * 'allowImportingTsExtensions' is enabled", in a file that isn't the dependent's (the dependency's own env may not
+ * check types at all, and its tool - Node - runs it as it is). The dependent's own emit is unchanged: an import of
+ * its own by a `.ts` path failed the compile before. Only TypeScript from 5.7 has the option, and only tsconfigs that
+ * set neither it nor `allowImportingTsExtensions` get it. `seeders`: the TypeScript compile's capsules (`{ id, dir }`),
+ * `reaches(id)` the capsules a component reaches (dependencies and theirs), `dirOf(id)` a capsule's dir. Returns the
+ * tsconfigs changed.
+ */
+function allowTsExtensionSources(seeders, reaches, dirOf, tsVersion) {
+  if (!versionAtLeast(tsVersion, [5, 7])) return [];
+  const sourceImportsTs = new Map();
+  const importsTs = (id) => {
+    if (!sourceImportsTs.has(id)) sourceImportsTs.set(id, !!dirOf(id) && importsTsExtensions(dirOf(id)));
+    return sourceImportsTs.get(id);
+  };
+  const changed = [];
+  for (const { id, dir } of seeders) {
+    for (const file of capsuleTsconfigs(dir)) {
+      let config;
+      try {
+        config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {
+        continue;
+      }
+      const options = config.compilerOptions || {};
+      if (options.allowImportingTsExtensions !== undefined || options.rewriteRelativeImportExtensions !== undefined) continue;
+      const referenced = new Set((config.references || []).filter((r) => r && typeof r.path === 'string').map((r) => {
+        const p = path.resolve(dir, r.path);
+        return /\.json$/.test(p) ? path.dirname(p) : p;
+      }));
+      const needed = reaches(id).some((dep) => dep !== id && dirOf(dep) && !referenced.has(dirOf(dep)) && importsTs(dep));
+      if (!needed) continue;
+      config.compilerOptions = { ...options, rewriteRelativeImportExtensions: true };
+      fs.writeFileSync(file, JSON.stringify(config, null, 2));
+      changed.push(file);
+    }
+  }
+  return changed;
+}
+
 /** `BITX_DEBUG_DIAGNOSTICS=1`: what happens to each compile task's diagnostics, one JSON line per event on stderr. */
 const DEBUG_DIAGNOSTICS = process.env.BITX_DEBUG_DIAGNOSTICS === '1';
 
@@ -838,13 +960,31 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   const componentsOf = (envId) => contexts[envId].capsuleNetwork.seedersCapsules.map((c) => bare(c.component.id));
   const results = new Map(run.map((entry) => [entry, []]));
   const singleProgramEnvs = new Set(run.filter(({ task }) => task.compilerInstance && task.compilerInstance.options && task.compilerInstance.options.singleProgramCompilation).map(({ env }) => env.id));
+  // (every pre-build has run: the tsconfigs are written)
+  const graphDirs = new Map();
+  for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) graphDirs.set(bare(c.component.id), c.path);
+  debugDiagnostics('references dropped', dropMissingReferences([...new Set(graphDirs.values())]));
+  const reaches = (id) => {
+    const seen = new Set([id]);
+    const stack = [id];
+    while (stack.length) {
+      const at = stack.pop();
+      for (const d of [...(deps.get(at) || []), ...(throughPackages.get(at) || [])]) if (!seen.has(d)) seen.add(d), stack.push(d);
+    }
+    return [...seen];
+  };
+  for (const { task, env } of run) {
+    const ts = task.compilerInstance && task.compilerInstance.tsModule;
+    if (!ts || !contexts[env.id] || singleProgramEnvs.has(env.id)) continue;
+    const seeders = contexts[env.id].capsuleNetwork.seedersCapsules.map((c) => ({ id: bare(c.component.id), dir: c.path }));
+    debugDiagnostics('ts extension sources', allowTsExtensionSources(seeders, reaches, (id) => graphDirs.get(id), ts.version));
+  }
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none
   // does: the dependent would type-check its source)
   const waitsFor = (id) => [...waitsOn(id), ...(throughPackages.get(id) || [])];
-  const capsuleDirs = new Map();
-  for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) capsuleDirs.set(bare(c.component.id), c.path);
+  const capsuleDirs = graphDirs;
   const hasDeclarations = (id) => {
     const dir = capsuleDirs.get(id);
     try {
