@@ -639,11 +639,12 @@ pub fn parse_fail_on(s: &str) -> std::result::Result<FailOn, String> {
     }
 }
 
-/// The worst API change the run measured: a deletion the merge records is a breaking one (its consumers lose it).
+/// The worst API change the run measured. A deletion the merge records is one to review (its consumers lose it), at
+/// most: the check is neutral, as before deletions were reported - only `--fail-on review` fails on it.
 fn api_level(sum: &Summary) -> Level {
     let level = sum.impact.as_ref().map(imd::level).unwrap_or(Level::None);
-    if sum.merge_preview.as_ref().is_some_and(|p| !p.deleted.is_empty()) {
-        return Level::Breaking;
+    if sum.merge_preview.as_ref().is_some_and(|p| !p.deleted.is_empty()) && level < Level::Review {
+        return Level::Review;
     }
     level
 }
@@ -657,7 +658,7 @@ fn bump_previews(sum: &Summary, w: &Workspace, i: &bit_core::impact::Impact) -> 
     let mut asks = std::collections::BTreeMap::new();
     for (id, c) in i.api_changes.iter().filter(|(id, c)| !c.is_empty() && p.changed.contains(*id)) {
         let ask = match &p.keyword {
-            Some((k, _, _)) => bit_core::snap::PreviewAsk::Release(k.to_string()),
+            Some(kw) => bit_core::snap::PreviewAsk::Release(kw.bump.to_string()),
             None => bit_core::snap::PreviewAsk::Api(bit_core::api::bump(c).to_string()),
         };
         asks.insert(id.clone(), ask);
@@ -856,7 +857,7 @@ fn impact_section(sum: &Summary) -> String {
     if let (Some(base), true) = (i.base.as_deref(), bumps) {
         let what = match sum.merge_preview.as_ref() {
             Some(p) if p.release_pr => "what the next release pull request tags, from each unit's last version".to_string(),
-            Some(MergePreview { keyword: Some((k, why, sha)), .. }) => format!("what merging tags - {why} `{sha}`: every changed unit bumped {k}"),
+            Some(MergePreview { keyword: Some(kw), .. }) => format!("what merging tags - {}", kw.note()),
             _ => "what merging tags, from each unit's last version".to_string(),
         };
         md.push_str(&format!("<sub>API changes since {}; Bump: {what}.</sub>\n\n", imd::code(base)));

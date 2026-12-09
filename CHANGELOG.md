@@ -41,8 +41,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   changes and a minor bump next to "Nothing to snap"; a component the merge doesn't release gets no bump; a
   BIT-BUMP keyword (or conventional commit, when configured) in the branch's commits is every changed component's
   bump, as the merge applies it (the report says which commit); a deletion is shown as one (`🗑️ 1 deleted`, a
-  patch) instead of a breaking API change with a minor or major bump. A deletion still counts as breaking for
-  `--fail-on`. In release-PR mode the Bump column says it's what the next release pull request tags.
+  patch) instead of a breaking API change with a minor or major bump. A deletion is one to review: the check is
+  neutral, and fails only with `--fail-on review`. A keyword in the pull request's title is read too (a merge
+  commit's message carries the title), and one only in a branch commit is said to apply with squash and rebase
+  merges. In release-PR mode the Bump column says it's what the next release pull request tags.
 - The release pull request, pushed with the job's token, got no checks (GitHub starts no workflow for a GITHUB_TOKEN
   push), so with "bitx" a required check, as `ci init` suggests, it could never be merged. The run that pushes it now
   posts its "bitx" status on its commit (a check run on GitHub, a commit status elsewhere): the commit is the

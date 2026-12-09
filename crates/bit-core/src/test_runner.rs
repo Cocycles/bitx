@@ -108,9 +108,9 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     };
     for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified() || dependents.contains(&st.id))) {
         let Some(entry) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
-        // (a soft-removed component isn't the workspace's any more: nothing of it to test - legacy's
-        // getAllIdsAvailableOnLane)
-        if entry.is_soft_removed() {
+        // (the workspace's components only, as build selects them - legacy's getAllIdsAvailableOnLane: a soft-removed
+        // one, or one only on another lane, has nothing here to test)
+        if entry.is_soft_removed() || !entry.is_available_on_current_lane() {
             continue;
         }
         // (spec files given by path: only their components, as legacy's getComponentsByTestFiles)

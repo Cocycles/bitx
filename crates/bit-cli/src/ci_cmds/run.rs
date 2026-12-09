@@ -248,7 +248,7 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     let message = pull.and_then(|p| p.head_sha.as_deref().and_then(commit_message).or_else(|| Some(p.title.clone()).filter(|t| !t.is_empty())));
     // (a pull request's run only: a push's run touches no change request, not even to read one)
     let recreate_hash = if opts.change_request && !opts.dry_run && pull.is_some() && target.is_some() { archived_lane_hash(st, &lane, pr_action) } else { None };
-    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, mirror: target, recreate_hash, release_mode: opts.release_mode, ..PrOptions::default() };
+    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, mirror: target, recreate_hash, release_mode: opts.release_mode, pull_title: pull.map(|p| p.title.clone()).filter(|t| !t.trim().is_empty()), ..PrOptions::default() };
     run_pr(st, &pr_opts, sum, guard)?;
     // (nothing snapped - a rerun, a push with nothing new - so no build pipeline ran: verify as without --build)
     if !opts.no_verify && pipeline_verifies(opts) && sum.local_build.is_none() {

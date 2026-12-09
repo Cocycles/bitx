@@ -2280,8 +2280,18 @@ fn the_pull_requests_bumps_are_what_merging_tags() {
     let gh = GitHubApi::start();
     let out = on_merge(&h, &cloud, &gh, "One");
     let body = comment(&h, &gh);
-    assert!(body.contains(&format!("**major** · {a} → {a_major}")) && body.contains("BIT-BUMP-MAJOR"), "{body}\n{out}");
+    assert!(body.contains(&format!("**major** · {a} → {a_major}")) && body.contains("asks for a major bump") && body.contains("with a squash or rebase merge"), "{body}\n{out}");
     assert!(!body.contains(&format!("minor · {a} → {a_minor}")), "{body}");
+
+    // a keyword in the pull request's title (a merge commit's message carries it): said so, and the bump
+    let h = manifest_repo();
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport const one = 1;\n");
+    git(&h, &["commit", "-q", "-am", "feat: one"]);
+    let gh = GitHubApi::start();
+    let out = on_merge(&h, &cloud, &gh, "One BIT-BUMP-MAJOR");
+    let body = comment(&h, &gh);
+    assert!(body.contains(&format!("**major** · {a} → {a_major}")) && body.contains("the pull request's title asks for a major bump"), "{body}\n{out}");
 
     // a deletion: shown as one, a patch - not as a breaking API change
     let h = manifest_repo();
@@ -2294,6 +2304,27 @@ fn the_pull_requests_bumps_are_what_merging_tags() {
     let body = comment(&h, &gh);
     assert!(body.contains("🗑️ 1 deleted") && body.contains("**🗑️ Deleted**") && body.contains(&format!("`ci-scope/b` {b} → {b_patch}")), "{body}\n{out}");
     assert!(!body.contains(&format!("{b} → {b_major}")) && !body.contains("breaking (major)"), "{body}");
+    // a deletion alone doesn't fail the check (at most one to review)
+    assert!(gh.checks().iter().all(|c| c["conclusion"] != "failure"), "{:?}\n{out}", gh.checks());
+}
+
+/// A `.bitmap` pull request that only deletes a component (`bitx delete`): its report shows the deletion, and its
+/// "bitx" check doesn't fail.
+#[test]
+fn a_bitmap_pull_request_deleting_a_component_passes_its_check() {
+    let h = repo(true);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.bit("delete comp1 --silent");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "chore: comp1 deleted"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "");
+    assert!(r.ok, "{}", r.out);
+    let body = gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert!(body.contains("🗑️ 1 deleted"), "{body}\n{}", r.out);
+    let checks = gh.checks();
+    assert!(!checks.is_empty() && checks.iter().all(|c| c["conclusion"] != "failure"), "{checks:?}\n{}", r.out);
 }
 
 /// `--release-mode on-merge` in manifest mode: legacy's merge (tag, export, commit back) instead of a release PR.
