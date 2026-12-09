@@ -22,6 +22,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   runs (then `/bin/sh`'s, then `/usr/bin/ldd`), never from `/lib/ld-musl-*.so.1` being there. A glibc host with
   musl-tools installed, common on CI images, got musl builds of native packages, and every env failed to load
   ("Failed to load the pnpm Rust engine", "Failed to load SWC binary"). bitx's own static musl binary isn't asked.
+- The Bit runtime cache in the generated GitHub Actions and Azure Pipelines workflows is keyed on the bitx build
+  (`bitx version --build`: the version plus the commit it was built from), not on the version alone. A build from
+  main before a release bumps the version shared the published release's cache key, so it never saved its own
+  runtime and fetched it again on every run. `bitx version --json` and `--verbose` show the build too.
 
 ## [0.1.0-alpha.19] - 2026-12-09
 

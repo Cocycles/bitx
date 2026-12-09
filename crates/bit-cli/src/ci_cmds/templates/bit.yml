@@ -53,9 +53,9 @@ jobs:
         run: npm i -g @cocycles/bitx
       - name: bitx version
         id: bitx
-        run: echo "version=$(bitx --version | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(bitx version --build)" >> "$GITHUB_OUTPUT"
       - name: Cache Bit's runtime
-        # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx version, fetched once instead of every run
+        # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx build (its version and commit), fetched once instead of every run
         uses: actions/cache@v4
         with:
           path: ~/.bitx/runtime

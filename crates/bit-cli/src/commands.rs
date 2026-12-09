@@ -483,6 +483,10 @@ enum Cmd {
         /// also the binary's path, how it was installed (npm, Homebrew, the installer) and how to upgrade it
         #[arg(long)]
         verbose: bool,
+        /// the version with this build's id (`<version>+<commit>`): what tells two builds with one version apart (CI
+        /// keys its cache of Bit's runtime on it)
+        #[arg(long, conflicts_with_all = ["json", "verbose"])]
+        build: bool,
     },
     /// Upgrade bitx the way it was installed (npm, Homebrew, the installer, cargo)
     ///
@@ -3601,7 +3605,7 @@ impl Cli {
                 crate::account_cmds::login(&bit_core::account::LoginOptions { port, no_browser, skip_config_update, machine_name, refresh_token })
             }
             Cmd::Logout => crate::account_cmds::logout(),
-            Cmd::Version { json, verbose } => crate::account_cmds::version(json, verbose),
+            Cmd::Version { json, verbose, build } => crate::account_cmds::version(json, verbose, build),
             Cmd::Upgrade { check, version, dry_run } => crate::upgrade_cmd::run(crate::upgrade_cmd::Opts { check, version, dry_run }),
             Cmd::Config { action, json } => match action {
                 None => crate::account_cmds::config_list(None, json),
