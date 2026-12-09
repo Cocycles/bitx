@@ -113,6 +113,7 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
     let removed_remote: Vec<&ComponentStatus> = c.iter().filter(|s| s.remotely_removed).collect();
     let removed_local: Vec<&ComponentStatus> = c.iter().filter(|s| s.locally_removed && s.pending_delete).collect();
     let unavailable: Vec<&ComponentStatus> = c.iter().filter(|s| s.unavailable_on_main).collect();
+    let soft_tagged: Vec<&ComponentStatus> = c.iter().filter(|s| s.soft_tagged).collect();
     // --updates: main's snaps the lane doesn't have
     let from_main: &[bit_core::lane_merge::PendingUpdate] = report.updates_from_main.as_deref().unwrap_or(&[]);
 
@@ -152,6 +153,13 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
     chips.extend(chip(invalid.len(), "✖", "invalid", &|s| st.red(s)));
     let n_issues = issues.len() + report.circular.len();
     chips.extend(chip(n_issues, "✖", if n_issues == 1 { "issue" } else { "issues" }, &|s| st.red(s)));
+    // a deletion the next snap/tag records, a snap or soft tag still to tag, a deletion on the remote, a component
+    // only on lanes: each something to do - never "clean" (legacy lists them all)
+    chips.extend(chip(removed_local.len(), "✕", "soft-removed", &|s| st.yellow(s)));
+    chips.extend(chip(removed_remote.len(), "✕", "deleted on the remote", &|s| st.yellow(s)));
+    chips.extend(chip(snapped.len(), "◆", "snapped, tag pending", &|s| st.cyan(s)));
+    chips.extend(chip(soft_tagged.len(), "◇", "soft-tagged", &|s| st.cyan(s)));
+    chips.extend(chip(unavailable.len(), "⚠", "unavailable on main", &|s| st.yellow(s)));
     chips.extend(chip(auto_tag.len(), "⟳", if on_lane { "will auto-snap" } else { "will auto-tag" }, &|s| st.dim(s)));
     chips.extend(chip(warned.len(), "⚠", "warnings", &|s| st.dim(s)));
     if chips.is_empty() {
@@ -331,6 +339,13 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
         bit_core::cmds!("{BIT} tag --snapped"),
         snapped.iter().map(|s| row(st.cyan("◆"), &s.id, st.dim("head is a snap, tag pending"))).collect(),
     );
+    section(
+        &mut out,
+        "SOFT-TAGGED",
+        soft_tagged.len(),
+        bit_core::cmds!("{BIT} tag --persist"),
+        soft_tagged.iter().map(|s| row(st.cyan("◇"), &s.id, st.dim("its next version is recorded, the tag pending"))).collect(),
+    );
     let mut issue_rows: Vec<String> = issues
         .iter()
         .map(|s| {
@@ -373,16 +388,20 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
         bit_core::cmds!("{BIT} checkout reset"),
         unavailable.iter().map(|s| row(st.yellow("⚠"), &s.id, String::new())).collect(),
     );
+    // legacy's "soft-removed components locally" and "components deleted on the remote"
     section(
         &mut out,
-        "REMOVED",
-        removed_local.len() + removed_remote.len(),
-        bit_core::cmds!("{BIT} recover"),
-        removed_local
-            .iter()
-            .map(|s| row(st.dim("✕"), &s.id, st.dim("soft-removed locally")))
-            .chain(removed_remote.iter().map(|s| row(st.yellow("✕"), &s.id, st.dim("deleted on the remote"))))
-            .collect(),
+        "SOFT-REMOVED COMPONENTS LOCALLY",
+        removed_local.len(),
+        if on_lane { bit_core::cmds!("{BIT} snap persists them · {BIT} recover undoes") } else { bit_core::cmds!("{BIT} snap/tag persists them · {BIT} recover undoes") },
+        removed_local.iter().map(|s| row(st.yellow("✕"), &s.id, st.dim(&format!("soft-removed · the next {} records the deletion", if on_lane { "snap" } else { "snap/tag" })))).collect(),
+    );
+    section(
+        &mut out,
+        "DELETED ON THE REMOTE",
+        removed_remote.len(),
+        bit_core::cmds!("{BIT} remove · {BIT} recover"),
+        removed_remote.iter().map(|s| row(st.yellow("✕"), &s.id, st.dim("deleted on the remote"))).collect(),
     );
 
     // auto-tag: a compact per-scope bar unless --all
@@ -444,6 +463,10 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
         bit_core::cmds!("{BIT} snap   (records the dependency updates)")
     } else if !dep_updates.is_empty() {
         bit_core::cmds!("{BIT} tag   (records the dependency updates)")
+    } else if !removed_local.is_empty() && on_lane {
+        bit_core::cmds!("{BIT} snap   (records the deletion)")
+    } else if !removed_local.is_empty() {
+        bit_core::cmds!("{BIT} tag   (records the deletion)")
     } else if !exportable.is_empty() {
         bit_core::cmds!("{BIT} export")
     } else if !behind.is_empty() {

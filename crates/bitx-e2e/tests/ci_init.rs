@@ -575,17 +575,32 @@ fn migrate_replaces_a_legacy_gitlab_job_inside_the_pipeline() {
     assert!(out.contains("up to date"), "{out}");
 }
 
-/// A manifest-mode workspace's CI file opts its merges into the release pull request (`--release-mode pr`); a
-/// `.bitmap` one's releases on merge, as before.
+/// Every workspace's CI file releases on merge by default, manifest mode too: the release pull request is opted into
+/// with `ci init --release-mode pr` (manifest mode only), which a re-run and `--check` keep, and `--release-mode
+/// on-merge` takes out.
 #[test]
-fn a_manifest_mode_workspace_releases_through_a_release_pull_request() {
+fn the_release_pull_request_is_opt_in() {
     let h = Helper::new();
     repo_at(&h, &h.ws, "main");
     h.bit("ci init --github");
-    assert!(!fs::read_to_string(h.ws.join(WORKFLOW)).unwrap().contains("--release-mode"), ".bitmap: on merge");
+    assert!(!fs::read_to_string(h.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"), ".bitmap: on merge");
+    let out = h.fails("ci init --github --force --release-mode pr");
+    assert!(out.contains("needs a manifest-mode workspace"), "{out}");
     let m = Helper::new();
     m.remove(".bitmap");
     repo_at(&m, &m.ws, "main");
-    m.bit("ci init --github");
-    assert!(fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("bitx ci run --wait --release-mode pr"));
+    let out = m.bit("ci init --github");
+    let text = fs::read_to_string(m.ws.join(WORKFLOW)).unwrap();
+    assert!(text.contains("run: bitx ci run --wait\n") && !text.contains("ci run --wait --release-mode"), "manifest mode: on merge by default\n{text}");
+    assert!(out.contains("ci init --release-mode pr"), "the next steps say how to opt in:\n{out}");
+    let out = m.bit("ci init --github --release-mode pr");
+    assert!(fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("bitx ci run --wait --release-mode pr"), "{out}");
+    assert!(out.contains("release pull request") && out.contains("posts its \"bitx\" status"), "{out}");
+    // kept: a re-run and --check don't switch it back
+    let out = m.bit("ci init --github");
+    assert!(out.contains("up to date") && fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode pr"), "{out}");
+    let out = m.bit("ci init --check");
+    assert!(out.contains("up to date"), "{out}");
+    m.bit("ci init --github --release-mode on-merge");
+    assert!(!fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"));
 }

@@ -2704,9 +2704,11 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
         // ids and patterns (`scope/**`, `ui/*`): what each names in the workspace - a name matching none is an error,
         // a pattern matching none says so, instead of a build of nothing reported as a success
         let bitmap = ws.bitmap()?;
+        // (the workspace's components: a soft-removed one has nothing to build - legacy's getAllIdsAvailableOnLane)
+        let available: Vec<bit_core::workspace::BitMapEntry> = bitmap.available_on_lane().cloned().collect();
         let mut matched: Vec<String> = Vec::new();
         for i in ids {
-            let found = bit_core::deprecation::matching_any(&ws, &bitmap.entries, i)?;
+            let found = bit_core::deprecation::matching_any(&ws, &available, i)?;
             if found.is_empty() {
                 let is_pattern = i.contains(['*', '?', '{', '[', ',', '!', '$']);
                 if is_pattern {
@@ -2722,9 +2724,10 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
         &selection[..]
     };
     let bitmap = ws.bitmap()?;
+    // the workspace's components (legacy's getAllIdsAvailableOnLane): a soft-removed one (`bitx delete`, its files
+    // gone) isn't built - its capsule would have no dist for the others' previews to load
     let selected: Vec<&bit_core::workspace::BitMapEntry> = bitmap
-        .entries
-        .iter()
+        .available_on_lane()
         .filter(|e| ids.is_empty() || ids.iter().any(|i| e.id().to_string() == *i || e.name() == i.as_str() || e.id().to_string().ends_with(&format!("/{i}"))))
         .collect();
     // crates, Python projects, Java modules: each built on its own by its core env (wheel, jar, cargo build)

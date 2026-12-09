@@ -2123,6 +2123,179 @@ fn manifest_mode_releases_through_a_release_pull_request() {
     assert_eq!(gh.pulls().len(), 2, "a new release pull request:\n{out}");
 }
 
+/// The version in bit.lock of the package at `dir`, and its next patch, minor and major.
+fn lock_versions(h: &Helper, dir: &str) -> (String, String, String, String) {
+    let v = lock_entry(&h.read("bit.lock"), dir)["version"].as_str().unwrap().to_string();
+    let n: Vec<u64> = v.split('.').map(|p| p.parse().unwrap()).collect();
+    (v.clone(), format!("{}.{}.{}", n[0], n[1], n[2] + 1), format!("{}.{}.0", n[0], n[1] + 1), format!("{}.0.0", n[0] + 1))
+}
+
+/// A push to main in release-PR mode, as its CI job runs it from a clean checkout of the pushed commit.
+fn release_run(h: &Helper, cloud: &Cloud, gh: &GitHubApi, what: &str) -> String {
+    let sha = git(h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(h, cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{what}:\n{}", r.out);
+    eprintln!("==== {what}\n{}", r.out);
+    git(h, &["reset", "-q", "--hard"]);
+    r.out
+}
+
+/// The release pull request merged, as GitHub merges it: its branch into main, pushed.
+fn merge_release_pull_request(h: &Helper) {
+    git(h, &["fetch", "-q", "origin"]);
+    git(h, &["merge", "-q", "--no-ff", "-m", "release (#40)", "origin/bitx/release"]);
+    git(h, &["push", "-q", "origin", "main"]);
+}
+
+/// A pull request's run (`fix/cart` → main) in release-PR mode.
+fn release_mode_pr_run(h: &Helper, cloud: &Cloud, gh: &GitHubApi, title: &str) -> String {
+    let r = ci_run_with(h, cloud, Some(&gh.url), Some(("pull_request", pull_request(h, "opened", false, title))), "--no-verify --skip-install --release-mode pr", &[]);
+    assert!(r.ok, "{}", r.out);
+    eprintln!("==== the pull request {title}\n{}", r.out);
+    r.out
+}
+
+/// After a release pull request's merge released its versions (bit.lock keeps their soft tags: nothing is committed
+/// back), they're the current versions: status shows nothing modified, and a later unrelated pull request snaps only
+/// its own change - not the released components again. The release pull request's commit gets its "bitx" check from
+/// the run that pushed it (GitHub runs no workflow for a push made with GITHUB_TOKEN).
+#[test]
+fn after_a_release_an_unrelated_pull_request_snaps_nothing_released() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport function sub(x: number, y: number): number { return x - y; }\n");
+    git(&h, &["commit", "-q", "-am", "feat: sub"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = release_run(&h, &cloud, &gh, "the feature's merge");
+    // the release pull request's commit has its "bitx" check, a success
+    git(&h, &["fetch", "-q", "origin"]);
+    let release_sha = git(&h, &["rev-parse", "origin/bitx/release"]);
+    let checks = gh.checks();
+    let check = checks.iter().find(|c| c["head_sha"] == release_sha.as_str()).unwrap_or_else(|| panic!("no check on the release pull request's commit {release_sha}: {checks:?}\n{out}"));
+    assert_eq!((check["name"].as_str(), check["conclusion"].as_str()), (Some("bitx"), Some("success")), "{check}");
+    assert!(out.contains("posted on the release pull request's commit"), "{out}");
+
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the release pull request's merge");
+    assert!(out.contains("tagged 2 components"), "{out}");
+    // bit.lock as main has it: the released versions still as soft tags
+    assert!(lock_entry(&h.read("bit.lock"), "packages/a")["nextVersion"].is_object(), "{}", h.read("bit.lock"));
+    let st = h.json("status");
+    assert_eq!(st["modifiedComponents"], json!([]), "released components aren't modified: {st}");
+    assert_eq!(st["softTaggedComponents"], json!([]), "released soft tags are settled: {st}");
+    let human = h.bit("status");
+    assert!(!human.contains("modified") && !human.contains("breaking"), "{human}");
+    git(&h, &["reset", "-q", "--hard"]);
+
+    // an unrelated pull request: only b's own change is snapped
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("packages/b/index.ts", "import { add } from 'a';\nexport const b = (): number => add(1, 2);\n// tidy\n");
+    git(&h, &["commit", "-q", "-am", "fix: tidy b"]);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "Tidy b");
+    assert!(out.contains("snapped 1 component") && out.contains("◆ ci-scope/b"), "{out}");
+    assert!(!out.contains("◆ ci-scope/a"), "a was released: not snapped again\n{out}");
+    let body = gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert!(body.contains("| `ci-scope/b` |") && !body.contains("| `ci-scope/a` |"), "{body}");
+}
+
+/// A deletion alone is a release: merged, it opens the release pull request (listed as a deletion), and merging that
+/// tags the deletion and exports it. bit.lock then drops the deleted package, and later pull requests don't snap the
+/// deletion again.
+#[test]
+fn a_deletion_alone_is_released_through_the_release_pull_request() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let (b, b_patch, _, _) = lock_versions(&h, "packages/b");
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = release_run(&h, &cloud, &gh, "the deletion's merge");
+    assert!(!out.contains("clean — nothing to tag or export") && out.contains("soft-removed"), "the status view shows the deletion:\n{out}");
+    let pulls = gh.pulls();
+    assert_eq!(pulls.len(), 1, "a release pull request for the deletion:\n{out}");
+    let title = pulls[0]["title"].as_str().unwrap();
+    let body = pulls[0]["body"].as_str().unwrap();
+    git(&h, &["fetch", "-q", "origin"]);
+    let released = lock_entry(&git(&h, &["show", "origin/bitx/release:bit.lock"]), "packages/b");
+    assert_eq!((released["version"].as_str(), released["nextVersion"]["version"].as_str()), (Some(b.as_str()), Some(b_patch.as_str())), "a deletion is a patch: {released}");
+    assert!(title.contains(&format!("b {b_patch} (deleted)")), "{title}");
+    assert!(body.contains(&format!("| `ci-scope/b` | `{b}` → **`{b_patch}`** | 🗑️ deleted |")), "{body}");
+
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the release pull request's merge");
+    assert!(out.contains("tagged 1 component") && out.contains("(deleted)"), "{out}");
+    let remote: Vec<String> = h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert!(!remote.contains(&format!("{R}/b")) && remote.contains(&format!("{R}/a")), "{remote:?}");
+    // bit.lock as main has it keeps b's soft tag; the deletion is released, so a status drops it
+    assert!(!lock_entry(&h.read("bit.lock"), "packages/b").is_null());
+    let st = h.json("status");
+    assert_eq!(st["locallySoftRemoved"], json!([]), "{st}");
+    assert!(lock_entry(&h.read("bit.lock"), "packages/b").is_null(), "{}", h.read("bit.lock"));
+    git(&h, &["reset", "-q", "--hard"]);
+
+    // a later pull request: the released deletion isn't snapped again
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("packages/a/README.md", "# a\n");
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\n// tidy\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "fix: tidy a"]);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "Tidy a");
+    assert!(out.contains("◆ ci-scope/a") && !out.contains("(deleted)"), "{out}");
+}
+
+/// The pull request's report says what merging it does: a moved component (nothing to tag) has no bump; a BIT-BUMP
+/// keyword in the branch's commits is every changed component's bump; a deletion is shown as one, a patch.
+#[test]
+fn the_pull_requests_bumps_are_what_merging_tags() {
+    let comment = |_: &Helper, gh: &GitHubApi| gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    let on_merge = |h: &Helper, cloud: &Cloud, gh: &GitHubApi, title: &str| {
+        let r = ci_run_with(h, cloud, Some(&gh.url), Some(("pull_request", pull_request(h, "opened", false, title))), "--no-verify --skip-install", &[]);
+        assert!(r.ok, "{}", r.out);
+        r.out
+    };
+    // moved: nothing to tag, no bump
+    let h = manifest_repo();
+    let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap() + "\n";
+    h.write("package.json", &pretty(json!({ "name": "root", "private": true, "workspaces": ["packages/*", "libs/*"] })));
+    git(&h, &["commit", "-q", "-am", "chore: libs"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    fs::create_dir_all(h.ws.join("libs")).unwrap();
+    git(&h, &["mv", "packages/b", "libs/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b moved"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let out = on_merge(&h, &cloud, &gh, "Move b");
+    let body = comment(&h, &gh);
+    assert!(!body.contains("minor") && !body.contains("major") && !body.contains("| Bump |") && !body.contains("→"), "a move tags nothing:\n{body}\n{out}");
+
+    // a keyword: every changed component's bump
+    let h = manifest_repo();
+    let (a, _, a_minor, a_major) = lock_versions(&h, "packages/a");
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport const one = 1;\n");
+    git(&h, &["commit", "-q", "-am", "feat: one\n\nBIT-BUMP-MAJOR"]);
+    let gh = GitHubApi::start();
+    let out = on_merge(&h, &cloud, &gh, "One");
+    let body = comment(&h, &gh);
+    assert!(body.contains(&format!("**major** · {a} → {a_major}")) && body.contains("BIT-BUMP-MAJOR"), "{body}\n{out}");
+    assert!(!body.contains(&format!("minor · {a} → {a_minor}")), "{body}");
+
+    // a deletion: shown as one, a patch - not as a breaking API change
+    let h = manifest_repo();
+    let (b, b_patch, _, b_major) = lock_versions(&h, "packages/b");
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    let gh = GitHubApi::start();
+    let out = on_merge(&h, &cloud, &gh, "Remove b");
+    let body = comment(&h, &gh);
+    assert!(body.contains("🗑️ 1 deleted") && body.contains("**🗑️ Deleted**") && body.contains(&format!("`ci-scope/b` {b} → {b_patch}")), "{body}\n{out}");
+    assert!(!body.contains(&format!("{b} → {b_major}")) && !body.contains("breaking (major)"), "{body}");
+}
+
 /// `--release-mode on-merge` in manifest mode: legacy's merge (tag, export, commit back) instead of a release PR.
 #[test]
 fn manifest_mode_release_on_merge_tags_and_commits_back() {

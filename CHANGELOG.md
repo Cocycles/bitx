@@ -12,6 +12,37 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
 
 ### Fixed
 
+- Release pull request: after a release, every later pull request snapped the released components again (and the
+  released deletions), and `status` showed them modified. bit.lock keeps the released versions as soft tags (nothing
+  is committed back), and only `ci merge`, the release run and `tag` settled them. A soft tag whose version the
+  scope has (its Version object local) is now the current version wherever the workspace is read (status, snap,
+  impact, the CI runs), and bit.lock is written settled; a pull request's run fetches the released versions first.
+  `tag --soft` right after settling no longer stops with "your workspace has outdated objects": a soft tag settles
+  only once its Version object is fetched too.
+- Release pull request: a deletion alone was never released. The release run's pending list left deletions out, so a
+  merge that only deleted a package said "nothing to release" and the package stayed live until an unrelated change
+  opened a release pull request, which listed it as `0.0.2 → 0.0.3 · patch` with no word of the deletion. A deletion
+  now opens or updates the release pull request, listed as `🗑️ deleted` (and `(deleted)` in its title), a patch
+  as a merge on release tags it. Once released, bit.lock drops the deleted package's entry (it kept it before).
+- In a `.bitmap` workspace, `bitx delete` made the pull request's CI fail: `ci verify` (and `build -u`, `test -u`)
+  still built and tested the soft-removed component, whose capsule had no files, so the env's preview of the others
+  failed with "Can't resolve …/dist/index.js". They now take the workspace's components as legacy does, deleted ones
+  left out. Nothing else changes for a `.bitmap` workspace.
+- `status` said "clean — nothing to tag or export" with a component deleted (`bitx delete`, a package removed in
+  manifest mode, in CI's status view), a snap or soft tag still to tag, a component deleted on its remote, or one
+  unavailable on main. Each now counts in the summary, and deletions are listed under legacy's heading,
+  "soft-removed components locally", with what records them (`bitx tag` / `bitx snap`).
+- A pull request's report now says what merging it does. A moved component (nothing to tag) no longer shows API
+  changes and a minor bump next to "Nothing to snap"; a component the merge doesn't release gets no bump; a
+  BIT-BUMP keyword (or conventional commit, when configured) in the branch's commits is every changed component's
+  bump, as the merge applies it (the report says which commit); a deletion is shown as one (`🗑️ 1 deleted`, a
+  patch) instead of a breaking API change with a minor or major bump. A deletion still counts as breaking for
+  `--fail-on`. In release-PR mode the Bump column says it's what the next release pull request tags.
+- The release pull request, pushed with the job's token, got no checks (GitHub starts no workflow for a GITHUB_TOKEN
+  push), so with "bitx" a required check, as `ci init` suggests, it could never be merged. The run that pushes it now
+  posts its "bitx" status on its commit (a check run on GitHub, a commit status elsewhere): the commit is the
+  default branch's head with only the versions written, each change in it already checked on its own pull request.
+
 - `build` passes for a TypeScript component that depends on packages shipping their TypeScript source (a no-op
   compiler, as for Node's type stripping, whose files import each other as `./a.ts`). The TypeScript compiler's
   project references named the dependency's capsule, which has no tsconfig, and the compile stopped with "TS5083:
@@ -208,11 +239,11 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
   API change since its last release, its dependents patched - written in `bit.lock` and the manifests, and a table
   of them with their API changes; every merge regenerates it (pushed `--force-with-lease`). Merging it tags exactly
   those versions, builds with `--build`, exports and archives the merged lane. Nothing is left to release: an open
-  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `bitx ci init` writes `--release-mode pr` into a
-  manifest-mode workspace's CI file (GitHub: allow Actions to create pull requests); a CI file written before keeps
-  releasing on merge until `bitx ci init` runs again (which switches a manifest-mode repository's to the release
-  pull request), as does every `.bitmap` workspace. The CI templates are version 3: `ci init` upgrades an
-  unedited earlier block, and `ci init --check` reports it as outdated.
+  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. It's opt-in: every workspace releases on merge by
+  default, manifest mode included, and `bitx ci init --release-mode pr` (manifest mode only) writes the flag into
+  the CI file (GitHub: allow Actions to create pull requests). A CI file that has it keeps it when `ci init` runs
+  again; `--release-mode on-merge` takes it out. The CI templates are version 3: `ci init` upgrades an unedited
+  earlier block, and `ci init --check` reports it as outdated.
   (Known gap: a dependent's own API-driven bump isn't applied in the release pull request - it's patched.)
 - `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
   request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying

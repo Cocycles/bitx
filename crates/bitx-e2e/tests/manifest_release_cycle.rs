@@ -432,3 +432,29 @@ fn a_package_turned_generated_is_not_deleted() {
     assert!(h.path("packages/sauce/index.js").exists());
     assert_eq!(soft_removed(&h), Vec::<String>::new());
 }
+
+/// a package added back after its deletion was tagged and exported: the next tag recovers it (legacy `bit recover`),
+/// its scope lists it again - it isn't left deleted with its files back
+#[test]
+fn a_package_added_back_after_its_deletion_was_released_is_recovered() {
+    let h = released();
+    h.git(&["rm", "-rq", "packages/sauce"]);
+    h.git(&["commit", "-qm", "sauce: removed"]);
+    h.bit("tag -m removal");
+    h.bit("export");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "removal released"]);
+    assert!(!remote_list(&h).contains(&format!("{R}/sauce")));
+    assert!(lock_components(&h).get("packages/sauce").is_none(), "{}", h.read("bit.lock"));
+    // added back, as it was
+    h.write("packages/sauce/package.json", &pretty(&json!({ "name": "@acme/sauce", "version": "0.0.1", "main": "index.js" })));
+    h.write("packages/sauce/index.js", "export const ladle = 3;\n");
+    h.git(&["add", "-A"]);
+    h.git(&["commit", "-qm", "sauce: back"]);
+    let out = h.bit("tag -m back");
+    assert!(out.contains("sauce") && !out.contains("(deleted)"), "{out}");
+    h.bit("export");
+    assert!(remote_list(&h).contains(&format!("{R}/sauce")), "{:?}", remote_list(&h));
+    let again = h.bit("tag -m again");
+    assert!(again.contains("nothing to tag"), "{again}");
+}
