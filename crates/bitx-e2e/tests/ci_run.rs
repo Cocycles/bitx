@@ -623,6 +623,128 @@ fn the_merge_reads_the_bump_keywords_of_every_commit_it_releases() {
     assert!(out.contains("no components to tag") || out.contains("nothing to tag"), "{out}");
 }
 
+/// Merges racing each other: GitHub runs the first merge's run while the next two land (and cancels the middle one's
+/// pending run). The first run's pull brings them in and releases them all, so it reads their bump keywords too; the
+/// last merge's run then finds them released by the commit-back and applies nothing again. A merge landing while a
+/// run releases (after its pull) goes under that run's commit-back: the commit-back says what it released up to, and
+/// the next run releases the late merge with its keyword.
+#[test]
+fn racing_merges_release_each_bump_keyword_once() {
+    let h = repo(true);
+    let cloud = Cloud::start();
+    let gh = github(json!([]));
+    let origin = h.root.join("origin.git");
+    let other = h.root.join("other");
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "dev").env("GIT_AUTHOR_EMAIL", "dev@example.com").env("GIT_COMMITTER_NAME", "dev").env("GIT_COMMITTER_EMAIL", "dev@example.com").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let append = |dir: &std::path::Path, f: &str, text: &str| {
+        let p = dir.join(f);
+        let s = fs::read_to_string(&p).unwrap();
+        fs::write(&p, format!("{s}\n// {text}\n")).unwrap();
+    };
+    // the run of the commit checked out (a CI job checks out its push's commit)
+    let merge_at = |h: &Helper, sha: &str| {
+        git(h, &["reset", "-q", "--hard", sha]);
+        let r = ci_run_with(h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha), ("GIT_AUTHOR_EMAIL", "ci@example.com"), ("GIT_COMMITTER_EMAIL", "ci@example.com")]);
+        assert!(r.ok, "{}", r.out);
+        r.out
+    };
+    let version = |h: &Helper, name: &str| -> String {
+        let bm = h.bitmap();
+        let (_, e) = bm.as_object().unwrap().iter().find(|(k, _)| k.ends_with(&format!("/{name}")) || k.as_str() == name).unwrap_or_else(|| panic!("{bm}"));
+        e["version"].as_str().unwrap_or_default().to_string()
+    };
+    // a first release: its commit-back marks where the next run starts
+    append(&h.ws, "comp2/index.js", "first");
+    git(&h, &["commit", "-q", "-am", "first"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let head = git(&h, &["rev-parse", "HEAD"]);
+    let out = merge_at(&h, &head);
+    assert!(out.contains("pushed to main"), "{out}");
+    let (c1, c2) = (version(&h, "comp1"), version(&h, "comp2"));
+    assert!(c1.starts_with("0.0.") && c2.starts_with("0.0."), "{}", h.bitmap());
+
+    // three merges within seconds: #25 (plain), #26 (BIT-BUMP-MINOR), #27 (plain)
+    append(&h.ws, "comp2/index.js", "#25");
+    git(&h, &["commit", "-q", "-am", "Merge pull request #25 from acme/a"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let first = git(&h, &["rev-parse", "HEAD"]);
+    run_git(&h.root, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+    append(&other, "comp1/index.js", "#26");
+    run_git(&other, &["commit", "-q", "-am", "Merge pull request #26 from acme/b\n\nBIT-BUMP-MINOR"]);
+    let minor = run_git(&other, &["rev-parse", "HEAD"]);
+    append(&other, "comp2/index.js", "#27");
+    run_git(&other, &["commit", "-q", "-am", "Merge pull request #27 from acme/c"]);
+    let last = run_git(&other, &["rev-parse", "HEAD"]);
+    run_git(&other, &["push", "-q", "origin", "main"]);
+
+    // #25's run: its pull brings #26 and #27, released here - #26's keyword with them
+    let out = merge_at(&h, &first);
+    assert!(out.contains(&format!("found BIT-BUMP-MINOR keyword in commit message {} (merged since; released by this run)", &minor[..7])), "{out}");
+    assert!(out.contains("auto-detected version bump: minor") && out.contains("pushed to main"), "{out}");
+    assert_eq!((version(&h, "comp1"), version(&h, "comp2")), ("0.1.0".to_string(), "0.1.0".to_string()), "{out}");
+    // the version message has each merge it released
+    let log = h.bit(&format!("log {R}/comp1"));
+    assert!(log.contains("Merge pull request #26") && log.contains("Merge pull request #25"), "{log}");
+
+    // #27's run (#26's was cancelled): released already - no keyword applied again, nothing tagged
+    let out = merge_at(&h, &last);
+    assert!(!out.contains("BIT-BUMP-MINOR"), "{out}");
+    assert!(out.contains("no components to tag"), "{out}");
+    assert_eq!(version(&h, "comp2"), "0.1.0");
+
+    // a merge landing while a run releases: pushed from the commit-back message script (after the run's pull)
+    let script = h.root.join("late-merge.sh");
+    let marker = h.root.join("late-merge.done");
+    fs::write(&script, format!(
+        "#!/bin/sh\nif [ ! -f '{m}' ]; then\n  touch '{m}'\n  cd '{o}' && git pull -q origin main >/dev/null 2>&1 && printf '\\n// late\\n' >> comp1/index.js && git -c user.name=dev -c user.email=dev@example.com commit -q -am 'Merge pull request #29 from acme/late' -m 'BIT-BUMP-MINOR' >/dev/null 2>&1 && git push -q origin main >/dev/null 2>&1\nfi\necho 'chore: update .bitmap and lockfiles as needed [skip ci]'\n",
+        m = marker.display(), o = other.display()
+    )).unwrap();
+    git(&h, &["pull", "-q", "--rebase", "origin", "main"]);
+    let ws = h.read("workspace.jsonc");
+    h.write("workspace.jsonc", &ws.replacen("{", &format!("{{\n  \"teambit.git/ci\": {{ \"commitMessageScript\": \"sh {}\" }},", script.display()), 1));
+    append(&h.ws, "comp2/index.js", "#28");
+    git(&h, &["commit", "-q", "-am", "Merge pull request #28 from acme/d"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let d = git(&h, &["rev-parse", "HEAD"]);
+    let out = merge_at(&h, &d);
+    assert!(marker.exists(), "the script ran: {out}");
+    assert!(out.contains("moved while this run released") && out.contains("pushed to main"), "{out}");
+    assert!(!out.contains("BIT-BUMP-MINOR"), "#29 isn't released by #28's run: {out}");
+    assert_eq!(version(&h, "comp2"), "0.1.1", "{out}");
+    let late = run_git(&other, &["rev-parse", "HEAD"]);
+    let back = git(&h, &["log", "-1", "--format=%B", "origin/main"]);
+    assert!(back.contains("[skip ci]") && back.contains(&format!("Bitx-Released: {d}")), "{back}");
+    // #29's run: the commit-back is on top of it, but didn't release it - its keyword applies
+    let out = merge_at(&h, &late);
+    assert!(out.contains("found BIT-BUMP-MINOR keyword in commit message") && out.contains("auto-detected version bump: minor"), "{out}");
+    assert_eq!(version(&h, "comp1"), "0.2.0", "{out}");
+    // and once: a rerun releases nothing
+    let head = git(&h, &["rev-parse", "HEAD"]);
+    let out = merge_at(&h, &head);
+    assert!(!out.contains("BIT-BUMP-MINOR") && out.contains("no components to tag"), "{out}");
+}
+
+/// A pull request squashed from one commit keeps the commit's message, not the pull request's title: a bump keyword in
+/// the title is read from the merged pull request.
+#[test]
+fn a_bump_keyword_in_the_squashed_pull_requests_title_counts() {
+    let h = repo(true);
+    let cloud = Cloud::start();
+    change(&h, "squashed");
+    git(&h, &["commit", "-q", "-am", "fix: the one commit"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let gh = github(json!([{ "number": 30, "merged_at": "2026-12-01T00:00:00Z", "merge_commit_sha": sha, "title": "feat: a bigger change BIT-BUMP-MINOR", "head": { "ref": "feat/bigger" }, "base": { "ref": "main" } }]));
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("found BIT-BUMP-MINOR keyword in commit message") && r.out.contains("auto-detected version bump: minor"), "{}", r.out);
+    assert!(h.bitmap().to_string().contains("0.1.0"), "{}", h.bitmap());
+}
+
 /// The merged branch's deletion often archives its lane before the merge run gets to it: gone is what the cleanup
 /// wants, not an error.
 #[test]
@@ -641,7 +763,7 @@ fn a_merge_whose_lane_the_branch_deletion_archived_first_says_so_quietly() {
     let sha = git(&h, &["rev-parse", "HEAD"]);
     let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("tagged 1 component") && r.out.contains("isn't on the remote (already removed)"), "{}", r.out);
+    assert!(r.out.contains("tagged 1 component") && r.out.contains("isn't on the remote: nothing to archive"), "{}", r.out);
     assert!(!r.out.contains("error archiving") && !r.out.contains("✖"), "{}", r.out);
 }
 
@@ -1045,6 +1167,8 @@ struct GitHubApi {
     checks: Arc<Mutex<Vec<Value>>>,
     /// pull requests opened through the API (the release pull request): number, head, base, title, body, state
     pulls: Arc<Mutex<Vec<Value>>>,
+    /// how many of the next comment posts and edits fail with a 502 (GitHub's transient errors)
+    fail_comments: Arc<Mutex<u32>>,
 }
 
 fn github_answer(comments: &Mutex<Vec<Value>>, checks: &Mutex<Vec<Value>>, pulls: &Mutex<Vec<Value>>, r: &GhReq) -> (u16, Value) {
@@ -1123,7 +1247,8 @@ impl GitHubApi {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let (reqs, comments, checks, pulls) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
-        let (rec, cs, ks, ps) = (reqs.clone(), comments.clone(), checks.clone(), pulls.clone());
+        let fail_comments = Arc::new(Mutex::new(0u32));
+        let (rec, cs, ks, ps, fc) = (reqs.clone(), comments.clone(), checks.clone(), pulls.clone(), fail_comments.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1144,13 +1269,19 @@ impl GitHubApi {
                 let mut parts = first.split_whitespace();
                 let req = GhReq { method: parts.next().unwrap_or_default().into(), path: parts.next().unwrap_or_default().into(), body: serde_json::from_slice(&body).unwrap_or(Value::Null) };
                 rec.lock().unwrap().push(req.clone());
-                let (status, resp) = github_answer(&cs, &ks, &ps, &req);
+                let failing = req.method != "GET" && req.path.contains("/comments") && {
+                    let mut n = fc.lock().unwrap();
+                    let fail = *n > 0;
+                    *n = n.saturating_sub(1);
+                    fail
+                };
+                let (status, resp) = if failing { (502, json!({ "message": "Bad Gateway" })) } else { github_answer(&cs, &ks, &ps, &req) };
                 let resp = resp.to_string();
                 let mut out = stream;
                 let _ = write!(out, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
             }
         });
-        GitHubApi { url, reqs, comments, checks, pulls }
+        GitHubApi { url, reqs, comments, checks, pulls, fail_comments }
     }
 
     fn reqs(&self) -> Vec<GhReq> {
@@ -1278,6 +1409,35 @@ fn wait_times_out() {
     let check = &gh.checks()[0];
     assert_eq!(check["conclusion"], "timed_out", "{check}");
     assert!(gh.comments()[0]["body"].as_str().unwrap().contains("timed out"));
+}
+
+/// GitHub's API failing for a moment (a 502, a DNS lookup that failed once): the comment is posted again, a few
+/// times with a growing wait; failing for good, the job says so - a warning annotation and its summary - and the run
+/// still passes.
+#[test]
+fn a_transient_github_error_is_retried_and_a_lasting_one_is_visible() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING"], vec![]);
+    let gh = GitHubApi::start();
+    *gh.fail_comments.lock().unwrap() = 2;
+    let summary = h.root.join("step-summary.md");
+    let env = [("BITX_CI_RETRY_MS", "20"), ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())];
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--no-verify --wait-interval 50ms", &env);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("(try 1/4), trying again") && r.out.contains("(try 2/4), trying again"), "{}", r.out);
+    assert_eq!(gh.comments().len(), 1, "{}", r.out);
+    assert!(!fs::read_to_string(&summary).unwrap_or_default().contains("couldn't post"), "{}", r.out);
+    // GitHub down for longer than the retries: not posted, said
+    *gh.fail_comments.lock().unwrap() = 10;
+    let _ = fs::remove_file(&summary);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "synchronize", false, "Cart fix"))), "--no-verify --wait-interval 50ms", &env);
+    assert!(r.ok, "a comment that couldn't be posted doesn't fail the run: {}", r.out);
+    let writes = gh.reqs().iter().filter(|q| q.method != "GET" && q.path.contains("/comments")).count();
+    assert_eq!(writes, 3 + 4, "{}", r.out);
+    assert!(r.out.contains("::warning title=The pull request's comment wasn't posted::couldn't post the pull request's comment"), "{}", r.out);
+    let md = fs::read_to_string(&summary).unwrap();
+    assert!(md.starts_with("> ⚠️ couldn't post the pull request's comment: ") && md.contains("HTTP 502"), "{md}");
 }
 
 #[test]
@@ -1412,12 +1572,19 @@ fn a_failing_test_in_verify_is_reported_on_the_pull_request() {
     assert_eq!(comments.len(), 1, "{}", r.out);
     let body = comments[0]["body"].as_str().unwrap();
     assert!(body.contains("❌ `bitx ci run` failed") && body.contains("tests failed"), "{body}");
+    // what failed, not "their output is above": the failed test at its spec file, and its assertion
+    assert!(body.contains("The run failed during verify: tests failed: 1 failed test in "), "{body}");
+    assert!(body.contains("✗ comp1/comp1.spec.js:3 · ") && body.contains("should fail · ci-scope/comp1"), "{body}");
+    assert!(body.contains("expect(received).toBe(expected)"), "{body}");
+    assert!(!body.contains("their output is above"), "{body}");
+    // setup-node's matchers don't annotate the log's error lines a second time
+    assert!(r.out.contains("::remove-matcher owner=tsc::"), "{}", r.out);
     let checks = gh.checks();
     assert_eq!(checks.len(), 1, "{}", r.out);
     assert_eq!(checks[0]["conclusion"], "failure", "{}", checks[0]);
     assert!(r.out.contains("bitx ci run summary"), "{}", r.out);
     let md = fs::read_to_string(&summary).unwrap_or_else(|e| panic!("no job summary ({e}): {}", r.out));
-    assert!(md.contains("tests failed"), "{md}");
+    assert!(md.contains("tests failed") && md.contains("should fail") && md.contains("expect(received).toBe(expected)"), "{md}");
 }
 
 #[test]
@@ -1556,10 +1723,14 @@ fn every_run_of_a_pull_request_updates_its_report_without_change_requests() {
 fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     let h = repo(true);
     h.write("comp1/index.js", "export function total() { return 1; }\nexport function legacy() { return 2; }\n");
+    // (a README whose code sample names it: the annotation stays on the source)
+    h.write("comp1/README.md", "# comp1\n\n```js\nlegacy();\ntotal();\n```\n");
+    git(&h, &["add", "-A"]);
     git(&h, &["commit", "-q", "-am", "comp1: total and legacy"]);
     git(&h, &["push", "-q", "origin", "main"]);
     git(&h, &["checkout", "-q", "-b", "fix/cart"]);
     h.write("comp1/index.js", "export function total() { return 1; }\n");
+    h.write("comp1/README.md", "# comp1\n\n```js\ntotal();\n```\n");
     git(&h, &["commit", "-q", "-am", "fix: drop legacy"]);
     // a consumer repository, read in place: its uses link to its commit on GitHub
     let consumer = h.root.join("storefront");
@@ -1595,6 +1766,7 @@ fn a_breaking_pull_request_reports_its_impact_and_fails_the_check() {
     assert_eq!(check["output"]["summary"].as_str().unwrap(), body.replacen("<!-- bitx-ci -->", "", 1).trim_start(), "{check}");
     let sent: Vec<Value> = gh.reqs().iter().filter(|r| r.path.contains("/check-runs")).flat_map(|r| r.body["output"]["annotations"].as_array().cloned().unwrap_or_default()).collect();
     let note = sent.iter().find(|a| a["path"] == "comp1/index.js").unwrap_or_else(|| panic!("no annotation on comp1/index.js: {sent:?}"));
+    assert!(!sent.iter().any(|a| a["path"].as_str().is_some_and(|p| p.ends_with("README.md"))), "{sent:?}");
     assert_eq!((note["start_line"].as_u64(), note["annotation_level"].as_str()), (Some(1), Some("failure")), "{note}");
     assert!(note["title"].as_str().unwrap().contains("Breaking API change") && note["message"].as_str().unwrap().contains("legacy"), "{note}");
     // the job summary: the same report, then the run's table

@@ -38,6 +38,8 @@ const CHECK_NAME: &str = PRODUCT;
 /// Error lines shown per failure (the whole log is a link away), and the most a comment or a check run's summary
 /// carries (GitHub's limits are 65536 and 65535 characters).
 const MAX_ERROR_LINES: usize = 10;
+/// The lines of a failed run's error a report shows (its failed tests and their assertions, a build's errors).
+const MAX_FAILURE_LINES: usize = 40;
 const MAX_BODY: usize = 60_000;
 
 pub struct ReportOptions {
@@ -480,11 +482,15 @@ fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportO
                 return Job::none(if opts.wait && exported { BuildState::TimedOut } else { BuildState::NoJob }, why);
             }
             Err(e) => {
+                // nothing exported: no new build to report either way (and maybe no lane to link to), whatever
+                // kept bitx from reading Ripple CI
+                if !exported {
+                    note(st, "nothing exported: no new Ripple CI build");
+                    return Job::none(BuildState::NoJob, "nothing exported");
+                }
                 println!(" {} couldn't find the Ripple CI job: {e:#}", st.yellow("⚠"));
                 let why = ripple_unreadable_reason(&format!("{e:#}"));
-                // nothing exported: no new build to report either way
-                let state = if exported { BuildState::Unknown } else { BuildState::NoJob };
-                return Job { url: Some(lane_ripple_url(client, &lane)), ..Job::none(state, why) };
+                return Job { url: Some(lane_ripple_url(client, &lane)), ..Job::none(BuildState::Unknown, why) };
             }
         }
     }
@@ -763,13 +769,35 @@ fn failure(sum: &Summary, e: &str, links: &RunLinks) -> String {
     if sum.local_build.as_ref().is_some_and(|l| !l.ok()) {
         return format!("The build in this job failed: its failed tasks are below.{see}\n\n");
     }
-    match setup_error(e) {
+    // (a build's or the tests' failure is the code's, whatever words its errors have)
+    let code_failure = e.starts_with("tests failed") || e.contains("errors were found while running the build pipeline");
+    match setup_error(e).filter(|_| !code_failure) {
         Some(sentence) => format!("{sentence}{see}\n\n"),
         None => {
             let during = sum.current.as_ref().map(|(p, _)| format!(" during {p}")).unwrap_or_default();
-            format!("The run failed{during}: {}{see}\n\n", imd::text(&super::short_reason(e)))
+            format!("The run failed{during}: {}{see}\n\n{}", imd::text(&super::short_reason(e)), error_details(e))
         }
     }
+}
+
+/// An error's lines after its first, as a code block (at most MAX_FAILURE_LINES): what failed - the failed task, its
+/// component and errors at their files, the failed tests and their assertions.
+fn error_details(e: &str) -> String {
+    let lines: Vec<&str> = e.lines().skip_while(|l| l.trim().is_empty()).skip(1).collect();
+    let end = lines.iter().rposition(|l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    let lines = &lines[..end];
+    let start = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(lines.len());
+    let lines = &lines[start..];
+    if lines.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = lines.iter().take(MAX_FAILURE_LINES).map(|l| redact(l)).collect();
+    let mut md = imd::fenced("", &shown.join("\n"));
+    if lines.len() > MAX_FAILURE_LINES {
+        md.push_str(&format!("… {} more lines in the job log\n", lines.len() - MAX_FAILURE_LINES));
+    }
+    md.push('\n');
+    md
 }
 
 /// An error of the run's setup rather than of the code, as one sentence: credentials, permissions, the package
@@ -1128,19 +1156,77 @@ fn annotations(sum: &Summary, b: &Build) -> Vec<annotate::Site> {
     out
 }
 
+/// What couldn't be posted to the pull request this run (after the retries): the job summary says it.
+static POST_FAILURES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The posts that failed this run, for the job summary.
+pub(super) fn post_failures() -> Vec<String> {
+    POST_FAILURES.lock().map(|f| f.clone()).unwrap_or_default()
+}
+
+/// Whether a git host API error may pass on its own: no answer at all (DNS, connection, timeout), a server error,
+/// or a rate limit. A refusal (401, 403, 404, 422) won't.
+fn transient(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    match l.find("returned http ") {
+        Some(i) => {
+            let status: u16 = l[i + "returned http ".len()..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+            status >= 500 || status == 429 || l.contains("rate limit")
+        }
+        None => !l.contains("without an id") && !l.contains("without a number"),
+    }
+}
+
+/// How many times a post is tried, and the first wait between tries (doubled after each).
+const POST_TRIES: u32 = 4;
+
+fn retry_wait() -> Duration {
+    let ms = std::env::var("BITX_CI_RETRY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+    Duration::from_millis(ms)
+}
+
+/// `f` until it succeeds, a transient failure tried again (at most POST_TRIES times, waiting 1s, 2s, 4s): a lookup
+/// that failed once, a GitHub 502, a rate limit.
+fn with_retries<T>(st: &Style, what: &str, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut wait = retry_wait();
+    let mut tried = 1;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if tried < POST_TRIES && transient(&format!("{e:#}")) => {
+                println!(" {} couldn't post the {what} (try {tried}/{POST_TRIES}), trying again in {}: {}", st.dim("·"), crate::progress_view::duration(wait), super::short_reason(&format!("{e:#}")));
+                std::thread::sleep(wait);
+                wait *= 2;
+                tried += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A post that failed for good: a warning, an annotation on the job, and a line in its summary.
+fn post_failed(st: &Style, what: &str, e: &anyhow::Error) {
+    let msg = format!("couldn't post the {what}: {e:#}");
+    println!(" {} {msg}", st.yellow("⚠"));
+    bit_core::ci_format::annotate(&bit_core::ci_format::Annotation { level: bit_core::ci_format::Level::Warning, file: None, line: None, col: None, code: None, title: format!("The {what} wasn't posted"), message: redact(&msg) });
+    if let Ok(mut f) = POST_FAILURES.lock() {
+        f.push(redact(&msg));
+    }
+}
+
 /// Post (or update) the comment and the check run; failures are warnings.
 fn post(st: &Style, gh: &dyn PrHost, sum: &Summary, target: &PullTarget, b: &mut Build, posted: &mut Posted, run_error: Option<&str>) {
     let links = RunLinks::from_env();
     let body = truncate(markdown(sum, b, run_error), links.job_log.as_deref());
     match target.number {
-        Some(n) => match gh.upsert_comment(n, &gh.adapt(&body), posted.comment.as_deref()) {
+        Some(n) => match with_retries(st, &format!("{}'s comment", gh.pull_noun()), || gh.upsert_comment(n, &gh.adapt(&body), posted.comment.as_deref())) {
             Ok((id, verb)) => {
                 posted.comment = Some(id);
                 println!(" {} {}'s comment {verb}", st.green("✓"), gh.pull_label(n));
                 b.comment = Some(verb.into());
             }
             Err(e) => {
-                println!(" {} couldn't post the {}'s comment: {e:#}", st.yellow("⚠"), gh.pull_noun());
+                post_failed(st, &format!("{}'s comment", gh.pull_noun()), &e);
                 b.comment = Some(format!("failed: {e:#}"));
             }
         },
@@ -1156,7 +1242,7 @@ fn post(st: &Style, gh: &dyn PrHost, sum: &Summary, target: &PullTarget, b: &mut
     let sites: Vec<annotate::Site> = annotations(sum, b).into_iter().filter(|s| posted.check.is_none() || !posted.annotated.contains(&s.key())).collect();
     let notes: Vec<Value> = sites.iter().map(annotate::Site::to_json).collect();
     let status = StatusPost { sha, number: target.number, conclusion: conclusion(sum, b, run_error), title: &title, summary: &summary, url: details_url.as_deref(), annotations: &notes };
-    match gh.upsert_status(&status, posted.check.as_deref()) {
+    match with_retries(st, &gh.status_label(), || gh.upsert_status(&status, posted.check.as_deref())) {
         Ok((id, verb, what)) => {
             if posted.check.as_deref() != Some(id.as_str()) {
                 posted.annotated.clear();
@@ -1168,7 +1254,7 @@ fn post(st: &Style, gh: &dyn PrHost, sum: &Summary, target: &PullTarget, b: &mut
             b.check = Some(format!("{verb}: {what}"));
         }
         Err(e) => {
-            println!(" {} couldn't post the {}: {e:#}", st.yellow("⚠"), gh.status_label());
+            post_failed(st, &gh.status_label(), &e);
             b.check = Some(format!("failed: {e:#}"));
         }
     }
@@ -1605,6 +1691,37 @@ mod tests {
         std::fs::write(format!("{out}-comment.md"), &body).unwrap();
         std::fs::write(format!("{out}-check-summary.md"), &summary).unwrap();
         std::fs::write(format!("{out}-check-run.json"), serde_json::to_string_pretty(&check).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn transient_api_errors_are_tried_again() {
+        assert!(transient("GitHub API POST /issues/13/comments: io: failed to lookup address information: Try again"));
+        assert!(transient("GitHub API POST /check-runs returned HTTP 502: Bad Gateway"));
+        assert!(transient("GitLab POST /notes returned HTTP 429: too many"));
+        assert!(transient("GitHub API PATCH /x returned HTTP 403: You have exceeded a secondary rate limit"));
+        assert!(!transient("GitHub API POST /check-runs returned HTTP 403: Resource not accessible by integration"));
+        assert!(!transient("GitHub API POST /issues/1/comments returned HTTP 404: Not Found"));
+        assert!(!transient("GitHub created a comment without an id"));
+        std::env::set_var("BITX_CI_RETRY_MS", "1");
+        let st = Style::detect();
+        let mut calls = 0;
+        let r: Result<u32> = with_retries(&st, "comment", || {
+            calls += 1;
+            if calls < 3 { Err(anyhow!("GitHub API POST /x: io: timed out")) } else { Ok(7) }
+        });
+        assert_eq!((r.unwrap(), calls), (7, 3));
+        let mut calls = 0;
+        let r: Result<u32> = with_retries(&st, "comment", || {
+            calls += 1;
+            Err(anyhow!("GitHub API POST /x returned HTTP 503: down"))
+        });
+        assert!(r.is_err() && calls == POST_TRIES);
+        let mut calls = 0;
+        let r: Result<u32> = with_retries(&st, "comment", || {
+            calls += 1;
+            Err(anyhow!("GitHub API POST /x returned HTTP 404: Not Found"))
+        });
+        assert!(r.is_err() && calls == 1);
     }
 
     #[test]

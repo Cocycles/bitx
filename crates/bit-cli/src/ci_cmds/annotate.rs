@@ -152,6 +152,13 @@ fn find_declaration(files: &[(String, String)], name: &str) -> Option<(String, u
     None
 }
 
+/// Whether a file can declare a component's API: source code, not its docs, tests, compositions or stories.
+fn is_api_source(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let code = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "py", "java", "kt", "go"].iter().any(|e| name.ends_with(&format!(".{e}")));
+    code && ![".spec.", ".test.", ".docs.", ".composition.", ".compositions.", ".stories.", ".preview."].iter().any(|m| name.contains(m))
+}
+
 /// A diff's lines: (repository path, line on the head side, removed?, text). A removed line sits where the hunk
 /// is on the head side - the line it was removed before.
 fn diff_lines(ws_root: &Path, base: &str, dir: &str) -> Vec<(String, u64, bool, String)> {
@@ -196,7 +203,12 @@ pub(crate) fn api_sites(ws: &bit_core::workspace::Workspace, base: Option<&str>,
         let entry = files.first().map(|(p, _)| p.clone());
         for c in relevant {
             let short = c.name.rsplit(['.', ':']).next().unwrap_or(&c.name);
-            let in_diff = |removed: bool| diff.iter().find(|(_, _, r, t)| *r == removed && words(t).contains(&short)).map(|(f, l, _, _)| (f.clone(), *l));
+            // (in source files only - a README's code sample or a test naming it isn't where it's declared - a line
+            // declaring it first)
+            let in_diff = |removed: bool| {
+                let named: Vec<&(String, u64, bool, String)> = diff.iter().filter(|(f, _, r, t)| *r == removed && is_api_source(f) && words(t).contains(&short)).collect();
+                named.iter().find(|(_, _, _, t)| declares(t, short)).or(named.first()).map(|(f, l, _, _)| (f.clone(), *l))
+            };
             let ws_path = |p: String| format!("{prefix}{p}");
             let at = if c.change == "removed" {
                 in_diff(true).or_else(|| find_declaration(&files, &c.name).map(|(p, l)| (ws_path(p), l))).or_else(|| entry.clone().map(|p| (ws_path(p), 1)))
@@ -268,6 +280,12 @@ mod tests {
         assert_eq!(find_declaration(&files(), "Cart.gone"), Some(("cart/cart.ts".into(), 2)));
         assert_eq!(find_declaration(&files(), "./sub:formatPrice"), Some(("cart/index.ts".into(), 2)));
         assert_eq!(find_declaration(&files(), "missing"), None);
+    }
+
+    #[test]
+    fn api_changes_are_placed_in_source_files() {
+        assert!(is_api_source("packages/dough/src/index.ts") && is_api_source("a/b.tsx") && is_api_source("lib.rs"));
+        assert!(!is_api_source("packages/dough/README.md") && !is_api_source("a/b.spec.ts") && !is_api_source("a/b.docs.mdx") && !is_api_source("a/b.composition.tsx"));
     }
 
     #[test]

@@ -6,6 +6,37 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `ci merge` reads the bump keywords (BIT-BUMP-MAJOR, BIT-BUMP-MINOR, conventional commits) of exactly the commits it
+  releases. Merges landing together were tagged with the first run's keywords only: its `git pull` brought in the
+  later merges, but their keywords were read from the history before the pull, so a BIT-BUMP-MINOR among them was
+  released as a patch, and the last merge's run then said it found the keyword and tagged nothing. The keywords now
+  come from the history after the pull, back to the last `.bitmap` commit-back. A merge landing while a run releases
+  (after its pull) goes under that run's commit-back: the commit-back then records the commit it released up to
+  (a `Bitx-Released:` line), and the next run releases the late merge with its keyword. Several merges released
+  together get each one's subject as the version message. A keyword in a merged pull request's title counts too
+  (a one-commit squash keeps the commit's message, not the title).
+- A pull request's comment and check run are posted again when GitHub's API fails for a moment (a failed DNS lookup,
+  a 5xx, a rate limit): up to four tries, waiting 1, 2 and 4 seconds. One that still fails leaves a warning
+  annotation on the job and a line at the top of its summary, instead of only a log line in a green job.
+- A run that failed in `ci verify` says what failed in the pull request's comment and the job summary. A failing test
+  shows as its spec file and line, its name and its assertion (the first 10 tests); a build failure shows the failed
+  task, its component and its errors. Before, the comment had "tests failed: their output is above" or the build's
+  first line only. A build's errors name the workspace's files instead of the build's capsule paths, and `ci run`
+  removes setup-node's TypeScript and ESLint problem matchers, which annotated the same error a second time at a
+  path that isn't in the repository.
+- A breaking-change annotation goes on the source line that declared the removed API, not on a README's code sample
+  or a test that names it.
+- `ci` output no longer contradicts itself or warns about nothing: "created lane" is said only once something is
+  snapped on it (not before "not created: the branch changes no component"); a lane that already had a commit's
+  changes says so instead of "updated: this commit's snaps on top"; a lane missing on the remote is "nothing to
+  archive" instead of "already removed" (it may never have existed); closing a pull request prints no change request
+  section when change requests are off; "no specific version bump in the commit message" is said only when something
+  is tagged; a pull request's or push's run with nothing to do doesn't list the explicit `ci` steps; a branch behind
+  the default branch is a note, not a warning; and a run that exported nothing doesn't blame the token's Ripple CI
+  permissions or link to a lane page that may not exist.
+
 ## [0.1.0-alpha.19] - 2026-12-09
 
 A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` stays on 0.1.0-alpha.18 until 0.1.0-beta.0.
