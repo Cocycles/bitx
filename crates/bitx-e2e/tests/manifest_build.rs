@@ -79,3 +79,30 @@ fn an_app_with_a_dev_script_runs_with_bitx_run() {
     h.bit("run my-site --port 4567");
     assert_eq!(h.read("ran.txt"), "4567");
 }
+
+/// `ci verify` runs the repo's own test command: its root test script, which covers its packages - no env's tester on
+/// top (a spec file only the repo's own setup can run would fail there)
+#[test]
+fn ci_verify_runs_the_repos_own_test_script() {
+    let h = workspace();
+    let mut root: serde_json::Value = serde_json::from_str(&h.read("package.json")).unwrap();
+    root["scripts"] = json!({ "test": "node -e \"require('fs').writeFileSync('root-tested.txt','')\"" });
+    h.write("package.json", &root.to_string());
+    // a spec an env tester would fail on: the repo's own runner is the one that knows how to run it
+    h.write("packages/core/core.spec.js", "throw new Error('only the repo\\'s own setup runs this');\n");
+    h.bit("install");
+    let out = h.bit("ci verify");
+    assert!(out.contains("the repo's own tests"), "{out}");
+    assert!(h.ws.join("root-tested.txt").is_file(), "{out}");
+    assert!(!out.contains("only the repo's own setup runs this"), "no env tester ran it:\n{out}");
+}
+
+/// Without a root test script, a package's own test script runs in `ci verify`
+#[test]
+fn ci_verify_runs_a_packages_own_test_script() {
+    let h = workspace();
+    h.bit("install");
+    let out = h.bit("ci verify");
+    assert!(out.contains("packages/ui: its test script"), "{out}");
+    assert!(h.ws.join("packages/ui/tested.txt").is_file(), "{out}");
+}
