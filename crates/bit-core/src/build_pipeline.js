@@ -607,14 +607,49 @@ function versionAtLeast(version, min) {
 }
 
 /**
+ * Whether TypeScript, resolving a capsule's package from a dependent, reads its TypeScript source rather than
+ * declarations: the entry it resolves (`exports` - its `types` condition first, then `import`, `require`, `node`,
+ * `default` - else `types`/`typings`, else `main`) is a `.ts`/`.tsx` file, or a `.js` one with a `.ts`/`.tsx` beside
+ * it and no `.d.ts` (TypeScript tries those first). A package whose entry has declarations - its compile wrote them,
+ * or it ships them - doesn't put its source in the dependent's program.
+ */
+function entryIsTsSource(dir) {
+  let pj;
+  try {
+    pj = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  } catch {
+    return false;
+  }
+  const pick = (v) => {
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) return v.map(pick).find(Boolean);
+    if (!v || typeof v !== 'object') return undefined;
+    if (Object.keys(v).some((k) => k.startsWith('.'))) return pick(v['.']);
+    for (const k of ['types', 'import', 'require', 'node', 'default']) if (v[k] !== undefined) return pick(v[k]);
+    return undefined;
+  };
+  const entry = (pj.exports !== undefined && pick(pj.exports)) || pj.types || pj.typings || pj.main || 'index.js';
+  if (typeof entry !== 'string') return false;
+  const file = path.join(dir, entry);
+  if (/\.d\.[cm]?ts$/.test(file)) return false;
+  if (/\.[cm]?tsx?$/.test(file)) return fs.existsSync(file);
+  const stem = file.replace(/\.[cm]?jsx?$/, '');
+  if (['.d.ts', '.d.mts', '.d.cts'].some((e) => fs.existsSync(stem + e))) return false;
+  return ['.ts', '.tsx', '.mts', '.cts'].some((e) => fs.existsSync(stem + e));
+}
+
+/**
  * A TypeScript compile whose program reads a dependency's TypeScript source (a package whose entry is its `.ts`
- * source - one written for Node's type stripping, whose files import each other as `./a.ts` - not referenced as a
- * project) gets `rewriteRelativeImportExtensions`, as TypeScript asks of a program emitting JavaScript that imports
- * by `.ts` paths: without it every such import is "TS5097: An import path can only end with a '.ts' extension when
- * 'allowImportingTsExtensions' is enabled", in a file that isn't the dependent's (the dependency's own env may not
- * check types at all, and its tool - Node - runs it as it is). The dependent's own emit is unchanged: an import of
- * its own by a `.ts` path failed the compile before. Only TypeScript from 5.7 has the option, and only tsconfigs that
- * set neither it nor `allowImportingTsExtensions` get it. `seeders`: the TypeScript compile's capsules (`{ id, dir }`),
+ * source, `entryIsTsSource` - one written for Node's type stripping, whose files import each other as `./a.ts` - not
+ * referenced as a project) gets `rewriteRelativeImportExtensions`, as TypeScript asks of a program emitting
+ * JavaScript that imports by `.ts` paths: without it every such import is "TS5097: An import path can only end with
+ * a '.ts' extension when 'allowImportingTsExtensions' is enabled", in a file that isn't the dependent's (the
+ * dependency's own env may not check types at all, and its tool - Node - runs it as it is), and the compile fails.
+ * The option does touch the dependent's own emit (a non-literal dynamic `import()`/`require()` goes through
+ * TypeScript's rewrite helper), so it's added only where that compile would otherwise certainly fail: run per wave,
+ * once the dependencies have compiled (one that wrote declarations by then is read through them), and only for a
+ * dependency TypeScript resolves to its source. Only TypeScript from 5.7 has the option, and only tsconfigs that set
+ * neither it nor `allowImportingTsExtensions` get it. `seeders`: the TypeScript compile's capsules (`{ id, dir }`),
  * `reaches(id)` the capsules a component reaches (dependencies and theirs), `dirOf(id)` a capsule's dir. Returns the
  * tsconfigs changed.
  */
@@ -640,7 +675,7 @@ function allowTsExtensionSources(seeders, reaches, dirOf, tsVersion) {
         const p = path.resolve(dir, r.path);
         return /\.json$/.test(p) ? path.dirname(p) : p;
       }));
-      const needed = reaches(id).some((dep) => dep !== id && dirOf(dep) && !referenced.has(dirOf(dep)) && importsTs(dep));
+      const needed = reaches(id).some((dep) => dep !== id && dirOf(dep) && !referenced.has(dirOf(dep)) && entryIsTsSource(dirOf(dep)) && importsTs(dep));
       if (!needed) continue;
       config.compilerOptions = { ...options, rewriteRelativeImportExtensions: true };
       fs.writeFileSync(file, JSON.stringify(config, null, 2));
@@ -973,12 +1008,6 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     }
     return [...seen];
   };
-  for (const { task, env } of run) {
-    const ts = task.compilerInstance && task.compilerInstance.tsModule;
-    if (!ts || !contexts[env.id] || singleProgramEnvs.has(env.id)) continue;
-    const seeders = contexts[env.id].capsuleNetwork.seedersCapsules.map((c) => ({ id: bare(c.component.id), dir: c.path }));
-    debugDiagnostics('ts extension sources', allowTsExtensionSources(seeders, reaches, (id) => graphDirs.get(id), ts.version));
-  }
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none
@@ -1026,6 +1055,13 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
     }
     const ids = wave.filter((id) => !broken.has(id));
     if (!ids.length) continue;
+    // (the wave's dependencies have compiled: one that wrote declarations is read through them)
+    for (const { task } of entries) {
+      const ts = task.compilerInstance && task.compilerInstance.tsModule;
+      if (!ts || singleProgramEnvs.has(envId)) continue;
+      const seeders = ids.map((id) => ({ id, dir: graphDirs.get(id) })).filter((c) => c.dir);
+      debugDiagnostics('ts extension sources', allowTsExtensionSources(seeders, reaches, (id) => graphDirs.get(id), ts.version));
+    }
     if (ids.length !== componentsOf(envId).length) {
       const keep = new Set(ids);
       const network = new Network(capsuleNetwork.graphCapsules, capsuleNetwork.seedersCapsules.filter((c) => keep.has(bare(c.component.id))).map((c) => c.component.id), capsuleNetwork.capsulesRootDir);

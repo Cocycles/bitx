@@ -62,7 +62,15 @@ impl StoreMap {
         if let Some(parent) = at.parent() {
             fs::create_dir_all(parent)?;
         }
-        clone_tree(package_dir, at, None).with_context(|| format!("copying {} into the build root", package_dir.display()))?;
+        let how = clone_tree(package_dir, at, None).with_context(|| format!("copying {} into the build root", package_dir.display()))?;
+        // a hard-linked dist would share its files with the workspace's: a workspace compile rewriting them in place
+        // during the build would change the build's copy too (a clone is copy-on-write; links elsewhere are replaced
+        // by copies - a dist is small)
+        let dist = at.join("dist");
+        if how != "cloned" && fs::symlink_metadata(&dist).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&dist)?;
+            link_tree(&package_dir.join("dist"), &dist, &AtomicBool::new(false))?;
+        }
         let nm = at.join("node_modules");
         if fs::symlink_metadata(&nm).is_ok_and(|m| m.is_dir()) {
             relink_level(&nm, &package_dir.join("node_modules"), "", true, self)?;

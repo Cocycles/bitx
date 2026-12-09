@@ -13,9 +13,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   project references named the dependency's capsule, which has no tsconfig, and the compile stopped with "TS5083:
   Cannot read file '<dep>/tsconfig.json'". Without the reference, every `.ts` import in the dependency's source was
   "TS5097: An import path can only end with a '.ts' extension". References to a capsule without a tsconfig are now
-  dropped, and a compile that reads such a source gets `rewriteRelativeImportExtensions` (TypeScript 5.7 or newer,
-  only when its tsconfig sets neither that nor `allowImportingTsExtensions`). The component's own output doesn't
-  change.
+  dropped. A compile whose program reads such a source gets `rewriteRelativeImportExtensions`: only when the
+  dependency resolves to its `.ts` source (not to declarations it ships or its compile wrote), with TypeScript 5.7 or
+  newer, and when the tsconfig sets neither that option nor `allowImportingTsExtensions`. Without it, that compile
+  always failed.
 - `start` previews components whose env copies TypeScript to dist without compiling it (`.tsx` files in `dist`), and
   components their env doesn't compile at all. The preview imported the copied file from node_modules, which the dev
   server's loaders skip, and showed "Module parse failed" on `type`, `import type` and JSX. It now imports the source
