@@ -58,23 +58,8 @@ pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>
     for step in [format!("pre{name}"), name.to_string(), format!("post{name}")] {
         let Some(line) = pj["scripts"][&step].as_str().filter(|s| !s.trim().is_empty()) else { continue };
         output.push_str(&format!("> {step}: {line}\n"));
-        let mut cmd = crate::platform::shell(line);
-        cmd.current_dir(dir)
-            .env("PATH", &path)
-            .env("npm_lifecycle_event", &step)
-            .env("npm_lifecycle_script", line)
-            .env("npm_package_name", pj["name"].as_str().unwrap_or(""))
-            .env("npm_package_version", pj["version"].as_str().unwrap_or(""))
-            .env("npm_package_json", dir.join("package.json"))
-            // (where npm was run: the workspace's root, which a postinstall tool reads to find the project)
-            .env("INIT_CWD", root)
-            // the repo's own package manager, as it would report itself (`only-allow pnpm` checks it)
-            .env("npm_config_user_agent", user_agent(root))
-            // a script calling pnpm (`pnpm run clean`) doesn't make pnpm install first: node_modules is bitx's, and
-            // pnpm would take it for out of date and lay it out again (rewriting pnpm-lock.yaml)
-            .env("pnpm_config_verify_deps_before_run", "false")
-            .env("npm_config_verify_deps_before_run", "false")
-            .stdin(std::process::Stdio::null());
+        let mut cmd = step_command(root, dir, &pj, &path, &step, line);
+        cmd.stdin(std::process::Stdio::null());
         let (status, out, err) = output_within(&mut cmd, timeout)?;
         output.push_str(&String::from_utf8_lossy(&out));
         output.push_str(&String::from_utf8_lossy(&err));
@@ -92,6 +77,43 @@ pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>
         }
     }
     Ok(ScriptRun { ok, output, took: started.elapsed() })
+}
+
+/// [`run`] with its output going straight to bitx's own (a long CI step shows as it goes): whether every step passed
+pub fn run_live(root: &Path, dir: &Path, name: &str) -> Result<bool> {
+    let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let path = crate::test_runner::script_path(root, dir)?;
+    for step in [format!("pre{name}"), name.to_string(), format!("post{name}")] {
+        let Some(line) = pj["scripts"][&step].as_str().filter(|s| !s.trim().is_empty()) else { continue };
+        println!("> {step}: {line}");
+        let status = step_command(root, dir, &pj, &path, &step, line).stdin(std::process::Stdio::null()).status()?;
+        if !status.success() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// One script step's command, as npm runs it: in the package's folder, node_modules/.bin above it on PATH, npm's
+/// lifecycle variables set
+fn step_command(root: &Path, dir: &Path, pj: &Value, path: &std::ffi::OsStr, step: &str, line: &str) -> std::process::Command {
+    let mut cmd = crate::platform::shell(line);
+    cmd.current_dir(dir)
+            .env("PATH", path)
+            .env("npm_lifecycle_event", &step)
+            .env("npm_lifecycle_script", line)
+            .env("npm_package_name", pj["name"].as_str().unwrap_or(""))
+            .env("npm_package_version", pj["version"].as_str().unwrap_or(""))
+            .env("npm_package_json", dir.join("package.json"))
+            // (where npm was run: the workspace's root, which a postinstall tool reads to find the project)
+            .env("INIT_CWD", root)
+            // the repo's own package manager, as it would report itself (`only-allow pnpm` checks it)
+            .env("npm_config_user_agent", user_agent(root))
+            // a script calling pnpm (`pnpm run clean`) doesn't make pnpm install first: node_modules is bitx's, and
+            // pnpm would take it for out of date and lay it out again (rewriting pnpm-lock.yaml)
+            .env("pnpm_config_verify_deps_before_run", "false")
+            .env("npm_config_verify_deps_before_run", "false");
+    cmd
 }
 
 /// `cmd`'s exit status and output; None for the status when `timeout` passed first - the command and every process
@@ -152,6 +174,38 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
     }
     let take = |r: &Option<(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>| r.as_ref().map(|(b, _)| b.lock().unwrap().clone()).unwrap_or_default();
     Ok((status, take(&out), take(&err)))
+}
+
+/// How a manifest-mode workspace's tests run in CI (`ci verify`): the repo's own test command where it has one, the
+/// components' envs for the rest
+#[derive(Debug, Default)]
+pub struct RepoTests {
+    /// the root package.json has a `test` script: the repo's own test command - it covers its packages (a root `test`
+    /// usually runs them: `turbo test`, `nx run-many -t test`, `pnpm -r test`)
+    pub root_script: bool,
+    /// without one: the packages with their own `test` script, run each
+    pub package_scripts: Vec<std::path::PathBuf>,
+    /// without a root test script: the components with no test script of their own, by their env's tester
+    pub env_ids: Vec<String>,
+}
+
+pub fn repo_tests(ws: &crate::workspace::Workspace) -> Result<RepoTests> {
+    // the repo's test command is the whole of its tests: its runner finds every spec file (a root Vitest or Jest run
+    // collects them across the packages, a component bitx created among them) - the envs run none on top of it
+    if script(&ws.root, "test").is_some() {
+        return Ok(RepoTests { root_script: true, ..Default::default() });
+    }
+    let mut out = RepoTests::default();
+    for e in ws.bitmap()?.entries.iter().filter(|e| !e.is_workspace_root()) {
+        let dir = ws.root.join(e.root_dir());
+        if dir != ws.root && script(&dir, "test").is_some() {
+            out.package_scripts.push(dir);
+        } else {
+            out.env_ids.push(e.id().to_string());
+        }
+    }
+    out.package_scripts = dependency_order(&out.package_scripts);
+    Ok(out)
 }
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any

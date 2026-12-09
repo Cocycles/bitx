@@ -1142,8 +1142,29 @@ pub fn verify() -> Result<()> {
     // together in one isolated workspace reusing what the repository compiled; JS components in their capsules)
     crate::remote_cmds::build(&[], None, true, None, None, true, false)?;
     section(&st, "🧪 Tests");
-    // every component's tests, like legacy's pipeline (not only the changed ones)
-    if !crate::remote_cmds::run_tests(&[], true, None, &Default::default())? {
+    let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+    if ws.is_manifest_mode() {
+        // the repo's own test command where it has one (its tests need its own setup: Angular's compiler, a Svelte
+        // plugin), the components' envs for the components it doesn't test itself
+        let plan = bit_core::package_script::repo_tests(&ws)?;
+        if plan.root_script {
+            println!(" {} the repo's own tests: its test script", st.dim("·"));
+            if !bit_core::package_script::run_live(&ws.root, &ws.root, "test")? {
+                bail!("the repo's test script failed: its output is above");
+            }
+        }
+        for dir in &plan.package_scripts {
+            let rel = dir.strip_prefix(&ws.root).unwrap_or(dir).display().to_string();
+            println!(" {} {rel}: its test script", st.dim("·"));
+            if !bit_core::package_script::run_live(&ws.root, dir, "test")? {
+                bail!("{rel}'s test script failed: its output is above");
+            }
+        }
+        if !plan.env_ids.is_empty() && !crate::remote_cmds::run_tests(&plan.env_ids, false, None, &Default::default())? {
+            bail!("tests failed: their output is above");
+        }
+    } else if !crate::remote_cmds::run_tests(&[], true, None, &Default::default())? {
+        // every component's tests, like legacy's pipeline (not only the changed ones)
         bail!("tests failed: their output is above");
     }
     println!("\n {} {}  {}", st.green("✓"), st.bold("verified"), st.dim(&crate::progress_view::duration(started.elapsed())));
