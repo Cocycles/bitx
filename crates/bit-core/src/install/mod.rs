@@ -6411,11 +6411,34 @@ fn uses_nx(root: &Path) -> bool {
 }
 
 /// The store pnpm would use in this workspace (`pnpm store path`: its config, its version's layout); None without
-/// pnpm
+/// pnpm, or when it doesn't answer within 10 s (a pinned pnpm version fetching itself, a hung network): no input, and
+/// stopped then - the file goes without it. Only an install that lays node_modules out asks (the up-to-date path
+/// returns before).
 fn pnpm_store_dir(root: &Path) -> Option<String> {
-    let out = crate::platform::shell("pnpm store path").current_dir(root).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
-    let dir = String::from_utf8_lossy(&out.stdout).lines().last().map(|l| l.trim().to_string())?;
-    (out.status.success() && !dir.is_empty() && Path::new(&dir).is_absolute()).then_some(dir)
+    use std::io::Read;
+    let mut child = crate::platform::shell("pnpm store path")
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().ok()? {
+            break st;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    let dir = out.lines().last().map(|l| l.trim().to_string())?;
+    (status.success() && !dir.is_empty() && Path::new(&dir).is_absolute()).then_some(dir)
 }
 
 const BITX_MODULES_PM: &str = "bitx@";
