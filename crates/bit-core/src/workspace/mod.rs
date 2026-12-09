@@ -228,3 +228,28 @@ pub fn scope_path_for(root: &Path) -> PathBuf {
 pub fn component_package_json_enabled(config: Option<&serde_json::Value>) -> bool {
     config.is_some_and(|c| c["teambit.workspace/workspace"]["componentPackageJson"] == true)
 }
+
+/// A .bitmap workspace's root package.json as legacy's workspace policy has it (the workspace aspect's root policy,
+/// `getWorkspacePolicyFromPackageJson`): (dependencies, peerDependencies) - devDependencies, then dependencies over
+/// them, as runtime ones. Legacy merges it over workspace.jsonc's policy (`mergeWorkspacePolices`: the later policy
+/// wins, per package and lifecycle), so a package both name gets the package.json's range. Ranges only: `workspace:`,
+/// `link:` and `file:` specs aren't packages to install. Empty in manifest mode (no .bitmap), whose root package.json is
+/// the repo's own.
+pub fn root_package_json_policy(root: &Path) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeMap<String, String>) {
+    let (mut deps, mut peers) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+    if !root.join(BITMAP).exists() {
+        return (deps, peers);
+    }
+    let Some(pj) = std::fs::read_to_string(root.join("package.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) else { return (deps, peers) };
+    for key in ["devDependencies", "dependencies", "peerDependencies"] {
+        for (name, range) in pj[key].as_object().into_iter().flatten() {
+            let Some(r) = range.as_str().map(str::trim).filter(|r| !r.is_empty()) else { continue };
+            if ["workspace:", "link:", "file:"].iter().any(|p| r.starts_with(p)) {
+                continue;
+            }
+            let out = if key == "peerDependencies" { &mut peers } else { &mut deps };
+            out.insert(name.clone(), r.to_string());
+        }
+    }
+    (deps, peers)
+}

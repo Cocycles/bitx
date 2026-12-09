@@ -477,7 +477,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // (the generator's envs are the root's too, as legacy installs them)
     let policy_packages = policy_packages || ws.config()?.is_some_and(|c| !generator_env_packages(ws, &c).is_empty());
     // (and a .bitmap workspace's root package.json: legacy's root policy)
-    let policy_packages = policy_packages || !root_package_json_policy(ws).is_empty();
+    let policy_packages = policy_packages || !root_package_json_policy(ws).is_empty() || !root_package_json_peers(ws).is_empty();
     if comps.is_empty() && !policy_packages {
         report.up_to_date = true;
         lock.node_modules_unchanged();
@@ -508,6 +508,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (a .bitmap workspace's root package.json is policy too)
         for (name, range) in root_package_json_policy(ws) {
             h.push_str(&format!("root package.json {name}@{range}\n"));
+        }
+        for (name, range) in root_package_json_peers(ws) {
+            h.push_str(&format!("root package.json peer {name}@{range}\n"));
         }
         for c in &comps {
             let graph = c.version.as_ref().and_then(|v| v.value["dependenciesGraphRef"].as_str()).unwrap_or("");
@@ -1824,11 +1827,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
         }
         // workspace pins (dependency-resolver policy) win
+        // (a .bitmap workspace's root package.json wins over workspace.jsonc's for what it names, as legacy's merged
+        // policy)
+        let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(&ws.root);
         if let Some(cfg) = ws.config()? {
             let policy = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
             for key in ["peerDependencies", "dependencies", "devDependencies"] {
                 for (name, range) in policy[key].as_object().into_iter().flatten() {
-                    if peer_names.contains(name) {
+                    if peer_names.contains(name) && !pj_deps.contains_key(name) && !pj_peers.contains_key(name) {
                         if let Some(r) = range.as_str().or(range["version"].as_str()) {
                             constraints.entry(name.clone()).or_default().push(("workspace.jsonc".into(), r.to_string()));
                         }
@@ -1836,9 +1842,11 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 }
             }
         }
-        for (name, r) in root_package_json_policy(ws) {
+        let pj_peers_names: HashSet<String> = pj_peers.keys().cloned().collect();
+        for (name, r) in pj_peers.into_iter().chain(pj_deps.into_iter().filter(|(n, _)| !pj_peers_names.contains(n))) {
             if peer_names.contains(&name) {
-                constraints.entry(name).or_default().push(("package.json".into(), r));
+                // (the workspace's own pin, as workspace.jsonc's: the root's version)
+                constraints.entry(name).or_default().push(("workspace.jsonc".into(), r));
             }
         }
         peer_names.retain(|n| !ws_packages.contains_key(n) && !aspect_rule.is_aspect(n));
@@ -2714,9 +2722,22 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // ...recorded with the install for what installs the components apart (the build's capsules root, which tells them
     // from links an older install left; pnpm mode: pnpm's layout decides the root, none recorded)
     let components_roots: Option<BTreeSet<&str>> = (!pnpm_mode).then(|| planned_roots.iter().copied().filter(|n| !undeclared_types(n)).collect());
-    if same_layout && !pnpm_lock_stale && !pnpm_lock_due {
+    // the version each root link is planned at: a root added or moved among packages the graph already has (a policy or
+    // root package.json entry that's already a transitive dependency) leaves the nodes - and the plan's hash - as they
+    // were, but not its links. Recorded with the install; an install recorded before it has its roots checked on disk
+    let root_nodes: BTreeMap<String, String> = root_votes.iter().filter(|(name, _)| planned_roots.contains(name.as_str())).filter_map(|(name, votes)| Some((name.clone(), top_vote(votes)?.0.clone()))).collect();
+    let roots_same = match state["rootNodes"].as_object() {
+        Some(recorded) => recorded.len() == root_nodes.len() && root_nodes.iter().all(|(name, node)| recorded.get(name).and_then(Value::as_str) == Some(node.as_str())),
+        None => planned_roots.iter().all(|name| fs::symlink_metadata(nm.join(name)).is_ok()),
+    };
+    let root_nodes_json = json!(root_nodes);
+    let state_with_roots = |mut v: Value| {
+        v["rootNodes"] = root_nodes_json.clone();
+        v
+    };
+    if same_layout && roots_same && !pnpm_lock_stale && !pnpm_lock_due {
         // same layout: record the fingerprint so the next run takes the fast path
-        fs::write(&state_path, serde_json::to_string_pretty(&install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots))?)?;
+        fs::write(&state_path, serde_json::to_string_pretty(&state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots)))?)?;
         report.up_to_date = true;
         report.components_linked = comps.len();
         return Ok(report);
@@ -3691,7 +3712,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // (nor after packages that didn't resolve: the next install plans again, and resolves them again)
     if report.failures.is_empty() && report.unresolved.is_empty() {
-        fs::write(&state_path, serde_json::to_string_pretty(&install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots))?)?;
+        fs::write(&state_path, serde_json::to_string_pretty(&state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots)))?)?;
     }
     Ok(report)
 }
@@ -3703,16 +3724,24 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
     let mut inp = Inputs::default();
     let cfg = ws.config()?.unwrap_or(Value::Null);
     let dr = &cfg["teambit.dependencies/dependency-resolver"];
+    // a .bitmap workspace's root package.json first, over workspace.jsonc's per package and lifecycle (legacy's
+    // mergeWorkspacePolices: its entries come before the config's, and the first one is kept); workspace components
+    // aren't packages
+    let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(&ws.root);
+    for (deps, lifecycle) in [(&pj_deps, "runtime"), (&pj_peers, "peer")] {
+        for (name, version) in deps.iter().filter(|(n, _)| !ws_packages.contains_key(*n)) {
+            inp.root_policy.push((name.clone(), version.clone(), lifecycle.to_string()));
+        }
+    }
     for (key, lifecycle) in [("dependencies", "runtime"), ("devDependencies", "dev"), ("peerDependencies", "peer")] {
         for (name, v) in dr["policy"][key].as_object().into_iter().flatten() {
+            let from_package_json = if lifecycle == "peer" { pj_peers.contains_key(name) } else { pj_deps.contains_key(name) };
+            if from_package_json {
+                continue;
+            }
             let version = v.as_str().map(String::from).or_else(|| v["version"].as_str().map(String::from)).unwrap_or_default();
             inp.root_policy.push((name.clone(), version, lifecycle.to_string()));
         }
-    }
-    // a .bitmap workspace's root package.json, runtime, over workspace.jsonc's (legacy's mergeWorkspacePolices)
-    for (name, version) in root_package_json_policy(ws) {
-        inp.root_policy.retain(|(n, _, l)| *n != name || l == "peer");
-        inp.root_policy.push((name, version, "runtime".to_string()));
     }
     if let Some(o) = dr["overrides"].as_object() {
         inp.overrides = o.clone();
@@ -5623,28 +5652,16 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
     Ok(out)
 }
 
-/// A .bitmap workspace's root package.json as legacy's workspace policy has it (the workspace aspect's root policy,
-/// `getWorkspacePolicyFromPackageJson`: devDependencies, then dependencies over them, all runtime) - merged over
-/// workspace.jsonc's policy (`mergeWorkspacePolices`: the later policy wins), so a package both name gets the
-/// package.json's range. Installed at the root whether a component imports it or not, as legacy's install does.
-/// Ranges only: `workspace:`, `link:` and `file:` specs aren't packages to install. Not in manifest mode, whose root
-/// package.json is the repo's own ([`workspace_root_deps`]).
+/// A .bitmap workspace's root package.json dependencies, as legacy's root policy has them
+/// ([`crate::workspace::root_package_json_policy`]): installed at the root whether a component imports them or not,
+/// as legacy's install does.
 pub(crate) fn root_package_json_policy(ws: &Workspace) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    if ws.is_manifest_mode() {
-        return out;
-    }
-    let Some(pj) = fs::read_to_string(ws.root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return out };
-    for key in ["devDependencies", "dependencies"] {
-        for (name, range) in pj[key].as_object().into_iter().flatten() {
-            let Some(r) = range.as_str().map(str::trim).filter(|r| !r.is_empty()) else { continue };
-            if ["workspace:", "link:", "file:"].iter().any(|p| r.starts_with(p)) {
-                continue;
-            }
-            out.insert(name.clone(), r.to_string());
-        }
-    }
-    out
+    crate::workspace::root_package_json_policy(&ws.root).0
+}
+
+/// [`root_package_json_policy`]'s peerDependencies (legacy's root peer policy).
+fn root_package_json_peers(ws: &Workspace) -> BTreeMap<String, String> {
+    crate::workspace::root_package_json_policy(&ws.root).1
 }
 
 /// The packages of the envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`) and

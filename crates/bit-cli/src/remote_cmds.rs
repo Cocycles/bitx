@@ -193,12 +193,20 @@ fn start_head_refresh() -> HeadRefresh {
     let scopes = all.iter().map(|id| id.scope.as_str()).collect::<std::collections::BTreeSet<_>>().len();
     let line = HeadsLine::show(scopes);
     // main's heads asked for right away, on a thread (it writes nothing): beside the lane's sync and the .bitmap
-    // versions' fetch below, then the install. A lane's components aren't asked: they come with the lane - those of
-    // the local lane, and the .bitmap entries only on lanes (a component new on the lane, pulled with .bitmap)
-    let mut on_lane: std::collections::HashSet<bit_core::models::ComponentId> = bitmap.entries.iter().filter(|e| e.value["onLanesOnly"] == true).map(|e| e.id()).collect();
+    // versions' fetch below, then the install. On an exported lane, its components aren't asked: they come with the
+    // lane - those of the local lane, and the .bitmap entries only on lanes (a component new on the lane, pulled with
+    // .bitmap). A lane not exported yet syncs nothing: its components are asked on main, as legacy's
+    let mut on_lane: std::collections::HashSet<bit_core::models::ComponentId> = Default::default();
     if let Some(id) = bitmap.lane_id().and_then(|l| bit_core::heads::LaneId::parse(&l)) {
-        if let Some(lane) = bit_core::repo::Repository::open(&ws.scope_path).ok().and_then(|r| bit_core::heads::Lane::load(&r, &id).ok().flatten()) {
-            on_lane.extend(lane.components.into_iter().map(|(id, _)| id));
+        let local = bit_core::repo::Repository::open(&ws.scope_path).ok().and_then(|r| bit_core::heads::Lane::load(&r, &id).ok().flatten());
+        // (as the sync below decides: a local lane that isn't new, or one the scope lost that .bitmap says is exported)
+        let exported = match &local {
+            Some(lane) => !lane.is_new,
+            None => bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false),
+        };
+        if exported {
+            on_lane.extend(bitmap.entries.iter().filter(|e| e.value["onLanesOnly"] == true).map(|e| e.id()));
+            on_lane.extend(local.into_iter().flat_map(|lane| lane.components.into_keys()));
         }
     }
     let main: Vec<bit_core::models::ComponentId> = all.into_iter().filter(|id| !on_lane.contains(id)).collect();

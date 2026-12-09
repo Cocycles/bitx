@@ -155,11 +155,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
   still being waited on after it. Output that isn't a terminal is unchanged, without the stray "fetching files" line
   the lane's fetch left. The main heads' requests now start before the lane's sync and the .bitmap versions' fetch,
   not after them, so less of the check is left to wait on once the packages are installed.
-- `install` in a .bitmap workspace installs the root package.json's `dependencies` and `devDependencies` at the
-  root, as legacy's does (they're part of its workspace policy), including packages no component imports, such as an
-  app's native modules or fonts. When workspace.jsonc's policy also lists a package, the package.json's range wins,
-  as in legacy. Editing the root package.json makes the next install run again instead of reporting "already up to
-  date".
+- A .bitmap workspace's root package.json is part of its workspace policy, as in legacy: `install` installs its
+  `dependencies` and `devDependencies` at the root, including packages no component imports, such as an app's native
+  modules or fonts, and its `peerDependencies` are peer policy. When workspace.jsonc's policy also lists a package,
+  the package.json's range wins, as in legacy, and `status`, `snap` and `tag` record that range as the components'
+  dependency version. Editing the root package.json makes the next install run again instead of reporting "already
+  up to date".
+- `install` links a new root dependency that the dependency graph already has (another package's dependency, such
+  as react or lodash) in the install that adds it, whether it's added to workspace.jsonc's policy or the root
+  package.json. It used to report "already up to date" without the root link, and only the next install laid it
+  out.
 
 ### Added
 

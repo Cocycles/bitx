@@ -316,6 +316,13 @@ impl WorkspaceContext {
             .unwrap_or_default();
         let bitmap_versions = components.iter().map(|(id, (v, _))| (id.clone(), v.clone())).collect();
         let package_root = entries.iter().find(|e| e.is_package_root()).map(|e| e.id());
+        // the workspace policy: workspace.jsonc's, with a .bitmap workspace's root package.json over it per package and
+        // lifecycle (legacy's merged root policy, which applyWorkspacePolicy gives the components' dependencies)
+        let mut policy_dependencies = policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default();
+        let mut policy_peers = policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default();
+        let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(root);
+        policy_dependencies.extend(pj_deps);
+        policy_peers.extend(pj_peers);
         Self {
             root: root.to_path_buf(),
             components,
@@ -323,8 +330,8 @@ impl WorkspaceContext {
             packages,
             soft_removed,
             package_root,
-            policy_dependencies: policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default(),
-            policy_peers: policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default(),
+            policy_dependencies,
+            policy_peers,
             variants,
             pkg_json_cache: Mutex::new(HashMap::new()),
             pkg_dir_cache: Mutex::new(HashMap::new()),
