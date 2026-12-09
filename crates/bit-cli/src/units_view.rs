@@ -98,8 +98,9 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
             cells.push(st.dim(&format!("({})", u.kind.reason)));
         }
         out.push_str(&format!("   {}\n", cells.join("   ").trim_end()));
-        // information, not a problem: the package is Bit's to host, its registry's to serve
-        if let Some(c) = &u.custom_package {
+        // information, not a problem: the package is Bit's to host, its registry's to serve - with --verbose (and in
+        // export's summary, where it's decided): on every status of a repo publishing to npm it's a line per package
+        if let Some(c) = u.custom_package.as_ref().filter(|_| opts.verbose) {
             out.push_str(&format!("     {}\n", st.dim(&format!("↳ {} {}", c.name, c.note()))));
         }
     }

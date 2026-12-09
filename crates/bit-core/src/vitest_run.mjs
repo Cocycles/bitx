@@ -19,6 +19,8 @@ const viteExports = JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'
 const viteEntry = typeof viteExports === 'string' ? viteExports : viteExports.import?.default || viteExports.import || viteExports.default;
 const { mergeConfig, loadConfigFromFile } = await importFrom(viteDir, viteEntry);
 
+const viteMajor = Number(JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'), 'utf8')).version.split('.')[0]);
+
 const base = {
   root: wsRoot,
   configFile: false,
@@ -40,6 +42,47 @@ const fromEnv = configPath ? (await loadConfigFromFile({ command: 'build', mode:
 // the env's own inline list wins: merged with `true`, vite's mergeConfig makes `[true, /re/]`, which vite-node can't
 // read ("ex.test is not a function")
 if (fromEnv.test?.server?.deps?.inline !== undefined || fromEnv.test?.deps?.inline !== undefined) delete base.test.server.deps.inline;
+// JSX the workspace's tsconfig leaves as written ("jsx": "preserve": a Next.js app's, for Next's own compiler) - or no
+// tsconfig at all - compiled with React's automatic runtime: Vite reads that tsconfig for every file under it, the
+// components' spec files included ("Unexpected JSX expression"). Only then, and only when the env's config sets no
+// JSX of its own: an explicit jsx option replaces the tsconfig's (its jsxFactory too), and a classic setup - preact's
+// "h", a React without react/jsx-runtime, a pragma - keeps its own, as legacy's tester does.
+const envSetsJsx = fromEnv.esbuild?.jsx !== undefined || fromEnv.oxc?.jsx !== undefined;
+const rootJsx = (() => {
+  const file = path.join(wsRoot, 'tsconfig.json');
+  if (!fs.existsSync(file)) return 'none';
+  try {
+    return JSON.parse(jsonc(fs.readFileSync(file, 'utf8'))).compilerOptions?.jsx ?? 'unset';
+  } catch {
+    return 'unknown';
+  }
+})();
+// tsconfig's JSONC as JSON: comments and trailing commas out - outside strings only (`"@/*"` is a path, not a comment)
+function jsonc(src) {
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"') j += src[j] === '\\' ? 2 : 1;
+      out += src.slice(i, j + 1);
+      i = j;
+    } else if (c === '/' && src[i + 1] === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+      out += '\n';
+    } else if (c === '/' && src[i + 1] === '*') {
+      i = src.indexOf('*/', i + 2);
+      if (i < 0) break;
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
+if (!envSetsJsx && (rootJsx === 'preserve' || rootJsx === 'none')) {
+  Object.assign(base, viteMajor >= 8 ? { oxc: { jsx: { runtime: 'automatic' } } } : { esbuild: { jsx: 'automatic' } });
+}
 const config = mergeConfig(base, fromEnv);
 config.test.include = specs;
 config.test.passWithNoTests = true;
