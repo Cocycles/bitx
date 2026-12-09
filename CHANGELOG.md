@@ -6,9 +6,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
-## [0.1.0-alpha.19] - 2026-12-09
+### Changed
 
-A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` stays on 0.1.0-alpha.18 until 0.1.0-beta.0.
+- The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
+  (`bitx ci init --release-mode pr`, manifest mode only); every workspace, manifest mode included, releases on merge by
+  default. A CI file that already has `--release-mode pr` keeps it when `ci init` runs again (and `ci init --check`
+  doesn't report it), `--release-mode on-merge` takes it out, and the templates' comments and `ci init`'s next steps
+  say so. The CI templates are version 5 (their comments changed): `ci init` upgrades an unedited v4 block, and
+  `ci init --check` reports it as outdated, still working.
 
 ### Fixed
 
@@ -42,6 +47,12 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
   push), so with "bitx" a required check, as `ci init` suggests, it could never be merged. The run that pushes it now
   posts its "bitx" status on its commit (a check run on GitHub, a commit status elsewhere): the commit is the
   default branch's head with only the versions written, each change in it already checked on its own pull request.
+
+## [0.1.0-alpha.19] - 2026-12-09
+
+A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` stays on 0.1.0-alpha.18 until 0.1.0-beta.0.
+
+### Fixed
 
 - `build` passes for a TypeScript component that depends on packages shipping their TypeScript source (a no-op
   compiler, as for Node's type stripping, whose files import each other as `./a.ts`). The TypeScript compiler's
@@ -239,11 +250,11 @@ A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` sta
   API change since its last release, its dependents patched - written in `bit.lock` and the manifests, and a table
   of them with their API changes; every merge regenerates it (pushed `--force-with-lease`). Merging it tags exactly
   those versions, builds with `--build`, exports and archives the merged lane. Nothing is left to release: an open
-  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. It's opt-in: every workspace releases on merge by
-  default, manifest mode included, and `bitx ci init --release-mode pr` (manifest mode only) writes the flag into
-  the CI file (GitHub: allow Actions to create pull requests). A CI file that has it keeps it when `ci init` runs
-  again; `--release-mode on-merge` takes it out. The CI templates are version 3: `ci init` upgrades an unedited
-  earlier block, and `ci init --check` reports it as outdated.
+  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `bitx ci init` writes `--release-mode pr` into a
+  manifest-mode workspace's CI file (GitHub: allow Actions to create pull requests); a CI file written before keeps
+  releasing on merge until `bitx ci init` runs again (which switches a manifest-mode repository's to the release
+  pull request), as does every `.bitmap` workspace. The CI templates are version 3: `ci init` upgrades an
+  unedited earlier block, and `ci init --check` reports it as outdated.
   (Known gap: a dependent's own API-driven bump isn't applied in the release pull request - it's patched.)
 - `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
   request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
