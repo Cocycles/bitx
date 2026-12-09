@@ -4885,10 +4885,6 @@ fn installed_version_at(dir: &Path) -> Option<String> {
     fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from))
 }
 
-/// A component's own version of `name` unlinked (the root's is its version now): from its package's `node_modules`,
-/// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
-/// hoisted layout, a copy it placed there goes with the record of them (OWN_COPIES, after linking). Whether the dir's
-/// went.
 /// The component at the workspace's root (a single-package repo's app, kept as a component when a second one is
 /// created): it has no folder of its own - its node_modules is the workspace's, whose links are the root's (the root
 /// package.json's versions). No own-version rule links or unlinks there: an unlink would take the root's own link
@@ -4898,6 +4894,10 @@ fn is_root_dir(c: &WsComponent) -> bool {
     d.is_empty() || d == "."
 }
 
+/// A component's own version of `name` unlinked (the root's is its version now): from its package's `node_modules`,
+/// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
+/// hoisted layout, a copy it placed there goes with the record of them (OWN_COPIES, after linking). Whether the dir's
+/// went.
 fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, layout: &OwnLayout) -> bool {
     if is_root_dir(c) {
         return false;

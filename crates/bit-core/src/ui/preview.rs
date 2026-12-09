@@ -852,10 +852,10 @@ impl Previews {
                     .filter_map(|r| {
                         let compiled = self.root.join("node_modules").join(&pkg).join("dist").join(dist_path(r));
                         let readme = prefix == "overview" && r == crate::previews::README_DOCS;
-                        // a package with its own build script (a Next.js app) isn't compiled by bitx: no dist. Its README
-                        // goes where the compiled one would be (the preview's loaders take dist's files) - in bitx's own
-                        // package folder, never through a dist linked to the repo's own output; other docs without a
-                        // compiled file are left out
+                        // a package bitx doesn't compile (its own build script: a Next.js app, a package whose dist is its own
+                        // output) has no compiled README: a copy beside the package's links in bitx's own folder, refreshed
+                        // when the source changes - never in its dist (a stale copy there, or a dist that hides one missing)
+                        // nor in the repo; other docs without a compiled file are left out
                         let file = if compiled.exists() {
                             compiled
                         } else {
@@ -864,13 +864,10 @@ impl Previews {
                             }
                             let src = c.root_dir.as_ref().map(|d| self.root.join(d).join(r)).filter(|p| p.is_file())?;
                             let pkg_dir = self.root.join("node_modules").join(&pkg);
-                            let real = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-                            if !real(&pkg_dir) {
+                            if !std::fs::symlink_metadata(&pkg_dir).is_ok_and(|m| m.is_dir()) {
                                 return None;
                             }
-                            // (its dist linked to the repo's own output: the copy beside the package's links instead)
-                            let at = if std::fs::symlink_metadata(pkg_dir.join("dist")).is_ok_and(|m| !m.is_dir()) { pkg_dir.join("README.bitx-src.md") } else { compiled };
-                            std::fs::create_dir_all(at.parent()?).ok()?;
+                            let at = pkg_dir.join("README.bitx-src.md");
                             if std::fs::read(&at).ok() != std::fs::read(&src).ok() {
                                 std::fs::copy(&src, &at).ok()?;
                             }
