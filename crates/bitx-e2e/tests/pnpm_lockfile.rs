@@ -656,3 +656,66 @@ fn a_packages_own_peer_version_reaches_what_peers_on_it() {
     let out = h.bit("install");
     assert!(out.contains("up to date"), "{out}");
 }
+
+/// An install writes `node_modules/.modules.yaml` in pnpm's form (nx reads a pnpm workspace's node_modules through it):
+/// bitx's as its `packageManager`, the hidden hoist as `hoistedDependencies` - a dependency of a dependency (pl-dep-b,
+/// under pl-dep-a) is there, the root's own dependency isn't. Snapping after it still reads bitx's graph.
+#[test]
+fn an_install_writes_pnpms_modules_manifest() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    h.write("packages/a/package.json", &json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-a": "^1.0.0" } }).to_string());
+    h.write("packages/a/index.js", "module.exports = require('pl-dep-a');\n");
+    // (nx's workspace: the file is nx's to read)
+    h.write("nx.json", "{}\n");
+    h.bit("init --manifest");
+    h.bit("install");
+    let m: Value = serde_json::from_str(&h.read("node_modules/.modules.yaml")).unwrap();
+    // what pnpm checks before keeping node_modules: the registries (and its store, when pnpm is installed)
+    assert!(m["registries"]["default"].as_str().is_some_and(|r| r.ends_with('/')), "{m}");
+    assert!(m["packageManager"].as_str().unwrap().starts_with("bitx@"), "{m}");
+    assert_eq!(m["layoutVersion"], 5);
+    assert_eq!(m["nodeLinker"], "isolated");
+    let hoisted = m["hoistedDependencies"].as_object().unwrap();
+    assert!(hoisted.iter().any(|(id, v)| id.starts_with("pl-dep-b@") && v["pl-dep-b"] == "private"), "{m}");
+    assert!(!hoisted.keys().any(|id| id.starts_with("pl-dep-a@")), "the root links pl-dep-a: {m}");
+    // a second install leaves it as it is; the workspace still reads as installed by bitx
+    let before = h.read("node_modules/.modules.yaml");
+    let out = h.bit("install");
+    assert!(out.contains("up to date"), "{out}");
+    assert_eq!(h.read("node_modules/.modules.yaml"), before);
+    let status = h.bit("status");
+    assert!(!status.contains("pnpm"), "{status}");
+}
+
+/// Without nx, or in a .bitmap workspace, no .modules.yaml: pnpm reads the file too (legacy Bit's pnpm purges
+/// node_modules on one it doesn't accept), and only nx needs it
+#[test]
+fn no_modules_manifest_without_nx_or_in_a_bitmap_workspace() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "root", "private": true }).to_string());
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    h.write("packages/a/package.json", &json!({ "name": "@acme/a", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-dep-a": "^1.0.0" } }).to_string());
+    h.write("packages/a/index.js", "module.exports = require('pl-dep-a');\n");
+    h.bit("init --manifest");
+    // one an earlier bitx wrote goes
+    std::fs::create_dir_all(h.ws.join("node_modules")).unwrap();
+    h.write("node_modules/.modules.yaml", "{ \"packageManager\": \"bitx@0.0.1\" }\n");
+    h.bit("install");
+    assert!(!h.ws.join("node_modules/.modules.yaml").exists());
+
+    // a .bitmap workspace, nx.json or not
+    let b = Helper::new();
+    b.write("nx.json", "{}\n");
+    b.bit("install");
+    assert!(!b.ws.join("node_modules/.modules.yaml").exists());
+}

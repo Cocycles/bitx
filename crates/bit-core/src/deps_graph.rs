@@ -122,7 +122,9 @@ pub fn graph_version(version: &str) -> String {
 fn bitx_graph_is_current(nm: &Path) -> bool {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let Some(graph) = mtime(nm.join(crate::install::GRAPH_FILE)) else { return false };
-    [nm.join(".modules.yaml"), nm.join(".pnpm").join("lock.yaml")].into_iter().filter_map(mtime).all(|pnpm| pnpm <= graph)
+    // (bitx's own .modules.yaml isn't pnpm's)
+    let modules = (!crate::install::modules_yaml_by_bitx(nm)).then(|| nm.join(".modules.yaml"));
+    modules.into_iter().chain([nm.join(".pnpm").join("lock.yaml")]).filter_map(mtime).all(|pnpm| pnpm <= graph)
 }
 
 /// The graph `bitx install` resolved, shared by every component of a snap.
@@ -1140,6 +1142,10 @@ mod tests {
         set_mtime(&nm.join(".pnpm/lock.yaml"), hour_ago - std::time::Duration::from_secs(60));
         assert!(bitx_graph_is_current(&nm));
         assert!(!InstalledGraph::load(&root).unwrap().lacks_integrity());
+        // bitx's own .modules.yaml, newer than its graph: still bitx's tree
+        std::fs::remove_file(nm.join(".pnpm/lock.yaml")).unwrap();
+        std::fs::write(nm.join(".modules.yaml"), "{ \"packageManager\": \"bitx@0.1.0\", \"layoutVersion\": 5 }\n").unwrap();
+        assert!(bitx_graph_is_current(&nm));
         std::fs::remove_dir_all(root).unwrap();
     }
 

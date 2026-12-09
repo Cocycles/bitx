@@ -2951,6 +2951,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
             let skip: HashSet<String> = ws_packages.keys().cloned().collect();
             hoisted_placements = hoisted::link(&nm, &nodes, &edges, &roots, &versions, &store, &aliases, &foreign, &skip)?;
+            write_modules_yaml(ws, &nm, regs.default_registry().0, "hoisted", &BTreeMap::new())?;
         } else {
         fs::create_dir_all(&pnpm)?;
             // packages the plan no longer has (old peer variants, removed dependencies) leave .pnpm
@@ -3088,6 +3089,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             hoisted.par_iter().try_for_each(|(name, n)| -> Result<()> {
                 symlink_relative(&pnpm.join(node_dir(n)).join("node_modules").join(name), &pnpm.join("node_modules").join(name))
             })?;
+            write_modules_yaml(ws, &nm, regs.default_registry().0, "isolated", &hoisted)?;
             // hoist links the plan no longer makes go (a pruned node's dangles; Node would still try it) - not while a
             // running app keeps the pruned nodes
             if report.prune_deferred == 0 {
@@ -6351,6 +6353,79 @@ fn link_component_bins(ws: &Workspace, nm: &Path, comps: &[WsComponent]) -> Resu
         }
     }
     Ok(())
+}
+
+/// `node_modules/.modules.yaml` in pnpm's form, for nx: its lockfile plugin reads a pnpm workspace's node_modules
+/// through it ("node_modules was not installed with pnpm" without one). Written only where nx is (nx.json, or nx in
+/// the root package.json) and only in manifest mode: pnpm reads the file too, and one it doesn't accept makes it purge
+/// node_modules (CI: silently; a terminal: a prompt; neither: an error) - so it carries what pnpm checks: its store
+/// (`pnpm store path`, run in the workspace; no pnpm here: nothing to purge it), the registries, the platform's
+/// virtual store path length. Never in a .bitmap workspace: legacy Bit runs pnpm with purging on. Its
+/// `packageManager` is bitx's, so bitx's own graph check ([`modules_yaml_by_bitx`]) doesn't take it for pnpm's.
+/// `hoisted`: the hidden hoist (`.pnpm/node_modules/<name>` → its node), pnpm's `hoistedDependencies`.
+fn write_modules_yaml(ws: &Workspace, nm: &Path, registry: &str, node_linker: &str, hoisted: &BTreeMap<String, &String>) -> Result<()> {
+    let path = nm.join(".modules.yaml");
+    if !ws.is_manifest_mode() || !uses_nx(&ws.root) {
+        // (one an earlier bitx wrote, where it no longer should be)
+        if modules_yaml_by_bitx(nm) {
+            let _ = fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    let mut deps = serde_json::Map::new();
+    for (name, node) in hoisted {
+        deps.insert(node.to_string(), json!({ name.as_str(): "private" }));
+    }
+    let mut doc = json!({
+        "hoistedDependencies": deps,
+        "hoistPattern": ["*"],
+        "included": { "dependencies": true, "devDependencies": true, "optionalDependencies": true },
+        "layoutVersion": 5,
+        "nodeLinker": node_linker,
+        "packageManager": format!("{BITX_MODULES_PM}{}", env!("CARGO_PKG_VERSION")),
+        "pendingBuilds": [],
+        "publicHoistPattern": [],
+        "registries": { "default": format!("{}/", registry.trim_end_matches('/')) },
+        "skipped": [],
+        "virtualStoreDir": ".pnpm",
+        // (pnpm's default: shorter on Windows)
+        "virtualStoreDirMaxLength": if cfg!(windows) { 60 } else { 120 },
+    });
+    if let Some(store) = pnpm_store_dir(&ws.root) {
+        doc["storeDir"] = Value::String(store);
+    }
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    if fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+/// The workspace uses nx: an nx.json at its root, or nx in its root package.json
+fn uses_nx(root: &Path) -> bool {
+    if root.join("nx.json").is_file() {
+        return true;
+    }
+    let pj: Value = fs::read(root.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    ["dependencies", "devDependencies"].iter().any(|k| pj[*k].get("nx").is_some())
+}
+
+/// The store pnpm would use in this workspace (`pnpm store path`: its config, its version's layout); None without
+/// pnpm
+fn pnpm_store_dir(root: &Path) -> Option<String> {
+    let out = crate::platform::shell("pnpm store path").current_dir(root).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    let dir = String::from_utf8_lossy(&out.stdout).lines().last().map(|l| l.trim().to_string())?;
+    (out.status.success() && !dir.is_empty() && Path::new(&dir).is_absolute()).then_some(dir)
+}
+
+const BITX_MODULES_PM: &str = "bitx@";
+
+/// Whether `node_modules/.modules.yaml` is the one bitx's install writes (not pnpm's)
+pub fn modules_yaml_by_bitx(nm: &Path) -> bool {
+    fs::read(nm.join(".modules.yaml"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| v["packageManager"].as_str().is_some_and(|pm| pm.starts_with(BITX_MODULES_PM)))
 }
 
 /// `node_modules/.bin/<cmd>` for a root package's `bin` entries.
