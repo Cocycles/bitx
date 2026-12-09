@@ -37,6 +37,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the default branch is a note, not a warning; and a run that exported nothing doesn't blame the token's Ripple CI
   permissions or link to a lane page that may not exist.
 
+### Changed
+
+- The `ci init` GitHub workflow is template v6. A merge now starts one run instead of three: a merged pull request's
+  `closed` event is skipped before any step runs (the push to the default branch releases it and archives its lane),
+  and there's no `delete` trigger (deleting a pull request's branch closes the pull request, whose `closed` run
+  archives an unmerged lane). The actions are on their Node 24 majors (`actions/checkout@v7`, `actions/setup-node@v7`,
+  `actions/cache@v6`), so runs no longer get the "Node.js 20 is deprecated" annotation or the actions' DEP0040 and
+  DEP0169 warnings (bitx's own processes printed neither). setup-node's own npm cache is off: bitx caches its store,
+  and a `packageManager` field would make setup-node look for an npm lockfile. `ci init` upgrades a v4 or v5 block it
+  wrote; `ci init --check` calls them outdated (they keep working).
+
 ## [0.1.0-alpha.19] - 2026-12-09
 
 A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` stays on 0.1.0-alpha.18 until 0.1.0-beta.0.

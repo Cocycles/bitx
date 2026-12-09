@@ -9,7 +9,7 @@ use std::ops::RangeInclusive;
 use anyhow::{bail, Result};
 
 /// The templates' version, in the marker: bump it when a template changes, so `--check` calls older blocks outdated.
-pub const TEMPLATE_VERSION: u32 = 4;
+pub const TEMPLATE_VERSION: u32 = 6;
 const START: &str = "# >>> bitx ci (managed, template v";
 const END: &str = "# <<< bitx ci";
 
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn a_block_round_trips_and_tells_edits() {
         let block = render("job:\n  script: x\n\n  more: y\n", 2, "\n");
-        assert!(block.starts_with("  # >>> bitx ci (managed, template v4) sha1:") && block.ends_with("  # <<< bitx ci\n"), "{block}");
+        assert!(block.starts_with("  # >>> bitx ci (managed, template v6) sha1:") && block.ends_with("  # <<< bitx ci\n"), "{block}");
         assert!(block.contains("\n\n    more: y\n"), "blank lines stay blank: {block}");
         let text = format!("a:\n{block}b: 1\n");
         let found = blocks(&text).unwrap();
