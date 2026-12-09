@@ -848,36 +848,7 @@ impl Previews {
                     _ => c.report.dev_files.iter().filter(|(a, _)| a == "teambit.docs/docs").flat_map(|(_, f)| f.iter()).collect(),
                 };
                 let pkg = crate::deps::detect::component_package_name(&c.id);
-                rels.into_iter()
-                    .filter_map(|r| {
-                        let compiled = self.root.join("node_modules").join(&pkg).join("dist").join(dist_path(r));
-                        let readme = prefix == "overview" && r == crate::previews::README_DOCS;
-                        // a package bitx doesn't compile (its own build script: a Next.js app, a package whose dist is its own
-                        // output) has no compiled README: a copy beside the package's links in bitx's own folder, refreshed
-                        // when the source changes - never in its dist (a stale copy there, or a dist that hides one missing)
-                        // nor in the repo; other docs without a compiled file are left out
-                        let file = if compiled.exists() {
-                            compiled
-                        } else {
-                            if !readme {
-                                return None;
-                            }
-                            let src = c.root_dir.as_ref().map(|d| self.root.join(d).join(r)).filter(|p| p.is_file())?;
-                            let pkg_dir = self.root.join("node_modules").join(&pkg);
-                            if !std::fs::symlink_metadata(&pkg_dir).is_ok_and(|m| m.is_dir()) {
-                                return None;
-                            }
-                            let at = pkg_dir.join("README.bitx-src.md");
-                            if std::fs::read(&at).ok() != std::fs::read(&src).ok() {
-                                std::fs::copy(&src, &at).ok()?;
-                            }
-                            at
-                        };
-                        // a README as docs: without its title (the docs page shows the component's)
-                        let file = if readme { crate::previews::readme_docs_file(&file) } else { file };
-                        Some(file.to_string_lossy().into_owned())
-                    })
-                    .collect()
+                rels.into_iter().map(|r| preview_module(&self.root, &pkg, c.root_dir.as_deref(), r).to_string_lossy().into_owned()).collect()
             };
             let tpl = |env: &str| -> Option<String> {
                 let e = plan.envs.get(env)?;
@@ -1086,6 +1057,37 @@ fn probe_default(node: &Path, script: &Path, root: &Path, pkg: &Path) -> Option<
     String::from_utf8_lossy(&out.stdout).lines().find_map(|l| serde_json::from_str(l).ok())
 }
 
+/// The module a link file imports for a component's preview or docs file `rel`: its compiled file in the package's
+/// `dist` (legacy's default: `node_modules/<pkg>/dist/<rel as .js>`). Where the env's compiler wrote no compiled
+/// module - one that copies its sources as they are (a no-op compiler for Node's type stripping: `dist/a.tsx`), or a
+/// component its env doesn't compile at all (a package built by its own script) - the source file itself, as
+/// legacy's `--use-source` imports it: outside node_modules, where the dev server's loaders transpile TypeScript and
+/// JSX (they leave node_modules alone, and a copied `.tsx` there was "Module parse failed"). A README as docs: without
+/// its title (the docs page shows the component's), the copy written next to the compiled one, or in the package's
+/// own dir when it has no dist (never into the component's sources).
+fn preview_module(root: &Path, pkg: &str, root_dir: Option<&str>, rel: &str) -> PathBuf {
+    let package = root.join("node_modules").join(pkg);
+    let compiled = package.join("dist").join(dist_path(rel));
+    let readme = rel == crate::previews::README_DOCS;
+    if compiled.exists() {
+        return if readme { crate::previews::readme_docs_file(&compiled) } else { compiled };
+    }
+    let source = root_dir.map(|d| root.join(d).join(rel)).filter(|s| s.exists());
+    if readme {
+        // (the package's own dir is bitx's when it's a directory; a link to the component's dir is its sources)
+        let own = package.join(rel);
+        if fs_is_dir_not_link(&package) && own.exists() {
+            return crate::previews::readme_docs_file(&own);
+        }
+        return source.unwrap_or(compiled);
+    }
+    source.unwrap_or(compiled)
+}
+
+fn fs_is_dir_not_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
 /// a source file's compiled path: modules become .js, the rest (mdx, css) keep their name
 fn dist_path(rel: &str) -> String {
     for ext in [".tsx", ".ts", ".jsx", ".mjs", ".cjs"] {
@@ -1203,6 +1205,40 @@ async function __bitImport(componentId, load) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preview whose env's compiler wrote a compiled module is imported from dist; one copied as it is (a no-op
+    /// compiler: `dist/src/a.preview.tsx`) or never compiled comes from its source, outside node_modules, where the
+    /// dev server transpiles it. A README as docs without a dist copy: the package dir's (bitx's), its title left out
+    /// in a copy there - never written into the component's sources.
+    #[test]
+    fn previews_the_env_left_untranspiled_come_from_their_source() {
+        let root = std::env::temp_dir().join(format!("bitx-preview-module-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("packages/money/src/money.preview.tsx", "export const A = () => <b />;");
+        write("node_modules/@s/money/dist/src/money.preview.tsx", "export const A = () => <b />;");
+        write("packages/menu/src/menu.preview.tsx", "");
+        write("node_modules/@s/menu/dist/src/menu.preview.js", "");
+        write("apps/web/README.md", "# web\n\nThe site.\n");
+        write("node_modules/@s/web/README.md", "# web\n\nThe site.\n");
+        let at = |pkg: &str, dir: &str, rel: &str| preview_module(&root, pkg, Some(dir), rel).strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+        assert_eq!(at("@s/money", "packages/money", "src/money.preview.tsx"), "packages/money/src/money.preview.tsx");
+        assert_eq!(at("@s/menu", "packages/menu", "src/menu.preview.tsx"), "node_modules/@s/menu/dist/src/menu.preview.js");
+        assert_eq!(at("@s/web", "apps/web", "README.md"), "node_modules/@s/web/README.bitx-docs.md");
+        assert_eq!(std::fs::read_to_string(root.join("node_modules/@s/web/README.bitx-docs.md")).unwrap(), "The site.\n");
+        assert!(!root.join("apps/web/README.bitx-docs.md").exists());
+        // a package that's a link to the component's dir: the source README as it is
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("apps/web"), root.join("node_modules/@s/site")).unwrap();
+            assert_eq!(at("@s/site", "apps/web", "README.md"), "apps/web/README.md");
+            assert!(!root.join("apps/web/README.bitx-docs.md").exists());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn names() {

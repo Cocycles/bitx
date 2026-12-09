@@ -47,7 +47,18 @@ fn run(root: &Path, exe: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, S
     for (k, v) in env {
         c.env(k, v);
     }
-    let out = c.output().unwrap();
+    // a binary copied a moment ago can't always be started yet on Linux: another test's fork may still hold the
+    // copy's write handle ("Text file busy") - retried briefly
+    let mut tries = 0;
+    let out = loop {
+        match c.output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    };
     (out.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))))
 }
 
