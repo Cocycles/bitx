@@ -49,6 +49,34 @@ impl StoreMap {
         }
         real.ancestors().find_map(|a| Some(self.dir.join(self.linked.get(a)?).join(real.strip_prefix(a).ok()?)))
     }
+
+    /// A workspace component's package dir (`<ws>/node_modules/<package>`, real: bitx's link of the component, its
+    /// files linked to its sources, its `dist` and `node_modules` its own) copied to `at` in the build root, its
+    /// dependency links pointed into the build's store - as legacy's capsule of a dependency resolves only what its
+    /// capsules root holds. A link to the workspace's package instead had the component's compiled code resolve its
+    /// dependencies from the workspace's store, by its real path: a second copy of every package the build's own
+    /// copies are also loaded from - two Reacts in one test ("Invalid hook call"), two instances of a context.
+    /// A copy-on-write clone where the filesystem has one; what was at `at` is replaced.
+    pub fn materialize(&self, package_dir: &Path, at: &Path) -> Result<()> {
+        crate::platform::remove_link(at);
+        if let Some(parent) = at.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let how = clone_tree(package_dir, at, None).with_context(|| format!("copying {} into the build root", package_dir.display()))?;
+        // a hard-linked dist would share its files with the workspace's: a workspace compile rewriting them in place
+        // during the build would change the build's copy too (a clone is copy-on-write; links elsewhere are replaced
+        // by copies - a dist is small)
+        let dist = at.join("dist");
+        if how != "cloned" && fs::symlink_metadata(&dist).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&dist)?;
+            link_tree(&package_dir.join("dist"), &dist, &AtomicBool::new(false))?;
+        }
+        let nm = at.join("node_modules");
+        if fs::symlink_metadata(&nm).is_ok_and(|m| m.is_dir()) {
+            relink_level(&nm, &package_dir.join("node_modules"), "", true, self)?;
+        }
+        Ok(())
+    }
 }
 
 /// `<root_nm>/.pnpm`, made current with the workspace's `<ws_nm>/.pnpm`: kept when it was cloned from the same
@@ -455,6 +483,43 @@ mod tests {
         let left: Vec<String> = fs::read_dir(&root_nm).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         assert_eq!(left, vec![STORE_DIR.to_string()]);
         // (the replaced store is removed in the background)
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// a workspace component's package dir, copied into the build root: its compiled code resolves its dependencies
+    /// from the build's store (one copy of each package, as the capsules have), never the workspace's
+    #[cfg(unix)]
+    #[test]
+    fn a_materialized_component_resolves_from_the_builds_store() {
+        let base = scratch("materialize");
+        let (ws, root, outside) = (base.join("ws"), base.join("root"), base.join("elsewhere/c"));
+        install(&ws, &outside);
+        // bitx's link of a component: a real dir with its sources linked, its dist and its dependency links
+        let comp = ws.join("node_modules/@s/theme");
+        fs::create_dir_all(comp.join("dist")).unwrap();
+        fs::create_dir_all(comp.join("node_modules")).unwrap();
+        fs::write(comp.join("package.json"), "{\"name\":\"@s/theme\",\"_bit_local\":true}").unwrap();
+        fs::write(comp.join("dist/index.js"), "require('b')").unwrap();
+        std::os::unix::fs::symlink(ws.join("comps/w"), comp.join("index.ts")).unwrap();
+        std::os::unix::fs::symlink("../../../.pnpm/b@1.0.0/node_modules/b", comp.join("node_modules/b")).unwrap();
+        std::os::unix::fs::symlink("../../../w", comp.join("node_modules/w")).unwrap();
+        let root_nm = root.join("node_modules");
+        let map = ensure(&ws.join("node_modules"), &root_nm).unwrap().unwrap();
+        let at = root_nm.join("@s/theme");
+        map.materialize(&comp, &at).unwrap();
+        let store = root_nm.join(STORE_DIR).canonical().unwrap();
+        assert!(!fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(at.join("dist/index.js")).unwrap(), "require('b')");
+        assert!(at.join("dist/index.js").canonical().unwrap().starts_with(root.canonical().unwrap()));
+        assert!(at.join("node_modules/b/package.json").canonical().unwrap().starts_with(&store));
+        // another workspace component: through the build root's own top-level link
+        assert_eq!(fs::read_link(at.join("node_modules/w")).unwrap(), PathBuf::from("../../../w"));
+        // its sources stay links to the workspace's files; the workspace's own dir is untouched
+        assert_eq!(fs::read_link(at.join("index.ts")).unwrap(), ws.join("comps/w"));
+        assert_eq!(fs::read_link(comp.join("node_modules/b")).unwrap(), PathBuf::from("../../../.pnpm/b@1.0.0/node_modules/b"));
+        // made again over the previous copy
+        map.materialize(&comp, &at).unwrap();
+        assert!(at.join("dist/index.js").is_file());
         let _ = fs::remove_dir_all(&base);
     }
 

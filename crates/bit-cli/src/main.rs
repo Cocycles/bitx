@@ -117,6 +117,10 @@ fn main() {
     bit_core::program::init();
     #[cfg(windows)]
     win_ctrl::install();
+    // (Windows: bitx's own stdin/stdout/stderr aren't handed down to every process it starts - a daemon a package
+    // script leaves running would hold the caller's pipe open, and a CI step reading bitx's output waits for it)
+    #[cfg(windows)]
+    no_inherited_std_handles();
     // behave like other Unix tools when the reader goes away (`bitx list | head`)
     #[cfg(unix)]
     unsafe {
@@ -207,4 +211,27 @@ fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
         }
     }
     args
+}
+
+/// Windows: every inheritable handle of a process goes to each child it starts (Rust spawns with handle inheritance
+/// on), its own stdout among them - a grandchild that outlives bitx (a daemon a lifecycle script starts) then keeps the
+/// caller's pipe open after bitx exits. Clearing the flag on bitx's standard handles stops that; a child meant to share
+/// them (`Stdio::inherit`, the default) still gets them - Rust duplicates an inheritable copy for exactly that child.
+#[cfg(windows)]
+fn no_inherited_std_handles() {
+    use std::ffi::c_void;
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    for which in [-10i32, -11, -12] {
+        unsafe {
+            let h = GetStdHandle(which as u32);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
