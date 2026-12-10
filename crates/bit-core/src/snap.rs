@@ -1561,17 +1561,29 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             (crate::env_aspects::planned_tasks(&ws.root, &env, workspace), crate::env_aspects::env_pkg_modification(&ws.root, &env, workspace))
         });
         let (env_planned, env_pkg) = env_now.unwrap_or_default();
-        // the preview settings, which legacy records on every component (calcPreviewData), for a Version whose env data
-        // came without them (the env asked natively, before the batch probe answered): the env's answer, now at hand
-        if let Some(env) = env_of(&Value::Object(obj.clone())) {
-            let lacks = obj.get("extensions").and_then(|e| e.as_array()).is_some_and(|a| !a.iter().any(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PREVIEW_ASPECT)));
+        // the preview settings, which legacy recomputes on every load (calcPreviewData): the env's answer, now at hand -
+        // also for a Version whose env data came without them (the env asked natively, before the batch probe answered)
+        // (not on a deletion: legacy runs no load slot for a soft-removed component, its Version is the parent's)
+        let removed = obj.get("extensions").and_then(|e| e.as_array()).is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true));
+        if let Some(env) = env_of(&Value::Object(obj.clone())).filter(|_| !removed) {
             let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
-            if let Some(preview) = lacks.then(|| crate::env_aspects::env_preview(&ws.root, &env, workspace)).flatten() {
-                if let Some(exts) = obj.get_mut("extensions").and_then(|e| e.as_array_mut()) {
-                    // legacy's place for it: after the pkg aspect, before compositions, docs and the builder
-                    let after = [crate::env_aspects::COMPOSITIONS_ASPECT, crate::env_aspects::DOCS_ASPECT, crate::env_aspects::BUILDER_ASPECT];
-                    let at = exts.iter().position(|e| ext_id(e).is_some_and(|n| after.contains(&n.as_str()))).unwrap_or(exts.len());
-                    exts.insert(at, json!({ "name": crate::env_aspects::PREVIEW_ASPECT, "config": {}, "data": preview }));
+            if let (Some(preview), Some(exts)) = (crate::env_aspects::env_preview(&ws.root, &env, workspace), obj.get_mut("extensions").and_then(|e| e.as_array_mut())) {
+                match exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PREVIEW_ASPECT)) {
+                    // the settings as the env gives them now (legacy recomputes them on every load), over what the base
+                    // had - a parent's, or a sibling's copied when the env's code changed since; an env component's own
+                    // support flags stay
+                    Some(e) => {
+                        if !e["data"].is_object() {
+                            e["data"] = json!({});
+                        }
+                        for (k, v) in preview.as_object().into_iter().flatten() {
+                            e["data"][k] = v.clone();
+                        }
+                    }
+                    None => {
+                        let at = preview_slot(exts);
+                        exts.insert(at, json!({ "name": crate::env_aspects::PREVIEW_ASPECT, "config": {}, "data": preview }));
+                    }
                 }
             }
         }
@@ -1586,9 +1598,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             crate::env_aspects::env_descriptor(&ws.root, &env, workspace)
         });
         let env_self = env_component.then(|| crate::env_aspects::env_self(&ws.root, &p.s.id.to_string(), true)).flatten().map(|mut s| {
-            // legacy describes the env as it was loaded: at its .bitmap version before this snap (a new env has none)
-            let version = ctx.bitmap_versions.get(&p.s.id).cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| p.hash.clone());
-            s["services"]["env"]["id"] = json!(format!("{}@{version}", p.s.id));
+            // legacy describes the env as it was loaded: at its .bitmap version before this snap - a new env has none,
+            // and legacy records its bare id
+            s["services"]["env"]["id"] = match ctx.bitmap_versions.get(&p.s.id).filter(|v| !v.is_empty()) {
+                Some(version) => json!(format!("{}@{version}", p.s.id)),
+                None => json!(p.s.id.to_string()),
+            };
             s
         });
         // an env component's env.jsonc as recorded (legacy calculateEnvManifest); one that extends another env
@@ -2929,6 +2944,19 @@ pub(crate) fn planned_tasks(_repo: &Repository, data: &Value) -> Value {
     Value::Array(crate::env_aspects::planned_from_pipeline(&pipeline))
 }
 
+/// Where legacy's load slot puts a preview entry a Version didn't have: appended after what the component configures
+/// and what the slot added before it (envs, dependency resolver, dev files, schema, pkg), so before the trailing run of
+/// entries the slot adds after it (compositions, docs, application, workspace root) and the builder's - never before
+/// one of those the component configures itself, which keeps its configured place, ahead of the env aspects.
+fn preview_slot(exts: &[Value]) -> usize {
+    const LATER: [&str; 5] = [crate::env_aspects::COMPOSITIONS_ASPECT, crate::env_aspects::DOCS_ASPECT, crate::env_aspects::BUILDER_ASPECT, "teambit.harmony/application", WORKSPACE_ROOT_ASPECT];
+    let mut at = exts.len();
+    while at > 0 && ext_id(&exts[at - 1]).is_some_and(|n| LATER.contains(&n.as_str())) {
+        at -= 1;
+    }
+    at
+}
+
 /// The application aspect's data for an app component (legacy calcAppOnLoad `{ appName, type: app.applicationType }`:
 /// an app reporting no type - a plain bit-app - has `appName` alone, the undefined `type` never serialized).
 fn app_data(app_name: &str, app_type: Option<&str>) -> Value {
@@ -3225,6 +3253,27 @@ pub(crate) fn reorder_version(v: Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod preview_slot_tests {
+    use super::*;
+
+    fn exts(names: &[&str]) -> Vec<Value> {
+        names.iter().map(|n| json!({ "name": n, "config": {}, "data": {} })).collect()
+    }
+
+    /// Legacy's load slot appends a missing preview entry after the env aspects computed before it, ahead of the
+    /// compositions, docs and builder entries it appends later - and after one of those the component configures,
+    /// which keeps its configured place before the env aspects.
+    #[test]
+    fn a_missing_preview_goes_where_legacys_load_slot_appends_it() {
+        let plain = exts(&["teambit.envs/envs", "teambit.component/dev-files", "teambit.pkg/pkg", "teambit.compositions/compositions", "teambit.docs/docs", "teambit.pipelines/builder"]);
+        assert_eq!(preview_slot(&plain), 3);
+        let configured = exts(&["teambit.docs/docs", "teambit.envs/envs", "teambit.component/dev-files", "teambit.pkg/pkg", "teambit.compositions/compositions"]);
+        assert_eq!(preview_slot(&configured), 4);
+        assert_eq!(preview_slot(&exts(&["teambit.envs/envs", "teambit.pkg/pkg"])), 2);
+    }
 }
 
 #[cfg(test)]

@@ -34,7 +34,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`useNameParam: false`), the composition iframe got no `name=`, and switching compositions never changed the preview.
   A workspace env is now asked as installed (the batch probe), also by `start` and `show`, instead of by a version that
   a local snap can't be loaded at. An env component whose own env answered only after its Version was built gets that
-  env's preview settings too.
+  env's preview settings too. A snap records the preview settings as the env gives them now, as legacy recomputes them
+  on load, not the parent's or a sibling's. The env's answer is kept per build of the env (all its compiled files and
+  the workspace envs it extends), so editing the env class, its preview config or a parent env is asked again. Components
+  on one new env ask it once, not once each in parallel. A deletion snap adds no preview data, as legacy runs no load
+  for a removed component.
+- A new env component's Version describes the env by its bare id (`envs` data `self.services.env.id`), as legacy does,
+  not by the new snap's hash. Every new env's Version, and every component on it, differed from legacy's.
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with

@@ -122,7 +122,108 @@ fn a_component_on_an_env_extending_a_workspace_env_records_legacys_preview_data(
             }),
             "{env}"
         );
+        // legacy describes a new env as loaded before the snap: with no version, by its bare id
+        assert_eq!(data(&v, "teambit.envs/envs")["self"]["services"]["env"]["id"], json!(format!("my-scope/{env}")), "{env}");
     }
+}
+
+/// The Version `.bitmap` points `name` at, before a change: `name@<that version>`.
+fn bitmap_version(h: &Helper, name: &str) -> String {
+    let text = h.read(".bitmap");
+    let bitmap: Value = serde_json::from_str(&text[text.find("{\n").unwrap()..]).unwrap();
+    bitmap[name]["version"].as_str().unwrap().to_string()
+}
+
+/// A snapped env is described at the version it was loaded at (its .bitmap version before the snap), as legacy does.
+#[test]
+fn a_snapped_env_is_described_at_the_version_it_was_loaded_at() {
+    let h = extended_env_workspace();
+    h.bit("snap -m first --ignore-issues *");
+    let before = bitmap_version(&h, "child-env");
+    h.write("child-env/child-env.bit-env.ts", &CHILD_ENV.replace("name = 'child-env';", "name = 'child-env';\n  description = 'changed';"));
+    h.bit("compile");
+    h.bit("snap -m second --ignore-issues child-env");
+    let v = version_of(&h, "child-env");
+    assert_eq!(data(&v, "teambit.envs/envs")["self"]["services"]["env"]["id"], json!(format!("my-scope/child-env@{before}")), "{v:#}");
+}
+
+/// The env's answer is kept per build of the env - the env class and the envs it extends, not only its entry file
+/// (which re-exports the class), nor its version (a new env stays `0.0.1-new` until snapped): a parent env's preview
+/// config edited after the env was asked reaches the snap. Legacy (it loads the env as it is) records
+/// `splitComponentBundle: false`.
+#[test]
+fn a_parent_envs_edit_reaches_the_snap_of_a_component_on_the_child_env() {
+    let h = extended_env_workspace();
+    // the env asked before the edit (show computes the new component's Version)
+    h.bit("show widget");
+    h.write("base-env/base-env.bit-env.ts", &BASE_ENV.replace("splitComponentBundle: true", "splitComponentBundle: false"));
+    h.bit("compile");
+    h.bit("snap -m first --ignore-issues *");
+    let widget = version_of(&h, "widget");
+    assert_eq!(
+        data(&widget, "teambit.preview/preview"),
+        &json!({ "doesScaling": true, "onlyOverview": true, "useNameParam": true, "strategyName": "component", "splitComponentBundle": false }),
+        "{widget:#}"
+    );
+}
+
+/// Components on one new env snapped together (their Versions are built in parallel) ask the env once: one Bit runtime
+/// probe for it, the others wait for its answer.
+#[test]
+fn components_on_one_new_env_ask_it_once() {
+    let h = extended_env_workspace();
+    for name in ["gadget", "gizmo", "doohickey"] {
+        h.write(&format!("{name}/index.ts"), &format!("export const {name} = () => '{name}';\n"));
+        h.bit(&format!("add {name}"));
+        h.bit(&format!("env set {name} my-scope/child-env"));
+    }
+    h.bit("snap -m first --ignore-issues *");
+    let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    // (each probe ends answering, or stopped: parallel probes of one env got in each other's way, answering nothing)
+    let probes = log.lines().filter(|l| l.contains("my-scope/child-env@") && (l.contains(" answered at ") || l.contains("stopped the probe"))).count();
+    assert_eq!(probes, 1, "{log}");
+}
+
+fn objects_dir(h: &Helper) -> std::path::PathBuf {
+    [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).expect("local scope objects")
+}
+
+/// Rewrite the Version `.bitmap` points `name` at (in place, under its hash) with `edit`.
+fn edit_current_version(h: &Helper, name: &str, edit: impl FnOnce(&mut Value)) {
+    use std::io::{Read, Write};
+    let comp = plain(h, &format!("cat-component {name}"));
+    let v = bitmap_version(h, name);
+    let hash = comp["versions"][&v].as_str().map(String::from).unwrap_or(v);
+    let path = objects_dir(h).join(&hash[..2]).join(&hash[2..]);
+    let mut bytes = Vec::new();
+    flate2::read::ZlibDecoder::new(std::fs::File::open(&path).unwrap()).read_to_end(&mut bytes).unwrap();
+    let nul = bytes.iter().position(|b| *b == 0).unwrap();
+    let header = String::from_utf8(bytes[..nul].to_vec()).unwrap();
+    let mut value: Value = serde_json::from_slice(&bytes[nul + 1..]).unwrap();
+    edit(&mut value);
+    let body = serde_json::to_string(&value).unwrap();
+    let kind = header.split(' ').next().unwrap();
+    let mut out = format!("{kind} {hash} {}\0", body.encode_utf16().count()).into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&out).unwrap();
+    std::fs::write(&path, enc.finish().unwrap()).unwrap();
+}
+
+/// A deletion snap is its parent's Version with the removal recorded: legacy runs no load slot for a soft-removed
+/// component, so a parent without preview data (an older bitx's) gets none added.
+#[test]
+fn a_deletion_snap_adds_no_preview_data() {
+    let h = extended_env_workspace();
+    h.bit("snap -m first --ignore-issues *");
+    edit_current_version(&h, "widget", |v| v["extensions"].as_array_mut().unwrap().retain(|e| e["name"] != "teambit.preview/preview"));
+    h.bit("delete widget --silent");
+    h.bit("snap -m deleted --ignore-issues *");
+    // (out of .bitmap now: the component's head)
+    let head = plain(&h, "cat-component widget")["head"].as_str().unwrap().to_string();
+    let v = plain(&h, &format!("cat-object {head}"));
+    assert!(!names(&v).contains(&"teambit.preview/preview".to_string()), "{v:#}");
+    assert!(names(&v).contains(&"teambit.component/remove".to_string()), "{v:#}");
 }
 
 /// The UI's `preview` of `id`, asked from a `bitx start` (stopped before returning).

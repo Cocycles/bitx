@@ -522,13 +522,69 @@ fn installed_env(root: &Path, env: &str) -> Option<(String, String)> {
     let dir = root.join("node_modules").join(&pkg);
     let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
     let ver = pj["componentId"]["version"].as_str().or(pj["version"].as_str())?.to_string();
-    // the compiled entry's content: changes when the env's code does (a timestamp would change on every copy)
-    let main = pj["main"].as_str().unwrap_or("dist/index.js");
-    let built = std::fs::read(dir.join(main)).map(|b| crate::hash::sha1_hex(&b)[..12].to_string()).unwrap_or_default();
+    // the env's build: changes when its code does - the env class, its preview config, an env it extends - not only
+    // the entry file, which typically just re-exports the class (a timestamp would change on every copy)
+    let workspace_pkgs: std::collections::HashSet<String> = crate::workspace::Workspace::find(root)
+        .ok()
+        .and_then(|ws| ws.bitmap().ok())
+        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).collect())
+        .unwrap_or_default();
+    let built = crate::hash::sha1_hex(build_fingerprint(&root.join("node_modules"), &pkg, &workspace_pkgs, &mut Default::default()).as_bytes())[..12].to_string();
     // asked at a version Bit can load: a local snap that isn't exported yet is unknown outside this workspace,
     // so the env is asked at its exported head (the key keeps the build, which is what the answer depends on)
     let probe = exported_version(root, id, &ver).unwrap_or_else(|| ver.clone());
     Some((format!("{id}@{probe}"), format!("{id}@{ver}#{built}")))
+}
+
+/// What a workspace package's build is, for an env's cache key: its package.json and its compiled files (`dist/`,
+/// source maps left out; a plain-JS package without one: its own files outside node_modules), each as path and
+/// content hash, then the same for the workspace packages it depends on (an env it extends), each once. Hashing the
+/// files is cheap next to the probe it saves: an env's build is small.
+fn build_fingerprint(nm: &Path, pkg: &str, workspace_pkgs: &std::collections::HashSet<String>, seen: &mut std::collections::HashSet<String>) -> String {
+    if !seen.insert(pkg.to_string()) {
+        return String::new();
+    }
+    let dir = nm.join(pkg);
+    let Ok(pj_bytes) = std::fs::read(dir.join("package.json")) else { return String::new() };
+    let mut out = format!("{pkg}\n{}\n", crate::hash::sha1_hex(&pj_bytes));
+    let built = if dir.join("dist").is_dir() { dir.join("dist") } else { dir.clone() };
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut stack = vec![built.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && name != "node_modules" => stack.push(p),
+                Ok(t) if !t.is_dir() && !name.ends_with(".map") => {
+                    let rel = p.strip_prefix(&built).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    files.push((rel, p));
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    let pj: Value = serde_json::from_slice(&pj_bytes).unwrap_or(Value::Null);
+    // the workspace packages it depends on: in its package.json, or required by its build (a new component's
+    // package.json doesn't list its component dependencies yet)
+    let mut deps: Vec<String> = ["dependencies", "peerDependencies", "devDependencies"]
+        .iter()
+        .flat_map(|k| pj[*k].as_object().into_iter().flat_map(|m| m.keys().cloned()))
+        .filter(|d| workspace_pkgs.contains(d))
+        .collect();
+    for (rel, p) in files {
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        out.push_str(&format!("{rel} {}\n", crate::hash::sha1_hex(&bytes)));
+        let text = String::from_utf8_lossy(&bytes);
+        deps.extend(workspace_pkgs.iter().filter(|w| w.as_str() != pkg && (text.contains(&format!("\"{w}")) || text.contains(&format!("'{w}")))).cloned());
+    }
+    deps.sort();
+    deps.dedup();
+    for d in deps {
+        out.push_str(&build_fingerprint(nm, &d, workspace_pkgs, seen));
+    }
+    out
 }
 
 /// The version to load a workspace env at when `ver` isn't exported (a local snap, or one a reset undid): its
@@ -1252,6 +1308,10 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     }
     if workspace {
         let key = env_key(root, env, true)?;
+        // one probe at a time: the snap builds its new components in parallel, and every component on a new env would
+        // otherwise start its own Bit runtime for the same env; the ones waiting find its answer cached
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
         if cached(root, &key).is_none() && failed(&key).is_none() {
             let _ = prewarm(root, &[(env.to_string(), true, main_file.to_string())]);
         }
