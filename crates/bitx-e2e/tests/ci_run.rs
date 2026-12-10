@@ -728,6 +728,36 @@ fn racing_merges_release_each_bump_keyword_once() {
     assert!(!out.contains("BIT-BUMP-MINOR") && out.contains("no components to tag"), "{out}");
 }
 
+/// Two pull requests merged together: the first merge's run releases both (the second's run is cancelled, or finds
+/// nothing), and archives both lanes - not only its own merge's.
+#[test]
+fn a_merge_run_archives_the_lane_of_every_merge_it_releases() {
+    let h = repo(true);
+    let cloud = Cloud::start();
+    let gh = github(json!([]));
+    for (branch, file) in [("feat/one", "comp1/index.js"), ("feat/two", "comp2/index.js")] {
+        git(&h, &["checkout", "-q", "main"]);
+        git(&h, &["checkout", "-q", "-b", branch]);
+        h.write(file, &format!("{}\n// {branch}\n", h.read(file)));
+        git(&h, &["commit", "-q", "-am", &format!("feat: {branch}")]);
+        h.bit("ci pr");
+    }
+    let mut lanes = remote_lanes(&h);
+    lanes.sort();
+    assert_eq!(lanes, vec!["feat-one", "feat-two"]);
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "feat/one", "-m", "Merge pull request #1 from acme/feat/one"]);
+    let first = git(&h, &["rev-parse", "HEAD"]);
+    git(&h, &["merge", "-q", "--no-ff", "feat/two", "-m", "Merge pull request #2 from acme/feat/two"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    git(&h, &["reset", "-q", "--hard", &first]);
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", first.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("tagged 2 components"), "{}", r.out);
+    assert!(r.out.contains("merged feat/two too: archiving its lane ci-scope/feat-two"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "both lanes archived: {}", r.out);
+}
+
 /// A pull request squashed from one commit keeps the commit's message, not the pull request's title: a bump keyword in
 /// the title is read from the merged pull request.
 #[test]
@@ -1577,8 +1607,8 @@ fn a_failing_test_in_verify_is_reported_on_the_pull_request() {
     assert!(body.contains("✗ comp1/comp1.spec.js:3 · ") && body.contains("should fail · ci-scope/comp1"), "{body}");
     assert!(body.contains("expect(received).toBe(expected)"), "{body}");
     assert!(!body.contains("their output is above"), "{body}");
-    // setup-node's matchers don't annotate the log's error lines a second time
-    assert!(r.out.contains("::remove-matcher owner=tsc::"), "{}", r.out);
+    // (setup-node's matchers are the workflow's to remove: bitx leaves a caller's own steps' annotations alone)
+    assert!(!r.out.contains("::remove-matcher"), "{}", r.out);
     let checks = gh.checks();
     assert_eq!(checks.len(), 1, "{}", r.out);
     assert_eq!(checks[0]["conclusion"], "failure", "{}", checks[0]);

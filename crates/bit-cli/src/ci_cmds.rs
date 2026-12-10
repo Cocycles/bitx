@@ -2259,14 +2259,19 @@ fn release_message(commits: &[(String, String)], merged: &(String, String), comm
 
 /// `commits` with their merged pull requests' titles: a squash of one commit keeps the commit's message, not the
 /// pull request's title, so a keyword in the title is read from the git host (a merged pull request whose merge
-/// commit it is; at most 20 asked).
+/// commit it is; at most 20 asked, for at most 20 seconds in all).
 fn with_pull_titles(commits: Vec<(String, String)>) -> Vec<(String, String)> {
     let repo = std::env::var("GITHUB_REPOSITORY").ok().filter(|r| r.contains('/')).or_else(azure_github_repo).unwrap_or_default();
+    // (GitHub's API needs the repository: a CI with a GITHUB_TOKEN but no GITHUB_REPOSITORY has none to ask)
+    if repo.is_empty() && hosts::from_env().is_none() {
+        return commits;
+    }
+    let deadline = Instant::now() + std::time::Duration::from_secs(20);
     let mut asked = 0;
     commits
         .into_iter()
         .map(|(sha, message)| {
-            if asked >= 20 || is_commit_back(&sha, &message) {
+            if asked >= 20 || Instant::now() >= deadline || is_commit_back(&sha, &message) {
                 return (sha, message);
             }
             asked += 1;
@@ -2622,7 +2627,18 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
         sum.phase("archive");
         section(st, "🧹 Archiving the Lane");
     }
+    // the other merges this run released (their own runs cancelled, or still pending and to find nothing): their
+    // pull requests' lanes are archived here too
+    let others = other_merges_lanes(st, &bump_commits, &initial_sha, lane.as_ref());
     lane_cleanup(st, lane, &released);
+    for l in others {
+        if opts.change_request {
+            if let Err(e) = run::close_merged_change_request(st, sum, &l) {
+                println!(" {} couldn't close the change request of {l}: {}", st.yellow("⚠"), short_reason(&format!("{e:#}")));
+            }
+        }
+        lane_cleanup(st, Some(l), &released);
+    }
     println!("\n {} {}  {}", st.green("✓"), st.bold("merge completed"), st.dim(&crate::progress_view::duration(started.elapsed())));
     Ok(())
 }
@@ -2719,20 +2735,42 @@ fn commit_and_push(st: &Style, cfg: &Value, default: &str, verbose: bool, skip_p
         git(&["commit", "-m", &message])?;
         true
     };
-    git(&["pull", "--rebase", "origin", default])?;
-    // commits merged while this run released are under the commit-back now: it says what it released up to, so the
-    // next run releases those commits with their bump keywords instead of taking them as released
-    if committed && git(&["rev-parse", "HEAD^"]).ok().as_deref() != Some(released.as_str()) {
-        note(st, &format!("{default} moved while this run released: the commit-back marks {} as what it released", &released[..7.min(released.len())]));
-        git(&["commit", "--amend", "-q", "-m", &format!("{message}\n\n{RELEASED_TRAILER} {released}")])?;
+    // the push: on top of the default branch as it is - another push landing between the pull and the push
+    // (another run's commit-back, a merge) is pulled again, a few times
+    for attempt in 1..=PUSH_TRIES {
+        git(&["pull", "--rebase", "origin", default])?;
+        // commits merged while this run released are under the commit-back now: it says what it released up to, so
+        // the next run releases those commits with their bump keywords instead of taking them as released. Only
+        // our own commit-back is amended: the rebase drops it when the default branch has the same change already,
+        // and HEAD is then someone else's commit
+        let ours_on_top = committed && git(&["rev-list", "--count", "HEAD", "--not", &format!("refs/remotes/origin/{default}")]).ok().as_deref() == Some("1");
+        if ours_on_top && git(&["rev-parse", "HEAD^"]).ok().as_deref() != Some(released.as_str()) && released_up_to(&commit_message("HEAD").unwrap_or_default()).is_none() {
+            note(st, &format!("{default} moved while this run released: the commit-back marks {} as what it released", &released[..7.min(released.len())]));
+            git(&["commit", "--amend", "-q", "-m", &format!("{message}\n\n{RELEASED_TRAILER} {released}")])?;
+        }
+        if skip_push {
+            note(st, "skipping git push (--skip-push)");
+            return Ok(());
+        }
+        match git(&["push", "origin", default]) {
+            Ok(_) => break,
+            Err(e) if attempt < PUSH_TRIES && is_push_rejected(&format!("{e:#}")) => {
+                note(st, &format!("{default} moved before the push (try {attempt}/{PUSH_TRIES}): pulling it again"));
+            }
+            Err(e) => return Err(e),
+        }
     }
-    if skip_push {
-        note(st, "skipping git push (--skip-push)");
-        return Ok(());
-    }
-    git(&["push", "origin", default])?;
     println!(" {} pushed to {default}", st.green("✓"));
     Ok(())
+}
+
+/// How many times the commit-back is pulled onto the default branch and pushed.
+const PUSH_TRIES: u32 = 3;
+
+/// A push refused because the remote branch moved (not a permission or network error).
+fn is_push_rejected(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    ["non-fast-forward", "fetch first", "[rejected]", "failed to update ref", "cannot lock ref", "stale info"].iter().any(|m| l.contains(m))
 }
 
 /// `commitMessageScript` (its stdout), else legacy's default message.
@@ -2891,6 +2929,21 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
     }
 }
 
+/// The lanes of the merges a run released besides its own (`merged`, whose lane is `own`): each released commit's
+/// pull request branch's (at most 20 commits asked).
+fn other_merges_lanes(st: &Style, released: &[(String, String)], merged: &str, own: Option<&LaneId>) -> Vec<LaneId> {
+    let mut out: Vec<LaneId> = Vec::new();
+    for (sha, _) in released.iter().filter(|(sha, m)| sha != merged && !is_commit_back(sha, m)).take(20) {
+        let Some(branch) = source_branch(st, sha) else { continue };
+        let Some(l) = branch_lane(st, &branch) else { continue };
+        if own != Some(&l) && !out.contains(&l) {
+            note(st, &format!("{} merged {branch} too: archiving its lane {l}", &sha[..7.min(sha.len())]));
+            out.push(l);
+        }
+    }
+    out
+}
+
 /// Archive the pull request's lane - unless it carries other scopes' components not on their main yet (their own
 /// repositories release them; the last release archives). Never fails the merge.
 fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::HashMap<String, String>) {
@@ -3023,6 +3076,14 @@ mod tests {
         assert!(only_commit_back_files(&f(&["bit.lock", "Cargo.lock", "uv.lock", "deno.lock", "npm-shrinkwrap.json"])));
         // the default commit-back message is one whatever it changed (a sha git can't read: no files to check)
         assert!(is_commit_back("not-a-commit", COMMIT_BACK_MESSAGE) && !is_commit_back("not-a-commit", "docs [skip ci]"));
+    }
+
+    #[test]
+    fn a_push_refused_for_a_moved_branch_is_tried_again() {
+        assert!(is_push_rejected("git push origin main failed: ! [rejected] main -> main (fetch first)"));
+        assert!(is_push_rejected("git push origin main failed: ! [rejected] main -> main (non-fast-forward)"));
+        assert!(!is_push_rejected("git push origin main failed: remote: Permission to acme/shop.git denied"));
+        assert!(!is_push_rejected("git push origin main failed: Could not resolve host: github.com"));
     }
 
     #[test]

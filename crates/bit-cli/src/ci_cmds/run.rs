@@ -128,16 +128,7 @@ fn action_name(a: &Action, change_requests: bool) -> &'static str {
     }
 }
 
-/// setup-node's problem matchers (TypeScript's and ESLint's), which turn a compiler's error line in the log into a
-/// second annotation of what bitx annotates already: removed for the rest of the job.
-const SETUP_NODE_MATCHERS: [&str; 3] = ["tsc", "eslint-stylish", "eslint-compact"];
-
 fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
-    if det.provider == "github" && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-        for owner in SETUP_NODE_MATCHERS {
-            println!("::remove-matcher owner={owner}::");
-        }
-    }
     let default = event_default_branch(st, det);
     let action = ci_event::plan(&det.event, &default);
     sum.event = Some(det.name.clone());

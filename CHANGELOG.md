@@ -14,14 +14,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   doesn't report it), `--release-mode on-merge` takes it out, and the templates' comments and `ci init`'s next steps
   say so. The CI templates are version 5 (their comments changed): `ci init` upgrades an unedited v4 block, and
   `ci init --check` reports it as outdated, still working.
-- The `ci init` GitHub workflow is template v6. A merge now starts one run instead of three: a merged pull request's
-  `closed` event is skipped before any step runs (the push to the default branch releases it and archives its lane),
-  and there's no `delete` trigger (deleting a pull request's branch closes the pull request, whose `closed` run
-  archives an unmerged lane). The actions are on their Node 24 majors (`actions/checkout@v7`, `actions/setup-node@v7`,
-  `actions/cache@v6`), so runs no longer get the "Node.js 20 is deprecated" annotation or the actions' DEP0040 and
-  DEP0169 warnings (bitx's own processes printed neither). setup-node's own npm cache is off: bitx caches its store,
-  and a `packageManager` field would make setup-node look for an npm lockfile. `ci init` upgrades a v4 or v5 block it
-  wrote; `ci init --check` calls them outdated (they keep working).
+- The `ci init` GitHub workflow is template v6. A merged pull request's `closed` event starts no job (the push to the
+  default branch releases it and archives its lane), so a merge starts at most two runs instead of three. The `delete`
+  trigger stays: GitHub starts no `closed` run for a pull request closed while it has conflicts, and its deleted
+  branch's run archives the lane (after a merge, that run finds the lane archived already). The actions are on their
+  Node 24 majors (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/cache@v6`), so runs no longer get the
+  "Node.js 20 is deprecated" annotation or the actions' DEP0040 and DEP0169 warnings (bitx's own processes printed
+  neither). They need Actions runner 2.327.1 or newer: a self-hosted runner or GitHub Enterprise Server older than
+  that should keep a v5 block. setup-node's own npm cache is off: bitx caches its store, and a `packageManager` field
+  would make setup-node look for an npm lockfile. A step before `bitx ci run` removes setup-node's TypeScript and
+  ESLint problem matchers, which annotated each build error a second time at a path that isn't in the repository. `ci
+  init` upgrades a v4 or v5 block it wrote; `ci init --check` calls them outdated (they keep working).
 
 ### Fixed
 
@@ -62,29 +65,29 @@ version this file doesn't describe, and the section becomes the GitHub release's
   later merges, but their keywords were read from the history before the pull, so a BIT-BUMP-MINOR among them was
   released as a patch, and the last merge's run then said it found the keyword and tagged nothing. The keywords now
   come from the history after the pull, back to the last `.bitmap` commit-back. A merge landing while a run releases
-  (after its pull) goes under that run's commit-back: the commit-back then records the commit it released up to
-  (a `Bitx-Released:` line), and the next run releases the late merge with its keyword. Several merges released
-  together get each one's subject as the version message. A keyword in a merged pull request's title counts too
-  (a one-commit squash keeps the commit's message, not the title).
-- A pull request's comment and check run are posted again when GitHub's API fails for a moment (a failed DNS lookup,
-  a 5xx, a rate limit): up to four tries, waiting 1, 2 and 4 seconds. One that still fails leaves a warning
-  annotation on the job and a line at the top of its summary, instead of only a log line in a green job.
-- A run that failed in `ci verify` says what failed in the pull request's comment and the job summary. A failing test
+  (after its pull) goes under that run's commit-back: the commit-back then records the commit it released up to (a
+  `Bitx-Released:` line), and the next run releases the late merge with its keyword. Several merges released together
+  get each one's subject as the version message. A keyword in a merged pull request's title counts too (a one-commit
+  squash keeps the commit's message, not the title). - A pull request's comment and check run are posted again when
+  GitHub's API fails for a moment (a failed DNS lookup, a 5xx, a rate limit): up to four tries, waiting 1, 2 and 4
+  seconds. One that still fails leaves a warning annotation on the job and a line at the top of its summary, instead
+  of only a log line in a green job. - A run that failed in `ci verify` says what failed in the pull request's comment and the job summary. A failing test
   shows as its spec file and line, its name and its assertion (the first 10 tests); a build failure shows the failed
   task, its component and its errors. Before, the comment had "tests failed: their output is above" or the build's
-  first line only. A build's errors name the workspace's files instead of the build's capsule paths, and `ci run`
-  removes setup-node's TypeScript and ESLint problem matchers, which annotated the same error a second time at a
-  path that isn't in the repository.
-- A breaking-change annotation goes on the source line that declared the removed API, not on a README's code sample
-  or a test that names it.
-- `ci` output no longer contradicts itself or warns about nothing: "created lane" is said only once something is
-  snapped on it (not before "not created: the branch changes no component"); a lane that already had a commit's
-  changes says so instead of "updated: this commit's snaps on top"; a lane missing on the remote is "nothing to
-  archive" instead of "already removed" (it may never have existed); closing a pull request prints no change request
-  section when change requests are off; "no specific version bump in the commit message" is said only when something
-  is tagged; a pull request's or push's run with nothing to do doesn't list the explicit `ci` steps; a branch behind
-  the default branch is a note, not a warning; and a run that exported nothing doesn't blame the token's Ripple CI
-  permissions or link to a lane page that may not exist.
+  first line only. A build's errors name the workspace's files instead of the build's capsule paths. - A
+  breaking-change annotation goes on the source line that declared the removed API, not on a README's code sample or a
+  test that names it. - `ci` output no longer contradicts itself or warns about nothing: "created lane" is said only
+  once something is snapped on it (not before "not created: the branch changes no component"); a lane that already had
+  a commit's changes says so instead of "updated: this commit's snaps on top"; a lane missing on the remote is
+  "nothing to archive" instead of "already removed" (it may never have existed); closing a pull request prints no
+  change request section when change requests are off; "no specific version bump in the commit message" is said only
+  when something is tagged; a pull request's or push's run with nothing to do doesn't list the explicit `ci` steps; a
+  branch behind the default branch is a note, not a warning; and a run that exported nothing doesn't blame the token's
+  Ripple CI permissions or link to a lane page that may not exist. With `--no-bitmap-commit`, `--skip-push` or in
+  manifest mode no commit-back marks the last release, so the run reads its merged commit and what its pull brought
+  in: a keyword can then apply to two runs (a bump too big rather than one lost). The merge run also archives the lane
+  of every merge it releases, not only its own merge's, and the commit-back's push is pulled and tried again (three
+  times) when the default branch moved before it.
 
 
 ## [0.1.0-alpha.19] - 2026-12-09
