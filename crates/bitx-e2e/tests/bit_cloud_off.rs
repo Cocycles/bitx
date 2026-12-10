@@ -145,3 +145,20 @@ fn a_company_registry_bit_is_set_to_isnt_refused_when_bit_cloud_is_off() {
     assert!(!log.contains("bit.cloud is off (BITX_BIT_CLOUD=off): refused"), "{log}");
     assert!(!text.contains("bit.cloud is off"), "{text}");
 }
+
+/// Bit's `registry` alone set to a company's registry (no npmrc `registry=`): with bit.cloud off it's still the default
+/// registry, as legacy has it - an install asks it, not npm's.
+#[test]
+fn bits_registry_set_to_a_company_host_stays_the_default_when_bit_cloud_is_off() {
+    let h = Helper::new();
+    let (port, seen) = recording_proxy();
+    h.bit("config set registry https://npm.corp.example.test");
+    h.write("comp1/index.js", "module.exports = require('is-positive');\n");
+    h.bit("add comp1");
+    let out = h.command("install").env("BITX_BIT_CLOUD", "off").envs(proxy_env(port)).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let asked = seen.lock().unwrap().clone();
+    assert!(asked.iter().any(|h| h == "npm.corp.example.test"), "Bit's registry wasn't asked: {asked:?}\n{text}");
+    assert!(!asked.iter().any(|h| h == "registry.npmjs.org"), "npm's registry was asked instead: {asked:?}\n{text}");
+    assert!(!asked.iter().any(|h| h.ends_with("bit.cloud")), "bit.cloud was asked: {asked:?}");
+}
