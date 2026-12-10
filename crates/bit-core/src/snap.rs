@@ -1561,6 +1561,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             (crate::env_aspects::planned_tasks(&ws.root, &env, workspace), crate::env_aspects::env_pkg_modification(&ws.root, &env, workspace))
         });
         let (env_planned, env_pkg) = env_now.unwrap_or_default();
+        // the preview settings, which legacy records on every component (calcPreviewData), for a Version whose env data
+        // came without them (the env asked natively, before the batch probe answered): the env's answer, now at hand
+        if let Some(env) = env_of(&Value::Object(obj.clone())) {
+            let lacks = obj.get("extensions").and_then(|e| e.as_array()).is_some_and(|a| !a.iter().any(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PREVIEW_ASPECT)));
+            let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
+            if let Some(preview) = lacks.then(|| crate::env_aspects::env_preview(&ws.root, &env, workspace)).flatten() {
+                if let Some(exts) = obj.get_mut("extensions").and_then(|e| e.as_array_mut()) {
+                    // legacy's place for it: after the pkg aspect, before compositions, docs and the builder
+                    let after = [crate::env_aspects::COMPOSITIONS_ASPECT, crate::env_aspects::DOCS_ASPECT, crate::env_aspects::BUILDER_ASPECT];
+                    let at = exts.iter().position(|e| ext_id(e).is_some_and(|n| after.contains(&n.as_str()))).unwrap_or(exts.len());
+                    exts.insert(at, json!({ "name": crate::env_aspects::PREVIEW_ASPECT, "config": {}, "data": preview }));
+                }
+            }
+        }
         // an env component's own descriptor, as the env is now
         // (an env component: one whose parent recorded it as one, or one the workspace knows as an env - legacy's
         // isEnvRegistered - which an older Bit's parent may not have recorded)

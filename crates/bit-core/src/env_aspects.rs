@@ -85,13 +85,20 @@ fn native_preview_data(root: &Path, repo: &Repository, components: &std::collect
     let _ = main_file;
     let config = env_host_answer_any(root, env)?.get("previewConfig").filter(|c| c.is_object()).cloned()?;
     let cid = ComponentId::parse_scoped(bare).0;
-    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty())?;
-    let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
-    let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty());
     // what the env component's Version records it supports; a Version without it (bitx records no preview data on a
-    // component of a core env without a preview, the core empty env among them) gets what legacy computes for any env
-    // component (calculateDataForEnvComponent: isScaling by its preview config, true by default; the rest true)
-    let recorded = env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some());
+    // component of a core env without a preview, the core empty env among them) - or a new workspace env, with no
+    // Version yet - gets what legacy computes for any env component (calculateDataForEnvComponent: isScaling by its
+    // preview config, true by default; the rest true)
+    let recorded = match version {
+        Some(version) => {
+            let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
+            let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+            env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some())
+        }
+        None if components.contains_key(&cid) => None,
+        None => return None,
+    };
     let env_preview = recorded.unwrap_or_else(|| json!({ "isScaling": true, "supportsOnlyOverview": true, "supportsUseNameParam": true }));
     let strategy = config.get("strategyName").filter(|s| !s.is_null()).cloned();
     let does_scaling = strategy.as_ref().and_then(|s| s.as_str()) != Some("component") || env_preview["isScaling"] == true;
@@ -1208,6 +1215,15 @@ pub fn env_descriptor(root: &Path, env: &str, workspace: bool) -> Option<Value> 
     (out.contains_key("type") && out.contains_key("id")).then_some(Value::Object(out))
 }
 
+/// The preview settings a component on `env` records (legacy's calcPreviewData), from the warmed env cache.
+pub fn env_preview(root: &Path, env: &str, workspace: bool) -> Option<Value> {
+    if crate::env_policy::is_core_env(env.split('@').next().unwrap_or(env)) {
+        return None;
+    }
+    let data = cached(root, &env_key(root, env, workspace)?)?;
+    data["aspects"][PREVIEW_ASPECT].is_object().then(|| preview_settings(&data["aspects"][PREVIEW_ASPECT]))
+}
+
 pub fn env_self(root: &Path, env: &str, workspace: bool) -> Option<Value> {
     let data = cached(root, &env_key(root, env, workspace)?)?;
     data.get("self").filter(|s| s.is_object()).cloned()
@@ -1223,11 +1239,24 @@ pub fn pkg_modification(root: &Path, env: &str, main_file: &str) -> Option<Value
 }
 
 /// Asks the env (env_data.js in the installed runtime, see [`bit_package`]) what it records on a snap. `None`
-/// for core envs, unversioned envs, no runtime to ask through, or a probe that failed (tried once per command;
-/// a failure isn't cached, so a later command asks again).
+/// for core envs, unversioned envs outside the workspace, no runtime to ask through, or a probe that failed (tried
+/// once per command; a failure isn't cached, so a later command asks again).
 fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&std::collections::HashMap<ComponentId, (String, String)>>) -> Option<Vec<(&'static str, Value)>> {
-    if crate::env_policy::is_core_env(env) || !env.contains('@') {
+    // a workspace env (a new one has no version yet) is asked as the workspace installed it: the batch probe, keyed by
+    // its build, loads it from its link - the single-env probe below loads an env by id@version, which a new env
+    // doesn't have and a local snap's isn't loadable at (Bit falls back to its default env there)
+    let bare = env.split('@').next().unwrap_or(env);
+    let workspace = workspace_ids.is_some_and(|ids| ids.contains_key(&ComponentId::parse_scoped(bare).0));
+    if crate::env_policy::is_core_env(env) || (!workspace && !env.contains('@')) {
         return None;
+    }
+    if workspace {
+        let key = env_key(root, env, true)?;
+        if cached(root, &key).is_none() && failed(&key).is_none() {
+            let _ = prewarm(root, &[(env.to_string(), true, main_file.to_string())]);
+        }
+        let data = cached(root, &key).filter(|d| d["aspects"].is_object())?;
+        return Some(runtime_aspects(&data));
     }
     // v2: with preview settings
     let cache = crate::platform::bitx_dir().join("env-data").join(format!("{}.v2.json", env.replace(['/', '@'], "_")));
@@ -1282,6 +1311,11 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
             d
         }
     };
+    Some(runtime_aspects(&data))
+}
+
+/// The env aspects in an answer of Bit's runtime (the batch or the single-env probe), in legacy's order.
+fn runtime_aspects(data: &Value) -> Vec<(&'static str, Value)> {
     let a = &data["aspects"];
     let mut out = Vec::new();
     if a[ENVS_ASPECT].is_object() {
@@ -1304,7 +1338,7 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     if data["plannedTasks"].as_array().is_some_and(|t| !t.is_empty()) {
         out.push((BUILDER_ASPECT, json!({ "plannedTasks": data["plannedTasks"] })));
     }
-    (!out.is_empty()).then_some(out)
+    out
 }
 
 type EnvData = Vec<(&'static str, Value)>;

@@ -28,6 +28,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A component on a new workspace env, such as one extending another workspace env, now records its preview settings
+  and build plan when snapped, as legacy does. They came from the env's answer through Bit's runtime, which bitx read
+  only for exported envs, so the Version left the preview aspect out. `bitx start` then served the fallbacks
+  (`useNameParam: false`), the composition iframe got no `name=`, and switching compositions never changed the preview.
+  A workspace env is now asked as installed (the batch probe), also by `start` and `show`, instead of by a version that
+  a local snap can't be loaded at. An env component whose own env answered only after its Version was built gets that
+  env's preview settings too.
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with
