@@ -28,6 +28,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
+  env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
+  Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with
+  TypeScript where legacy compiles it with the team's env (Babel, say) once that env loads. `compile` now uses the env
+  `status` reports and a snap records; an env that isn't installed still leaves the recorded one, as legacy falls back.
 - A component set to another version of an env than the rest of the workspace (`bitx env set x env@<older>` and
   `bitx install`, not snapped yet) now builds with that version. The install laid out only the env roots
   (`node_modules/.bit_roots/<env>@<version>`) of the versions the components' last snaps recorded, so Bit's runtime

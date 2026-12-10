@@ -250,6 +250,13 @@ impl WorkspaceContext {
             })
     }
 
+    /// Whether the workspace configures anything for a component - its .bitmap config, a merge's config, its
+    /// component.json, a matching variant: what could set its env over the one its Version records.
+    pub fn may_set_env(&self, e: &BitMapEntry) -> bool {
+        let id = e.id();
+        e.config().is_some() || self.merge_configs.contains_key(&id) || self.root.join(e.root_dir()).join("component.json").is_file() || !self.matching_variants(&id, e.root_dir()).is_empty()
+    }
+
     /// The local scope has `id` and its latest version's env is `teambit.envs/env` (legacy isUsingEnvEnv).
     /// [`Self::is_env_id`] for an aspect at a version: an exported env is one when that version of it is (legacy's
     /// findFirstEnv loads the env component at the version the component's aspect names).
