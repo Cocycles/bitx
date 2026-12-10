@@ -467,8 +467,20 @@ impl Helper {
         self.json("status")
     }
 
+    /// Writes into the case's own files only: a symlink on the way that leaves the case's directory (a package bitx
+    /// linked from the user's real ~/.bitx/runtime or store) is replaced by a directory of the case's own, never
+    /// written through - a stand-in must never land in the user's runtime.
     pub fn write(&self, relative: &str, data: &str) {
         let p = self.ws.join(relative);
+        let root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let mut at = self.ws.clone();
+        for part in Path::new(relative).components() {
+            at.push(part);
+            let is_link = fs::symlink_metadata(&at).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            if is_link && !fs::canonicalize(&at).map(|t| t.starts_with(&root)).unwrap_or(true) {
+                unlink(&at);
+            }
+        }
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, data).unwrap();
     }
