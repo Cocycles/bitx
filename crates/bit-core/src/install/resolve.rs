@@ -113,12 +113,13 @@ pub fn resolve(
     // trimmed metadata (see `keep_versions`) none of whose versions old enough fits `range`: fetched again, whole
     // (or whose best kept version isn't the range's best overall: a range resolves to its highest version, not to one
     // an earlier, narrower range happened to keep)
-    // (or that lacks the version an older lock keeps for it)
-    let trimmed_miss = |partial: &std::collections::HashSet<String>, m: &Value, name: &str, range: &str| {
-        partial.contains(name)
-            && (trimmed_short(m, range, cutoff_for(name, range))
-                || lock_preferred(prefer, name, range).is_some_and(|v| m["versions"][v.as_str()].is_null() && m["_all"].as_array().is_some_and(|all| all.iter().any(|a| a.as_str() == Some(v.as_str())))))
+    // (or that lacks the version an older lock keeps for it) - once per package and run: a whole fetch that failed
+    // isn't tried again by every later range, the trimmed copy answers what it can
+    let trimmed_miss = |partial: &std::collections::HashSet<String>, failed: &std::collections::HashSet<String>, m: &Value, name: &str, range: &str| {
+        refetch_whole(partial.contains(name), failed.contains(name), m, range, cutoff_for(name, range), lock_preferred(prefer, name, range).as_deref())
     };
+    // packages whose whole metadata didn't come when fetched again (see `trimmed_miss`)
+    let mut whole_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut res = Resolution::default();
     let meta_cache: Mutex<HashMap<String, Value>> = Mutex::new(HashMap::new());
     // packages whose cached metadata holds only the versions the ranges asked so far allow (`keep_versions`): a
@@ -162,12 +163,12 @@ pub fn resolve(
             for (n, r, parent, _) in &level {
                 let (name, range, _) = unalias(n, r);
                 // (one a preferred version settles needs no metadata)
-                if !registry_spec(&range) || settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, &name, &range, parent.as_deref(), n).is_some() {
+                if !registry_spec(&range) || settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, Some(prefer), &name, &range, parent.as_deref(), n).is_some() {
                     continue;
                 }
                 match cache.get(&name) {
                     None => v.push(name),
-                    Some(m) if trimmed_miss(&partial, m, &name, &range) => {
+                    Some(m) if trimmed_miss(&partial, &whole_failed, m, &name, &range) => {
                         whole.insert(name.clone());
                         v.push(name);
                     }
@@ -213,7 +214,9 @@ pub fn resolve(
                     // (a rate limit still in force after the retries is no answer, not an answer)
                     // (metadata fetched again whole that doesn't come: the trimmed copy answers what it can, as a
                     // range's own whole fetch falls back to it)
-                    Err(_) if whole.contains(&n) && cache.contains_key(&n) => {}
+                    Err(_) if whole.contains(&n) && cache.contains_key(&n) => {
+                        whole_failed.insert(n.clone());
+                    }
                     Err(e) if format!("{e:#}").contains("HTTP 4") && !super::registry::transient(&format!("{e:#}")) => res.failed.push(format!("{n}: {e:#}")),
                     Err(e) => res.unreachable.push(format!("{n}: {e:#}")),
                 }
@@ -270,15 +273,20 @@ pub fn resolve(
                         }
                     }
                 }
-            } else if let Some(id) = settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, &name, &range, parent.as_deref(), &link_name) {
+            } else if let Some(id) = settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, Some(prefer), &name, &range, parent.as_deref(), &link_name) {
                 id
             } else {
                 // (kept versions none of which fit this range: the package's metadata again, whole)
-                let needs_whole = meta_cache.lock().unwrap().get(&name).is_some_and(|m| trimmed_miss(&partial, m, &name, &range));
+                let needs_whole = meta_cache.lock().unwrap().get(&name).is_some_and(|m| trimmed_miss(&partial, &whole_failed, m, &name, &range));
                 if needs_whole {
-                    if let Ok(v) = dl.metadata(regs, &name, age.applies(&name, regs)).map(prune_packument) {
-                        meta_cache.lock().unwrap().insert(name.clone(), v);
-                        partial.remove(&name);
+                    match dl.metadata(regs, &name, age.applies(&name, regs)).map(prune_packument) {
+                        Ok(v) => {
+                            meta_cache.lock().unwrap().insert(name.clone(), v);
+                            partial.remove(&name);
+                        }
+                        Err(_) => {
+                            whole_failed.insert(name.clone());
+                        }
                     }
                 }
                 let cache = meta_cache.lock().unwrap();
@@ -291,6 +299,11 @@ pub fn resolve(
                 // the exact version a repo's own lockfile resolved this very range to (`name@range` keys: yarn.lock's,
                 // package-lock.json's), then the versions kept by name
                 let preferred = lock_preferred(prefer, &name, &range).filter(|v| !meta["versions"][v.as_str()].is_null());
+                // (a lock's version the registry doesn't serve: the workspace's or a visible one that fits, as without it)
+                let fallback = if preferred.is_none() { settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, None, &name, &range, parent.as_deref(), &link_name) } else { None };
+                if let Some(id) = fallback {
+                    id
+                } else {
                 let version = match preferred.clone().or_else(|| pick(meta, &range, fresh_cutoff)) {
                     Some(v) => {
                         // held back by the release-age policy (a kept version isn't)
@@ -330,6 +343,7 @@ pub fn resolve(
                     created_by.insert(id.clone(), parent.clone());
                     add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, version, integrity, entry);
                     id
+                }
                 }
             };
             match &parent {
@@ -551,7 +565,9 @@ fn prefer_direct(direct: &HashMap<String, Vec<(String, String)>>, name: &str, ra
 /// - for a dependency (not a root), the direct dependencies' (the root the workspace keeps first - its node_modules'
 ///   own version -, then what the other roots resolved to);
 /// - a missing peer installed for its dependent: a version this run picked;
-/// - the highest that fits among the workspace's versions (`existing`) and those visible from the dependent.
+/// - the highest that fits among the workspace's versions (`existing`) and those visible from the dependent - unless
+///   an older lock (`prefer`) keeps a higher one: lock versions are more preferred versions, the highest of them all
+///   wins, and that one needs the registry's metadata (None).
 #[allow(clippy::too_many_arguments)]
 fn settled(
     res: &Resolution,
@@ -561,6 +577,7 @@ fn settled(
     existing: &HashMap<String, Vec<(String, String)>>,
     chosen: &HashMap<String, Vec<String>>,
     peer_fallbacks: &std::collections::HashSet<(String, String)>,
+    prefer: Option<&HashMap<String, Vec<String>>>,
     name: &str,
     range: &str,
     parent: Option<&str>,
@@ -573,7 +590,22 @@ fn settled(
     }
     let picked = parent.is_some_and(|p| peer_fallbacks.contains(&(p.to_string(), link_name.to_string())));
     let seen = parent.map(|p| visible(res, created_by, p, name)).unwrap_or_default();
-    reuse(existing, chosen, &seen, name, range, picked)
+    let id = reuse(existing, chosen, &seen, name, range, picked);
+    let locked = prefer.and_then(|p| lock_preferred(p, name, range)).and_then(|v| Semver::parse(&v));
+    match (id, locked) {
+        (None, Some(_)) => None,
+        (Some(id), Some(l)) if !picked && super::parse_node_id(&id).and_then(|(_, v)| Semver::parse(&v)).is_some_and(|v| l > v) => None,
+        (id, _) => id,
+    }
+}
+
+/// Trimmed metadata (`partial`) to fetch again whole for `range`: it can't answer the range (`trimmed_short`) or lacks
+/// the version an older lock keeps (`locked`, when the package has it at all) - unless a whole fetch of it already
+/// failed in this run (`failed`).
+fn refetch_whole(partial: bool, failed: bool, m: &Value, range: &str, cutoff: Option<i64>, locked: Option<&str>) -> bool {
+    partial
+        && !failed
+        && (trimmed_short(m, range, cutoff) || locked.is_some_and(|v| m["versions"][v].is_null() && m["_all"].as_array().is_some_and(|all| all.iter().any(|a| a.as_str() == Some(v)))))
 }
 
 /// The versions of `name` visible from `parent`'s dependencies, as pnpm hands preferred versions down the tree: what
@@ -831,5 +863,46 @@ mod tests {
         let prefer: HashMap<String, Vec<String>> = HashMap::from([("t@^1.0.0".to_string(), vec!["1.0.1".to_string()]), ("t".to_string(), vec!["1.0.0".to_string(), "1.3.0".to_string()])]);
         assert_eq!(lock_preferred(&prefer, "t", "^1.0.0").as_deref(), Some("1.0.1"));
         assert_eq!(lock_preferred(&prefer, "t", "~1.3.0").as_deref(), Some("1.3.0"));
+    }
+
+    /// An older lock's version joins the preferred versions: the highest of them wins - a lower version visible from an
+    /// ancestor or in the workspace doesn't settle the range when the lock keeps a higher one (that one comes from the
+    /// registry: None), and does when the lock's is lower or the range has no lock entry
+    #[test]
+    fn a_locks_higher_version_beats_a_lower_visible_or_workspace_one() {
+        let res = Resolution::default();
+        let mut created_by: HashMap<String, Option<String>> = HashMap::new();
+        let mut res = res;
+        // p's parent g depends on t@1.0.0: visible from p's dependencies
+        res.packages.insert("g@1.0.0".into(), ResolvedPkg { id: "g@1.0.0".into(), name: "g".into(), version: "1.0.0".into(), integrity: String::new(), deps: vec!["t@1.0.0".into(), "p@1.0.0".into()], aliases: BTreeMap::new(), has_bin: false, meta: Value::Null, specs: vec![] });
+        created_by.insert("g@1.0.0".into(), None);
+        created_by.insert("p@1.0.0".into(), Some("g@1.0.0".into()));
+        let none: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let chosen: HashMap<String, Vec<String>> = HashMap::new();
+        let peers = std::collections::HashSet::new();
+        let settle = |prefer: Option<&HashMap<String, Vec<String>>>, existing: &HashMap<String, Vec<(String, String)>>| settled(&res, &created_by, &none, &none, existing, &chosen, &peers, prefer, "t", "^1.0.0", Some("p@1.0.0"), "t");
+        let higher: HashMap<String, Vec<String>> = HashMap::from([("t@^1.0.0".to_string(), vec!["1.2.0".to_string()])]);
+        let lower: HashMap<String, Vec<String>> = HashMap::from([("t".to_string(), vec!["0.9.0".to_string(), "1.0.0".to_string()])]);
+        assert_eq!(settle(None, &none).as_deref(), Some("t@1.0.0"));
+        assert_eq!(settle(Some(&higher), &none), None);
+        assert_eq!(settle(Some(&lower), &none).as_deref(), Some("t@1.0.0"));
+        // (the workspace's version, the same)
+        let existing: HashMap<String, Vec<(String, String)>> = HashMap::from([("t".to_string(), vec![("1.1.0".to_string(), "t@1.1.0".to_string())])]);
+        assert_eq!(settle(Some(&higher), &existing), None);
+        assert_eq!(settle(Some(&lower), &existing).as_deref(), Some("t@1.1.0"));
+    }
+
+    /// Trimmed metadata is fetched again whole once per package and run: not after a whole fetch of it failed, whatever
+    /// a later range asks
+    #[test]
+    fn a_failed_whole_fetch_is_not_tried_again() {
+        let trimmed = keep_versions(json!({ "dist-tags": { "latest": "8.0.0" }, "versions": { "7.15.0": {}, "7.29.18": {}, "8.0.0": {} } }), &["7.15.0".to_string()]);
+        assert!(refetch_whole(true, false, &trimmed, "^7.13.0", None, None));
+        assert!(!refetch_whole(true, true, &trimmed, "^7.13.0", None, None));
+        assert!(!refetch_whole(false, false, &trimmed, "^7.13.0", None, None));
+        // (a lock's version it didn't keep: fetched again, once)
+        assert!(refetch_whole(true, false, &trimmed, "7.15.0 || 7.29.18", None, Some("7.29.18")));
+        assert!(!refetch_whole(true, true, &trimmed, "7.15.0 || 7.29.18", None, Some("7.29.18")));
+        assert!(!refetch_whole(true, false, &trimmed, "7.15.0", None, Some("7.15.0")));
     }
 }
