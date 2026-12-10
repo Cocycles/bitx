@@ -144,9 +144,12 @@ fn unscoped_basic_auth_from_every_source_reaches_the_tarballs() {
         let dead = Dead::start();
         let art = h.extra_npm_registry("art", &[]);
         let other = h.extra_npm_registry("other", &[]);
-        art.publish(&h, &Package::new("ba-dep", "1.0.0"));
-        art.publish(&h, &Package::new("ba-pkg", "1.0.0").manifest(json!({ "dependencies": { "ba-dep": "^1.0.0" } })));
-        other.publish(&h, &Package::new("@other/lib", "1.0.0"));
+        // tarballs no other case or run has: the package store is shared (linked from the real ~/.bitx), and GNU tar
+        // packs the same files in the same second byte for byte - a stored integrity is never downloaded again
+        let nonce = format!("module.exports = '{source} {:?}';\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap());
+        art.publish(&h, &Package::new("ba-dep", "1.0.0").file("index.js", &nonce));
+        art.publish(&h, &Package::new("ba-pkg", "1.0.0").file("index.js", &nonce).manifest(json!({ "dependencies": { "ba-dep": "^1.0.0" } })));
+        other.publish(&h, &Package::new("@other/lib", "1.0.0").file("index.js", &nonce));
         let front = Front::requiring(&art.url, &format!("Basic {b64}"));
         let other_front = Front::start(&other.url);
         let lines = format!("registry={}/\n_auth={b64}\nalways-auth=true\n@other:registry={}/\n", front.url, other_front.url);
