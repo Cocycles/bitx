@@ -5,7 +5,7 @@
 //! recording the registry's integrity in bit.lock. The workspace's own lockfile stays strict: a bit.lock integrity
 //! no tarball matches still needs `--accept-registry-integrity`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

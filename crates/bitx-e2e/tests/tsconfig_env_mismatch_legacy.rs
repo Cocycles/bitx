@@ -10,7 +10,7 @@
 //!   errors; it also must not crash (`type checking failed`), which legacy's assertion takes for granted.
 //!   `expect(() => build()).to.not.throw()`: `build` exits 0.
 
-mod common;
+use crate::common;
 
 use common::*;
 

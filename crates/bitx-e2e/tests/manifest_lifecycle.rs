@@ -3,7 +3,7 @@
 //! Again only when the install changed something or the scripts did; a failing one is reported and the install
 //! stands; `--ignore-scripts` skips them; a `.bitmap` workspace runs none.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;

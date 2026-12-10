@@ -9,9 +9,8 @@
 //! driver's substitute; bitx's `fetch` isn't native, pinned in ci_sync_lane_cycle_legacy.rs). The pre-push hook runs
 //! the case's `bit` wrapper (`<root>/bin/bit`, the bitx under test) where legacy runs `helper.command.bitBin`.
 
-mod common;
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
+use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;

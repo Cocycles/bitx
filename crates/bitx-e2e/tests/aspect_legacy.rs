@@ -14,7 +14,7 @@
 //! - `tagAllWithoutBuild()` / `tagWithoutBuild(id, flags)`: `tag [id] [flags]` (bitx doesn't build on tag).
 //! - "the same command again should say already up to date" (console): `.bitmap`'s config unchanged by it.
 
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -4,7 +4,7 @@
 //! secret and no source file in it.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use serde_json::json;

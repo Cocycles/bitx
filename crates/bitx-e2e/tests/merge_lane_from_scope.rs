@@ -3,8 +3,8 @@
 //! merged before, conflicts, `--push`, and the exact call Bit Cloud's change requests make (a bare `init` under
 //! BIT_GLOBALS_DIR with its config, `--json --pattern "<ids>" --push --title`), whose stdout must be legacy's JSON.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

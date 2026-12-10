@@ -3,7 +3,7 @@
 //! GraphQL is a stand-in on 127.0.0.1 (BITX_BIT_CLOUD=off: nothing else is reachable), with a fake token and a
 //! private HOME.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{BufRead, BufReader, Read, Write};

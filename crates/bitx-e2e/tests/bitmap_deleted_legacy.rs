@@ -4,7 +4,7 @@
 //! Translation notes: the error is asserted as the command failing with the workspace unchanged (no .bitmap
 //! written); `init --force`'s "successfully" as the command succeeding and writing .bitmap.
 
-mod common;
+use crate::common;
 
 use common::*;
 

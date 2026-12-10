@@ -12,7 +12,7 @@
 //! - `populateExtensions(n)`: `extensions/extN` aspect components (`extN.aspect.ts` main), as legacy writes them.
 //! - `tagAllWithoutBuild()`: `tag` (bitx doesn't build on tag).
 
-mod common;
+use crate::common;
 
 use common::*;
 

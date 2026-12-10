@@ -2,7 +2,7 @@
 //! and cargo leave, so `version --verbose`'s detection sees that method), printed by `--dry-run` and never run;
 //! `--check` against a loopback stand-in for the latest-version endpoint (BITX_UPGRADE_LATEST_URL).
 
-mod common;
+use crate::common;
 
 use common::{bin, strip_ansi};
 use std::io::{Read, Write};

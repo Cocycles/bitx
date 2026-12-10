@@ -1,7 +1,7 @@
 //! `bitx create` from the core envs' templates (Python, Rust, Java): written as the repository writes its other
 //! components, registered with the language's own tool, tracked - in bitmap and manifest mode - with no Bit runtime.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::process::Command;

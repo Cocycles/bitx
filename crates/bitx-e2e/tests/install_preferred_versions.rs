@@ -10,7 +10,7 @@
 //!
 //! (legacy's layout for this graph, from a fresh `bit install`: c → t@1.0.0, g → t@1.0.0, d → t@1.1.0)
 
-mod common;
+use crate::common;
 
 use common::*;
 

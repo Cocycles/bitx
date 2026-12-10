@@ -11,7 +11,7 @@
 //!   the user is already on the lane and the workspace was not updated; › should prominently tell the user to run
 //!   "bit checkout head" to update the workspace
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

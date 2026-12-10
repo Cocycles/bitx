@@ -5,7 +5,7 @@
 //! fails the command (legacy getCurrentRemoteLane throws); one never exported may be a local lane whose object is
 //! gone: the command goes on.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

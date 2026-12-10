@@ -7,7 +7,7 @@
 //!   pattern `**` (the harness's argument split drops the quotes as a shell would).
 //! - `cloneWorkspace` / `getClonedWorkspace`: a fresh fixture per case.
 
-mod common;
+use crate::common;
 use common::*;
 
 const R: &str = "revert-remote";

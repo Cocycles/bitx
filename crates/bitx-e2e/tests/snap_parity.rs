@@ -7,7 +7,7 @@
 //! - a component with component dependencies gets its complete dependencies graph (its component dependencies'
 //!   package trees, its env's packages), and a fresh import installs from it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

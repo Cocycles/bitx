@@ -19,7 +19,7 @@
 //! - merge with --build --loose › should succeed despite test failures / should indicate that the test failed: runs the
 //!   jest pipeline in capsules and asserts console text (2 cases).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

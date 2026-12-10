@@ -1,7 +1,7 @@
 //! `impact` in a fresh clone whose local scope has none of the components' objects yet (a CI checkout, `--offline`):
 //! the dependents are still what the files import, not "nothing uses them".
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::process::Command;

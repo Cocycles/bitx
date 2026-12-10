@@ -2,7 +2,7 @@
 //! node_modules whose `loadBit` starts the app the way a node app type does - it forks a server process it stops
 //! on 'exit' - and never returns, as a running app doesn't.
 
-mod common;
+use crate::common;
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

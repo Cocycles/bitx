@@ -7,7 +7,7 @@
 //! Translation notes: `bit show` is `show --json`; the shared-group cases run `bit init --bare --shared <group>` as
 //! legacy does, the "exported components (1)" as the remote holding the component.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

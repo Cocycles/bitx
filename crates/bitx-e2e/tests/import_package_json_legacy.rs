@@ -6,7 +6,7 @@
 //! - `fs.outputFile('bar/package.json')` / `fs.outputFile('bar/foo.js')`: empty files, as legacy writes them.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 
