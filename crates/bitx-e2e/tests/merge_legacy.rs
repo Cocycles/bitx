@@ -13,7 +13,7 @@
 //!   `populate_in` (package-name requires).
 //! - `statusComponentIsModified` and "modified components" in `bit status` are `status --json`'s `modifiedComponents`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

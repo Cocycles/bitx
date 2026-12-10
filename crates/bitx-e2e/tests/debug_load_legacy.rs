@@ -8,7 +8,7 @@
 //! - `addExtensionToVariant('comp1', 'teambit.react/react')`: the variant in workspace.jsonc.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

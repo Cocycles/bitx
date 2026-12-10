@@ -5,7 +5,7 @@
 //!
 //! Offline: the registry is a server on 127.0.0.1 that takes every connection and never answers, with `BITX_REGISTRY_RESPONSE_TIMEOUT=1` so a timeout is a second, not a minute.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::Read;

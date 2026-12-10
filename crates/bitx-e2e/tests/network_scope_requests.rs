@@ -6,7 +6,7 @@
 //! Offline: the scope server is `bitx scope serve` on 127.0.0.1, the proxy a loopback CONNECT proxy that records what
 //! it's asked, the HTTPS server a TLS front for the scope server.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{Read, Write};

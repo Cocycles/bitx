@@ -3,7 +3,7 @@
 //! `test` and `ci verify` build and test the others only (its capsule has no files: the others' previews would fail
 //! on its missing dist) - and `status` shows it pending, under legacy's "soft-removed" heading, never "clean".
 
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -4,8 +4,8 @@
 //! The case: components on main with many snaps the workspace hasn't fetched, a lane in another scope with several
 //! snaps imported lean - before, every component cost ~6 sequential requests and its whole main history.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

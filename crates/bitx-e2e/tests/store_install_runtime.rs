@@ -3,7 +3,7 @@
 //! time and outside any workspace - for Docker images, CI cache warm-up and machines going offline. The packages are
 //! stand-ins from a local registry (no code, installed in a moment), never the real ~1 GB.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

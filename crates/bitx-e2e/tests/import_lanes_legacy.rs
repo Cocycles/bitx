@@ -23,7 +23,7 @@
 //! installs and links). legacy's `app.js` is written as `app.cjs`: bitx's workspace package.json declares `"type": "module"`.
 
 #![allow(dead_code, unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -4,7 +4,7 @@
 //! Node-parity cases there are rewritten to assert the behavior legacy Bit shows: the remote directory's
 //! `index.json` and objects, `.bitmap`, files written, `list`/`status` state, exit codes.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

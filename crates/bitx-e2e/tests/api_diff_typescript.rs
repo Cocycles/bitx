@@ -2,7 +2,7 @@
 //! judged the same way by both, and an export whose type is left to inference is compared through the type
 //! TypeScript infers for it.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::PathBuf;

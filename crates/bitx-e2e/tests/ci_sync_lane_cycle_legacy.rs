@@ -8,9 +8,8 @@
 //! Translation notes: legacy's `bit fetch --lanes` (in `laneTipFile` / `laneSideEdit`) is `lane fetch` here (the driver's substitute):
 //! bitx's `fetch` isn't native (pinned by `fetch_lanes_refreshes_a_developer_clone`).
 
-mod common;
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
+use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;

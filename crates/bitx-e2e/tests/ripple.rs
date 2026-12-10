@@ -3,7 +3,7 @@
 //! paths. Nothing reaches bit.cloud: every run sets BITX_BIT_CLOUD=off (bitx then only talks to a loopback API),
 //! points the API at the mock and uses a fake token in a private HOME.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{BufRead, BufReader, Read, Write};

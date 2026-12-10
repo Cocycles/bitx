@@ -12,7 +12,7 @@
 //! `linkAndRewire`, are written as the package names it rewires to (`@remote-scope/bar.b`). `listRemoteScopeParsed` is
 //! `bit list <remote> --json`. Imports pass -x then `link` (no packages to install).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

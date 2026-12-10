@@ -3,7 +3,7 @@
 //! literals setting it, no longer compile), and the exports whose types name a changed declaration - their text the
 //! same - are compared too: a function's parameters as inputs, its return as an output, a type alias both ways.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::{Path, PathBuf};

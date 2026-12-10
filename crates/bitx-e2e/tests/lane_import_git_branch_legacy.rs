@@ -11,8 +11,8 @@
 //! The warning "Failed to create git branch" + git's "fatal: a branch named … already exists" is legacy's output,
 //! asserted as is.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

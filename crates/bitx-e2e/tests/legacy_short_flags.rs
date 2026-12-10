@@ -1,7 +1,7 @@
 //! Legacy Bit's short flags and flag spellings that bitx accepts the same way (legacy 2.2.164 `<cmd> --help`): a
 //! help assertion per command for the visible ones, a parse (or the behaviour) for the hidden ones.
 
-mod common;
+use crate::common;
 
 use common::*;
 

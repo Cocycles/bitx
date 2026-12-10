@@ -9,7 +9,7 @@
 //! bit.cloud's front proxies npm for what its registry doesn't hold, as bit.cloud's does (marking what it forwards,
 //! without the token).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{Read, Write};

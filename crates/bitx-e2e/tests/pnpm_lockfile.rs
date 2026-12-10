@@ -9,7 +9,7 @@
 //! Offline: a tiny in-process registry (plain HTTP on 127.0.0.1) serves the packages, the workspace's `.npmrc` points
 //! at it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::collections::HashMap;

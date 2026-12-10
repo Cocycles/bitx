@@ -8,7 +8,7 @@
 //! Offline: the packages are the case's own, from its local npm registry. An aspect package is a Bit component package
 //! (`componentId`) whose `dist` has an `*.aspect.js`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::{Path, PathBuf};

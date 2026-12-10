@@ -6,7 +6,7 @@
 //! Nothing reaches bit.cloud: every run sets BITX_BIT_CLOUD=off and a private HOME; bit.cloud is a mock on 127.0.0.1
 //! (BIT_CONFIG_SYMPHONY_URL).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

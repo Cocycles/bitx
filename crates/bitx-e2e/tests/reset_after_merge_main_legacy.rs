@@ -8,7 +8,7 @@
 //! `'comp1<str>'`. "no components found to reset" is checked as a failing exit code.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
