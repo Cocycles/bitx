@@ -28,6 +28,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `status` no longer lists a component's whole exported history under READY TO EXPORT after `switch main` from a
+  local lane while main moved ahead on the remote. The switch's background check recorded main's new heads without
+  their Versions or history, so the exported versions looked local, and `export` and `reset` read the same list. Main's
+  new heads now come with their Version and history. If a head still arrives without them, only versions made in this
+  workspace count as unexported.
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with

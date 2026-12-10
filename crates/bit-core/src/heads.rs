@@ -180,6 +180,8 @@ pub struct VersionGraph<'a> {
     /// edges that aren't parents: a squashed version's previous parents and an unrelated version's head (legacy
     /// follows them only when the parents alone share no snap)
     extra: RefCell<HashMap<String, Vec<String>>>,
+    /// the versions the VersionHistory lists (`parents` also caches what was looked up since)
+    listed: HashSet<String>,
 }
 
 impl<'a> VersionGraph<'a> {
@@ -203,12 +205,13 @@ impl<'a> VersionGraph<'a> {
                 }
             }
         }
-        Ok(Self { repo, parents: RefCell::new(parents), extra: RefCell::new(extra) })
+        let listed = parents.keys().cloned().collect();
+        Ok(Self { repo, parents: RefCell::new(parents), extra: RefCell::new(extra), listed })
     }
 
     /// Whether the component's VersionHistory lists `hash` (its history up to it is local)
     pub fn knows(&self, hash: &str) -> bool {
-        self.parents.borrow().contains_key(hash)
+        self.listed.contains(hash)
     }
 
     pub fn parents_of(&self, hash: &str) -> Result<Vec<String>> {
@@ -318,6 +321,24 @@ pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>)
             })
         }
     }
+}
+
+/// `diverge` on main for what wasn't exported: when the remote head is a version whose ancestry the local scope doesn't
+/// know (neither the VersionHistory lists it nor its Version is here: a heads-only fetch that couldn't bring them),
+/// `diverge` can't tell which of the local history the remote has, and all of it would look unexported. The remote
+/// has every version but those made here, so only the ones the model's `state` marks local stay source-only.
+pub fn diverge_unexported(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, source: Option<&str>, target: Option<&str>) -> Result<Divergence> {
+    let mut d = diverge(graph, source, target)?;
+    if target.is_some_and(|t| !graph.knows(t) && !repo.has(t)) {
+        d.source_only.retain(|h| made_here(model, h));
+    }
+    Ok(d)
+}
+
+/// Whether the model's `state` marks `hash` (by its tag, or its hash for a snap) as made in this scope.
+fn made_here(model: &ModelComponent, hash: &str) -> bool {
+    let state = &model.value["state"]["versions"];
+    state[hash]["local"] == true || model.tag_of(hash).is_some_and(|t| state[&t]["local"] == true)
 }
 
 /// Legacy's LocalHeadNotFound: the main head is a version made in this scope (so no remote can have it) and neither

@@ -1597,6 +1597,13 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
             }
         }
     }
+    // a head that moved to a version the local scope doesn't have: its Version and VersionHistory too, before the ref
+    // points at it (legacy's fetch always brings them). A ref to a version of unknown ancestry has the whole local
+    // history look unexported to status and export
+    let moved: Vec<&ComponentId> = ids.iter().filter(|id| remote_heads.get(&id.object_hash()).is_some_and(|h| !repo.has(h))).collect();
+    if let Err(e) = fetch_moved_heads(repo, remote, &moved) {
+        first_err.get_or_insert(e);
+    }
     // index.json and the remote main refs, once
     let mut entries: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for id in ids {
@@ -1609,6 +1616,32 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// `moved`'s head Versions and VersionHistory objects (their main heads, fetched as Component objects only, are
+/// versions the local scope doesn't have), straight from their scopes in parallel batches of 50.
+fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[&ComponentId]) -> Result<()> {
+    use rayon::prelude::*;
+    if moved.is_empty() {
+        return Ok(());
+    }
+    let opts = json!({ "type": "component", "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in moved {
+        by_scope.entry(id.scope.clone()).or_default().push(id.to_string());
+    }
+    let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, ids)| ids.chunks(50).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+    let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+    let mut first_err = None;
+    for r in results {
+        match r {
+            Ok(objs) => write_objects(repo, &objs)?,
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    first_err.map_or(Ok(()), Err)
 }
 
 /// index.json entries and refs/remotes/<scope>/main heads for `entries` (component, its Component object's hash, its

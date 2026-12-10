@@ -902,7 +902,7 @@ fn staged_from_divergence(
         Some(v) => model.resolve(v),
         None => heads.local().map(String::from),
     };
-    let d = diverge(&graph, source.as_deref(), heads.target())?;
+    let d = if lane.is_none() { crate::heads::diverge_unexported(repo, &graph, model, source.as_deref(), heads.target())? } else { diverge(&graph, source.as_deref(), heads.target())? };
     if !d.is_source_ahead() {
         return Ok(None);
     }
@@ -1013,7 +1013,8 @@ fn component_status(
                 if let Some(model) = ModelComponent::load(r, &st.id)? {
                     let heads = Heads::populate(&model, lane, refs)?;
                     let target = if heads.on_lane { heads.lane_head_remote.as_deref() } else { heads.remote_head.as_deref() };
-                    let d = diverge(&VersionGraph::load(r, &st.id)?, heads.local(), target)?;
+                    let graph = VersionGraph::load(r, &st.id)?;
+                    let d = if heads.on_lane { diverge(&graph, heads.local(), target)? } else { crate::heads::diverge_unexported(r, &graph, &model, heads.local(), target)? };
                     if d.is_diverged() {
                         st.merge_pending = Some((d.source_only.len(), d.target_only.len()));
                     }
@@ -1174,7 +1175,7 @@ fn component_status(
     // merge pending (getDivergeDataForMergePending): local vs remote heads, no detached-head handling
     if !st.during_merge {
         let target = if heads.on_lane { heads.lane_head_remote.as_deref() } else { heads.remote_head.as_deref() };
-        let d = diverge(&graph, heads.local(), target)?;
+        let d = if heads.on_lane { diverge(&graph, heads.local(), target)? } else { crate::heads::diverge_unexported(repo, &graph, &model, heads.local(), target)? };
         if d.is_diverged() {
             st.merge_pending = Some((d.source_only.len(), d.target_only.len()));
         }
