@@ -165,14 +165,14 @@ pub fn cloud_url_allowed(url: &str) -> bool {
     !bit_cloud_off() || crate::ripple::is_loopback(url)
 }
 
-/// bit.cloud's registry hosts: `node-registry.bit.cloud`, the configured one (`registry_url`, a self-hosted cloud's)
-/// and `node-registry.<cloud_domain>` - read once.
+/// bit.cloud's own registry hosts: `node-registry.bit.cloud` and `node-registry.<cloud_domain>` - read once. Never
+/// what Bit's `registry` setting points at (a company's Artifactory, often the npmrc's registry too), nor npm's.
 fn cloud_registry_hosts() -> &'static [String] {
     static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     HOSTS.get_or_init(|| {
         let cfg = GlobalConfig::load();
-        let mut hosts = vec![bare_host(crate::install::registry::BIT_REGISTRY), bare_host(&crate::install::registry::bit_registry()), format!("node-registry.{}", cfg.cloud_domain().to_ascii_lowercase())];
-        hosts.retain(|h| !h.is_empty());
+        let mut hosts = vec![bare_host(crate::install::registry::BIT_REGISTRY), format!("node-registry.{}", cfg.cloud_domain().to_ascii_lowercase())];
+        hosts.retain(|h| !h.is_empty() && h != "registry.npmjs.org");
         hosts.sort();
         hosts.dedup();
         hosts
