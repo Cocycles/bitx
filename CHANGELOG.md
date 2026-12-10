@@ -28,6 +28,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- An env's own code that never returns no longer hangs `install`, `compile` or workspace config writing. While it
+  works on a request, the Node process running the env's code (the env host) now reports that it's alive every few
+  seconds. A host that stays silent for 10 minutes is stopped, because its event loop is stuck (a compiler in an
+  endless loop, say), and the request fails with an error that names the env and the request.
+  `BITX_ENV_HOST_TIMEOUT` sets the limit in seconds. A long request whose host stays responsive is never cut, however
+  long it takes: a big compile, a type-aware lint, a compiler awaiting its own workers.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its

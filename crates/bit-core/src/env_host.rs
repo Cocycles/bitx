@@ -1,10 +1,17 @@
 //! The env host: a Node process running an env's own code (its compilers) for what bitx doesn't do
 //! natively. Started on first use, one request at a time over JSON lines (env_host.js).
+//!
+//! While a request runs, the host says it's alive every few seconds (its event loop is free: the env's code is
+//! awaiting, not stuck); a host silent for the idle limit (`BITX_ENV_HOST_TIMEOUT`, seconds; 10 minutes) is stopped
+//! and the request fails naming it - an env compiler stuck in a loop held install's compile step forever. A long
+//! request that keeps the host responsive (a big compile, a type-aware lint) isn't cut, however long it takes.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
@@ -16,13 +23,27 @@ struct Proc {
     /// the script, in a private temp file (a `-e` argument would hit Windows command-line limits)
     script: PathBuf,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// the host's stdout, line by line (read on a thread of its own, so a silent host can be waited on with a limit);
+    /// disconnected at its end
+    lines: Receiver<String>,
     next_id: u64,
 }
 
 #[derive(Default)]
 pub struct EnvHost {
     proc: Mutex<Option<Proc>>,
+    /// how long the host may stay silent during a request (None: [`idle_limit`])
+    idle: Option<Duration>,
+}
+
+/// How long the host may go without a word during a request (`BITX_ENV_HOST_TIMEOUT`, seconds; 10 minutes)
+fn idle_limit() -> Duration {
+    Duration::from_secs(std::env::var("BITX_ENV_HOST_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(600))
+}
+
+/// How often the host says it's alive during a request: often enough for any idle limit
+fn heartbeat_every(idle: Duration) -> Duration {
+    (idle / 4).clamp(Duration::from_millis(100), Duration::from_secs(5))
 }
 
 impl EnvHost {
@@ -32,9 +53,10 @@ impl EnvHost {
 
     /// Run one job; `Err` when the host couldn't start or the env's code threw.
     pub fn call(&self, mut job: Value) -> Result<Value> {
+        let idle = self.idle.unwrap_or_else(idle_limit);
         let mut guard = self.proc.lock().unwrap();
         if guard.is_none() {
-            *guard = Some(spawn()?);
+            *guard = Some(spawn(heartbeat_every(idle))?);
         }
         let started = std::time::Instant::now();
         let what = format!("{} {} {}", job["type"].as_str().unwrap_or_default(), job["writerId"].as_str().unwrap_or_default(), job["envId"].as_str().unwrap_or_default());
@@ -45,11 +67,32 @@ impl EnvHost {
         let line = serde_json::to_string(&job)?.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
         writeln!(p.stdin, "{line}").context("writing to the env host")?;
         p.stdin.flush()?;
-        let mut line = String::new();
-        if p.stdout.read_line(&mut line)? == 0 {
-            *guard = None;
-            return Err(anyhow!("the env host exited"));
-        }
+        // the answer, past the host's heartbeats (`{"alive":<id>}`)
+        let line = loop {
+            match p.lines.recv_timeout(idle) {
+                Ok(l) if l.starts_with("{\"alive\":") => continue,
+                Ok(l) => break l,
+                Err(RecvTimeoutError::Disconnected) => {
+                    *guard = None;
+                    return Err(anyhow!("the env host exited"));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(mut p) = guard.take() {
+                        let _ = p.child.kill();
+                        let _ = p.child.wait();
+                        let _ = std::fs::remove_file(&p.script);
+                        crate::children::unregister_temp_file(&p.script);
+                    }
+                    return Err(anyhow!(
+                        "the env {}'s code didn't answer its {} request{}: its Node process gave no sign of life for {}s (stuck in the env's code) and was stopped (BITX_ENV_HOST_TIMEOUT sets the limit, in seconds)",
+                        job["envId"].as_str().filter(|e| !e.is_empty()).unwrap_or("(no env id)"),
+                        job["type"].as_str().unwrap_or("?"),
+                        job["componentId"].as_str().or(job["writerId"].as_str()).map(|c| format!(" ({c})")).unwrap_or_default(),
+                        idle.as_secs()
+                    ));
+                }
+            }
+        };
         let r: Value = serde_json::from_str(&line).context("env host response")?;
         if started.elapsed().as_millis() > 1000 {
             crate::progress::log(&format!("env host: {what} took {} ms", started.elapsed().as_millis()));
@@ -97,7 +140,7 @@ fn finish(mut p: Proc) {
     crate::children::unregister_temp_file(&p.script);
 }
 
-fn spawn() -> Result<Proc> {
+fn spawn(heartbeat: Duration) -> Result<Proc> {
     let node = node_binary().ok_or_else(|| anyhow!("Node.js is needed to run this env's own compiler (none found on PATH)"))?;
     let script = std::env::temp_dir().join(format!("bitx-env-host-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, SCRIPT).context("writing the env host script")?;
@@ -114,16 +157,24 @@ fn spawn() -> Result<Proc> {
     if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
-    let mut child = cmd
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("starting {}", node.display()))?;
+    cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string()).arg(&script);
+    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().with_context(|| format!("starting {}", node.display()))?;
+    Ok(start(child, script))
+}
+
+/// A started host's [`Proc`]: its stdout read line by line on a thread of its own
+fn start(mut child: Child, script: PathBuf) -> Proc {
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
-    Ok(Proc { child, script, stdin, stdout, next_id: 0 })
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(|l| l.ok()) {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    Proc { child, script, stdin, lines, next_id: 0 }
 }
 
 /// Where the Node processes bitx starts keep their compile cache (Node's `NODE_COMPILE_CACHE`): one dir per Node
@@ -199,6 +250,38 @@ pub fn node_binary() -> Option<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// a stand-in host (`sh -c <script>`) for `call`, silent for at most `idle`
+    fn stand_in(script: &str, idle: Duration) -> EnvHost {
+        let path = std::env::temp_dir().join(format!("bitx-env-host-standin-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, "").unwrap();
+        let child = Command::new("sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        EnvHost { proc: Mutex::new(Some(start(child, path))), idle: Some(idle) }
+    }
+
+    /// a host that takes a request and never answers, nor says it's alive: stopped at the idle limit, the error
+    /// naming the env and the request; the next request starts a fresh host
+    #[test]
+    fn a_host_that_never_answers_is_stopped() {
+        let host = stand_in("read line; exec sleep 600", Duration::from_secs(1));
+        let pid = host.proc.lock().unwrap().as_ref().unwrap().child.id();
+        let started = std::time::Instant::now();
+        let e = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/stuck", "componentId": "acme.ui/button" })).unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(e.contains("acme.envs/stuck") && e.contains("env-compile") && e.contains("acme.ui/button") && e.contains("BITX_ENV_HOST_TIMEOUT"), "{e}");
+        assert!(host.proc.lock().unwrap().is_none());
+        // (killed and reaped: no such process anymore)
+        assert_ne!(unsafe { libc::kill(pid as i32, 0) }, 0);
+    }
+
+    /// a request longer than the idle limit, the host saying it's alive all along, isn't cut
+    #[test]
+    fn a_long_request_that_shows_life_is_waited_for() {
+        let script = r#"read line; for i in 1 2 3 4 5 6; do echo '{"alive":1}'; sleep 0.5; done; echo '{"id":1,"ok":true}'; read line"#;
+        let host = stand_in(script, Duration::from_secs(1));
+        let r = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/slow" })).unwrap();
+        assert_eq!(r["ok"], true);
+    }
 
     #[test]
     fn core_aspect_links_into_a_missing_bit_install_are_found() {
