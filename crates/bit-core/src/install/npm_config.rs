@@ -343,12 +343,7 @@ pub fn nerf_dart(url: &str) -> Option<String> {
 
 /// A URL with any `user:password@` replaced, for messages.
 pub fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
-    let end = rest.find('/').unwrap_or(rest.len());
-    match rest[..end].rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://***@{host}{}", &rest[end..]),
-        None => url.to_string(),
-    }
+    crate::diag::redact::url_credentials(url)
 }
 
 /// npm's directory (its builtin config is `npmrc` there): from the `npm` on PATH (`…/lib/node_modules/npm/bin/npm-cli.js`
