@@ -323,15 +323,21 @@ pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>)
     }
 }
 
-/// `diverge` on main for what wasn't exported: when the remote head is a version whose ancestry the local scope doesn't
-/// know (neither the VersionHistory lists it nor its Version is here: a heads-only fetch that couldn't bring them),
-/// `diverge` can't tell which of the local history the remote has, and all of it would look unexported. The remote
-/// has every version but those made here, so only the ones the model's `state` marks local stay source-only.
+/// `diverge` on main for what wasn't exported. Two cases where the local scope can't tell which of the local history
+/// the remote has, and all of it would look unexported (to status, export, reset, lane create):
+/// - the remote head is a version of unknown ancestry: neither the VersionHistory lists it nor is its Version here (a
+///   heads-only fetch that couldn't bring them). The remote has every version but those made here, so only the ones
+///   the model's `state` marks local stay source-only. A deliberate leniency: legacy throws `TargetHeadNotFound`
+///   there (its fetch never leaves that state), which would block status and every command reading the staged list
+///   until the scope is repaired; versions made here are always marked (snap, tag, and every version a lane merge
+///   brings into main), so none is hidden.
+/// - a source-only version that isn't here at all (no Version object, not in the VersionHistory) and not made here:
+///   a remote head merged into the local Component before its Version came (an interrupted fetch). A version made
+///   here always has its Version object, so it's the remote's.
 pub fn diverge_unexported(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, source: Option<&str>, target: Option<&str>) -> Result<Divergence> {
     let mut d = diverge(graph, source, target)?;
-    if target.is_some_and(|t| !graph.knows(t) && !repo.has(t)) {
-        d.source_only.retain(|h| made_here(model, h));
-    }
+    let target_unknown = target.is_some_and(|t| !graph.knows(t) && !repo.has(t));
+    d.source_only.retain(|h| made_here(model, h) || (!target_unknown && (graph.knows(h) || repo.has(h))));
     Ok(d)
 }
 
@@ -346,8 +352,7 @@ fn made_here(model: &ModelComponent, hash: &str) -> bool {
 /// without its Version (a heads-only fetch) is fine.
 pub fn ensure_local_head(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, id: &ComponentId) -> Result<()> {
     let Some(head) = model.head() else { return Ok(()) };
-    let made_here = |key: &str| model.value["state"]["versions"][key]["local"] == true;
-    if graph.knows(&head) || repo.has(&head) || !(made_here(&head) || model.tag_of(&head).is_some_and(|t| made_here(&t))) {
+    if graph.knows(&head) || repo.has(&head) || !made_here(model, &head) {
         return Ok(());
     }
     anyhow::bail!(

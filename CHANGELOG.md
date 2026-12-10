@@ -53,8 +53,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `status` no longer lists a component's whole exported history under READY TO EXPORT after `switch main` from a
   local lane while main moved ahead on the remote. The switch's background check recorded main's new heads without
   their Versions or history, so the exported versions looked local, and `export` and `reset` read the same list. Main's
-  new heads now come with their Version and history. If a head still arrives without them, only versions made in this
-  workspace count as unexported.
+  new heads now come with their Version and history (no files), written before the refs and the merged components, so
+  an interrupted or failed refresh leaves the component as it was. If a head still arrives without them, only versions
+  made in this workspace count as unexported: every version a lane merge brings into main now counts as made here.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own
