@@ -5,7 +5,7 @@
 //! A component's README.md is its docs when it has no `*.docs.*` file, in both modes too; a component with a docs
 //! file, or without a README, records what legacy does.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

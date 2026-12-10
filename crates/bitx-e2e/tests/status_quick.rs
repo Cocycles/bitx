@@ -2,7 +2,7 @@
 //! waiting for the workspace's TypeScript: the API verdicts it gave an earlier run from the cache, syntax's for the
 //! rest - marked so, and judged in the background for the next status.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::PathBuf;

@@ -8,7 +8,7 @@
 //! (`getScopeRemotes`); error messages are asserted as failures (the remote is still listed / still absent), the
 //! ScopeNotFound error by its path in the output.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::PathBuf;

@@ -8,8 +8,8 @@
 //! Translation notes: `mergeLaneWithoutBuild('dev')` is `lane merge <remote>/dev`, with `-x`. `catVersionHistory(id,
 //! remotePath)` is `bit cat-version-history <id> --json` run in the remote scope directory.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

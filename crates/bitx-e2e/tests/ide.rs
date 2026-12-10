@@ -2,7 +2,7 @@
 //! result has the shape legacy's `/api/ide/<method>` and `/api/cli/<command>` respond with (api-for-ide.ts), and
 //! stdout is that JSON only, whatever the call prints along the way.
 
-mod common;
+use crate::common;
 
 use common::*;
 use serde_json::{json, Value};

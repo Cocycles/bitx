@@ -5,10 +5,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+# one test binary (tests/main.rs) instead of one per file: see tests/main.rs
+autotests = false
 
 # bitx: its tests drive a built bitx binary (BITX_E2E_BIN) - the repository's CI runs them (scripts/e2e.sh)
 [package.metadata.bit]
 test = false
+
+[[test]]
+name = "e2e"
+path = "tests/main.rs"
 
 [dev-dependencies]
 serde_json.workspace = true

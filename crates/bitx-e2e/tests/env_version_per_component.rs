@@ -4,7 +4,7 @@
 //! the stored Version's), and Bit's runtime loads it instead of falling back to teambit.harmony/node.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

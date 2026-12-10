@@ -4,8 +4,8 @@
 //! `import --silent`. Each JSON assertion follows the caller's parsing code (quoted at the case); where the caller
 //! treats any stderr as a failure (`if (output?.stdErr || !output?.stdOut)`), stderr is asserted empty.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::{exported_main, fresh};

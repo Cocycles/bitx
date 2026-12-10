@@ -20,9 +20,8 @@
 //!   `lane_create_accepts_alias`).
 //! - `bit fetch --lanes` before reading a lane's tip: `lane fetch` (see `lane_tip_file` in common/ci_sync.rs).
 
-mod common;
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
+use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;

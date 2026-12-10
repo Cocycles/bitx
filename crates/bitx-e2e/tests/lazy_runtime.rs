@@ -7,8 +7,8 @@
 //! links go); the runtimes a case installs are stand-ins from a local registry, the ones it runs Bit's code on the
 //! user's, linked in.
 
-mod common;
-mod harmony_helpers;
+use crate::common;
+use crate::harmony_helpers;
 
 use common::*;
 use harmony_helpers::*;

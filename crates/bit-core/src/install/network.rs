@@ -303,30 +303,15 @@ pub fn current() -> Arc<NetworkState> {
 }
 
 pub(crate) fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
-    use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
-    let b = TlsConfig::builder();
-    if n.strict_ssl.as_ref().is_some_and(|(s, _)| !s) {
-        return b.disable_verification(true).build();
-    }
-    if n.ca.is_empty() {
-        return b.root_certs(RootCerts::PlatformVerifier).build();
-    }
     // the OS's trust store (and the web's roots, for a system with none) plus the configured certificates
-    let mut certs: Vec<Certificate<'static>> = Vec::new();
-    for c in rustls_native_certs::load_native_certs().certs {
-        certs.push(Certificate::from_der(c.as_ref()).to_owned());
-    }
-    for c in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        certs.push(Certificate::from_der(c.as_ref()).to_owned());
-    }
-    for (pem, _) in &n.ca {
-        for item in ureq::tls::parse_pem(pem).flatten() {
-            if let PemItem::Certificate(c) = item {
-                certs.push(c);
-            }
-        }
-    }
-    b.root_certs(RootCerts::new_with_certs(&certs)).build()
+    let cas: Vec<&[u8]> = n.ca.iter().map(|(p, _)| p.as_slice()).collect();
+    crate::net::tls_config(n.strict_ssl.as_ref().is_none_or(|(s, _)| *s), &cas, None)
+}
+
+/// How long a registry may take to start answering a request (`BITX_REGISTRY_RESPONSE_TIMEOUT`, seconds; 60): a slow
+/// proxy can be given longer, and a test a registry that never answers without waiting a minute per request.
+fn response_timeout() -> Duration {
+    Duration::from_secs(std::env::var("BITX_REGISTRY_RESPONSE_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(60))
 }
 
 fn build_agents(n: &Network) -> Agents {
@@ -339,14 +324,12 @@ fn build_agents(n: &Network) -> Agents {
         // every phase bounded: a registry that stalls mid-response (seen on a body read that never ended) must fail
         // the request, not hang the install
         Some(
-            ureq::Agent::config_builder()
-                // (BITX_BIT_CLOUD=off: an npmrc route to bit.cloud's registry is refused too)
-                .middleware(crate::remote::CloudGate)
+            crate::diag::http::config_builder()
                 .tls_config(tls.clone())
                 .proxy(proxy)
                 .timeout_global(Some(Duration::from_secs(300)))
                 .timeout_connect(Some(Duration::from_secs(20)))
-                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_recv_response(Some(response_timeout()))
                 .timeout_recv_body(Some(Duration::from_secs(180)))
                 .http_status_as_error(false)
                 .build()

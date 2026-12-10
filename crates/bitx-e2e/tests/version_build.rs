@@ -2,7 +2,7 @@
 //! version string apart - a build from main before the release bumps Cargo.toml, and the release. The generated CI
 //! workflows key their cache of Bit's runtime on it, so such builds never share (and never stop saving) a cache.
 
-mod common;
+use crate::common;
 
 use common::*;
 

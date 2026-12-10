@@ -6762,8 +6762,11 @@ pub fn typescript_items(ws_root: &Path, before_root: &Path, id: &str, before: &P
             })
             .collect();
         if !review.is_empty() {
-            // (the trees' roots: their paths are left out when the types are compared)
-            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": before_dir.join(&old_file), "newMain": now_dir.join(&new_file), "oldRoot": before_root.canonicalize().unwrap_or_else(|_| before_root.to_path_buf()), "newRoot": ws_root.canonicalize().unwrap_or_else(|_| ws_root.to_path_buf()), "changes": review }));
+            // (the trees' roots: their paths are left out when the types are compared, and a declaration is in a tree
+            // by its file's path - the entry files and the roots in one form, the real one TypeScript resolves the
+            // rest to: on Windows a long name, not the temp dir's 8.3 short one, and without the verbatim prefix)
+            let real = |p: &Path| crate::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            out.push(serde_json::json!({ "id": id, "project": project, "oldMain": real(&before_dir.join(&old_file)), "newMain": real(&now_dir.join(&new_file)), "oldRoot": real(before_root), "newRoot": real(ws_root), "changes": review }));
         }
     }
     out

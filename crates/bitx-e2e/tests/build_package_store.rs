@@ -5,7 +5,7 @@
 //! builds, and builds again from the reused store.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

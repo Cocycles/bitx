@@ -326,7 +326,31 @@ bitx globals                                 # every directory bitx and Bit use
 tail -n 200 ~/.bitx/logs/bitx.log
 tail -n 200 ~/.bitx/logs/build-output.log
 bitx doctor
+bitx doctor --report                         # one archive to attach to an issue
 ```
+
+### The log
+
+`~/.bitx/logs/bitx.log` records every command: a header (`[<time>] bitx <args> (pid N)`), bitx's version, the OS,
+the cwd and workspace, and at the end the exit code, the duration and peak memory. Each line starts with the
+milliseconds since the command started and the process' pid, so the lines of commands that ran at once (an IDE's)
+can be told apart. A failure's whole error chain is there, and so is a crash's backtrace.
+
+For a command that seems stuck, look for these lines:
+
+- `heartbeat:` every 30 s in long commands: the phase, how long it has lasted, and the HTTP requests and processes in
+  flight;
+- `http:` requests that failed, were retried or took over 5 s, and a summary at the end;
+- `process:` processes that failed (with their last stderr lines) or ran over a minute;
+- `lock: waiting for …, held by pid N` when another bitx process holds a lock.
+
+Run the command with `--log debug` (or `BITX_LOG=debug`) to log every request and process. The log rotates at 10 MB
+and keeps two older files (`bitx.log.1`, `bitx.log.2`). Tokens and passwords are masked.
+
+`bitx doctor --report [path]` writes a `.tar.gz` with the last commands' log, the versions of bitx, the OS, Node and
+npm, the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings, the bitx and Node
+processes running, the lock files and their holders, and the free disk space. Secrets are masked and no source file
+is included. It prints the archive's path and what's in it.
 
 | Symptom | Fix |
 | --- | --- |
@@ -350,8 +374,7 @@ Open an issue in the bitx GitHub repository with:
 
 - `bitx --version`, your OS and `node --version`;
 - the full output, rerun with `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`;
-- the relevant lines of `~/.bitx/logs/bitx.log` (it keeps each command's error, and a crash's backtrace), or the
-  archive `bitx doctor --archive` writes, which includes it;
+- the archive `bitx doctor --report` writes (or the relevant lines of `~/.bitx/logs/bitx.log`);
 - `bitx doctor --json`;
 - for a status or install difference, the same command's output from the legacy CLI.
 

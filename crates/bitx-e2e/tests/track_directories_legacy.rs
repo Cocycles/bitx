@@ -9,7 +9,7 @@
 //! - `adding a parent directory › should add the files in that directory successfully`: only console wording
 //!   ("added qux/qux.js"); the state (the files, the rootDir) is asserted by its sibling tests.
 
-mod common;
+use crate::common;
 
 use common::*;
 

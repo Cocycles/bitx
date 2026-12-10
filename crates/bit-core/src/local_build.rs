@@ -786,16 +786,13 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
 
 fn run_node(node: &Path, script: &Path, cwd: &Path, input: &Value) -> Result<Value> {
     use std::io::Write;
-    let mut child = crate::env_host::node_command(node)
-        .arg(script)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("starting node")?;
+    let mut cmd = crate::env_host::node_command(node);
+    cmd.arg(script).current_dir(cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = crate::diag::proc::spawn(&mut cmd).context("starting node")?;
+    let tracked = crate::diag::proc::track(&cmd, child.id());
     child.stdin.take().expect("stdin").write_all(serde_json::to_string(input)?.as_bytes())?;
     let out = child.wait_with_output()?;
+    tracked.finish_output(&out.status, &out.stderr);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         // node prints the throwing source line first: the message is the `Error: …` line

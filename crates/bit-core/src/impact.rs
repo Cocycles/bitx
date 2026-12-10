@@ -196,7 +196,7 @@ pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
         anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
     }
     let url = format!("{}/graphql", cfg.symphony_url());
-    let agent: ureq::Agent = crate::platform::http_config().build().into();
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| c);
     let mut req = agent.post(&url).header("content-type", "application/json");
     if let Some(t) = cfg.token() {
         req = crate::device::authorize(req, "POST", &url, &t);

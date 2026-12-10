@@ -9,7 +9,7 @@
 //! / `should resolve successfully` / `should abort the merge successfully` (console wording; the resulting state is
 //! asserted in the sibling cases).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

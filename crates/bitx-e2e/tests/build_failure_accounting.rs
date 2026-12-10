@@ -6,7 +6,7 @@
 //! to its `.ts` source; comp2 is on lib-env, whose compile copies its files and checks nothing. A type error in
 //! comp2's source is comp1's compile failure - lib-env's own compile never reports it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;
@@ -140,7 +140,8 @@ fn a_type_error_another_envs_compile_doesnt_check_fails_the_build_run_after_run(
     h.write("comp2/index.js", "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n");
     let first = build(&h, &[]);
     assert_failed(&first, "error TS2322: Type 'string' is not assignable to type 'number'.");
-    assert!(first.out.contains("comp2/index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
+    // (the env joins the capsule's path with node's `path`: `\` on Windows)
+    assert!(first.out.contains("comp2/index.js(1,1)") || first.out.contains("comp2\\index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
     // a failed run leaves nothing a later one replays as a success
     let second = build(&h, &[]);
     assert_failed(&second, "error TS2322");
