@@ -3,8 +3,7 @@
 //! npm's config both take): it tunnels other hosts and refuses bit.cloud's, recording what was asked. None of the
 //! commands asks bit.cloud, nor even tries (bitx logs a request its last guard refuses).
 
-#[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{BufRead, BufReader, Write};
@@ -13,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 /// A proxy on loopback: the hosts asked (CONNECT targets, absolute-URI requests' hosts); bit.cloud's refused, the
 /// others tunneled.
-fn recording_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn recording_proxy() -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -125,4 +124,24 @@ fn a_registry_route_to_bit_cloud_is_refused_when_it_is_off() {
     assert!(!asked.iter().any(|h| h.ends_with("bit.cloud")), "bit.cloud was asked: {asked:?}\n{text}");
     let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     assert!(log.contains("bit.cloud is off (BITX_BIT_CLOUD=off): refused GET https://node-registry.bit.cloud/"), "{text}\n{log}");
+}
+
+/// Bit's `registry` set to a company's registry (not bit.cloud's): with bit.cloud off its requests still go - only
+/// bit.cloud's own registry hosts are refused.
+#[test]
+fn a_company_registry_bit_is_set_to_isnt_refused_when_bit_cloud_is_off() {
+    let h = Helper::new();
+    let (port, seen) = recording_proxy();
+    h.bit("config set registry https://npm.corp.example.test");
+    h.write(".npmrc", "registry=https://npm.corp.example.test/\n");
+    h.write("comp1/index.js", "module.exports = require('is-positive');\n");
+    h.bit("add comp1");
+    let out = h.command("install").env("BITX_BIT_CLOUD", "off").envs(proxy_env(port)).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // (the host doesn't exist: the install fails reaching it - through the proxy, not refused before it's sent)
+    let asked = seen.lock().unwrap().clone();
+    assert!(asked.iter().any(|h| h == "npm.corp.example.test"), "the company registry wasn't asked: {asked:?}\n{text}");
+    let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(!log.contains("bit.cloud is off (BITX_BIT_CLOUD=off): refused"), "{log}");
+    assert!(!text.contains("bit.cloud is off"), "{text}");
 }
