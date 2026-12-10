@@ -88,7 +88,7 @@ fn last_export_header(st: &Style, last: &LastExport, job: &RippleJob) -> String 
 /// `bitx ripple` without a subcommand
 pub fn no_subcommand() -> Result<()> {
     println!("[ripple] please specify a subcommand. See --help for available commands.");
-    std::process::exit(1);
+    bit_core::diag::exit(1);
 }
 
 pub struct ListFlags {

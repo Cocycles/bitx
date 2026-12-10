@@ -351,12 +351,16 @@ fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
         }
     };
     let seeded = release_lock(ver);
-    install_project_with(dir, &[format!("{}@{ver}", crate::install::BIT_RUNTIME)], &on_line, &|dir| {
+    let t = std::time::Instant::now();
+    crate::progress::log(&format!("Bit's runtime: installing Bit {ver} into {}", dir.display()));
+    let made = install_project_with(dir, &[format!("{}@{ver}", crate::install::BIT_RUNTIME)], &on_line, &|dir| {
         if let Some((lock, _)) = &seeded {
             std::fs::write(dir.join(crate::install::pnpm_lock::PNPM_LOCK), lock)?;
         }
         Ok(())
-    })?;
+    });
+    crate::progress::log(&format!("Bit's runtime: install {} in {} s", if made.is_ok() { "done" } else { "failed" }, t.elapsed().as_secs()));
+    made?;
     // (its versions are in bit.lock now: the lockfile would only be reported as one bitx doesn't keep in sync)
     let _ = std::fs::remove_file(dir.join(crate::install::pnpm_lock::PNPM_LOCK));
     if let Some((_, id)) = &seeded {
@@ -586,7 +590,7 @@ fn reachable_through(url: &str, proxy: &str, tls: ureq::tls::TlsConfig) -> bool 
         return false;
     }
     let Ok(p) = ureq::Proxy::new(proxy) else { return true };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::diag::http::config_builder()
         .tls_config(tls)
         .proxy(Some(p))
         .timeout_resolve(Some(std::time::Duration::from_secs(3)))
@@ -899,16 +903,26 @@ fn ensure_project(
 }
 
 /// An exclusive lock on `<project>.lock` (flock on Unix, LockFileEx on Windows; released with the file, and by the
-/// OS when the process dies): another process installing the same project is waited for.
+/// OS when the process dies): another process installing the same project is waited for - at most
+/// [`lock_wait_limit`], logged with its pid every half minute. The holder writes its pid into the file.
 fn lock_project(project: &Path, what: &str) -> Result<std::fs::File> {
     let path = project.with_file_name(format!("{}.lock", project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("installing {what}: locking {}", path.display()))?;
-    if f.try_lock().is_err() {
-        // (one line that stays, the live line under it)
-        announce_line(&format!("waiting for another bitx installing {what}"));
-        f.lock().with_context(|| format!("installing {what}: locking {}", path.display()))?;
+    // (one line that stays, the live line under it, when it has to wait; the wait and its holder in the log)
+    let limit = lock_wait_limit();
+    let got = crate::diag::lock::flock(&f, &path, &format!("the runtime lock ({what})"), Some(limit), || announce_line(&format!("waiting for another bitx installing {what}")))
+        .with_context(|| format!("installing {what}: locking {}", path.display()))?;
+    if !got {
+        let holder = crate::diag::lock::holder(&path).map(|p| format!("pid {p}")).unwrap_or_else(|| "pid unknown".into());
+        return Err(anyhow!("installing {what}: another bitx ({holder}) has held {} for {} minutes - let it finish (or stop it) and try again", path.display(), limit.as_secs() / 60));
     }
     Ok(f)
+}
+
+/// How long a runtime install waits for another process installing the same project (`BITX_RUNTIME_LOCK_TIMEOUT`,
+/// seconds; 15 minutes, as an install waits for another in its workspace).
+fn lock_wait_limit() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("BITX_RUNTIME_LOCK_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(15 * 60))
 }
 
 /// [`LAST_USED_MARKER`] in `project`, rewritten when it's a day old (or missing).
@@ -1140,6 +1154,30 @@ mod tests {
         let (status, _, _) = super::run_streaming(&mut cmd, &|_| {}, Duration::from_secs(1)).unwrap();
         assert!(status.is_none());
         assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+    }
+
+    /// Another process holding a runtime project's lock is waited for, not forever: past the limit the wait fails,
+    /// naming the holder's pid (which the holder writes into the lock file).
+    #[test]
+    fn a_held_runtime_lock_is_waited_for_a_bounded_time() {
+        let dir = std::env::temp_dir().join(format!("bitx-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("some-runtime");
+        let held = super::lock_project(&project, "a test runtime").unwrap();
+        // (the holder's pid, for whoever waits)
+        assert_eq!(std::fs::read_to_string(dir.join("some-runtime.lock")).unwrap().trim(), std::process::id().to_string());
+        std::env::set_var("BITX_RUNTIME_LOCK_TIMEOUT", "1");
+        let started = std::time::Instant::now();
+        let e = super::lock_project(&project, "a test runtime").unwrap_err();
+        std::env::remove_var("BITX_RUNTIME_LOCK_TIMEOUT");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        let msg = format!("{e:#}");
+        // (Windows locks the file's bytes: the waiter can't read the pid there)
+        assert!(msg.contains("has held") && (cfg!(windows) || msg.contains(&format!("pid {}", std::process::id()))), "{msg}");
+        drop(held);
+        assert!(super::lock_project(&project, "a test runtime").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A proxy that answers (here: tunnels, then speaks garbage - as a TLS-inspecting proxy whose CA this machine

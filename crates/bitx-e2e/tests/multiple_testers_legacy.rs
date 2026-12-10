@@ -15,7 +15,7 @@
 //!   dev patterns): no MultiTester.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 

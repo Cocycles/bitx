@@ -12,7 +12,7 @@
 //! - @ci/preset 1.0.0: @ci/babel-core 1.0.0 exactly and the plugin (as preset-typescript brings the plugin);
 //! - @ci/pin 1.0.0: @ci/babel-types 1.0.0 exactly (as styled-jsx 4 pins @babel/types 7.15.0).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

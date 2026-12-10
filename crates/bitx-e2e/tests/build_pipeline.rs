@@ -4,7 +4,7 @@
 //! with every task run by its own code (`BITX_BUILD_RUNTIME_ONLY=1`, legacy's builder end to end) records the same
 //! pipeline and artifacts as bitx's (whose ExtractSchema is native).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;
@@ -482,7 +482,8 @@ fn an_env_importing_core_aspects_before_they_are_linked_still_gives_its_package_
     for e in std::fs::read_dir(nm.join("@teambit")).unwrap().flatten() {
         let into_runtime = std::fs::canonicalize(e.path()).is_ok_and(|t| t.to_string_lossy().contains(&format!(".bitx{}runtime", std::path::MAIN_SEPARATOR)));
         if e.path().symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && into_runtime {
-            let _ = std::fs::remove_file(e.path());
+            // (on Windows a junction, which remove_file refuses)
+            unlink(&e.path());
         }
     }
     assert!(!nm.join("@teambit/workspace").exists());

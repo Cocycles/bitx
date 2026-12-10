@@ -8,7 +8,7 @@
 //! - a package deleted on a lane and then restored is recovered by the next snap (legacy `bit recover`), so the lane
 //!   doesn't carry the deletion to main.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

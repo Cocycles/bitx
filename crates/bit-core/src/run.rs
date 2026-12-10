@@ -71,10 +71,14 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     // its own it can't read the terminal: no stdin.
     crate::children::own_tree(&mut cmd);
     cmd.stdin(std::process::Stdio::null());
-    let status = cmd.spawn().with_context(|| format!("starting {}", node.display())).and_then(|mut child| {
+    let status = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display())).and_then(|mut child| {
         crate::children::register_tree(&child);
+        let tracked = crate::diag::proc::track(&cmd, child.id());
         let status = child.wait();
         crate::children::unregister_tree(child.id());
+        if let Ok(s) = &status {
+            tracked.finish(s);
+        }
         Ok(status?)
     });
     let _ = std::fs::remove_file(&script);
@@ -110,10 +114,14 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
         // (the shell and what it starts, stopped together: a shell doesn't pass a SIGTERM on to its dev server)
         crate::children::own_tree(&mut cmd);
         cmd.stdin(std::process::Stdio::null());
-        let status = cmd.spawn().with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
+        let status = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
             crate::children::register_tree(&child);
+            let tracked = crate::diag::proc::track(&cmd, child.id());
             let status = child.wait();
             crate::children::unregister_tree(child.id());
+            if let Ok(s) = &status {
+                tracked.finish(s);
+            }
             Ok(status?)
         })?;
         if !status.success() {

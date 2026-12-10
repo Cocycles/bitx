@@ -9,7 +9,7 @@
 //! bit.cloud's front proxies npm for what its registry doesn't hold, as bit.cloud's does (marking what it forwards,
 //! without the token).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{Read, Write};
@@ -378,7 +378,9 @@ impl Cloud {
         // would be installed from it, its registry never asked for the tarball these cases check
         let store = h.root.join("home/.bitx/store");
         if store.is_symlink() {
-            std::fs::remove_file(&store).unwrap();
+            // (a directory link on Windows: `unlink` removes it as one)
+            unlink(&store);
+            assert!(std::fs::symlink_metadata(&store).is_err(), "{} stays", store.display());
         }
         let npm = h.extra_npm_registry("npm", &[]);
         let bit = match token {

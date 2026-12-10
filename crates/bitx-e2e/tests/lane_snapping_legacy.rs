@@ -8,8 +8,8 @@
 //! state they stand for is asserted in lanes.rs.
 //! Assertions are on state: `cat-component`, `status --json`, exit codes; `log --parents` on its "Parent(s):" line.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

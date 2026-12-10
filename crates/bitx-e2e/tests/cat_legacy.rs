@@ -3,7 +3,7 @@
 //!
 //! (bitx's `cat-component`/`cat-object` are the debug model printers, not legacy's `bit cat`.)
 
-mod common;
+use crate::common;
 
 use common::*;
 

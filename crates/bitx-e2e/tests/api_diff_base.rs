@@ -1,7 +1,7 @@
 //! `api --diff` against git: on a repository whose components have no version yet it compares with where the branch
 //! left main (impact's default), and `--base <rev>` compares with any revision - a branch, a tag or a sha.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

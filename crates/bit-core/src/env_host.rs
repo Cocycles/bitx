@@ -27,6 +27,8 @@ struct Proc {
     /// disconnected at its end
     lines: Receiver<String>,
     next_id: u64,
+    /// the process in the log (bitx.log: its end, a heartbeat's in-flight list)
+    tracked: crate::diag::proc::Tracked,
 }
 
 #[derive(Default)]
@@ -85,6 +87,7 @@ impl EnvHost {
                     if let Some(mut p) = guard.take() {
                         crate::children::kill_tree(&mut p.child);
                         let _ = p.child.wait();
+                        p.tracked.stopped();
                         crate::children::unregister_tree(p.child.id());
                         let _ = std::fs::remove_file(&p.script);
                         crate::children::unregister_temp_file(&p.script);
@@ -133,10 +136,17 @@ fn finish(mut p: Proc) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match p.child.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
+            Ok(Some(status)) => {
+                p.tracked.finish(&status);
+                break;
+            }
+            Err(_) => break,
             Ok(None) if std::time::Instant::now() >= deadline => {
                 crate::children::kill_tree(&mut p.child);
-                let _ = p.child.wait();
+                if let Ok(status) = p.child.wait() {
+                    crate::progress::log_file("env host: didn't end within 5 s of its input closing: killed");
+                    p.tracked.finish(&status);
+                }
                 break;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
@@ -164,16 +174,19 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
     if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
-    cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string()).arg(&script);
+    cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string());
+    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     // (its own process group, stopped with bitx however bitx ends - what the env's code started too)
     crate::children::own_tree(&mut cmd);
-    let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().with_context(|| format!("starting {}", node.display()))?;
+    let child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
     crate::children::register_tree(&child);
-    Ok(start(child, script))
+    let tracked = crate::diag::proc::track(&cmd, child.id());
+    crate::progress::debug(&format!("env host: {} (pid {})", node.display(), child.id()));
+    Ok(start(child, script, tracked))
 }
 
 /// A started host's [`Proc`]: its stdout read line by line on a thread of its own
-fn start(mut child: Child, script: PathBuf) -> Proc {
+fn start(mut child: Child, script: PathBuf, tracked: crate::diag::proc::Tracked) -> Proc {
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     let (tx, lines) = std::sync::mpsc::channel();
@@ -184,7 +197,7 @@ fn start(mut child: Child, script: PathBuf) -> Proc {
             }
         }
     });
-    Proc { child, script, stdin, lines, next_id: 0 }
+    Proc { child, script, stdin, lines, next_id: 0, tracked }
 }
 
 /// Where the Node processes bitx starts keep their compile cache (Node's `NODE_COMPILE_CACHE`): one dir per Node
@@ -265,8 +278,11 @@ mod tests {
     fn stand_in(script: &str, idle: Duration) -> EnvHost {
         let path = std::env::temp_dir().join(format!("bitx-env-host-standin-{}", uuid::Uuid::new_v4().simple()));
         std::fs::write(&path, "").unwrap();
-        let child = Command::new("sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-        EnvHost { proc: Mutex::new(Some(start(child, path))), idle: Some(idle) }
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let tracked = crate::diag::proc::track(&cmd, child.id());
+        EnvHost { proc: Mutex::new(Some(start(child, path, tracked))), idle: Some(idle) }
     }
 
     /// a host that takes a request and never answers, nor says it's alive: stopped at the idle limit, the error

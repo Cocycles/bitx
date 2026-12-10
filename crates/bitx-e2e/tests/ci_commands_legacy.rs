@@ -39,7 +39,7 @@
 //! - `ci pr --build` runs bitx's local pipeline (compile, tests, PackComponents) in the job; ExtractSchema and
 //!   PublishComponents aren't in it, so the case asserting they run stays ignored.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

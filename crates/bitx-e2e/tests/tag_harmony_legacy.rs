@@ -11,7 +11,7 @@
 //! - `cloneWorkspace` / `getClonedWorkspace`: a fresh fixture per case.
 //! - `bit config set cache.max.objects 1` writes the global config; it runs under the case's private HOME.
 
-mod common;
+use crate::common;
 use common::*;
 
 const R: &str = "tag-remote";

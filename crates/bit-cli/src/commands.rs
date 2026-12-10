@@ -1984,6 +1984,10 @@ enum Cmd {
         /// run doctor checks on a remote scope
         #[arg(short, long, value_name = "remoteName")]
         remote: Option<String>,
+        /// write a tar.gz for a bug report: the last commands' log, versions, the workspace's config files, npm
+        /// registry settings, running processes, locks and disk space - secrets masked, no source files
+        #[arg(long, value_name = "path", num_args = 0..=1, default_missing_value = "")]
+        report: Option<String>,
     },
     /// Add an aspect to workspace.jsonc so the workspace loads it
     Use {
@@ -3148,7 +3152,10 @@ impl Cli {
                 }
                 crate::graph_view::graph(id.as_deref(), remote.as_deref(), &crate::graph_view::GraphOpts { layout, png, svg, mermaid, dot, json, cycles, include_dependencies, depth, dependents, dependencies, changed })
             }
-            Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote } => {
+            Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote, report } => {
+                if let Some(path) = report {
+                    return crate::doctor_view::report(&path, json);
+                }
                 let flags = crate::doctor_view::DoctorFlags { json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote };
                 crate::doctor_view::doctor(diagnosis_name.as_deref(), flags)
             }
@@ -3439,6 +3446,8 @@ impl Cli {
             Cmd::InternalApiTypesRefresh => crate::api_refresh::run(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
+                // (the heartbeat's top-level phase; the install's own steps follow it)
+                bit_core::progress::mark("install");
                 // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
                 // the versions a `git pull` brought into .bitmap (CI's merge commit) - the heads' requests running
                 // while the packages install, what they brought written after
@@ -3998,7 +4007,7 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
         return run_tool("git", args);
     }
     if let Some(code) = aspect_command(&first, &args[1..])? {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     let mut known: Vec<String> = <Cli as clap::CommandFactory>::command()
         .get_subcommands()
@@ -4490,6 +4499,6 @@ fn run_tool(tool: &str, args: Vec<OsString>) -> Result<()> {
     #[cfg(not(unix))]
     {
         let status = cmd.status().with_context(|| format!("running {tool}"))?;
-        std::process::exit(status.code().unwrap_or(1));
+        bit_core::diag::exit(status.code().unwrap_or(1));
     }
 }

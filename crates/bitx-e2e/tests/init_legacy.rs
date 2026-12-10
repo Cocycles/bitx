@@ -5,7 +5,7 @@
 //! 'interactive mode' > 'should run interactive mode by default in git repository' (a TTY prompt) is in
 //! init_agents_legacy.rs, which runs init on a pseudo-terminal.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -460,19 +460,30 @@ fn external_pm_install_without_a_terminal_never_waits() {
     assert_eq!(workspace_jsonc(&h)["teambit.dependencies/dependency-resolver"]["externalPackageManager"], true);
 }
 
+/// `bit install` with `answer` piped to its prompt (`echo <answer> | bitx install`), written to its stdin directly: no
+/// shell, which on Windows can't run the binary's `\\?\` path
+fn install_answering(h: &Helper, answer: &str) -> std::process::Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(bin())
+        .arg("install")
+        .current_dir(&h.ws)
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // (a bitx that exits before reading it closes the pipe: the write may fail, as echo's would)
+    let _ = writeln!(child.stdin.take().unwrap(), "{answer}");
+    child.wait_with_output().unwrap()
+}
+
 /// 'external package manager mode' > 'bit install in external package manager mode' > 'should throw error when
 /// answering no to prompt'
 #[test]
 fn external_pm_install_answer_no_fails() {
     let h = bare();
     h.bit("init --bitmap --external-package-manager");
-    let out = Command::new(posix_tool("sh"))
-        .arg("-c")
-        .arg(format!("echo n | '{}' install", bin().display()))
-        .current_dir(&h.ws)
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
-        .output()
-        .unwrap();
+    let out = install_answering(&h, "n");
     assert!(!out.status.success());
 }
 
@@ -487,13 +498,7 @@ fn external_pm_install_answer_yes_switches_to_bit_pm() {
     assert_eq!(ws["teambit.dependencies/dependency-resolver"]["externalPackageManager"], true);
     assert_eq!(ws["teambit.dependencies/dependency-resolver"]["rootComponent"], false);
     assert_eq!(package_json(&h)["scripts"]["postinstall"], EXTERNAL_PM_POSTINSTALL_SCRIPT);
-    let out = Command::new(posix_tool("sh"))
-        .arg("-c")
-        .arg(format!("echo y | '{}' install", bin().display()))
-        .current_dir(&h.ws)
-        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
-        .output()
-        .unwrap();
+    let out = install_answering(&h, "y");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let ws = workspace_jsonc(&h);
     let dr = &ws["teambit.dependencies/dependency-resolver"];

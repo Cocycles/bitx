@@ -13,7 +13,7 @@
 //! The parcel-unavailable case sets legacy's `BIT_WATCHER_SIMULATE_PARCEL_UNAVAILABLE` (bitx's watcher has no
 //! parcel backend; the case checks a rebuild still happens).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

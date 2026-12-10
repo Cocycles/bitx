@@ -3,7 +3,7 @@
 //! `--skip-auto-owner`; the results unioned. bit.cloud is a stand-in here (`symphony_url`, on loopback): it answers
 //! from a fixed list and records what it was asked.
 
-mod common;
+use crate::common;
 
 use common::*;
 use serde_json::json;

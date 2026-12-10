@@ -3,7 +3,7 @@
 //! narrowed parameter's call, a use of a dependent whose API changed through the change, a member set or read - and
 //! what still compiles isn't. Without TypeScript, syntax judges the same uses as closely as it can.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

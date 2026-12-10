@@ -10,7 +10,7 @@
 //! - `populateComponents(1)`: comp1 added, linked and compiled.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

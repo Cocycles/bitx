@@ -8,7 +8,7 @@
 //! harness has such a registry (`common::npm_registry`), but the hooks are JS scope-runtime slots (a Bit aspect's
 //! main runtime loaded into legacy's scope) bitx doesn't run, so the case is kept with legacy's assertions, ignored.
 
-mod common;
+use crate::common;
 
 use common::*;
 

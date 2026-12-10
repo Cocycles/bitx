@@ -479,7 +479,7 @@ impl JobBuildReport {
 
 /// The client: bit.cloud's API URL, the user's token, an HTTP agent
 pub struct Client {
-    agent: ureq::Agent,
+    agent: crate::platform::HttpAgent,
     api: String,
     token: Option<String>,
     cloud_domain: String,
@@ -493,7 +493,7 @@ impl Client {
         if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") && !is_loopback(&api) {
             bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not sending Ripple CI requests to {api}");
         }
-        let agent = crate::platform::http_config().timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false).build().into();
+        let agent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));
         Ok(Self { agent, api, token: cfg.token(), cloud_domain: cfg.cloud_domain() })
     }
 
@@ -586,7 +586,7 @@ impl Client {
     pub fn container_log(&self, job_id: &str, container: &str) -> Vec<String> {
         let Ok(token) = self.ensure_authenticated() else { return vec![] };
         let url = format!("{}/ripple-ci/api/job/log/{job_id}/{container}", self.api);
-        let agent: ureq::Agent = crate::platform::http_config().timeout_global(Some(LOG_HARD_CAP)).http_status_as_error(false).build().into();
+        let agent: crate::platform::HttpAgent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(LOG_HARD_CAP)).http_status_as_error(false));
         let Ok(resp) = crate::device::authorize(agent.get(&url).header("Accept", "text/event-stream"), "GET", &url, &token).call() else { return vec![] };
         if !resp.status().is_success() {
             return vec![];
@@ -1249,7 +1249,7 @@ mod tests {
     }
 
     fn client(m: &Mock, token: Option<&str>) -> Client {
-        Client { agent: crate::platform::http_config().http_status_as_error(false).build().into(), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into() }
+        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into() }
     }
 
     fn reqs(m: &Mock) -> Vec<(String, String, Value)> {
