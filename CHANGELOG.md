@@ -6,6 +6,26 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- A diagnostics log a hang, a slow command or a failure can be understood from: `~/.bitx/logs/bitx.log` now records
+  each command's start (bitx's version and build, the OS, the arguments with secrets masked, the cwd and workspace)
+  and end (exit code, duration, peak memory), a failure's whole error chain, and a panic's message, location and
+  backtrace. Ctrl-C and SIGTERM leave a line saying which phase the command was in. HTTP requests and child processes
+  are timed: failures, retries, requests over 5 s and processes running over a minute (a failing one with the last
+  lines of its stderr) are always logged, with a summary per command. Every request and process gets its own line
+  with `--log debug` or `BITX_LOG=debug`. Lock waits name the process holding the lock and repeat every 30 s. Long
+  commands (install, build, snap, tag, export, import, sign, test, compile, ci, start) write a heartbeat every 30 s
+  with their phase, elapsed time and what's in flight. pnpm's engine logs its stages, retries and failed scripts.
+  The log rotates at 10 MB (keeping two older files), concurrent bitx processes never interleave within a line, and
+  each line carries its process' pid. Tokens, `Authorization` headers, npmrc credentials (`_authToken`, `_auth`,
+  `_password`), passwords in URLs and the environment's token variables are masked. A healthy command adds a handful
+  of lines.
+- `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
+  (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
+  the running bitx and Node processes with their ages, bitx's lock files and their holders, and the disk space left.
+  Secrets are masked and no source file is included. `doctor`'s other flags (`--save`, `--archive`) are unchanged.
+
 ### Changed
 
 - The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
