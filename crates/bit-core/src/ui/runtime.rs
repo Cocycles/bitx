@@ -388,7 +388,7 @@ fn release_lock(version: &str) -> Option<(Vec<u8>, String)> {
         let id = crate::hash::sha1_hex(&lock);
         return Some((lock, id));
     }
-    if version != RELEASE_LOCK.0 || std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+    if version != RELEASE_LOCK.0 || crate::remote::bit_cloud_off() {
         return None;
     }
     let mut out = Vec::new();
@@ -587,6 +587,7 @@ fn reachable_through(url: &str, proxy: &str, tls: ureq::tls::TlsConfig) -> bool 
     }
     let Ok(p) = ureq::Proxy::new(proxy) else { return true };
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .middleware(crate::remote::CloudGate)
         .tls_config(tls)
         .proxy(Some(p))
         .timeout_resolve(Some(std::time::Duration::from_secs(3)))

@@ -192,6 +192,9 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
 
 pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
     let cfg = crate::remote::GlobalConfig::load();
+    if !crate::remote::cloud_url_allowed(&cfg.symphony_url()) {
+        anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
+    }
     let url = format!("{}/graphql", cfg.symphony_url());
     let agent: ureq::Agent = crate::platform::http_config().build().into();
     let mut req = agent.post(&url).header("content-type", "application/json");

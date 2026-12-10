@@ -924,8 +924,14 @@ pub fn add(paths: Vec<String>, id: Option<String>, main: Option<String>, namespa
 /// unreachable remote is skipped, and a slow one after 5 seconds.
 fn warn_about_remote_id_collisions(ws: &Workspace, added: &[bit_core::add::Added], st: &crate::pretty::Style) {
     let Ok(bitmap) = ws.bitmap() else { return };
-    let new_ids: Vec<bit_core::models::ComponentId> =
+    let mut new_ids: Vec<bit_core::models::ComponentId> =
         bitmap.entries.iter().filter(|e| e.scope().is_empty() && added.iter().any(|a| a.id == e.id().to_string())).map(|e| e.id()).filter(|id| !id.scope.is_empty()).collect();
+    // BITX_BIT_CLOUD=off: a check the add can do without - only against the workspace's own remotes (file:// or
+    // http:// in scope.json), never bit.cloud
+    if bit_core::remote::bit_cloud_off() {
+        let remote = bit_core::remote::Remote::new();
+        new_ids.retain(|id| id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s)));
+    }
     if new_ids.is_empty() {
         return;
     }

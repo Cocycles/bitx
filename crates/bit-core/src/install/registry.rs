@@ -96,7 +96,7 @@ impl Registries {
         let from_bit = dr["installFromBitDevRegistry"] != false
             // BITX_BIT_CLOUD=off: never ask bit.cloud's registry (sandboxed runs, tests that must stay off bit.cloud);
             // a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers
-            && (std::env::var("BITX_BIT_CLOUD").map_or(true, |v| v != "off") || crate::ripple::is_loopback(&bit_registry()));
+            && crate::remote::cloud_url_allowed(&bit_registry());
         let sys = super::npm_config::Inputs::current();
         let npm = super::npm_config::NpmConfig::from_inputs(workspace_root, &sys);
         let globals = crate::remote::GlobalConfig::load();

@@ -340,6 +340,8 @@ fn build_agents(n: &Network) -> Agents {
         // the request, not hang the install
         Some(
             ureq::Agent::config_builder()
+                // (BITX_BIT_CLOUD=off: an npmrc route to bit.cloud's registry is refused too)
+                .middleware(crate::remote::CloudGate)
                 .tls_config(tls.clone())
                 .proxy(proxy)
                 .timeout_global(Some(Duration::from_secs(300)))

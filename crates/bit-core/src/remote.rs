@@ -144,6 +144,65 @@ impl GlobalConfig {
     }
 }
 
+/// `BITX_BIT_CLOUD=off` (sandboxed runs, the test suite): bit.cloud's registry is never asked, nor its API for
+/// anything a command can do without (account and search queries, impact, Ripple, scope settings, add's collision
+/// check) - only a loopback stand-in. Components a command needs from a scope (an env to import, a remote to export
+/// to) are still fetched from it.
+pub fn bit_cloud_off() -> bool {
+    std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Whether a request to bit.cloud's `url` (its API, its registry) may be sent: always, but with `BITX_BIT_CLOUD=off`
+/// only to a loopback stand-in.
+pub fn cloud_url_allowed(url: &str) -> bool {
+    !bit_cloud_off() || crate::ripple::is_loopback(url)
+}
+
+/// bit.cloud's registry hosts: `node-registry.bit.cloud`, the configured one (`registry_url`, a self-hosted cloud's)
+/// and `node-registry.<cloud_domain>` - read once.
+fn cloud_registry_hosts() -> &'static [String] {
+    static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| {
+        let cfg = GlobalConfig::load();
+        let mut hosts = vec![bare_host(crate::install::registry::BIT_REGISTRY), bare_host(&crate::install::registry::bit_registry()), format!("node-registry.{}", cfg.cloud_domain().to_ascii_lowercase())];
+        hosts.retain(|h| !h.is_empty());
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    })
+}
+
+/// A URL's host name alone (no credentials or port), lower-cased.
+fn bare_host(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    host.split(':').next().unwrap_or_default().to_ascii_lowercase()
+}
+
+/// Whether `url` is bit.cloud's registry.
+pub fn is_cloud_registry_url(url: &str) -> bool {
+    cloud_registry_hosts().contains(&bare_host(url))
+}
+
+/// Every ureq agent's last guard for `BITX_BIT_CLOUD=off` ([`crate::platform::http_config`], the registry's agents):
+/// a request to bit.cloud's registry - an npmrc route to it, any path that builds one - is refused before it's sent,
+/// and logged.
+pub struct CloudGate;
+
+impl ureq::middleware::Middleware for CloudGate {
+    fn handle(&self, request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        if bit_cloud_off() {
+            let uri = request.uri().to_string();
+            if is_cloud_registry_url(&uri) && !crate::ripple::is_loopback(&uri) {
+                let shown = uri.split(['?', '#']).next().unwrap_or(&uri).to_string();
+                crate::progress::log(&format!("bit.cloud is off (BITX_BIT_CLOUD=off): refused {} {shown}", request.method()));
+                return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("bit.cloud is off (BITX_BIT_CLOUD=off): {shown} isn't asked"))));
+            }
+        }
+        next.handle(request)
+    }
+}
+
 const TOKEN_KEY: &str = "user.token";
 /// The legacy login `bitx logout` logged out of (a fingerprint of its token, never the token): ignored from then on.
 pub const LEGACY_LOGGED_OUT_KEY: &str = "bitx.legacy_login_logged_out";
@@ -527,11 +586,14 @@ impl Remote {
 
     /// bit.cloud's API (`symphony_url`): `BITX_BIT_CLOUD=off` lets only a loopback one be asked.
     pub fn cloud_api_allowed(&self) -> bool {
-        std::env::var("BITX_BIT_CLOUD").map_or(true, |v| v != "off") || crate::ripple::is_loopback(&self.symphony)
+        cloud_url_allowed(&self.symphony)
     }
 
     /// A query or mutation on bit.cloud's central GraphQL: its `data`, or the first error's message.
     fn cloud_graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        if !self.cloud_api_allowed() {
+            bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
+        }
         let url = format!("{}/graphql", self.symphony);
         let req = self.agent.post(&url).header("content-type", "application/json");
         let req = match &self.token {

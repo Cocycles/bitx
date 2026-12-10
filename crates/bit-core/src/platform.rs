@@ -384,5 +384,5 @@ mod tests {
 /// CA, a local dev CA like mkcert's for api.local.bit.cloud) verify as they do in curl and browsers - the bundled
 /// web roots alone reject them ("invalid peer certificate: UnknownIssuer").
 pub fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder().tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+    ureq::Agent::config_builder().middleware(crate::remote::CloudGate).tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
 }

@@ -28,6 +28,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `BITX_BIT_CLOUD=off` keeps the everyday commands off bit.cloud. `bitx add` still looked the new components' scope
+  up on bit.cloud's API (its check for a remote component with the same id): with the setting off it checks only the
+  workspace's own remotes. bit.cloud's GraphQL queries (account, owner listings, impact, scope settings) check the
+  setting too, and every HTTP client refuses a request to bit.cloud's registry - an npmrc route to it included - as a
+  last guard, logged in `~/.bitx/logs/bitx.log`. A loopback stand-in still answers, and components a command needs
+  from a scope (an env to import, a remote to export to) are still fetched.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its
