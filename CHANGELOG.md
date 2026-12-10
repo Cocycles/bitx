@@ -30,8 +30,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
-  direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its
-  dependent's parent and the ancestors above it depend on (pnpm hands those down the tree, never across branches);
+  direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own
+  lockfile recorded (yarn.lock, package-lock.json, on a first install), and the ones its dependent's parent and the
+  ancestors above it depend on (pnpm hands those down the tree, never across branches);
   else the highest version the range allows. An env that pins an old `@babel/core` (7.13.0) got the exact
   `@babel/types` 7.15.0 that `styled-jsx` pins on another branch, not the newest 7.x its `^7.13.0` allows. A newer
   Babel plugin that peers on that core (`@babel/helper-create-class-features-plugin` 7.29.18) then called a
