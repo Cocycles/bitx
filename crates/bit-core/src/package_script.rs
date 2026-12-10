@@ -98,6 +98,8 @@ pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>
 /// it started (its process group, on Unix) are killed then
 fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
+    // (Windows: a process the script leaves running doesn't get bitx's own output, and hold its reader past bitx's exit)
+    crate::platform::keep_std_handles_from_children();
     let Some(limit) = timeout else {
         let out = cmd.output()?;
         return Ok((Some(out.status), out.stdout, out.stderr));

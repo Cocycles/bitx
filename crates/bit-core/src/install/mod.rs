@@ -328,7 +328,13 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
-    if (first.envs_unplanned || first.aspects_unplanned) && first.seeded_from.is_none() && !frozen {
+    // (not after a pass that couldn't fetch: the envs it didn't get are still missing, and planning everything again
+    // only asks the failing registry for all of it once more - a failed install took twice as long to say so)
+    let failed = first.fetch_failed || !first.failures.is_empty();
+    if failed && !frozen && (first.envs_unplanned || first.aspects_unplanned || first.seeded_from.is_some()) {
+        crate::progress::log("install: the first pass couldn't fetch everything: no second planning pass");
+    }
+    if (first.envs_unplanned || first.aspects_unplanned) && first.seeded_from.is_none() && !frozen && !failed {
         // (planned for real: the fast path's fingerprint covers manifests and locks, not an env that just arrived;
         // the packages the first pass linked stay - relinking all of them again cost minutes on Windows)
         let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false)?;
@@ -347,7 +353,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
         }
         return Ok(second);
     }
-    if first.seeded_from.is_none() || frozen {
+    if first.seeded_from.is_none() || frozen || failed {
         return Ok(first);
     }
     // adopted from pnpm-lock.yaml: its peer choices are pnpm's, which bit.lock's own resolution then
@@ -611,7 +617,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
     for (scope, hashes) in &missing {
-        crate::import::fetch_objects_into(&repo, remote, scope, lane.as_deref(), hashes)?;
+        let t = Instant::now();
+        let n = crate::import::fetch_objects_into(&repo, remote, scope, lane.as_deref(), hashes)?;
+        crate::progress::log(&format!("install: {} dependency graphs fetched from {scope} ({n} objects) in {} ms", hashes.len(), t.elapsed().as_millis()));
     }
     // BITX_INSTALL_NO_GRAPHS=1 (bitx sign): no stored graph - every range resolved now, as legacy's capsule install
     // does (even with its deps-graph feature: a capsule gets today's versions, not the snap's)
@@ -625,6 +633,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             Some((c.id.clone(), obj.json_value().ok()?))
         })
         .collect();
+    crate::progress::log(&format!("install: {} stored dependency graphs loaded", graphs.len()));
     let with_graph: HashSet<&ComponentId> = graphs.iter().map(|(id, _)| id).collect();
     report.components_without_graph =
         comps.iter().filter(|c| c.version.is_some() && !with_graph.contains(&c.id)).map(|c| c.id.clone()).collect();
@@ -1169,7 +1178,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .chain(env_pkgs.keys().cloned())
         .chain([BIT_RUNTIME.to_string(), "@teambit/harmony".to_string(), "@teambit/legacy".to_string()])
         .collect();
+    let t_aspects = Instant::now();
     let mut aspect_rule = aspect_rule_for(ws, &aspect_detector, &comps, &status_report, &edges, &root_votes, &integrity, &foreign, &root_deps, &aspect_exempt);
+    let (fetched, fetch_failed) = aspect_detector.fetch_stats();
+    crate::progress::log(&format!("install: aspects read: {fetched} packages fetched to read ({fetch_failed} failed) in {} ms", t_aspects.elapsed().as_millis()));
     {
         let applied = aspects::apply(&aspect_rule, &mut edges, &mut root_votes, &mut graphs, &mut cache_pkgs, &mut cache_roots);
         lock_changed |= applied.lock_changed;
@@ -1225,7 +1237,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         store_package_dir(&regs, &detector_downloader, store, name, version, recorded.as_deref())
     };
     let env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>> = if plan_only || lockfile_only { None } else { Some(&env_store_dir) };
+    let t_envs = Instant::now();
     let (env_peers, envs_unplanned) = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
+    crate::progress::log(&format!("install: envs' peers read in {} ms{}", t_envs.elapsed().as_millis(), if envs_unplanned { " (an env not in the store yet)" } else { "" }));
     report.envs_unplanned = envs_unplanned;
     let peers_new: Vec<(String, String)> = env_peers.into_iter().filter(|(n, _)| !root_wanted.iter().any(|(w, _)| w == n)).collect();
     // an env peer the root has at another version only because a component's peer range resolved it (to the newest it
@@ -2923,7 +2937,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // downloads that failed below HTTP (connections cut, refused, timed out): once more, a few at a time - a
         // proxy or firewall that drops connections under load lets fewer through
         let cut: HashSet<String> = failed.iter().filter(|(_, e)| registry::connection_level(e)).map(|(id, _)| id.clone()).collect();
-        if !cut.is_empty() {
+        // (not when nothing came at all: a registry that's down for every package isn't up for a slower pass either -
+        // it only waited out the timeouts once more)
+        let any_came = failed.len() < all.len();
+        if !cut.is_empty() && !any_came {
+            crate::progress::log(&format!("install: no download succeeded ({} failed below HTTP): no slower second pass", cut.len()));
+        }
+        if !cut.is_empty() && any_came {
             regs.reset_cut_off_hosts();
             let again: Vec<&((String, String), String)> = to_fetch.iter().filter(|((n, v), _)| cut.contains(&format!("{n}@{v}"))).collect();
             let slow = rayon::ThreadPoolBuilder::new().num_threads(4.min(regs.network().tarball_concurrency())).build()?;
@@ -2941,6 +2961,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         report.packages_downloaded = to_fetch.len().saturating_sub(download_failures);
         report.bytes_downloaded = bytes.into_inner();
         report.fetch_ms = t1.elapsed().as_millis();
+        crate::progress::log(&format!(
+            "install: downloaded and extracted {} of {} packages ({} bytes, {} failed, {} from the store) in {} ms",
+            report.packages_downloaded,
+            to_fetch.len(),
+            report.bytes_downloaded,
+            download_failures,
+            report.packages_cached,
+            report.fetch_ms
+        ));
         // versions the registry doesn't have (404: a private package of another registry, an unpublished version) -
         // a version a component's dependency graph pins as much as one resolved from a range: reported as packages
         // the registry couldn't resolve, the rest installed without them. Anything else (network, integrity) still
@@ -3578,7 +3607,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 scripts::isolated_location(&pnpm, n)
             }
         };
-        match scripts::run(&nm, &policy, &nodes, &edges, &location) {
+        let t_scripts = Instant::now();
+        let ran = scripts::run(&nm, &policy, &nodes, &edges, &location);
+        crate::progress::log(&format!(
+            "install: dependency install scripts: {} in {} ms",
+            match &ran { Ok(r) => format!("{} built, {} not allowed", r.built.len(), r.ignored.len() + r.warned.len()), Err(e) => format!("failed: {e:#}") },
+            t_scripts.elapsed().as_millis()
+        ));
+        match ran {
             Ok(r) => {
                 report.scripts_built = r.built;
                 report.scripts_ignored = r.ignored;
@@ -3588,6 +3624,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
     report.link_ms = t2.elapsed().as_millis();
+    crate::progress::log(&format!("install: linked in {} ms", report.link_ms));
     // the installed graph, for `bitx why`: packages and their dependencies, what each component uses
     // directly, the root versions, and the workspace's peers
     {
@@ -4098,6 +4135,7 @@ fn write_lock_if_changed(root: &Path, packages: Value) -> Result<bool> {
         return Ok(false);
     }
     crate::workspace::manifest::write_packages(root, &packages)?;
+    crate::progress::log(&format!("install: bit.lock written ({} packages)", packages["resolved"].as_object().map_or(0, |m| m.len())));
     Ok(true)
 }
 
@@ -4219,6 +4257,12 @@ fn manifest_aliases(
 /// `string-width-cjs`, string-width 4): one of them is an npm alias, named before anything is planned by name - else
 /// the plan keeps one of the two (each dependent links one package per name). From the package's manifest: the store's
 /// copy, else the registry's.
+///
+/// Only two different versions count (peer variants of one version - `x@1(react@17)` and `x@1(react@18)` - are never
+/// an alias), and the registry is asked for the packages the store lacks all at once, each name once: asked one at a
+/// time, a registry that answers slowly - or not at all, four timeouts per package - kept an install in "loading
+/// dependency graphs" for over an hour with nothing in the log. One request each: the lookup is a refinement (a
+/// package it can't read is planned without its aliases, as before).
 fn duplicate_name_aliases(
     edges: &BTreeMap<String, BTreeSet<String>>,
     integrity: &BTreeMap<String, String>,
@@ -4226,34 +4270,65 @@ fn duplicate_name_aliases(
     store: Option<&Store>,
     aliases: &mut HashMap<(String, String), String>,
 ) {
-    let dl = Downloader::new();
+    let t0 = Instant::now();
     let mut done: HashSet<&str> = HashSet::new();
+    // (package base id, its dependencies) to read a manifest for
+    let mut candidates: Vec<(&str, &BTreeSet<String>)> = Vec::new();
     for (id, deps) in edges {
         let base = peers::split_node_id(id).0;
-        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut versions: HashMap<String, HashSet<String>> = HashMap::new();
         for d in deps {
-            if let Some((n, _)) = parse_node_id(d) {
-                *names.entry(n).or_default() += 1;
+            if let Some((n, v)) = parse_node_id(peers::split_node_id(d).0) {
+                versions.entry(n).or_default().insert(v);
             }
         }
-        if !names.values().any(|n| *n > 1) || !done.insert(base) {
+        if !versions.values().any(|v| v.len() > 1) || !done.insert(base) {
             continue;
         }
         if deps.iter().any(|d| aliases.contains_key(&(base.to_string(), peers::split_node_id(d).0.to_string()))) {
             continue;
         }
-        let Some((name, ver)) = parse_node_id(base) else { continue };
-        let from_store = store
+        candidates.push((base, deps));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let from_store = |base: &str| {
+        store
             .zip(integrity.get(base))
             .filter(|(st, i)| st.has(i))
             .and_then(|(st, i)| st.path_for(i).ok())
             .and_then(|d| fs::read(d.join("package.json")).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let manifest = from_store.or_else(|| dl.metadata(regs, &name, false).ok().map(|m| m["versions"][&ver].clone()).filter(|m| m.is_object()));
-        if let Some(m) = manifest {
-            aliases_from_manifest(base, deps, &m, aliases);
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    };
+    let mut manifests: Vec<(&str, &BTreeSet<String>, Option<Value>)> = candidates.iter().map(|(base, deps)| (*base, *deps, from_store(base))).collect();
+    let names: BTreeSet<String> = manifests.iter().filter(|(_, _, m)| m.is_none()).filter_map(|(base, _, _)| parse_node_id(base).map(|(n, _)| n)).collect();
+    let mut failed = 0;
+    if !names.is_empty() {
+        let dl = Downloader::new();
+        let fetched: HashMap<String, Value> = match rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build() {
+            Ok(pool) => pool.install(|| names.par_iter().filter_map(|n| dl.metadata_tries(regs, n, false, 1).ok().map(|m| (n.clone(), m))).collect()),
+            Err(_) => HashMap::new(),
+        };
+        failed = names.len() - fetched.len();
+        for (base, _, m) in manifests.iter_mut().filter(|(_, _, m)| m.is_none()) {
+            if let Some((n, v)) = parse_node_id(base) {
+                *m = fetched.get(&n).map(|meta| meta["versions"][&v].clone()).filter(|m| m.is_object());
+            }
         }
     }
+    for (base, deps, m) in &manifests {
+        if let Some(m) = m {
+            aliases_from_manifest(base, deps, m, aliases);
+        }
+    }
+    crate::progress::log(&format!(
+        "install: npm aliases: {} packages depend on two versions of one name, {} manifests from the registry ({} failed) in {} ms",
+        candidates.len(),
+        names.len(),
+        failed,
+        t0.elapsed().as_millis()
+    ));
 }
 
 /// The npm aliases `manifest` declares, for the dependencies of `base` among `deps`: (base, dependency) → alias. A
