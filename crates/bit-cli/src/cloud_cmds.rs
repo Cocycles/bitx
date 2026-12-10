@@ -352,6 +352,28 @@ pub fn insights_json(ws: &Workspace, names: &[String], include_deps: bool) -> Re
     Ok(out)
 }
 
+/// `bitx deps circular` (legacy DependenciesCircularCmd): the cycles of the component graph, each as the path it
+/// runs (the first component repeated at the end); `--json` the cycles as legacy returns them
+pub fn deps_circular(json_out: bool, include_deps: bool) -> Result<()> {
+    let ws = workspace()?;
+    let results = insights_json(&ws, &[CIRCULAR.to_string()], include_deps)?;
+    let cycles = results.into_iter().next().map(|r| r["data"].clone()).unwrap_or_else(|| json!([]));
+    if json_out {
+        return print_json(&cycles);
+    }
+    let cycles: Vec<Vec<&str>> = cycles.as_array().into_iter().flatten().map(|c| c.as_array().into_iter().flatten().filter_map(Value::as_str).collect()).collect();
+    if cycles.is_empty() {
+        println!("No circular dependencies found");
+        return Ok(());
+    }
+    let st = Style::detect();
+    println!("{}", st.bold(&format!("{} circular {} found", cycles.len(), if cycles.len() == 1 { "dependency" } else { "dependencies" })));
+    for c in cycles {
+        println!("  {}", c.join(" → "));
+    }
+    Ok(())
+}
+
 /// `bitx insights [names...]` (legacy InsightsCmd): `--list` the insights' names, else run them (all by default).
 pub fn insights(names: &[String], list: bool, json_out: bool, include_deps: bool) -> Result<()> {
     if list {

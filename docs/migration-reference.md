@@ -117,7 +117,7 @@ in `check-types`, `test` and `validate`, are accepted.
 | `cloud`, `details`, `local-only`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
 | `completion`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
 | `lane add-readme`, `lane remove-readme`, `lane remove-comp`, `lane eject` | Not yet |
-| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose`, `deps circular` | Not yet |
+| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose` | Not yet |
 | `bit git set-merge-driver` | There's no `.bitmap` merge driver yet |
 | `capsule`, `ui-build`, `preview` | Not needed (bitx says why) |
 

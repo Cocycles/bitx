@@ -48,6 +48,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A command run outside a workspace and outside any git repository (in `/tmp`, say) no longer reads the whole tree
   under it looking for Python projects. A plain `bitx status` in `/tmp` took over two minutes before it said there's
   no workspace. A repository's independent Python projects come from git's list of files; without git there are none.
+- `status` names circular dependencies. A component in a cycle was listed as "issue: <ids>", and the legacy-style
+  view showed a bare "issue". It now reads "circular dependencies with <ids>", and the ISSUES section points to
+  `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a
+  removed main file) also get a description now, legacy's where legacy has one.
+- `bitx deps circular` exists. `status` and a tag blocked by circular dependencies pointed to it, as legacy does, but
+  bitx didn't have it. It lists each cycle as the path it runs (`a → b → a`). `--json` prints the cycles as legacy
+  does, and `--include-deps` includes cycles through components outside the workspace. The multiple-envs issue no
+  longer points to `bit aspect list`, which bitx doesn't have.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its

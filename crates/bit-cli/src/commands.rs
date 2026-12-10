@@ -2544,7 +2544,16 @@ enum DepsCmd {
         #[arg(long, value_name = "workspace.jsonc|package.json")]
         target: Option<String>,
     },
-    /// Any other deps command (get, debug, blame, diagnose, circular, …): an error, bitx doesn't have it yet
+    /// Find circular dependencies in the component graph
+    Circular {
+        /// return the output in JSON format
+        #[arg(short, long)]
+        json: bool,
+        /// include component dependencies that are not in this workspace
+        #[arg(long)]
+        include_deps: bool,
+    },
+    /// Any other deps command (debug, diagnose, …): an error, bitx doesn't have it yet
     #[command(external_subcommand)]
     Other(Vec<OsString>),
 }
@@ -3367,6 +3376,7 @@ impl Cli {
                 DepsCmd::UnsetPeer { id } => crate::component_cmds::deps_peer(&id, None, true),
                 DepsCmd::Usage { dependency, json } => crate::component_cmds::deps_usage(&dependency, json),
                 DepsCmd::Write { target } => crate::component_cmds::deps_write(target.as_deref()),
+                DepsCmd::Circular { json, include_deps } => crate::cloud_cmds::deps_circular(json, include_deps),
                 DepsCmd::Other(args) => bail!("bitx doesn't have \"deps {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             },
             Cmd::Aspect(cmd) => match cmd {
