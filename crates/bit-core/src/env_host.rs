@@ -94,7 +94,7 @@ fn finish(mut p: Proc) {
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = p.child.kill();
                 if let Ok(status) = p.child.wait() {
-                    crate::progress::log("env host: didn't end within 5 s of its input closing: killed");
+                    crate::progress::log_file("env host: didn't end within 5 s of its input closing: killed");
                     p.tracked.finish(&status);
                 }
                 break;
@@ -126,6 +126,7 @@ fn spawn() -> Result<Proc> {
     cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     let mut child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
     let tracked = crate::diag::proc::track(&cmd, child.id());
+    crate::progress::debug(&format!("env host: {} (pid {})", node.display(), child.id()));
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
     Ok(Proc { child, script, stdin, stdout, next_id: 0, tracked })

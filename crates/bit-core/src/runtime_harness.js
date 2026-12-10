@@ -180,6 +180,8 @@ const logLine = (() => {
     } catch {}
   };
 })();
+// (Node's version in bitx's log, from a process bitx runs anyway: bitx never starts one just to ask)
+logLine(`node ${process.version} (${process.execPath})`);
 
 /** A failed aspect load makes Bit recompile the aspect and its env's whole graph with its own compiler,
  * overwriting bitx's output: bitx compiled the workspace already. */

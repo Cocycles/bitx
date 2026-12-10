@@ -186,18 +186,6 @@ pub fn long_running(command: &str) -> bool {
 pub fn heartbeat() {
     HEARTBEAT.store(true, Ordering::Relaxed);
     watch();
-    // Node's version, off the command's path (a heartbeat command can spare the thread; a quick one never asks)
-    std::thread::Builder::new()
-        .name("bitx-node-version".into())
-        .spawn(|| {
-            if let Some(node) = crate::platform::which("node") {
-                let out = std::process::Command::new(&node).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
-                if let Ok(o) = out.as_ref().map_err(|_| ()).and_then(|o| if o.status.success() { Ok(o) } else { Err(()) }) {
-                    progress::log_file(&format!("node {} ({})", String::from_utf8_lossy(&o.stdout).trim(), node.display()));
-                }
-            }
-        })
-        .ok();
 }
 
 /// No more heartbeat lines: a long-lived command (start, watch) past its startup.
