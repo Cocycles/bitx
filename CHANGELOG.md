@@ -23,8 +23,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   of lines.
 - `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
   (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
-  the running bitx and Node processes with their ages, bitx's lock files and their holders, and the disk space left.
-  Secrets are masked and no source file is included. `doctor`'s other flags (`--save`, `--archive`) are unchanged.
+  the running bitx processes and what they started (and the workspace's Node processes) with their ages, bitx's lock
+  files and their holders, and the disk space left. Of the environment, only bitx's own switches show their values;
+  other variables bitx reads are listed by name. Secrets are masked (a configured registry's path and every URL's
+  query too) and no source file is included. `doctor`'s other flags (`--save`, `--archive`) are unchanged.
 
 ### Changed
 
