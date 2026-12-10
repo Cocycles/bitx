@@ -190,6 +190,37 @@ fn an_interrupted_or_terminated_bitx_run_stops_what_the_app_forked() {
     }
 }
 
+/// An app whose startup blocks Node's event loop (a heavy app's synchronous startup work): its SIGTERM handler and
+/// its parent watchdog never run, so a SIGTERM to bitx used to leave it running, reparented. bitx stops its whole
+/// process group, and kills what's still there after a grace period.
+#[cfg(unix)]
+#[test]
+fn a_terminated_bitx_run_stops_an_app_whose_startup_blocks() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = Helper::new();
+    stand_in_bit(&h);
+    h.write(
+        "node_modules/@teambit/bit/dist/load-bit.js",
+        r#"const { fork } = require('child_process');
+const path = require('path');
+exports.loadBit = async (ws) => {
+  const server = fork(path.join(__dirname, 'server.js'));
+  require('fs').writeFileSync(path.join(ws, 'pids.txt'), `${process.pid} ${server.pid}`);
+  for (;;) {}
+};
+"#,
+    );
+    let (mut bitx, pids) = started_run(&h);
+    let started = Instant::now();
+    kill("-TERM", bitx.id());
+    let _ = bitx.wait();
+    assert!(started.elapsed() < Duration::from_secs(8), "bitx took {:?} to stop", started.elapsed());
+    let left = left_running(&pids);
+    assert!(left.is_empty(), "still running after kill -TERM of bitx: {left:?} (app, server: {pids:?})");
+}
+
 /// The app's plugin fails to load (its compiled app file requires a file that isn't there): Bit only logs it and keeps
 /// the app unregistered, and remembers the failure. `bitx run` shows the real error, with a hint to compile, rather than
 /// "isn't registered".

@@ -48,6 +48,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A command run outside a workspace and outside any git repository (in `/tmp`, say) no longer reads the whole tree
   under it looking for Python projects. A plain `bitx status` in `/tmp` took over two minutes before it said there's
   no workspace. A repository's independent Python projects come from git's list of files; without git there are none.
+- Stopping `bitx run` no longer leaves the app running. An app whose startup blocks Node's event loop (a large app's
+  synchronous startup work) never ran its SIGTERM handler or its parent watchdog, so a Ctrl-C or `kill` to bitx left
+  it running on its own. The app now runs in a process group of its own, and bitx stops the whole group: SIGTERM
+  first, so the app's exit hooks run, then SIGKILL for whatever is still there 3 seconds later. A package-script app,
+  `bitx start`'s dev servers and the env host are stopped the same way. On Windows they're in a job object that
+  ends with bitx. The app's stdin is closed, since a process outside the terminal's foreground group can't read it.
 - `status` names circular dependencies. A component in a cycle was listed as "issue: <ids>", and the legacy-style
   view showed a bare "issue". It now reads "circular dependencies with <ids>", and the ISSUES section points to
   `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a

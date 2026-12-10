@@ -66,11 +66,15 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
         cmd.env("PATH", std::env::join_paths(paths)?);
     }
     // stopped with bitx, however bitx ends: a plain `kill` reaches bitx alone and used to leave the app serving on
-    // its own, its port taken (see `children`)
+    // its own, its port taken. Its whole tree, killed if it doesn't exit within a grace period: an app whose startup
+    // blocks Node's event loop never runs its SIGTERM handler, and was left running (see `children`). In a group of
+    // its own it can't read the terminal: no stdin.
+    crate::children::own_tree(&mut cmd);
+    cmd.stdin(std::process::Stdio::null());
     let status = cmd.spawn().with_context(|| format!("starting {}", node.display())).and_then(|mut child| {
-        crate::children::register(child.id());
+        crate::children::register_tree(&child);
         let status = child.wait();
-        crate::children::unregister(child.id());
+        crate::children::unregister_tree(child.id());
         Ok(status?)
     });
     let _ = std::fs::remove_file(&script);
@@ -103,10 +107,13 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
         if let Some(p) = port {
             cmd.env("PORT", p.to_string());
         }
+        // (the shell and what it starts, stopped together: a shell doesn't pass a SIGTERM on to its dev server)
+        crate::children::own_tree(&mut cmd);
+        cmd.stdin(std::process::Stdio::null());
         let status = cmd.spawn().with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
-            crate::children::register(child.id());
+            crate::children::register_tree(&child);
             let status = child.wait();
-            crate::children::unregister(child.id());
+            crate::children::unregister_tree(child.id());
             Ok(status?)
         })?;
         if !status.success() {

@@ -73,13 +73,19 @@ impl EnvHost {
                 Ok(l) if l.starts_with("{\"alive\":") => continue,
                 Ok(l) => break l,
                 Err(RecvTimeoutError::Disconnected) => {
-                    *guard = None;
+                    if let Some(mut p) = guard.take() {
+                        // (what it started goes too)
+                        crate::children::kill_tree(&mut p.child);
+                        let _ = p.child.wait();
+                        crate::children::unregister_tree(p.child.id());
+                    }
                     return Err(anyhow!("the env host exited"));
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(mut p) = guard.take() {
-                        let _ = p.child.kill();
+                        crate::children::kill_tree(&mut p.child);
                         let _ = p.child.wait();
+                        crate::children::unregister_tree(p.child.id());
                         let _ = std::fs::remove_file(&p.script);
                         crate::children::unregister_temp_file(&p.script);
                     }
@@ -129,13 +135,14 @@ fn finish(mut p: Proc) {
         match p.child.try_wait() {
             Ok(Some(_)) | Err(_) => break,
             Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = p.child.kill();
+                crate::children::kill_tree(&mut p.child);
                 let _ = p.child.wait();
                 break;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     }
+    crate::children::unregister_tree(p.child.id());
     let _ = std::fs::remove_file(&p.script);
     crate::children::unregister_temp_file(&p.script);
 }
@@ -158,7 +165,10 @@ fn spawn(heartbeat: Duration) -> Result<Proc> {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
     cmd.env("BITX_ENV_HOST_HEARTBEAT_MS", heartbeat.as_millis().to_string()).arg(&script);
+    // (its own process group, stopped with bitx however bitx ends - what the env's code started too)
+    crate::children::own_tree(&mut cmd);
     let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().with_context(|| format!("starting {}", node.display()))?;
+    crate::children::register_tree(&child);
     Ok(start(child, script))
 }
 

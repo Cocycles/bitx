@@ -103,6 +103,8 @@ mod win_ctrl {
             eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next {} export records it. Ctrl-C again to leave anyway", bit_core::program::name());
             return 1; // handled: keep running
         }
+        // (its apps and dev servers got the Ctrl-C too: a moment for their exit hooks, before the job ends them with bitx)
+        bit_core::children::wait_for_contained();
         0 // the default: end the process
     }
     pub fn install() {
