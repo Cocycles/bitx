@@ -1471,9 +1471,10 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                             m.shift_remove(ik);
                         }
                     }
-                    // (a package restored while its version records its deletion: derived on every load, as is
-                    // a deletion)
-                    if !absent.contains(e.root_dir()) {
+                    // (a package restored while its version records its deletion: derived on every load on a lane,
+                    // as is a deletion; on main it's one added back after its deletion was released - status synced
+                    // it with its scope's head, the deletion - and bit.lock keeps it until a tag records it)
+                    if !absent.contains(e.root_dir()) && bitmap.lane.as_ref().is_some_and(|l| l["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main")) {
                         for (dk, dv) in recovered_config().as_object().into_iter().flatten() {
                             if m.get(dk) == Some(dv) {
                                 m.shift_remove(dk);

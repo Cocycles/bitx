@@ -139,27 +139,48 @@ pub struct TagPreview {
     /// the version bumped from (None: never tagged)
     pub from: Option<String>,
     pub to: Option<String>,
+    /// the version records the component's deletion
+    pub deleted: bool,
+}
+
+/// What a [`TagPreview`] is asked for: an API verdict (`api::bump`: its release type, read below 1.0 as the tag
+/// reads it), a release type the tag applies as it is (a commit message's keyword), or a deletion (a patch).
+pub enum PreviewAsk {
+    Api(String),
+    Release(String),
+    Deleted,
 }
 
 /// For each component (id → `api::bump` verdict), what `bitx tag` / `ci merge` with no release type would tag it:
 /// the same release types, versions and below-1.0 reading the tag applies (`TagOpts::release_of`). What the pull
 /// request's comment shows as the bump, so it says what the merge does.
 pub fn api_tag_preview(ws: &Workspace, bumps: &std::collections::BTreeMap<String, &str>) -> std::collections::BTreeMap<String, TagPreview> {
+    tag_preview(ws, &bumps.iter().map(|(id, b)| (id.clone(), PreviewAsk::Api(b.to_string()))).collect())
+}
+
+/// [`api_tag_preview`] for any [`PreviewAsk`]: what a tag on the default branch makes of each component.
+pub fn tag_preview(ws: &Workspace, asks: &std::collections::BTreeMap<String, PreviewAsk>) -> std::collections::BTreeMap<String, TagPreview> {
     let mut out = std::collections::BTreeMap::new();
     let Ok(repo) = Repository::open(&ws.scope_path) else { return out };
     let bases: HashMap<ComponentId, Semver> = match ws.bitmap() {
         Ok(b) if ws.is_manifest_mode() => crate::workspace::manifest_version::bases(&ws.root, &b),
         _ => HashMap::new(),
     };
-    for (id, bump) in bumps {
+    for (id, ask) in asks {
         let cid = ComponentId::parse(id).0;
         let model = ModelComponent::load(&repo, &cid).ok().flatten();
         let base = bases.get(&cid);
         let from = start_version(model.as_ref(), base);
-        let asked = api_release(bump);
-        let release = effective_release(asked, from.as_ref()).to_string();
+        let (asked, release) = match ask {
+            PreviewAsk::Api(bump) => {
+                let asked = api_release(bump);
+                (asked.to_string(), effective_release(asked, from.as_ref()).to_string())
+            }
+            PreviewAsk::Release(r) => (r.clone(), r.clone()),
+            PreviewAsk::Deleted => ("patch".to_string(), "patch".to_string()),
+        };
         let to = version_to_add(model.as_ref(), &cid, &release, None, 1, None, base).ok();
-        out.insert(id.clone(), TagPreview { asked: asked.into(), release, from: from.map(|v| v.to_string()), to });
+        out.insert(id.clone(), TagPreview { asked, release, from: from.map(|v| v.to_string()), to, deleted: matches!(ask, PreviewAsk::Deleted) });
     }
     out
 }
@@ -250,13 +271,31 @@ pub struct SnapReport {
 /// dropped, and the lock written - so the next tag doesn't persist it again and the next release PR carries the
 /// settled lock. Returns the settled components and versions.
 pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, String)>> {
+    if !ws.is_manifest_mode() {
+        return Ok(Vec::new());
+    }
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path)?;
+    let (settled, dropped) = settle_in(&mut bitmap, &repo);
+    if !settled.is_empty() || !dropped.is_empty() {
+        ws.write_bitmap(&bitmap)?;
+    }
+    Ok(settled)
+}
+
+/// Manifest mode: in `bitmap`, each soft tag already released settled - its `nextVersion` (an exact version) is in
+/// the component's model and its Version object is local: it's the entry's version now, its `nextVersion` dropped -
+/// and each deleted package whose version records its deletion left out (released: its scope marks it deleted, so
+/// bit.lock has nothing more to track). What a release pull request's merge leaves behind, the lock not committed
+/// back: status, snap, tag and the CI runs then see the released versions, not changes since the previous ones.
+/// Returns the settled (component, version) and the deletions left out.
+pub(crate) fn settle_in(bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>) {
     let mut settled = Vec::new();
     for e in bitmap.entries.iter_mut().filter(|e| !e.is_new()) {
         let Some(next) = e.next_version().and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from) else { continue };
         let id = e.id();
-        let released = ModelComponent::load(&repo, &id).ok().flatten().is_some_and(|m| m.tags().iter().any(|(t, _)| *t == next));
+        // (the Version too: a version the workspace is on must be loadable - else it'd read as pending import)
+        let released = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.tags().into_iter().find(|(t, _)| *t == next).map(|(_, h)| h)).is_some_and(|h| repo.has(&h));
         if !released {
             continue;
         }
@@ -266,10 +305,18 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
         }
         settled.push((id, next));
     }
-    if !settled.is_empty() {
-        ws.write_bitmap(&bitmap)?;
+    // a deletion released: its version records it (one meant for main from a lane - `removeOnMain` - stays marked)
+    let recorded = |e: &crate::workspace::BitMapEntry| -> bool {
+        if !e.is_soft_removed() || e.is_new() || e.next_version().is_some() || e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removeOnMain"] == true) {
+            return false;
+        }
+        ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).is_some_and(|h| crate::import::head_is_deleted(repo, &h))
+    };
+    let dropped: Vec<ComponentId> = bitmap.entries.iter().filter(|e| recorded(e)).map(|e| e.id()).collect();
+    if !dropped.is_empty() {
+        bitmap.entries.retain(|e| !dropped.contains(&e.id()));
     }
-    Ok(settled)
+    (settled, dropped)
 }
 
 pub fn snap(ws: &Workspace, message: &str, only: &[String]) -> Result<SnapReport> {
@@ -338,20 +385,35 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
 /// [`settle_released_soft_tags`], after fetching the objects of each component whose soft tag's exact version
 /// the local scope doesn't have (with a remote; the fetch failing settles what's local).
 pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) -> Result<Vec<(ComponentId, String)>> {
-    let bitmap = ws.bitmap()?;
-    let repo = Repository::open(&ws.scope_path)?;
-    let pending: Vec<String> = bitmap
-        .entries
-        .iter()
-        .filter(|e| !e.is_new())
-        .filter_map(|e| Some((e.id(), e.next_version()?["version"].as_str().filter(|v| Semver::parse(v).is_some())?.to_string())))
-        .filter(|(id, v)| !id.scope.is_empty() && !ModelComponent::load(&repo, id).ok().flatten().is_some_and(|m| m.tags().iter().any(|(t, _)| t == v)))
-        .map(|(id, _)| id.to_string())
-        .collect();
-    if let Some(remote) = remote.filter(|_| !pending.is_empty()) {
-        let opts = crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
-        if let Err(e) = crate::import::import(ws, remote, &pending, &opts) {
-            crate::progress::log(&format!("tag: looking up whether the soft tags of {} are released: {e:#}", pending.join(", ")));
+    if !ws.is_manifest_mode() {
+        return Ok(Vec::new());
+    }
+    let soft = |ws: &Workspace| -> Result<Vec<(ComponentId, String)>> {
+        Ok(ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty()).filter_map(|e| Some((e.id(), e.next_version()?["version"].as_str().filter(|v| Semver::parse(v).is_some())?.to_string()))).collect())
+    };
+    // what the local scope has of the soft tag's version: (the model has the tag, its Version object is local)
+    let local = |repo: &Repository, id: &ComponentId, v: &str| -> (bool, bool) {
+        match ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.tags().into_iter().find(|(t, _)| t == v).map(|(_, h)| h)) {
+            Some(h) => (true, repo.has(&h)),
+            None => (false, false),
+        }
+    };
+    if let Some(remote) = remote {
+        let opts = || crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
+        // the models without the tag (it may be released since), then the Version objects of the released ones
+        let repo = Repository::open(&ws.scope_path)?;
+        let models: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| !local(&repo, id, v).0).map(|(id, _)| id.to_string()).collect();
+        if !models.is_empty() {
+            if let Err(e) = crate::import::import(ws, remote, &models, &opts()) {
+                crate::progress::log(&format!("tag: looking up whether the soft tags of {} are released: {e:#}", models.join(", ")));
+            }
+        }
+        let repo = Repository::open(&ws.scope_path)?;
+        let versions: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| local(&repo, id, v) == (true, false)).map(|(id, v)| format!("{id}@{v}")).collect();
+        if !versions.is_empty() {
+            if let Err(e) = crate::import::import(ws, remote, &versions, &opts()) {
+                crate::progress::log(&format!("tag: fetching the released versions {}: {e:#}", versions.join(", ")));
+            }
         }
     }
     settle_released_soft_tags(ws)
@@ -649,7 +711,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 previous_version = be.version().to_string();
                 be.value["nextVersion"] = nv.clone();
             }
-            soft.push(Snapped { id: s.id.clone(), hash: String::new(), tag: Some(version), previous: String::new(), previous_version, files_changed: s.file_changes.len(), auto: !explicit_one, removed: false });
+            soft.push(Snapped { id: s.id.clone(), hash: String::new(), tag: Some(version), previous: String::new(), previous_version, files_changed: s.file_changes.len(), auto: !explicit_one, removed: s.pending_delete });
         }
         ws.write_bitmap(&bitmap)?;
         // manifest mode: the versions written where the packages declare theirs (and the pins on them), as the tag

@@ -209,6 +209,73 @@ struct Summary {
     fail_on: FailOn,
     /// `ci run`: how the branch's lane was brought in step with the branch (created, on top, reset, ...)
     lane_sync: Option<LaneSync>,
+    /// a pull request's run: what merging it releases, as the merge will see it - the report's bumps say only that
+    merge_preview: Option<MergePreview>,
+}
+
+/// What merging a pull request releases, read from its checkout before its lane changes anything: the components a
+/// tag on the default branch would find changed or deleted, and the bump the branch's commit messages ask for.
+#[derive(Default)]
+struct MergePreview {
+    /// new or modified: tagged by the merge
+    changed: std::collections::BTreeSet<String>,
+    /// deleted: the merge's tag records the deletion
+    deleted: std::collections::BTreeSet<String>,
+    /// the bump a BIT-BUMP keyword (or conventional commit) asks for, and where it is: every changed component's
+    /// bump (on merge; the release pull request bumps by API change)
+    keyword: Option<Keyword>,
+    /// the default branch releases through the release pull request: the bumps are that pull request's
+    release_pr: bool,
+}
+
+/// A bump keyword the merge may read, and where it is. The merge reads its merged commit's message (first-parent
+/// history): a merge commit's carries the pull request's title (`Merge pull request #N …` and the title), a squash's
+/// the title and the branch's commit messages, a rebase lands the branch's commits themselves - so a keyword in the
+/// title applies with merge commits and squashes, one only in a branch commit with squashes and rebases.
+#[derive(Clone)]
+struct Keyword {
+    bump: &'static str,
+    /// the pull request's title has it (else the commit `sha`)
+    in_title: bool,
+    sha: String,
+}
+
+impl Keyword {
+    /// The report's footnote: where the keyword is, and with which merges the merge reads it.
+    fn note(&self) -> String {
+        if self.in_title {
+            format!("the pull request's title asks for a {b} bump: every changed unit bumped {b} (a merge commit's or a squash's message carries the title)", b = self.bump)
+        } else {
+            format!("commit `{}` asks for a {b} bump: every changed unit bumped {b} with a squash or rebase merge (a merge commit's message carries only the pull request's title)", self.sha, b = self.bump)
+        }
+    }
+}
+
+impl MergePreview {
+    /// From the pull request's checkout (on the default branch's versions) and its status: the changed and deleted
+    /// components, and the keyword of its title and of the branch's commits since `base` (the title's when both
+    /// ask, unless a commit asks for more).
+    fn read(ws: &Workspace, st: &bit_core::status::StatusReport, base: Option<&str>, title: Option<&str>, release_pr: bool) -> Self {
+        let changed = st.components.iter().filter(|c| (c.is_new && !c.is_invalid()) || (c.is_modified() && !c.pending_delete)).map(|c| c.id.to_string()).collect();
+        let deleted = st.components.iter().filter(|c| c.pending_delete).map(|c| c.id.to_string()).collect();
+        let keyword = if release_pr {
+            None
+        } else {
+            let cfg = ci_config(ws);
+            let mut best: Option<Keyword> = title.and_then(|t| bump_in_message(&cfg, t)).map(|(bump, _)| Keyword { bump, in_title: true, sha: String::new() });
+            let log = base.and_then(|b| git(&["log", "--format=%H%x1f%B%x1e", &format!("{b}..HEAD")]).ok()).unwrap_or_default();
+            for rec in log.split('\u{1e}') {
+                let Some((sha, message)) = rec.trim_start_matches('\n').split_once('\u{1f}') else { continue };
+                if let Some((bump, _)) = bump_in_message(&cfg, message) {
+                    if best.as_ref().is_none_or(|b| bump_rank(bump) > bump_rank(b.bump)) {
+                        best = Some(Keyword { bump, in_title: false, sha: sha.trim().chars().take(7).collect() });
+                    }
+                }
+            }
+            best
+        };
+        MergePreview { changed, deleted, keyword, release_pr }
+    }
 }
 
 /// How a `ci run` brought the branch's lane in step with the branch, for its summary and the pull request's report.
@@ -291,6 +358,7 @@ impl Summary {
             api_sites: Vec::new(),
             fail_on: FailOn::default(),
             lane_sync: None,
+            merge_preview: None,
         }
     }
 
@@ -309,6 +377,11 @@ impl Summary {
                     let offline = std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") || bit_core::remote::GlobalConfig::load().token().is_none();
                     match bit_core::impact::impact_base(ws, &commit, None, offline) {
                         Ok(mut impact) => {
+                            // only what merging releases: a component the merge doesn't tag (moved, or changed back) has
+                            // no API change to report, and a deleted one is reported as its deletion
+                            if let Some(p) = &self.merge_preview {
+                                impact.api_changes.retain(|id, _| p.changed.contains(id));
+                            }
                             self.api = impact
                                 .api_changes
                                 .iter()
@@ -1099,7 +1172,7 @@ pub(crate) fn missing_bitmap_objects() -> Result<Vec<String>> {
 
 /// The workspace status, printed; an error when it has snap/tag blockers (`strict`: any issue or warning). In a
 /// `bitx ci run`, the dependencies are installed first (once).
-fn verify_status(st: &Style, strict: bool) -> Result<()> {
+fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusReport> {
     if IMPORT_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
         // a fresh runner's scope lacks the objects of the versions .bitmap names (exported by an earlier run): status
         // would report them as pending import. Fetched first, as legacy's install imports what .bitmap is ahead of
@@ -1125,7 +1198,7 @@ fn verify_status(st: &Style, strict: bool) -> Result<()> {
         bail!("Workspace status verification failed");
     }
     println!(" {} {}", st.green("✓"), "workspace status is correct");
-    Ok(())
+    Ok(report)
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -1236,6 +1309,10 @@ pub struct PrOptions {
     /// a lane not on the remote is re-created under this hash: its change request's (bit.cloud binds a change
     /// request to its lane's hash), so a reopened pull request's change request gets its lane back
     pub recreate_hash: Option<String>,
+    /// `ci run --release-mode`: how the default branch releases, for the report's bumps (None: the workspace's)
+    pub release_mode: Option<ReleaseMode>,
+    /// the pull request's title (`ci run` of a pull request event): a bump keyword in it is the merge commit's
+    pub pull_title: Option<String>,
 }
 
 /// `ci pr`: the run, then - on a failure after it started changing the workspace - its rollback, and the summary.
@@ -1345,16 +1422,48 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
     let git = git_context(st, GitEvent::Pr, false);
     sum.set_git(git.clone());
     sum.phase("status");
-    verify_status(st, opts.strict)?;
+    let verified = verify_status(st, opts.strict)?;
     // the components' latest objects (nothing written)
     sum.phase("import");
     section(st, "📥 Importing");
     import_current_objects()?;
+    // whether the status above may be out of date: soft tags settled, released packages imported, objects it lacked
+    let mut stale = verified.components.iter().any(|c| c.import_pending);
+    // manifest mode: soft tags a release pull request's merge released (bit.lock isn't committed back) are the
+    // current versions - else the branch's lane would snap every released component again, and its deletions
+    if !opts.dry_run && ws()?.is_manifest_mode() {
+        // packages released before that bit.lock doesn't track (one added back after its deletion, a fresh repo of
+        // released packages): their scope's versions, as the merge reads them - so the lane snaps what it will tag
+        stale |= !bit_core::impact::import_untagged_releases(&ws()?, &Remote::new()).is_empty();
+        let settled = bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
+        stale |= !settled.is_empty();
+        if !settled.is_empty() {
+            note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    // what merging the pull request releases, read before the lane changes the workspace (a pull request only: a
+    // `ci pr` outside one has no merge to preview)
+    if let Some(base) = git.as_ref().and_then(|g| g.base_branch.clone()) {
+        let w = ws()?;
+        let release_pr = release::mode(&w, opts.release_mode).ok() == Some(ReleaseMode::Pr);
+        // (the status verify read, unless the import or the settle changed what it would say)
+        let fresh;
+        let report = if stale {
+            fresh = bit_core::status::status(&w);
+            fresh.as_ref().ok()
+        } else {
+            Some(&verified)
+        };
+        match report {
+            Some(r) => sum.merge_preview = Some(MergePreview::read(&w, r, pull_request_base(&w.root, &base).as_deref(), opts.pull_title.as_deref(), release_pr)),
+            None => println!(" {} what merging releases couldn't be read: the report's bumps are each component's API change", st.yellow("⚠")),
+        }
+    }
     // from here the run changes the workspace: a failure puts it back
     let guard = guard.insert(Rollback::capture(&ws()?)?);
     sum.phase("lane");
     section(st, "🔄 Lane Management");
-    let opts = &PrOptions { build, skip_tasks: None, message: None, lane: None, impact_repos: Vec::new(), mirror: opts.mirror.clone(), recreate_hash: opts.recreate_hash.clone(), ..*opts };
+    let opts = &PrOptions { build, skip_tasks: None, message: None, lane: None, impact_repos: Vec::new(), mirror: opts.mirror.clone(), recreate_hash: opts.recreate_hash.clone(), release_mode: opts.release_mode, pull_title: opts.pull_title.clone(), ..*opts };
     if let Some(target) = &opts.mirror {
         pr_mirroring_lane(st, &lane, target, &message, opts, original.as_ref(), git.as_ref(), sum, guard)?;
     } else if opts.keep_lane {

@@ -6,6 +6,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Changed
+
+- The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
+  (`bitx ci init --release-mode pr`, manifest mode only); every workspace, manifest mode included, releases on merge by
+  default. A CI file that already has `--release-mode pr` keeps it when `ci init` runs again (and `ci init --check`
+  doesn't report it), `--release-mode on-merge` takes it out, and the templates' comments and `ci init`'s next steps
+  say so. The CI templates are version 5 (their comments changed): `ci init` upgrades an unedited v4 block, and
+  `ci init --check` reports it as outdated, still working.
+
 ### Fixed
 
 - A component set to another version of an env than the rest of the workspace (`bitx env set x env@<older>` and
@@ -29,6 +38,38 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`bitx version --build`: the version plus the commit it was built from), not on the version alone. A build from
   main before a release bumps the version shared the published release's cache key, so it never saved its own
   runtime and fetched it again on every run. `bitx version --json` and `--verbose` show the build too.
+- Release pull request: after a release, every later pull request snapped the released components again (and the
+  released deletions), and `status` showed them modified. bit.lock keeps the released versions as soft tags (nothing
+  is committed back), and only `ci merge`, the release run and `tag` settled them. A soft tag whose version the
+  scope has (its Version object local) is now the current version wherever the workspace is read (status, snap,
+  impact, the CI runs), and bit.lock is written settled; a pull request's run fetches the released versions first.
+  `tag --soft` right after settling no longer stops with "your workspace has outdated objects": a soft tag settles
+  only once its Version object is fetched too.
+- Release pull request: a deletion alone was never released. The release run's pending list left deletions out, so a
+  merge that only deleted a package said "nothing to release" and the package stayed live until an unrelated change
+  opened a release pull request, which listed it as `0.0.2 → 0.0.3 · patch` with no word of the deletion. A deletion
+  now opens or updates the release pull request, listed as `🗑️ deleted` (and `(deleted)` in its title), a patch
+  as a merge on release tags it. Once released, bit.lock drops the deleted package's entry (it kept it before).
+- In a `.bitmap` workspace, `bitx delete` made the pull request's CI fail: `ci verify` (and `build -u`, `test -u`)
+  still built and tested the soft-removed component, whose capsule had no files, so the env's preview of the others
+  failed with "Can't resolve …/dist/index.js". They now take the workspace's components as legacy does, deleted ones
+  left out. Nothing else changes for a `.bitmap` workspace.
+- `status` said "clean — nothing to tag or export" with a component deleted (`bitx delete`, a package removed in
+  manifest mode, in CI's status view), a snap or soft tag still to tag, a component deleted on its remote, or one
+  unavailable on main. Each now counts in the summary, and deletions are listed under legacy's heading,
+  "soft-removed components locally", with what records them (`bitx tag` / `bitx snap`).
+- A pull request's report now says what merging it does. A moved component (nothing to tag) no longer shows API
+  changes and a minor bump next to "Nothing to snap"; a component the merge doesn't release gets no bump; a
+  BIT-BUMP keyword (or conventional commit, when configured) in the branch's commits is every changed component's
+  bump, as the merge applies it (the report says which commit); a deletion is shown as one (`🗑️ 1 deleted`, a
+  patch) instead of a breaking API change with a minor or major bump. A deletion is one to review: the check is
+  neutral, and fails only with `--fail-on review`. A keyword in the pull request's title is read too (a merge
+  commit's message carries the title), and one only in a branch commit is said to apply with squash and rebase
+  merges. In release-PR mode the Bump column says it's what the next release pull request tags.
+- The release pull request, pushed with the job's token, got no checks (GitHub starts no workflow for a GITHUB_TOKEN
+  push), so with "bitx" a required check, as `ci init` suggests, it could never be merged. The run that pushes it now
+  posts its "bitx" status on its commit (a check run on GitHub, a commit status elsewhere): the commit is the
+  default branch's head with only the versions written, each change in it already checked on its own pull request.
 
 ## [0.1.0-alpha.19] - 2026-12-09
 

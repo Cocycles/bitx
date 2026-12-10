@@ -639,9 +639,40 @@ pub fn parse_fail_on(s: &str) -> std::result::Result<FailOn, String> {
     }
 }
 
-/// The worst API change the run measured.
+/// The worst API change the run measured. A deletion the merge records is one to review (its consumers lose it), at
+/// most: the check is neutral, as before deletions were reported - only `--fail-on review` fails on it.
 fn api_level(sum: &Summary) -> Level {
-    sum.impact.as_ref().map(imd::level).unwrap_or(Level::None)
+    let level = sum.impact.as_ref().map(imd::level).unwrap_or(Level::None);
+    if sum.merge_preview.as_ref().is_some_and(|p| !p.deleted.is_empty()) && level < Level::Review {
+        return Level::Review;
+    }
+    level
+}
+
+/// The Bump column's previews: what the merge tags of each component with API changes - only those the merge
+/// releases, by the branch's commit keyword when it has one (the merge applies it to every component), else by the
+/// API change - and its deletions, as patches recording them. Without a merge preview (not a pull request's run):
+/// each component's API change.
+fn bump_previews(sum: &Summary, w: &Workspace, i: &bit_core::impact::Impact) -> std::collections::BTreeMap<String, bit_core::snap::TagPreview> {
+    let Some(p) = &sum.merge_preview else { return imd::tag_previews(w, i) };
+    let mut asks = std::collections::BTreeMap::new();
+    for (id, c) in i.api_changes.iter().filter(|(id, c)| !c.is_empty() && p.changed.contains(*id)) {
+        let ask = match &p.keyword {
+            Some(kw) => bit_core::snap::PreviewAsk::Release(kw.bump.to_string()),
+            None => bit_core::snap::PreviewAsk::Api(bit_core::api::bump(c).to_string()),
+        };
+        asks.insert(id.clone(), ask);
+    }
+    for id in &p.deleted {
+        asks.insert(id.clone(), bit_core::snap::PreviewAsk::Deleted);
+    }
+    bit_core::snap::tag_preview(w, &asks)
+}
+
+/// The deletions merging records, for the heading: `🗑️ 1 deleted`.
+fn deleted_headline(sum: &Summary) -> Option<String> {
+    let n = sum.merge_preview.as_ref().map(|p| p.deleted.len()).filter(|n| *n > 0)?;
+    Some(format!("🗑️ {n} deleted"))
 }
 
 /// The check run's conclusion (None: in progress): a failed run or build, then the API policy, then a build still
@@ -692,7 +723,14 @@ fn build_headline(sum: &Summary, b: &Build) -> String {
 /// The comment's heading after `Bit · `: what the change does to the API, and its build - a failure first.
 fn heading(sum: &Summary, b: &Build, run_error: Option<&str>) -> String {
     // (its bump what merging tags, as the Bump column says)
-    let api = sum.impact.as_ref().map(|i| imd::headline_with(i, ws().ok().map(|w| imd::tag_previews(&w, i)).as_ref()));
+    let api = sum.impact.as_ref().map(|i| imd::headline_with(i, ws().ok().map(|w| bump_previews(sum, &w, i)).as_ref()));
+    // (a pull request that only deletes: its deletion, not "no public API changes")
+    let only_deletes = sum.impact.as_ref().is_some_and(|i| i.api_changes.is_empty()) && deleted_headline(sum).is_some();
+    let api = match (api, deleted_headline(sum)) {
+        (_, Some(d)) if only_deletes => Some(d),
+        (Some(a), Some(d)) => Some(format!("{a} · {d}")),
+        (a, d) => a.or(d),
+    };
     if run_error.is_some() {
         return [Some(format!("❌ `bitx ci {}` failed", sum.command)), api].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     }
@@ -798,13 +836,31 @@ fn impact_section(sum: &Summary) -> String {
     };
     let w = ws().ok();
     let links = w.as_ref().map(imd::cloud_links);
-    // the Bump column: what merging tags (the same release types, versions and 0.x reading as `ci merge`)
-    let next = w.as_ref().map(|w| imd::tag_previews(w, i));
+    // the Bump column: what merging tags (the same release types, versions and 0.x reading as `ci merge`, the
+    // commit's keyword, only what the merge releases)
+    let next = w.as_ref().map(|w| bump_previews(sum, w, i));
     let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), ..Default::default() };
     let mut md = imd::body(i, &o);
+    // the deletions merging records: a patch each, its scope marking it deleted
+    let deleted: Vec<String> = next.iter().flatten().filter(|(_, p)| p.deleted).map(|(id, p)| {
+        let versions = match (&p.from, &p.to) {
+            (Some(f), Some(t)) => format!(" {f} → {t}"),
+            _ => String::new(),
+        };
+        format!("{}{versions}", imd::code(id))
+    }).collect();
+    if !deleted.is_empty() {
+        md.push_str(&format!("**🗑️ Deleted** (merging records the deletion as a patch; its scope marks it deleted): {}\n\n", deleted.join(", ")));
+    }
     // the changes are since the pull request's base; the merge bumps each unit from its last version
-    if let (Some(base), Some(_)) = (i.base.as_deref(), next.as_ref().filter(|n| !n.is_empty())) {
-        md.push_str(&format!("<sub>API changes since {}; Bump: what merging tags, from each unit's last version.</sub>\n\n", imd::code(base)));
+    let bumps = next.as_ref().is_some_and(|n| n.values().any(|p| !p.deleted));
+    if let (Some(base), true) = (i.base.as_deref(), bumps) {
+        let what = match sum.merge_preview.as_ref() {
+            Some(p) if p.release_pr => "what the next release pull request tags, from each unit's last version".to_string(),
+            Some(MergePreview { keyword: Some(kw), .. }) => format!("what merging tags - {}", kw.note()),
+            _ => "what merging tags, from each unit's last version".to_string(),
+        };
+        md.push_str(&format!("<sub>API changes since {}; Bump: {what}.</sub>\n\n", imd::code(base)));
     }
     if let Some(n) = &sum.impact_note {
         md.push_str(&format!("<sub>⚠️ API changes compared with the components' last versions: {}.</sub>\n\n", imd::text(n)));
