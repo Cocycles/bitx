@@ -45,6 +45,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `install` in a workspace set to an external package manager no longer waits forever for an answer when there's no
   terminal (CI, a script, an agent). A piped answer (`echo y | bitx install`) still counts. With no answer, the
   install fails and says how to switch: answer yes, or remove `externalPackageManager` from workspace.jsonc.
+- A command run outside a workspace and outside any git repository (in `/tmp`, say) no longer reads the whole tree
+  under it looking for Python projects. A plain `bitx status` in `/tmp` took over two minutes before it said there's
+  no workspace. A repository's independent Python projects come from git's list of files; without git there are none.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its
