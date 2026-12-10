@@ -75,22 +75,14 @@ impl EnvHost {
                 Ok(l) if l.starts_with("{\"alive\":") => continue,
                 Ok(l) => break l,
                 Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(mut p) = guard.take() {
-                        // (what it started goes too)
-                        crate::children::kill_tree(&mut p.child);
-                        let _ = p.child.wait();
-                        crate::children::unregister_tree(p.child.id());
+                    if let Some(p) = guard.take() {
+                        stop(p, false);
                     }
                     return Err(anyhow!("the env host exited"));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(mut p) = guard.take() {
-                        crate::children::kill_tree(&mut p.child);
-                        let _ = p.child.wait();
-                        p.tracked.stopped();
-                        crate::children::unregister_tree(p.child.id());
-                        let _ = std::fs::remove_file(&p.script);
-                        crate::children::unregister_temp_file(&p.script);
+                    if let Some(p) = guard.take() {
+                        stop(p, true);
                     }
                     return Err(anyhow!(
                         "the env {}'s code didn't answer its {} request{}: its Node process gave no sign of life for {}s (stuck in the env's code) and was stopped (BITX_ENV_HOST_TIMEOUT sets the limit, in seconds)",
@@ -128,6 +120,18 @@ impl Drop for EnvHost {
             finish(p);
         }
     }
+}
+
+/// The host ended (`killed`: stopped at the idle limit) or gone: it and what it started are killed, its script removed
+fn stop(mut p: Proc, killed: bool) {
+    crate::children::kill_tree(&mut p.child);
+    match p.child.wait() {
+        Ok(status) if !killed => p.tracked.finish(&status),
+        _ => p.tracked.stopped(),
+    }
+    crate::children::unregister_tree(p.child.id());
+    let _ = std::fs::remove_file(&p.script);
+    crate::children::unregister_temp_file(&p.script);
 }
 
 /// Closing stdin ends the host; one that hasn't exited after 5 s is killed.
@@ -283,6 +287,22 @@ mod tests {
         let child = cmd.spawn().unwrap();
         let tracked = crate::diag::proc::track(&cmd, child.id());
         EnvHost { proc: Mutex::new(Some(start(child, path, tracked))), idle: Some(idle) }
+    }
+
+    /// the stand-in's script file
+    fn script_of(host: &EnvHost) -> PathBuf {
+        host.proc.lock().unwrap().as_ref().unwrap().script.clone()
+    }
+
+    /// a host that exits mid-request: the request fails, and its script file goes with it
+    #[test]
+    fn a_host_that_exits_leaves_no_script() {
+        let host = stand_in("read line; exit 3", Duration::from_secs(30));
+        let script = script_of(&host);
+        assert!(script.exists());
+        let e = host.call(serde_json::json!({ "type": "env-compile", "envId": "acme.envs/gone" })).unwrap_err().to_string();
+        assert!(e.contains("exited"), "{e}");
+        assert!(!script.exists(), "{}", script.display());
     }
 
     /// a host that takes a request and never answers, nor says it's alive: stopped at the idle limit, the error
