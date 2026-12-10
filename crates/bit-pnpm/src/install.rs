@@ -34,13 +34,18 @@ use crate::{
 /// with a large stack, like pacquet's CLI (the synchronous install chain is deep).
 pub fn install(options: InstallOptions) -> engine_error::Result<String> {
     pnpm_package_manager::configure_rayon_pool();
-    std::thread::Builder::new()
+    crate::log::begin();
+    let started = std::time::Instant::now();
+    let result = std::thread::Builder::new()
         .name("bitx-pnpm-install".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || run_install_inner(&options, None, EngineMode::Install(None)))
         .map_err(|error| engine_error::Error::from_reason(format!("failed to spawn install thread: {error}")))?
         .join()
-        .map_err(|_| engine_error::Error::from_reason("install worker thread panicked"))?
+        .map_err(|_| engine_error::Error::from_reason("install worker thread panicked"))
+        .and_then(|r| r);
+    crate::log::end(started.elapsed(), result.is_ok());
+    result
 }
 
 /// Which engine operation [`run_install_inner`] performs. Every mode shares
@@ -301,10 +306,10 @@ fn run_install_inner(
             let install = shape.configure(install, options, &mode, pnpmfile_hook, &lockfile_path);
             match mode {
                 EngineMode::Install(_) | EngineMode::PeerIssues(_) => {
-                    install.run::<pnpm_reporter::SilentReporter>().await
+                    install.run::<crate::log::LogReporter>().await
                 }
                 EngineMode::Rebuild(rebuild) => {
-                    install.run_rebuild::<pnpm_reporter::SilentReporter>(rebuild).await
+                    install.run_rebuild::<crate::log::LogReporter>(rebuild).await
                 }
             }
         })

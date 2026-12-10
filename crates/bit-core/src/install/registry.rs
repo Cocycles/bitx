@@ -108,6 +108,11 @@ impl Registries {
             None => (npm_registry(), "npm's default".to_string(), false),
         };
         let scoped_full = npm.scoped_registries();
+        // (a registry's own path may hold a token - Gemfury's - so the log never shows it)
+        crate::diag::redact::register_registry(&default);
+        for (r, _) in scoped_full.values() {
+            crate::diag::redact::register_registry(r);
+        }
         Registries {
             default,
             default_source,

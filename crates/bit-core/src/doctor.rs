@@ -456,7 +456,8 @@ pub fn save(file: &str, results: &[ExamineResult], meta: &Value, ws: Option<&Wor
         ("debug.log", crate::remote::GlobalConfig::legacy_dir().join("logs").join("debug.log")),
     ];
     for (name, path) in logs {
-        if let Ok(log) = std::fs::read(&path) {
+        // (a regular file only: reading a FIFO there would hang)
+        if let Some(log) = path.is_file().then(|| std::fs::read(&path).ok()).flatten() {
             add(&mut tar, name, crate::ripple::strip_ansi(&String::from_utf8_lossy(&log)).as_bytes())?;
         }
     }

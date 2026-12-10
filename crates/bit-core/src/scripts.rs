@@ -90,7 +90,7 @@ pub fn env_scripts(host: &EnvHost, g: &EnvGroup) -> Result<Option<Vec<Script>>> 
 /// A shell command's output (legacy execSync from the workspace root): stdout, or the error's stderr.
 pub fn run_shell(ws: &Workspace, command: &str) -> std::result::Result<String, String> {
     let mut cmd = crate::platform::shell(command);
-    match cmd.current_dir(&ws.root).output() {
+    match crate::diag::proc::output(cmd.current_dir(&ws.root)) {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).into_owned();

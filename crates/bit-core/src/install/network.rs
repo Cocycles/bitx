@@ -345,7 +345,7 @@ fn build_agents(n: &Network) -> Agents {
         // every phase bounded: a registry that stalls mid-response (seen on a body read that never ended) must fail
         // the request, not hang the install
         Some(
-            ureq::Agent::config_builder()
+            crate::diag::http::config_builder()
                 .tls_config(tls.clone())
                 .proxy(proxy)
                 .timeout_global(Some(Duration::from_secs(300)))

@@ -231,13 +231,12 @@ fn commit_of(url: &str, committish: Option<&str>) -> Result<String> {
     if committish.is_some_and(|c| c.starts_with("semver:")) {
         bail!("a git dependency's semver range (#{}) isn't supported yet: pin a tag, branch or commit", committish.unwrap_or_default());
     }
-    let out = Command::new("git")
-        .args(["ls-remote", "--", url])
+    let mut out = Command::new("git");
+    out.args(["ls-remote", "--", url])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .with_context(|| format!("running git ls-remote {url} (is git installed?)"))?;
+        .stdin(std::process::Stdio::null());
+    let out = crate::diag::proc::output(&mut out).with_context(|| format!("running git ls-remote {url} (is git installed?)"))?;
     if !out.status.success() {
         bail!("git ls-remote {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -331,7 +330,9 @@ fn clone_into(url: &str, sha: &str, dest: &Path) -> Result<()> {
     // (Windows: and a repository's own deep paths past it too)
     let long_paths: &[&str] = if cfg!(windows) { &["-c", "core.longpaths=true"] } else { &[] };
     let git = |args: &[&str]| -> Result<()> {
-        let out = Command::new("git").args(long_paths).args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS).stdin(std::process::Stdio::null()).output().context("running git")?;
+        let mut cmd = Command::new("git");
+        cmd.args(long_paths).args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS).stdin(std::process::Stdio::null());
+        let out = crate::diag::proc::output(&mut cmd).context("running git")?;
         if !out.status.success() {
             bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
         }

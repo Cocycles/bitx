@@ -386,7 +386,7 @@ fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, 
     if let Some(g) = node_gyp {
         cmd.env("npm_config_node_gyp", g);
     }
-    let out = cmd.output().with_context(|| format!("running {event} of {name}"))?;
+    let out = crate::diag::proc::output(&mut cmd).with_context(|| format!("running {event} of {name}"))?;
     if !out.status.success() {
         let tail: String = String::from_utf8_lossy(&out.stderr).lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
         anyhow::bail!("exit {}{}", out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()), if tail.is_empty() { String::new() } else { format!(":\n{tail}") });
