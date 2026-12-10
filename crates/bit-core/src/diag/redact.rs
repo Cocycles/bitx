@@ -74,6 +74,10 @@ pub fn text(line: &str) -> String {
 pub fn args(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut mask_next = false;
+    // a `config set <key> <value>`-style command (bitx config set, legacy's global config): its key's value follows it
+    let positionals: Vec<&str> = argv.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+    let config_set = positionals.len() >= 3 && matches!(positionals[0], "config" | "global-config" | "npm-config") && matches!(positionals[1], "set" | "add");
+    let config_key = config_set.then(|| positionals[2]);
     for a in argv {
         if mask_next {
             out.push(MASK.to_string());
@@ -90,8 +94,9 @@ pub fn args(argv: &[String]) -> Vec<String> {
             out.push(format!("-t={MASK}"));
             continue;
         }
-        // a secret-named setting as a positional argument: its value follows (`config set user.token <t>`)
-        if !a.starts_with('-') && secret_setting(a) {
+        // a secret-named setting as a positional argument: its value follows (`config set user.token <t>`) - only a
+        // config command's key, or a setting's exact name (a component id containing "token" is just an id)
+        if !a.starts_with('-') && (config_key == Some(a.as_str()) || exact_secret_setting(a)) && secret_setting(a) {
             out.push(a.clone());
             mask_next = true;
             continue;
@@ -139,6 +144,14 @@ fn secret_setting(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let last = n.rsplit(['.', ':', '/']).next().unwrap_or(&n);
     secret_key(&n) || matches!(last, "key" | "keyfile" | "cert" | "certfile" | "_auth") || last.ends_with("_auth") || last.ends_with("-key") || last.ends_with("_key")
+}
+
+/// A setting's exact name whose value is a credential, as a command line carries one (`user.token`, `_authToken`,
+/// `//registry/:_authToken`): never a component id or a path.
+fn exact_secret_setting(a: &str) -> bool {
+    let n = a.to_ascii_lowercase();
+    matches!(n.as_str(), "user.token" | "token" | "password" | "_auth" | "_authtoken" | "_password" | "authtoken")
+        || (n.starts_with("//") && (n.ends_with(":_authtoken") || n.ends_with(":_auth") || n.ends_with(":_password") || n.ends_with(":certfile") || n.ends_with(":keyfile")))
 }
 
 /// A setting or flag name whose value is a credential.
@@ -224,7 +237,9 @@ pub fn register_registry(url: &str) {
     }
 }
 
-/// `path` on `host`, a configured registry's own segments masked: `/<token>/react` → `/***/react`.
+/// `path` on `host`, a configured registry's own segments that look like credentials masked: Gemfury's
+/// `/<token>/react` → `/***/react`, while Artifactory's `/artifactory/api/npm/npm-remote/react` stays as it is (what
+/// a registry problem is diagnosed by).
 fn registry_path(host: &str, path: &str) -> String {
     let r = REGISTRIES.lock().unwrap_or_else(|p| p.into_inner());
     if r.is_empty() || path.len() < 2 {
@@ -236,12 +251,31 @@ fn registry_path(host: &str, path: &str) -> String {
     for (h, segs) in r.iter() {
         if *h == host && parts.len() > segs.len() && parts[1..=segs.len()].iter().zip(segs).all(|(a, b)| a == b) {
             let mut out: Vec<&str> = vec![""];
-            out.extend(std::iter::repeat_n(MASK, segs.len()));
+            out.extend(parts[1..=segs.len()].iter().map(|p| if looks_like_credential(p) { MASK } else { p }));
             out.extend(&parts[segs.len() + 1..]);
             return out.join("/");
         }
     }
     path.to_string()
+}
+
+/// A path segment that's a credential rather than a word: a token's shape (`npm_…`, `ghp_…`), a secret bitx knows, or
+/// a long random-looking string - 16+ characters of letters and digits mixed, at most one separator, many distinct
+/// characters (`npm-remote`, `api`, `artifactory` and repository names stay).
+pub fn looks_like_credential(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if token_shapes(seg) != seg || env_secrets().iter().any(|s| s == seg) || REGISTERED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|s| s == seg) {
+        return true;
+    }
+    let len = seg.chars().count();
+    let seps = seg.chars().filter(|c| matches!(c, '-' | '_' | '.')).count();
+    let alnum = seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let digits = seg.chars().any(|c| c.is_ascii_digit());
+    let letters = seg.chars().any(|c| c.is_ascii_alphabetic());
+    let distinct = seg.chars().collect::<std::collections::HashSet<_>>().len();
+    len >= 16 && alnum && seps <= 1 && digits && letters && distinct >= 10
 }
 
 /// `Bearer <t>` / `Basic <c>` / `token <t>` after `Authorization` → the scheme kept, the credential masked.
@@ -449,11 +483,16 @@ mod tests {
 
     #[test]
     fn a_configured_registrys_path_is_masked() {
-        register_registry("https://npm.fury.io/FURYTOKEN123/");
-        assert_eq!(text("GET https://npm.fury.io/FURYTOKEN123/react failed"), "GET https://npm.fury.io/***/react failed");
-        assert_eq!(url("https://npm.fury.io/FURYTOKEN123/react/-/react-1.0.0.tgz?x=1"), "https://npm.fury.io/***/react/-/react-1.0.0.tgz");
+        register_registry("https://npm.fury.io/FURYt0ken1234abcd5678/");
+        assert_eq!(text("GET https://npm.fury.io/FURYt0ken1234abcd5678/react failed"), "GET https://npm.fury.io/***/react failed");
+        assert_eq!(url("https://npm.fury.io/FURYt0ken1234abcd5678/react/-/react-1.0.0.tgz?x=1"), "https://npm.fury.io/***/react/-/react-1.0.0.tgz");
         // another host's paths stay
         assert_eq!(text("https://registry.npmjs.org/FURYTOKEN123x"), "https://registry.npmjs.org/FURYTOKEN123x");
+        // a registry's ordinary path words stay: what its problems are diagnosed by
+        register_registry("https://art.example/artifactory/api/npm/npm-remote-2024/");
+        assert_eq!(text("GET https://art.example/artifactory/api/npm/npm-remote-2024/react 404"), "GET https://art.example/artifactory/api/npm/npm-remote-2024/react 404");
+        register_registry("https://pkgs.example/acme/_packaging/feed/npm/registry/");
+        assert_eq!(url("https://pkgs.example/acme/_packaging/feed/npm/registry/react"), "https://pkgs.example/acme/_packaging/feed/npm/registry/react");
     }
 
     #[test]
@@ -474,6 +513,9 @@ mod tests {
         assert_eq!(a(&["config", "set", "proxy.cert", "PEMDATA"]), vec!["config", "set", "proxy.cert", "***"]);
         assert_eq!(a(&["ci", "pr", "-t", "abc123secret"]), vec!["ci", "pr", "-t", "***"]);
         assert_eq!(a(&["config", "set", "user.name", "ran"]), vec!["config", "set", "user.name", "ran"]);
+        // a component id with a secret-like word is an id: what follows it isn't a value
+        assert_eq!(a(&["show", "ui/token-input", "--json"]), vec!["show", "ui/token-input", "--json"]);
+        assert_eq!(a(&["tag", "acme.ui/password-field", "acme.ui/button"]), vec!["tag", "acme.ui/password-field", "acme.ui/button"]);
         assert_eq!(a(&["export", "--token", "abc123secret", "--json"]), vec!["export", "--token", "***", "--json"]);
         assert_eq!(a(&["login", "--auth-token=xyz", "x"]), vec!["login", "--auth-token=***", "x"]);
         assert_eq!(a(&["install", "lodash", "--verbose"]), vec!["install", "lodash", "--verbose"]);
