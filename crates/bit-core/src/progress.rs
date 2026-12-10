@@ -177,7 +177,7 @@ fn write_header(details: &[String]) {
 
 /// A logged line's longest (bytes): longer ones end with `…[N bytes]`.
 pub const MAX_LINE: usize = 4096;
-/// A logged message's longest, before it's redacted (a multi-line backtrace fits).
+/// A logged message's longest, once redacted (a multi-line backtrace fits).
 const MAX_MESSAGE: usize = 64 * 1024;
 
 /// `s` cut to at most `max` bytes (at a char boundary), saying how much was left out.
@@ -272,8 +272,8 @@ pub fn log_file(line: &str) {
     if first {
         write_header(&[]);
     }
-    // (cut before it's redacted: a megabytes-long line costs nothing to log)
-    write_raw(format_line(ms, &crate::diag::redact::text(&clip(line, MAX_MESSAGE))).as_bytes());
+    // (redacted whole, then cut: a cut first could leave a secret's start that no longer matches; redaction is linear)
+    write_raw(format_line(ms, &clip(&crate::diag::redact::text(line), MAX_MESSAGE)).as_bytes());
 }
 
 /// For a child process that logs into this command's lines of `~/.bitx/logs/bitx.log` (Bit's runtime, while `bitx run`
