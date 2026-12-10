@@ -104,13 +104,11 @@ pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Dur
         let out = crate::diag::proc::output(cmd)?;
         return Ok((Some(out.status), out.stdout, out.stderr));
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    // (its own tree: killed whole at the limit, and with bitx when a Ctrl-C or a kill ends bitx meanwhile)
+    crate::children::own_tree(cmd);
     cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = crate::diag::proc::spawn(cmd)?;
+    crate::children::register_tree(&child);
     let tracked = crate::diag::proc::track(cmd, child.id());
     // each pipe read as it comes, into a buffer shared with this thread
     let read = |mut r: Box<dyn Read + Send>| {
@@ -135,19 +133,14 @@ pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Dur
             break Some(st);
         }
         if started.elapsed() >= limit {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            // (Windows: the whole tree - npm → cmd → node - not just the shell)
-            #[cfg(windows)]
-            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-            let _ = child.kill();
+            // (the whole tree - npm → sh → node - not just the shell)
+            crate::children::kill_tree(&mut child);
             let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    crate::children::unregister_tree(child.id());
     // a process the script left running (a daemon it started) can hold the pipes open: what's been read within a
     // moment is the output - the install never waits on it
     let grace = Instant::now();

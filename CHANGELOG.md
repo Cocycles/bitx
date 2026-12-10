@@ -59,11 +59,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A dependency's install script that never finishes (it waits for input, or starts a server) no longer holds
   `install` forever. It gets the same limit as the workspace's own lifecycle scripts: `BITX_LIFECYCLE_TIMEOUT`, 10
   minutes by default. Then it's stopped along with every process it started, and the error names the package and the
-  script. Its stdin is closed, as it already was.
+  script. Its stdin is closed, as it already was. A script still running when bitx is stopped (a Ctrl-C, a `kill`)
+  is stopped with it, and so is a workspace lifecycle script; both used to run on after bitx had gone.
 - Installing Bit's runtime no longer waits on a process left behind by its install. Once the install step exits,
   bitx reads what's left of its output for a moment, then goes on. A daemon started by a dependency's script that
   still held the output pipe used to keep the step waiting until that daemon exited. Each step is also limited to 30
-  minutes (`BITX_RUNTIME_INSTALL_TIMEOUT`).
+  minutes (`BITX_RUNTIME_INSTALL_TIMEOUT`), and a step stopped at that limit is stopped with every process it
+  started.
 - `install` in a workspace set to an external package manager no longer waits forever for an answer when there's no
   terminal (CI, a script, an agent). A piped answer (`echo y | bitx install`) still counts. With no answer, the
   install fails and says how to switch: answer yes, or remove `externalPackageManager` from workspace.jsonc.

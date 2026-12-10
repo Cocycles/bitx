@@ -1000,7 +1000,10 @@ fn runtime_install_timeout() -> std::time::Duration {
 fn run_streaming(cmd: &mut std::process::Command, on_line: &(dyn Fn(&str) + Sync), limit: std::time::Duration) -> Result<(Option<std::process::ExitStatus>, String, String)> {
     use std::io::BufRead;
     use std::time::{Duration, Instant};
+    // (its own tree: what the install starts goes with it at the limit, and with bitx)
+    crate::children::own_tree(cmd);
     let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    crate::children::register_tree(&child);
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     let out_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(child.stdout.is_none()));
@@ -1050,7 +1053,7 @@ fn run_streaming(cmd: &mut std::process::Command, on_line: &(dyn Fn(&str) + Sync
             break Some(st);
         }
         if started.elapsed() >= limit {
-            let _ = child.kill();
+            crate::children::kill_tree(&mut child);
             let _ = child.wait();
             break None;
         }
@@ -1058,6 +1061,7 @@ fn run_streaming(cmd: &mut std::process::Command, on_line: &(dyn Fn(&str) + Sync
             std::thread::sleep(Duration::from_millis(50));
         }
     };
+    crate::children::unregister_tree(child.id());
     // what's left of the output, within a moment
     let grace = Instant::now() + Duration::from_secs(2);
     while !err_done {
@@ -1154,6 +1158,16 @@ mod tests {
         let (status, _, _) = super::run_streaming(&mut cmd, &|_| {}, Duration::from_secs(1)).unwrap();
         assert!(status.is_none());
         assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+        // stopped at the limit with what it started
+        let pid_file = std::env::temp_dir().join(format!("bitx-runtime-step-{}", std::process::id()));
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &format!("sleep 60 & echo $! > '{}'; wait", pid_file.display())]);
+        let (status, _, _) = super::run_streaming(&mut cmd, &|_| {}, Duration::from_secs(1)).unwrap();
+        assert!(status.is_none());
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the step's sleep (pid {pid}) outlived it");
     }
 
     /// Another process holding a runtime project's lock is waited for, not forever: past the limit the wait fails,
