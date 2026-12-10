@@ -1318,7 +1318,7 @@ fn post(st: &Style, gh: &dyn PrHost, sum: &Summary, target: &PullTarget, b: &mut
 
 /// GitHub's REST API for the repository of the CI job: GITHUB_TOKEN, GITHUB_REPOSITORY, GITHUB_API_URL.
 struct GitHub {
-    agent: ureq::Agent,
+    agent: bit_core::platform::HttpAgent,
     api: String,
     repo: String,
     token: String,
@@ -1331,7 +1331,7 @@ impl GitHub {
         let repo = var("GITHUB_REPOSITORY").filter(|r| r.contains('/')).ok_or("not a GitHub Actions job (no GITHUB_REPOSITORY)")?;
         let token = var("GITHUB_TOKEN").ok_or("no GITHUB_TOKEN (add `GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}` to the step's env)")?;
         let api = var("GITHUB_API_URL").unwrap_or_else(|| "https://api.github.com".into()).trim_end_matches('/').to_string();
-        let agent = bit_core::platform::http_config().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
+        let agent = bit_core::platform::http_agent("ci-report", |c| c.timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false));
         Ok(GitHub { agent, api, repo, token })
     }
 

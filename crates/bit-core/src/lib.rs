@@ -70,6 +70,7 @@ pub mod run;
 pub mod progress;
 pub mod why;
 pub mod platform;
+pub mod net;
 pub mod audit;
 pub mod export;
 pub mod show;

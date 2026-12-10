@@ -61,6 +61,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `@babel/types` function the old copy doesn't have, and compiling the component failed with
   `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
   without a lockfile. A missing peer still takes a version the install already has.
+- Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
+  advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
+  `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain
+  suffixes, `*`, and `host:port` entries), `network.ca` / `proxy.ca`, `network.cafile` / `proxy.cafile` (added to
+  the OS's trust store), `network.strict-ssl` / `network.strict_ssl` / `proxy.strict_ssl`, and `network.cert` /
+  `network.key` (`proxy.cert` / `proxy.key`) as a client certificate. They used only the environment's proxy and the
+  OS's trust store, so behind a corporate proxy they couldn't reach a scope where legacy could. Without a proxy in
+  Bit's config, the environment's (`HTTPS_PROXY`, `NO_PROXY`, ...) is still used. Proxy credentials are never printed,
+  and `bitx doctor` lists the settings in effect. Package installs keep npm's precedence.
 - `install` no longer sits for an hour in "loading dependency graphs" when the registry answers slowly or not at
   all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
   npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and

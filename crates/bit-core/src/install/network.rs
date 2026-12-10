@@ -303,30 +303,9 @@ pub fn current() -> Arc<NetworkState> {
 }
 
 pub(crate) fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
-    use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig};
-    let b = TlsConfig::builder();
-    if n.strict_ssl.as_ref().is_some_and(|(s, _)| !s) {
-        return b.disable_verification(true).build();
-    }
-    if n.ca.is_empty() {
-        return b.root_certs(RootCerts::PlatformVerifier).build();
-    }
     // the OS's trust store (and the web's roots, for a system with none) plus the configured certificates
-    let mut certs: Vec<Certificate<'static>> = Vec::new();
-    for c in rustls_native_certs::load_native_certs().certs {
-        certs.push(Certificate::from_der(c.as_ref()).to_owned());
-    }
-    for c in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-        certs.push(Certificate::from_der(c.as_ref()).to_owned());
-    }
-    for (pem, _) in &n.ca {
-        for item in ureq::tls::parse_pem(pem).flatten() {
-            if let PemItem::Certificate(c) = item {
-                certs.push(c);
-            }
-        }
-    }
-    b.root_certs(RootCerts::new_with_certs(&certs)).build()
+    let cas: Vec<&[u8]> = n.ca.iter().map(|(p, _)| p.as_slice()).collect();
+    crate::net::tls_config(n.strict_ssl.as_ref().is_none_or(|(s, _)| *s), &cas, None)
 }
 
 /// How long a registry may take to start answering a request (`BITX_REGISTRY_RESPONSE_TIMEOUT`, seconds; 60): a slow
