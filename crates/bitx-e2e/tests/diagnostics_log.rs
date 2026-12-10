@@ -125,7 +125,7 @@ fn doctor_report_holds_what_a_bug_report_needs_and_no_secret() {
     const BIT_VAR: &str = "planted-bit-var-2222";
     h.write(
         ".npmrc",
-        &format!("registry=https://user:{URL_PASSWORD}@registry.example.test/\n//registry.example.test/:_authToken={NPM_TOKEN}\n//other.example.test/:_auth={BASIC}\n@acme:registry=https://npm.acme.example.test/\n@q:registry=http://127.0.0.1:9/?key={QUERY_KEY}\n@fury:registry=https://npm.fury.io/{FURY_TOKEN}/\n"),
+        &format!("registry=https://user:{URL_PASSWORD}@registry.example.test/\n//registry.example.test/:_authToken={NPM_TOKEN}\n//other.example.test/:_auth={BASIC}\n@acme:registry=https://npm.acme.example.test/\n@q:registry=http://127.0.0.1:9/?key={QUERY_KEY}\n@fury:registry=https://npm.fury.io/{FURY_TOKEN}/\n@art:registry=https://art.example.test/artifactory/api/npm/npm-remote/\n"),
     );
     let env = [("BIT_CLOUD_TOKEN", CLOUD_TOKEN), ("GITHUB_TOKEN", GH_TOKEN), ("npm_config_key", TLS_KEY), ("BIT_SOME_SETTING", BIT_VAR)];
     // commands that saw the secrets: on the command line (a flag, a short flag, a setting's value), in the
@@ -158,6 +158,12 @@ fn doctor_report_holds_what_a_bug_report_needs_and_no_secret() {
         assert!(!all.contains(secret), "the report has {secret}:\n{all}");
         assert!(!log.contains(secret), "bitx.log has {secret}:\n{log}");
     }
+    // a registry's ordinary path words stay (what its problems are diagnosed by); a component id with a secret-like word
+    // doesn't hide what follows it
+    assert!(all.contains("https://art.example.test/artifactory/api/npm/npm-remote/"), "{all}");
+    let _ = h.run_with("show ui/token-input --json", &env);
+    let log = std::fs::read_to_string(log_path(&h)).unwrap_or_default();
+    assert!(log.contains("] bitx show ui/token-input --json (pid"), "{log}");
     // (the variables bitx reads, by name)
     assert!(all.contains("npm_config_key") && all.contains("BIT_SOME_SETTING"), "{all}");
     assert!(!all.contains("SOURCE-CODE-MARKER-4242"), "the report has source code");
@@ -191,4 +197,16 @@ fn a_fifo_in_place_of_the_log_doesnt_hang_a_command() {
     };
     assert!(status.success());
     let _ = std::fs::remove_file(&log);
+}
+
+/// A secret a long stderr line carries where the line is cut: redacted first, so not even its start is left.
+#[test]
+fn a_secret_where_a_long_line_is_cut_is_still_masked() {
+    const SECRET: &str = "planted-straddle-secret-0123456789abcdef";
+    let h = with_postinstall("node -e \"console.error('x'.repeat(1000) + process.env.GITHUB_TOKEN); process.exit(2)\"");
+    let from = log_len(&h);
+    let _ = h.run_with("install", &[("GITHUB_TOKEN", SECRET)]);
+    let log = log_since(&h, from);
+    assert!(log.contains("exit 2 after") && log.contains("xxxxxxxx"), "{log}");
+    assert!(!log.contains("planted-straddle"), "{log}");
 }
