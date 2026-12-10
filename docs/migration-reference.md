@@ -159,7 +159,7 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 **Caching.** Cache `~/.bitx/store`, keyed on `bit.lock`. `node_modules` is linked from the store.
 
 ```yaml
-- uses: actions/cache@v4
+- uses: actions/cache@v6
   with:
     path: ~/.bitx/store
     key: bitx-store-${{ runner.os }}-${{ hashFiles('bit.lock') }}
@@ -188,7 +188,7 @@ prebuilt UI goes to `~/.bitx/store`, which the store cache above holds.)
 ```yaml
 - id: bitx
   run: echo "version=$(bitx --version)" >> "$GITHUB_OUTPUT"
-- uses: actions/cache@v4
+- uses: actions/cache@v6
   with:
     path: ~/.bitx/runtime
     key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}

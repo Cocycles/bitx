@@ -208,6 +208,9 @@ fn ci_verify_and_ci_pr_build_fail_on_the_compile_failure_and_export_nothing() {
     let verify = h.run("ci verify");
     assert!(!verify.ok, "ci verify passed:\n{}", verify.out);
     assert!(verify.out.contains("error TS2322"), "{}", verify.out);
+    // the error names the workspace's file, not the build's capsule
+    assert!(verify.out.contains("comp2/index.js(1,1): error TS2322"), "{}", verify.out);
+    assert!(!verify.out.lines().any(|l| l.contains("/capsules/") && l.contains("error TS2322")), "{}", verify.out);
 
     let r = h.run("ci pr --build");
     assert!(!r.ok, "ci pr --build passed:\n{}", r.out);

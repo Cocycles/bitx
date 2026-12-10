@@ -1841,6 +1841,12 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         }
     }
     println!(" {}", st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    if failed {
+        let labels: Vec<&str> = results.iter().filter(|(_, _, ok, _)| *ok == Some(false)).map(|(l, _, _, _)| l.as_str()).collect();
+        if let Ok(mut last) = LAST_TEST_FAILURE.lock() {
+            *last = Some(tests_failed_message(&labels, &failures));
+        }
+    }
     if ci {
         for a in &failures {
             bit_core::ci_format::annotate(a);
@@ -1849,6 +1855,44 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         bit_core::ci_format::finish("test");
     }
     Ok(!failed)
+}
+
+/// The last `run_tests`' failure, said: what failed, for a report that doesn't show the tests' output.
+static LAST_TEST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The last failed `run_tests`' failed tests (their files, names and assertions; in CI, where they're collected), or
+/// the runners that failed.
+pub fn last_test_failure() -> Option<String> {
+    LAST_TEST_FAILURE.lock().ok().and_then(|l| l.clone())
+}
+
+/// How many failed tests a failure message lists, and how many lines of each one's error.
+const FAILED_TESTS_SHOWN: usize = 10;
+const FAILED_TEST_LINES: usize = 6;
+
+/// Tests failed: the first failed tests, each at its file and line with its error's first lines, and how many more;
+/// without them (outside CI, a runner without results) the runners that failed.
+fn tests_failed_message(labels: &[&str], failures: &[bit_core::ci_format::Annotation]) -> String {
+    let runners = labels.join(", ");
+    // (a runner's failure without its tests' results is no failed test to show)
+    let failures: Vec<&bit_core::ci_format::Annotation> = failures.iter().filter(|a| a.title.starts_with("Test failed · ") || a.file.is_some()).collect();
+    if failures.is_empty() {
+        return format!("tests failed in {runners}: their output is in the log above");
+    }
+    let n = failures.len();
+    let mut out = format!("tests failed: {n} failed test{} in {runners}", if n == 1 { "" } else { "s" });
+    for a in failures.iter().take(FAILED_TESTS_SHOWN) {
+        let name = a.title.strip_prefix("Test failed · ").unwrap_or(&a.title);
+        let at = a.file.as_ref().map(|f| format!("{f}{} · ", a.line.map(|l| format!(":{l}")).unwrap_or_default())).unwrap_or_default();
+        out.push_str(&format!("\n✗ {at}{name}"));
+        for l in a.message.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).take(FAILED_TEST_LINES) {
+            out.push_str(&format!("\n    {l}"));
+        }
+    }
+    if n > FAILED_TESTS_SHOWN {
+        out.push_str(&format!("\n… {} more failed tests in the log", n - FAILED_TESTS_SHOWN));
+    }
+    out
 }
 
 /// A test group's failed tests as annotations: each failed test of the runner's results at its stack's frame in the
@@ -2886,6 +2930,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             print_build_summary(&st, &report.tasks, ids.len(), loose, started.elapsed());
         }
         if let Some(msg) = report.error_message(loose) {
+            // (the files named by their workspace paths, not the build's capsules')
+            let msg = bit_core::ci_format::workspace_paths(&ws, &report.tasks, &msg);
             if compact {
                 println!("\n {}", st.dim("details:"));
                 println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));

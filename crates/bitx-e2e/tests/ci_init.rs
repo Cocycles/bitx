@@ -50,7 +50,7 @@ fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
     include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN").replace("{{release-flags}}", "")
 }
 
-const START: &str = "# >>> bitx ci (managed, template v5) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v6) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -96,12 +96,17 @@ fn writes_the_github_workflow_for_ci_run() {
     // pushes only to the default branch (merges); a pull request's branch runs through its pull_request events
     assert_eq!(strs(&on["push"]["branches"]), ["trunk"], "{text}");
     assert_eq!(strs(&on["pull_request"]["types"]), ["opened", "synchronize", "reopened", "closed"]);
+    // a deleted branch's lane archived (a conflicted pull request gets no `closed` run); a merged pull request's
+    // `closed` event starts no job
     assert!(on.as_hash().unwrap().contains_key(&Yaml::String("delete".into())), "{text}");
+    assert_eq!(y["jobs"]["bit"]["if"].as_str(), Some("github.event.action != 'closed' || !github.event.pull_request.merged"), "{text}");
+    // the actions on their Node 24 majors
+    assert!(text.contains("actions/checkout@v7") && text.contains("actions/setup-node@v7") && text.contains("actions/cache@v6") && !text.contains("@v4"), "{text}");
     // permissions: the .bitmap commit, the comment, the check
     assert_eq!(y["permissions"]["contents"].as_str(), Some("write"));
     assert_eq!(y["permissions"]["pull-requests"].as_str(), Some("write"));
     assert_eq!(y["permissions"]["checks"].as_str(), Some("write"));
-    assert!(y["concurrency"]["group"].as_str().unwrap().contains("github.head_ref || github.ref_name"), "{text}");
+    assert!(y["concurrency"]["group"].as_str().unwrap().contains("github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name"), "{text}");
     assert_eq!(y["concurrency"]["cancel-in-progress"].as_bool(), Some(false));
     let job = &y["jobs"]["bit"];
     assert_eq!(job["defaults"]["run"]["working-directory"].as_str(), Some("."));
@@ -494,21 +499,21 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     assert!(out.contains(".gitlab-ci.yml is up to date"), "{out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v5)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v6)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
     // (reported, not a failure: an older block keeps working)
     let out = h.bit("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v5") && out.contains("keeps working"), "{out}");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v6") && out.contains("keeps working"), "{out}");
     assert!(!out.contains("is up to date") && out.contains("the Bit CI works (an older template"), "outdated isn't up to date: {out}");
-    // the v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
-    for v in ["v4", "v3", "v2"] {
-        h.write(".gitlab-ci.yml", &current.replace("(managed, template v5)", &format!("(managed, template {v})")));
+    // the v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
+    for v in ["v5", "v4", "v3", "v2"] {
+        h.write(".gitlab-ci.yml", &current.replace("(managed, template v6)", &format!("(managed, template {v})")));
         let out = h.bit("ci init --check");
-        assert!(out.contains(&format!("block is template {v}, bitx writes v5")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
+        assert!(out.contains(&format!("block is template {v}, bitx writes v6")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
     }
     h.write(".gitlab-ci.yml", &old);
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v5)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v5)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v6)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v6)"), "{out}");
     let upgraded = h.read(".gitlab-ci.yml");
     assert_eq!(upgraded, current.clone() + "late:\n  script: [make late]\n", "upgraded where it is, the rest untouched");
     h.bit("ci init --check");
