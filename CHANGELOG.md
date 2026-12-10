@@ -50,6 +50,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `install` retries a registry's 408, 409 and 425 answers, as it does 429 and 5xx (honouring a `Retry-After` up to 30
+  seconds). A one-off `409 Conflict` from bit.cloud's registry used to leave the package out as "couldn't resolve":
+  the install still passed, wrote a bit.lock without the package and its dependents, and the next `install --frozen`
+  failed. Only a definitive answer - not found (404, 410) or not allowed (401, 403) - now leaves a package out. Any
+  other error that outlasts the retries fails the install, naming the package and the status, and bit.lock is left as
+  it was.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own

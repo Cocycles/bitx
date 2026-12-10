@@ -184,3 +184,99 @@ fn a_registry_overloaded_mid_download_is_not_cut_off() {
     assert!(!r.out.contains("connections are being cut"), "{}", r.out);
     assert!(h.path("node_modules/burst-1/package.json").exists(), "{}", r.out);
 }
+
+/// A front for `upstream` that answers requests for `package` (its metadata or its tarball) with HTTP 409 Conflict
+/// - bit.cloud's registry answered one for a package mid-update - the first `times` times, and forwards the rest.
+struct Conflicted {
+    url: String,
+    conflicts: Arc<AtomicUsize>,
+}
+
+impl Conflicted {
+    fn start(upstream: &str, package: &str, times: usize) -> Self {
+        let rest = upstream.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        let conflicts = Arc::new(AtomicUsize::new(0));
+        let (counter, package) = (conflicts.clone(), package.to_string());
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                let (counter, host, package) = (counter.clone(), host.clone(), package.clone());
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match client.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                    let target = line.split(' ').nth(1).unwrap_or_default();
+                    let asks = target.ends_with(&format!("/{package}")) || target.contains(&format!("/{package}/-/"));
+                    if asks && counter.fetch_add(1, Ordering::SeqCst) < times {
+                        let _ = client.write_all(b"HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&head[..head.len() - 4]).to_string();
+                    let mut lines: Vec<&str> = text.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+                    lines.push("Connection: close");
+                    let Ok(mut up) = TcpStream::connect(&host) else { return };
+                    if up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).is_err() {
+                        return;
+                    }
+                    let mut answer = Vec::new();
+                    let _ = up.read_to_end(&mut answer);
+                    let _ = client.write_all(&answer);
+                });
+            }
+        });
+        Conflicted { url, conflicts }
+    }
+}
+
+/// `conflict-top`, depending on `conflict-dep`, published to a registry of the case and in the workspace policy.
+fn published_with_dependency(h: &Helper) -> NpmRegistry {
+    let npm = h.extra_npm_registry("npm", &[]);
+    npm.publish(h, &Package::new("conflict-dep", "1.0.0"));
+    npm.publish(h, &Package::new("conflict-top", "1.0.0").manifest(serde_json::json!({ "dependencies": { "conflict-dep": "^1.0.0" } })));
+    let p = h.path("workspace.jsonc");
+    let text = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(&p, text.replacen("\"dependencies\": {}", "\"dependencies\": { \"conflict-top\": \"1.0.0\" }", 1)).unwrap();
+    npm
+}
+
+/// A 409 for one package, once: retried like a 503, the install succeeds, bit.lock records the package with its
+/// dependent, and a frozen install finds nothing to resolve. Before, the 409 left the package out as "couldn't
+/// resolve", the install still passed with an incomplete bit.lock, and the next `install --frozen` failed.
+#[test]
+fn a_registry_conflict_once_is_retried_and_the_lock_is_complete() {
+    let h = Helper::new();
+    let npm = published_with_dependency(&h);
+    let front = Conflicted::start(&npm.url, "conflict-dep", 1);
+    let r = install_through(&h, &front.url);
+    assert!(r.ok, "{}", r.out);
+    assert!(front.conflicts.load(Ordering::SeqCst) >= 2, "the package was asked for again after the 409");
+    let lock = std::fs::read_to_string(h.path("bit.lock")).unwrap();
+    assert!(lock.contains("conflict-top@1.0.0") && lock.contains("conflict-dep@1.0.0"), "{lock}");
+    assert!(h.path("node_modules/conflict-top/package.json").exists(), "{}", r.out);
+    let store = h.root.join("fresh-store").display().to_string();
+    let frozen = h.run_with("install --frozen", &[("BITX_NPM_REGISTRY_URL", &front.url), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_STORE", &store)]);
+    assert!(frozen.ok, "{}", frozen.out);
+}
+
+/// A 409 that outlasts the retries is no answer about the package: the install fails naming it and the status, and
+/// writes no bit.lock that leaves it (and its dependent) out.
+#[test]
+fn a_registry_conflict_that_persists_fails_the_install_without_a_partial_lock() {
+    let h = Helper::new();
+    let npm = published_with_dependency(&h);
+    let lock_before = std::fs::read_to_string(h.path("bit.lock")).ok();
+    let front = Conflicted::start(&npm.url, "conflict-dep", usize::MAX);
+    let r = install_through(&h, &front.url);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("conflict-dep") && r.out.contains("409"), "{}", r.out);
+    assert_eq!(std::fs::read_to_string(h.path("bit.lock")).ok(), lock_before, "{}", r.out);
+}

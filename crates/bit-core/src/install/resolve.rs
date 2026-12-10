@@ -217,7 +217,10 @@ pub fn resolve(
                     Err(_) if whole.contains(&n) && cache.contains_key(&n) => {
                         whole_failed.insert(n.clone());
                     }
-                    Err(e) if format!("{e:#}").contains("HTTP 4") && !super::registry::transient(&format!("{e:#}")) => res.failed.push(format!("{n}: {e:#}")),
+                    // (only a definitive answer - no such package, not allowed - leaves it out; anything else still
+                    // failing after the retries, a 409 included, fails the install: a bit.lock without it and its
+                    // dependents would read as complete)
+                    Err(e) if super::registry::definitive(&format!("{e:#}")) => res.failed.push(format!("{n}: {e:#}")),
                     Err(e) => res.unreachable.push(format!("{n}: {e:#}")),
                 }
             }

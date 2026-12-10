@@ -294,16 +294,25 @@ pub fn connection_level(err: &str) -> bool {
 }
 
 /// Whether a registry request's failure is worth another try: no answer in time, a connection refused or cut off,
-/// the registry's rate limit (429) or a server error (5xx, an overloaded proxy's 502/503/504) - not an answer that
-/// stays the same (404, a refused token).
+/// the registry's rate limit (429), a request it couldn't take right now (408, 409 - bit.cloud's registry answered one
+/// for a package mid-update -, 425) or a server error (5xx, an overloaded proxy's 502/503/504) - not an answer that
+/// stays the same (404, a refused token). One still failing after the retries fails the install: only a definitive
+/// answer leaves a package out.
 pub fn transient(err: &str) -> bool {
     if let Some(status) = err.split("HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()) {
-        return status == 408 || status == 429 || status >= 500;
+        return matches!(status, 408 | 409 | 425 | 429) || status >= 500;
     }
     let e = err.to_lowercase();
     ["timed out", "timeout", "no complete response", "connection", "broke off", "reset", "broken pipe", "unexpected eof", "dns", "lookup", "temporarily", "network", "io error", "io:", "os error", "tls"]
         .iter()
         .any(|m| e.contains(m))
+}
+
+/// Whether a registry's answer says for good that a package isn't there for this install: not found (404, 410), or not
+/// allowed (401, 403, and bit.cloud's 400 for a private package asked without a token). Any other failure is not an
+/// answer about the package.
+pub fn definitive(err: &str) -> bool {
+    err.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()).is_some_and(|s| matches!(s, 400 | 401 | 403 | 404 | 410))
 }
 
 /// The wait before retry `attempt` (1 = the first retry) of a request that failed with `err`: doubling from half a
@@ -910,6 +919,9 @@ mod retry_tests {
             "https://registry.npmjs.org/x responded with HTTP 503",
             "https://registry.npmjs.org/x responded with HTTP 429 (retry after 3 s)",
             "https://registry.npmjs.org/x responded with HTTP 502",
+            "https://node-registry.bit.cloud/@jsonjoy.com%2Fbase64 responded with HTTP 409 Conflict",
+            "https://registry.npmjs.org/x responded with HTTP 408 Request Timeout",
+            "https://registry.npmjs.org/x responded with HTTP 425 Too Early",
             "https://registry.npmjs.org/x: no complete response within 120 s",
             "https://registry.npmjs.org/x: timeout: global",
             "https://registry.npmjs.org/x.tgz: the download broke off after 1024 bytes: connection reset by peer",
@@ -917,8 +929,20 @@ mod retry_tests {
         ] {
             assert!(transient(e), "{e}");
         }
-        for e in ["https://registry.npmjs.org/x responded with HTTP 404", "https://node-registry.bit.cloud/x responded with HTTP 401", "integrity check failed (expected sha512 …)"] {
+        for e in ["https://registry.npmjs.org/x responded with HTTP 404", "https://node-registry.bit.cloud/x responded with HTTP 401", "https://registry.npmjs.org/x responded with HTTP 403", "integrity check failed (expected sha512 …)"] {
             assert!(!transient(e), "{e}");
+        }
+    }
+
+    /// What leaves a package out of an install: a registry saying it isn't there, or isn't allowed - never a 409 or a
+    /// 5xx that outlasted the retries, nor no answer.
+    #[test]
+    fn definitive_answers() {
+        for e in ["https://r/x responded with HTTP 404 Not Found", "https://r/x responded with HTTP 403 Forbidden", "https://r/x responded with HTTP 401", "https://r/x responded with HTTP 410 Gone"] {
+            assert!(definitive(e), "{e}");
+        }
+        for e in ["https://r/x responded with HTTP 409 Conflict", "https://r/x responded with HTTP 503", "https://r/x responded with HTTP 429", "https://r/x: timeout: global"] {
+            assert!(!definitive(e), "{e}");
         }
     }
 

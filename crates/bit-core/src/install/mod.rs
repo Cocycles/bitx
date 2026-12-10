@@ -1366,7 +1366,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             let unreachable: HashSet<String> = r.unreachable.iter().map(name_of).collect();
             let covered: Vec<String> = unreachable
                 .iter()
-                .filter(|n| wanted.iter().filter(|(w, _)| w == *n).all(|(w, v)| refetch.contains(&format!("{w}@{v}")) && from_install.contains_key(&format!("{w}@{v}"))))
+                // (a wanted root, every one of its asks covered - not a transitive dependency, which no `wanted` entry
+                // names: "all of none" covered it, and its failure was dropped with an incomplete bit.lock written)
+                .filter(|n| {
+                    let asks: Vec<&(String, String)> = wanted.iter().filter(|(w, _)| w == *n).collect();
+                    !asks.is_empty() && asks.iter().all(|(w, v)| refetch.contains(&format!("{w}@{v}")) && from_install.contains_key(&format!("{w}@{v}")))
+                })
                 .cloned()
                 .collect();
             let mut stack: Vec<String> = wanted.iter().filter(|(w, _)| covered.contains(w)).map(|(w, v)| format!("{w}@{v}")).collect();
