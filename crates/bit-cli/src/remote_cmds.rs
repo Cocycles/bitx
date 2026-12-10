@@ -1482,7 +1482,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {}", st.dim(&format!("+ {} more", r.failures.len() - 10)));
         }
         // an incomplete install fails the command (scripts, CI): it's not recorded as installed either
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     prune_after_install(&st, &ws);
     Ok(())
@@ -1738,14 +1738,14 @@ pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         println!("{}", serde_json::to_string_pretty(&out)?);
     }
     if failed {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
 
 pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
     if !run_tests(args, unmodified, junit, opts)? {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -2480,6 +2480,7 @@ pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let prog = crate::progress_view::Progress::start("compile");
+    bit_core::progress::mark("compile: finding what changed");
     let r = bit_core::compile::compile(&ws, ids, force);
     prog.finish();
     let r = r?;
@@ -2528,7 +2529,7 @@ pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
         }
     }
     if !ok {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -2594,7 +2595,7 @@ pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: 
     }
     result?;
     if code != 0 {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     Ok(())
 }
@@ -2689,7 +2690,7 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
         out.write_all(bit_core::json::stringify_indent(&value, 2)?.as_bytes())?;
         out.flush()?;
         if code != 0 {
-            std::process::exit(code);
+            bit_core::diag::exit(code);
         }
         return Ok(());
     }
@@ -2733,6 +2734,7 @@ fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
 pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Option<&str>, skip_tasks: Option<&str>, skip_tests: bool, loose: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
+    bit_core::progress::mark("build: selecting the components");
     // a pattern wins over --unmodified; neither: the new and modified components, with their dependents
     let selection: Vec<String>;
     let ids = if ids.is_empty() && !unmodified {
@@ -3055,7 +3057,7 @@ pub fn run_app_watching(app: Option<&str>, port: Option<u16>, skip_compile: bool
     });
     let code = bit_core::run::start(&ws, &p.app, port)?;
     if code != 0 {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     Ok(())
 }
@@ -3079,7 +3081,7 @@ pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Resu
     );
     let code = bit_core::run::start(&ws, &p.app, port)?;
     if code != 0 {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     Ok(())
 }

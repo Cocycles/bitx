@@ -4538,6 +4538,8 @@ impl InstallLock {
         let path = nm.join(".bitx-install.lock");
         let started = Instant::now();
         let mut said = false;
+        // (the wait in the log: the holder, every 30 s)
+        let mut waiter: Option<crate::diag::lock::Waiter> = None;
         loop {
             // (as it is once the install this one waited for is done)
             let mtime = NodeModulesMtime::capture(nm);
@@ -4545,6 +4547,9 @@ impl InstallLock {
                 Ok(mut f) => {
                     use std::io::Write;
                     let _ = write!(f, "{}", std::process::id());
+                    if let Some(w) = waiter {
+                        w.acquired();
+                    }
                     return Ok(Self { path, mtime, unchanged: false });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -4560,7 +4565,11 @@ impl InstallLock {
                         eprintln!("bitx: waiting for another {BIT} install in this workspace (pid {})…", owner.unwrap_or(0));
                         said = true;
                     }
+                    waiter.get_or_insert_with(|| crate::diag::lock::Waiter::new("the workspace's install lock", &path)).waiting(owner);
                     if started.elapsed().as_secs() > 15 * 60 {
+                        if let Some(w) = waiter.take() {
+                            w.gave_up("15 minutes");
+                        }
                         return Err(anyhow::anyhow!("another {BIT} install (pid {}) has held this workspace for 15 minutes", owner.unwrap_or(0)));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));

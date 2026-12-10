@@ -413,6 +413,9 @@ pub fn start(ws: Workspace, port: Option<u16>, ready: impl FnOnce(), mut on_url:
     previews.claim_prewarmed(&warm);
     let n = snap.comps.len();
     ready();
+    // (started: the server runs for hours, the heartbeat was for its startup)
+    crate::progress::log(&format!("start: serving {n} components at {addr} after {:.1}s", t0.elapsed().as_secs_f64()));
+    crate::diag::heartbeat_stop();
     console.line(&format!(
         " {} {} {}",
         console.bold(crate::cmds!("{BIT} start")),
