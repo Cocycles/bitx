@@ -305,3 +305,35 @@ fn app_list_json_ids_are_legacys() {
     h.bit("tag -m first");
     assert_eq!(ids(&h), vec!["my-scope/site@0.0.1"]);
 }
+
+/// An app type registered by an installed aspect (a package in node_modules, not a workspace component, nothing in
+/// workspace.jsonc): the app file `<name>.<type>.ts` imports the aspect, whose compiled dist registers the type
+/// (`getReactAppType('<type>')` in its main runtime, Babel's `_defineProperty(this, "name", '<type>')` in its app type).
+#[test]
+fn an_app_type_registered_by_an_installed_aspect_is_known() {
+    let h = Helper::new();
+    let pkg = "node_modules/@acme/edge.edge-host";
+    h.write(
+        &format!("{pkg}/package.json"),
+        &json!({ "name": "@acme/edge.edge-host", "version": "1.0.0", "main": "dist/index.js", "componentId": { "scope": "acme.edge", "name": "edge-host", "version": "1.0.0" } }).to_string(),
+    );
+    h.write(
+        &format!("{pkg}/dist/edge-host.main.runtime.js"),
+        "\"use strict\";\nclass EdgeHostMain {\n  static async provider([react, app]) {\n    const appType = new (_edgeAppType().EdgeAppType)(react === null || react === void 0 ? void 0 : react.getReactAppType('edge-host'));\n    app.registerAppType(appType);\n  }\n}\nexports.EdgeHostMain = EdgeHostMain;\n",
+    );
+    h.write(
+        &format!("{pkg}/dist/edge.app-type.js"),
+        "\"use strict\";\nclass EdgeAppType {\n  constructor(reactAppType) {\n    this.reactAppType = reactAppType;\n    _defineProperty(this, \"name\", 'edge-host');\n  }\n}\nexports.EdgeAppType = EdgeAppType;\n",
+    );
+    h.write("portal/portal.edge-host.ts", "import type { EdgeAppOptions } from '@acme/edge.edge-host';\n\nexport const Portal: EdgeAppOptions = {\n  name: 'portal',\n  port: 4100,\n};\n\nexport default Portal;\n");
+    h.write("portal/index.ts", "export { Portal } from './portal.edge-host';\n");
+    // a file of the same shape whose suffix nothing registers is no app
+    h.write("portal/portal.helpers.ts", "export const x = 1;\n");
+    h.bit("add portal");
+    let apps = h.json("app list");
+    let apps = apps.as_array().unwrap();
+    assert_eq!(apps.len(), 1, "{apps:?}");
+    assert_eq!(apps[0]["name"], "portal", "{apps:?}");
+    assert_eq!(apps[0]["type"], "edge-host", "{apps:?}");
+    assert_eq!(apps[0]["file"], "portal.edge-host.ts", "{apps:?}");
+}

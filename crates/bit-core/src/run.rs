@@ -59,6 +59,10 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     if let Some(p) = port {
         cmd.arg(p.to_string());
     }
+    // the installed aspect registering the app's type, loaded first (else Bit doesn't know the type)
+    if let Some(aspect) = &app.type_aspect {
+        cmd.env("BITX_RUN_TYPE_ASPECT", aspect);
+    }
     // the Node that runs it first on PATH, for what the app spawns
     if let (Some(dir), Some(path)) = (node.parent(), std::env::var_os("PATH")) {
         let mut paths = vec![dir.to_path_buf()];

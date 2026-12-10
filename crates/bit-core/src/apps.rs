@@ -5,7 +5,7 @@
 //! script is an app too, of type `package-script`: `bitx run` runs that script, as `npm run` does. A package with
 //! an app file is the app its file declares.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,12 @@ const CORE_APP_TYPES: &[&str] = &["bit-app", "node-app", "react-app"];
 pub const PACKAGE_SCRIPT_APP: &str = "package-script";
 /// The scripts that run a package-script app, in order of preference.
 const RUN_SCRIPTS: &[&str] = &["dev", "start"];
+/// `<name>.<x>.ts` suffixes that are never app types: not looked up in installed packages.
+const NOT_APP_TYPES: &[&str] = &[
+    "spec", "test", "e2e", "docs", "composition", "compositions", "module", "aspect", "main", "ui", "preview", "runtime",
+    "config", "d", "stories", "story", "fixture", "fixtures", "mock", "mocks", "types", "type", "graphql", "schema",
+    "app-root", "cmd", "service", "env", "styles", "style", "setup", "mdx", "json", "min", "esm", "cjs", "worker",
+];
 
 #[derive(Debug, Clone)]
 pub struct App {
@@ -43,6 +49,9 @@ pub struct App {
     pub inferred_name: bool,
     /// a package-script app: the package.json script that runs it (`dev`, `start`)
     pub script: Option<String>,
+    /// the installed aspect (component id, no version) that registers the app's type, when it isn't a workspace
+    /// component: Bit's runtime loads it first to know the type (it isn't loaded unless listed in workspace.jsonc)
+    pub type_aspect: Option<String>,
 }
 
 pub struct AppList {
@@ -76,16 +85,42 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
         }
     }
     // and app types registered by installed aspects (not workspace components): an app file is named
-    // `<name>.<type>-app.<js|ts…>` (hope-mobile.react-native-app.js)
-    for fs_list in &files {
+    // `<name>.<type>.<js|ts…>`. A `<type>-app` is taken as one (hope-mobile.react-native-app.js); another unknown
+    // `<type>` is one when a package the app file imports registers it in its dist (community-cloud.bit-cloud.ts
+    // importing the installed bit-cloud aspect)
+    let mut type_aspects: BTreeMap<String, String> = BTreeMap::new();
+    let mut unresolved: Vec<(String, usize, String)> = Vec::new();
+    for (i, fs_list) in files.iter().enumerate() {
         for f in fs_list {
-            let base = f.rsplit('/').next().unwrap_or(f);
-            let parts: Vec<&str> = base.split('.').collect();
-            if parts.len() >= 3 && ["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&parts[parts.len() - 1]) {
-                let t = parts[parts.len() - 2];
-                if t.ends_with("-app") && t.len() > 4 && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-                    types.insert(t.to_string());
+            let Some(t) = app_file_type(f) else { continue };
+            if types.contains(t) {
+                continue;
+            }
+            if t.ends_with("-app") && t.len() > 4 {
+                types.insert(t.to_string());
+            } else if !NOT_APP_TYPES.contains(&t) {
+                unresolved.push((t.to_string(), i, f.clone()));
+            }
+        }
+    }
+    let mut seen_packages: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for (t, i, f) in unresolved {
+        if types.contains(&t) {
+            continue;
+        }
+        let root_dir = entries[i].root_dir();
+        let Ok(src) = fs::read_to_string(ws.root.join(root_dir).join(&f)) else { continue };
+        for pkg in imported_packages(&src) {
+            let Some(dir) = [ws.root.join(root_dir).join("node_modules").join(&pkg), ws.root.join("node_modules").join(&pkg)].into_iter().find(|d| d.is_dir()) else {
+                continue;
+            };
+            let registered = seen_packages.entry(dir.clone()).or_insert_with(|| installed_app_types(&dir));
+            if registered.iter().any(|r| *r == t) {
+                types.insert(t.clone());
+                if let Some(aspect) = package_component_id(&dir) {
+                    type_aspects.insert(t.clone(), aspect);
                 }
+                break;
             }
         }
     }
@@ -136,6 +171,7 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
                     port: app_port(&src),
                     inferred_name: inferred,
                     script: None,
+                    type_aspect: type_aspects.get(t).cloned(),
                     id,
                 });
             }
@@ -184,8 +220,97 @@ fn package_script_app(root: &Path, root_dir: &str, id: ComponentId, version: &st
         port: None,
         inferred_name: false,
         script: Some(script.to_string()),
+        type_aspect: None,
         id,
     })
+}
+
+/// The `<type>` of a file named `<name>.<type>.<ts|tsx|js|jsx|mjs|cjs>` (a lowercase id), if it is shaped so.
+fn app_file_type(f: &str) -> Option<&str> {
+    let base = f.rsplit('/').next().unwrap_or(f);
+    let parts: Vec<&str> = base.split('.').collect();
+    if parts.len() < 3 || parts[0].is_empty() || !["ts", "tsx", "js", "jsx", "mjs", "cjs"].contains(&parts[parts.len() - 1]) {
+        return None;
+    }
+    let t = parts[parts.len() - 2];
+    let ok = t.len() > 1 && t.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    ok.then_some(t)
+}
+
+/// The packages a source file imports (`from '…'`, `import '…'`, `require('…')`, `import('…')`): bare specifiers only,
+/// cut to the package name (`@scope/name`, `name`).
+fn imported_packages(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for marker in ["from ", "import ", "require(", "import("] {
+        let mut rest = src;
+        while let Some(i) = rest.find(marker) {
+            rest = &rest[i + marker.len()..];
+            let Some(spec) = leading_string(rest) else { continue };
+            if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with("node:") || spec.is_empty() {
+                continue;
+            }
+            let mut segs = spec.split('/');
+            let name = match segs.next() {
+                Some(s) if s.starts_with('@') => segs.next().map(|n| format!("{s}/{n}")),
+                Some(s) => Some(s.to_string()),
+                None => None,
+            };
+            if let Some(n) = name.filter(|n| !out.contains(n)) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+/// The app types an installed aspect package registers, read from its compiled dist: `*.main.runtime.js`
+/// (`registerAppType(new XAppType('x'))`, `getReactAppType('x')`) and `*app-type*.js` (the type's `name`: a class
+/// field, `this.name = 'x'`, or Babel's `_defineProperty(this, "name", 'x')`). Only the dist's file list is read
+/// when there is no such file.
+fn installed_app_types(pkg_dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(pkg_dir.join("dist")) else { return vec![] };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.ends_with(".js") || name.ends_with(".cjs") || name.ends_with(".mjs")) {
+            continue;
+        }
+        let runtime = name.contains(".main.runtime.");
+        let app_type = name.contains("app-type");
+        if !runtime && !app_type {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(entry.path()) else { continue };
+        out.extend(registered_app_types(&src));
+        if app_type {
+            out.extend(app_type_name(&src));
+        }
+    }
+    out
+}
+
+/// An app-type class's `name`, in its source or compiled forms.
+fn app_type_name(src: &str) -> Option<String> {
+    let valid = |s: &String| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if let Some(s) = class_field_string(src, "name").filter(valid) {
+        return Some(s);
+    }
+    for marker in ["this.name =", "this.name=", "(this, \"name\",", "(this, 'name',"] {
+        if let Some(i) = src.find(marker) {
+            if let Some(s) = leading_string(&src[i + marker.len()..]).filter(valid) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// An installed package's component id (`scope/name`, from its package.json `componentId`).
+fn package_component_id(pkg_dir: &Path) -> Option<String> {
+    let src = fs::read_to_string(pkg_dir.join("package.json")).ok()?;
+    let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
+    let c = &pj["componentId"];
+    Some(format!("{}/{}", c["scope"].as_str()?, c["name"].as_str()?))
 }
 
 /// App type names an aspect registers: `new XAppType('name', …)` or `getReactAppType('name')`.
@@ -329,5 +454,15 @@ mod tests {
             registered_app_types("const t = new NodeAppType('node-app', env); x = new CloudAppType(react?.getReactAppType('bit-cloud'), c);"),
             vec!["node-app".to_string(), "bit-cloud".to_string()]
         );
+        assert_eq!(app_file_type("src/community-cloud.bit-cloud.ts"), Some("bit-cloud"));
+        assert_eq!(app_file_type("index.ts"), None);
+        assert_eq!(app_file_type("Foo.Bar.tsx"), None);
+        assert_eq!(
+            imported_packages("import { A } from '@acme/x.cloud/dist/a';\nimport './s.css';\nconst p = require(\"path\");\nimport b from 'lodash';"),
+            vec!["@acme/x.cloud".to_string(), "lodash".to_string(), "path".to_string()]
+        );
+        assert_eq!(app_type_name("class C {\n  constructor(r) {\n    this.r = r;\n    _defineProperty(this, \"name\", 'bit-cloud');\n  }\n}").as_deref(), Some("bit-cloud"));
+        assert_eq!(app_type_name("class C {\n  constructor() {\n    this.name = 'svc';\n  }\n}").as_deref(), Some("svc"));
+        assert_eq!(app_type_name("export class C {\n  name = 'edge';\n}").as_deref(), Some("edge"));
     }
 }

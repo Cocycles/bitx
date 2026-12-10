@@ -27,6 +27,19 @@ async function main() {
   const workspace = harmony.get('teambit.workspace/workspace');
   const application = harmony.get('teambit.harmony/application');
   const id = await workspace.resolveComponentId(appId);
+  // an app type registered by an installed aspect (not a workspace component, not in workspace.jsonc): Bit knows
+  // only the types of aspects it loaded, so the app's file matches no type until that aspect is loaded. (An app
+  // configuring that aspect on itself gets it loaded with its extensions below anyway; one that only imports it
+  // doesn't.) A failure here is logged: loading the app reports what is wrong.
+  const typeAspect = process.env.BITX_RUN_TYPE_ASPECT;
+  if (typeAspect) {
+    try {
+      await workspace.loadAspects([typeAspect], true, 'bitx run');
+      logLine(`run: ${typeAspect}, which registers ${appName}'s app type, loaded (${took()})`);
+    } catch (e) {
+      logLine(`run: ${typeAspect}, which registers ${appName}'s app type, failed to load: ${(e && e.message) || e}`);
+    }
+  }
   // only this app, not every component (ApplicationMain.listAppsComponents' poolIds)
   const loaded = await application.loadAllAppsAsAspects([id]);
   if (!loaded.length) throw new Error(`${appId} could not be loaded as an app (its env may not be installed: run ${BIT_CMD} install)`);

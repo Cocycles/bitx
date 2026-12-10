@@ -38,6 +38,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `@babel/types` function the old copy doesn't have, and compiling the component failed with
   `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
   without a lockfile. A missing peer still takes a version the install already has.
+- `app list`, `run` and the other commands that find apps know an app type registered by an installed aspect: one
+  that's only a package in node_modules, not a workspace component or a workspace.jsonc entry. bitx recognised only
+  core types, types registered by workspace aspects and `*-app` file suffixes, so an imported app such as
+  `<name>.bit-cloud.ts` wasn't an app until its aspect was added to workspace.jsonc. Now a file named
+  `<name>.<type>.ts` whose type is unknown is an app when a package it imports registers that type in its compiled
+  dist (`*.main.runtime.js` or `*app-type*.js`). Only those packages' dist files are read, not all of node_modules.
+  `run` loads that aspect first, so Bit's runtime knows the type too.
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with
