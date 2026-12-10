@@ -35,6 +35,9 @@ fn git_commit() -> Option<String> {
         let out = Command::new("git").args(args).current_dir(&dir).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
     };
+    // (only the repository these sources are tracked in: crate sources unpacked inside another repository - a vendored
+    // copy, a dotfiles repository at ~ - would take that repository's commit)
+    git(&["ls-files", "--error-unmatch", "build.rs"])?;
     let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
     // HEAD, the branch it names and packed-refs (a worktree's HEAD is in its own git dir, the refs in the common one)
     let abs = |p: String| -> PathBuf {
@@ -45,8 +48,14 @@ fn git_commit() -> Option<String> {
         watch(&git_dir.join("HEAD"));
         let common = git(&["rev-parse", "--git-common-dir"]).map(abs).unwrap_or_else(|| git_dir.clone());
         watch(&common.join("packed-refs"));
+        // the branch's loose ref, and the directory it's written in even when the ref is only in packed-refs now: a new
+        // commit writes it there (a path that doesn't exist would rerun this script on every build)
         if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-            watch(&common.join(branch));
+            let loose = common.join(&branch);
+            watch(&loose);
+            if let Some(dir) = loose.ancestors().skip(1).take_while(|d| d.starts_with(&common)).find(|d| d.is_dir()) {
+                watch(dir);
+            }
         }
     }
     Some(commit)

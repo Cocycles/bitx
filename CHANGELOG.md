@@ -15,9 +15,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   it. The env roots, legacy roots and the envs' peer policies now follow each component's env as configured, as legacy
   loads each env version a component uses from its own root. An older or a newer version works the same way.
 - `install` resolves a package again when a component's declared range no longer allows the version the workspace
-  has, as pnpm does with a lockfile whose specifier changed. A component moving to `react ^19.3.0` kept the env's
-  React 19.2.4 and reported it as a peer conflict: when components declared different ranges, the env's peer version
-  replaced their merged range. The workspace now takes a version every range and the env's supportedRange allow.
+  has, as pnpm does with a lockfile whose specifier changed. When components declared different ranges for a package
+  their env peers, the env's peer version replaced their merged range: a component moving to `react ^19.3.0` kept the
+  env's React 19.2.4, reported as a peer conflict, and on a first install it silently got a version outside its
+  range. The component now gets the version its range allows, in its own copy - or as the workspace's one version
+  when the env plans that peer for the whole workspace and one version fits every range and the env's
+  supportedRange (React 19.3.1 there).
 - On Linux, `install` tells glibc from musl the way Node's tooling does, from the ELF interpreter of the `node` it
   runs (then `/bin/sh`'s, then `/usr/bin/ldd`), never from `/lib/ld-musl-*.so.1` being there. A glibc host with
   musl-tools installed, common on CI images, got musl builds of native packages, and every env failed to load

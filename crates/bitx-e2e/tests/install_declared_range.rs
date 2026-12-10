@@ -127,6 +127,75 @@ fn a_manifest_components_range_the_envs_peer_version_is_outside_of_is_resolved_a
     }
 }
 
+/// A manifest workspace (no .bitmap) whose packages declare @ci/peer: (name, range, on the env peering it).
+fn manifest_ws(h: &Helper, packages: &[(&str, &str, bool)]) {
+    let reg = registry(h);
+    publish_env(h, &reg);
+    h.keep(reg);
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    for (name, range, on_env) in packages {
+        let env = if *on_env { "ci.envs/peer-env@1.0.0" } else { "teambit.harmony/node" };
+        let manifest = json!({
+            "name": format!("@my-scope/{name}"),
+            "version": "1.0.0",
+            "main": "index.js",
+            "bit": { "env": env },
+            "dependencies": { "@ci/peer": range },
+            "devDependencies": { "@ci/envs.peer-env": "1.0.0" }
+        });
+        h.write(&format!("packages/{name}/package.json"), &manifest.to_string());
+        h.write(&format!("packages/{name}/index.js"), "module.exports = require('@ci/peer');\n");
+    }
+}
+
+/// The version of @ci/peer a package's code gets: its own node_modules', else the root's.
+fn seen_by(h: &Helper, name: &str) -> String {
+    let own = format!("packages/{name}/node_modules/@ci/peer");
+    version_at(h, if h.path(&own).exists() { &own } else { "node_modules/@ci/peer" })
+}
+
+/// A first install (no bit.lock, no graph: nothing votes for a version yet): a declares ^1.0.0, b - on the env, whose
+/// peer version is 1.0.0 - declares ^1.1.0, or ^2.0.0. Their merged range (>=1.1.0 <2.0.0; for ^2 none) was replaced
+/// by the env's 1.0.0, and b silently got 1.0.0, outside its range; now b gets a version its range allows and a keeps
+/// one its range allows.
+#[test]
+fn a_first_install_gives_each_package_a_version_its_range_allows() {
+    for (b_range, b_wants) in [("^1.1.0", "1.1.0"), ("^2.0.0", "2.0.0")] {
+        let h = Helper::new();
+        manifest_ws(&h, &[("a", "^1.0.0", false), ("b", b_range, true)]);
+        let out = h.bit("install");
+        assert_eq!(seen_by(&h, "b"), b_wants, "b ({b_range}):\n{out}");
+        let a = seen_by(&h, "a");
+        assert!(a.starts_with("1."), "a (^1.0.0) gets {a}:\n{out}");
+    }
+}
+
+/// The same first install in a .bitmap workspace, comp2's range set in its config (`deps set`): comp2 should get a
+/// version its range allows. A known gap: the env makes @ci/peer a peer of its components, so comp2's manifest lists it
+/// as a peer (legacy's too), resolved from the root's 1.0.0 - legacy at least warns about the unmet peer; bitx doesn't.
+#[test]
+#[ignore = "known gap: an env-peered package's configured range on a first .bitmap install resolves from the root (1.0.0), with no warning"]
+fn a_first_install_gives_a_configured_range_a_version_it_allows() {
+    let h = Helper::new();
+    let reg = registry(&h);
+    publish_env(&h, &reg);
+    h.keep(reg);
+    h.bit("install @ci/envs.peer-env@1.0.0");
+    for c in ["comp1", "comp2"] {
+        h.write(&format!("{c}/index.js"), "module.exports = require('@ci/peer');\n");
+        h.bit(&format!("add {c}"));
+        h.bit(&format!("env set {c} ci.envs/peer-env@1.0.0"));
+    }
+    h.bit("deps set comp2 @ci/peer@^1.1.0");
+    let out = h.bit("install");
+    // (its package's own node_modules, else the root's: what the component's package resolves)
+    let own = "node_modules/@my-scope/comp2/node_modules/@ci/peer";
+    let v = version_at(&h, if h.path(own).exists() { own } else { "node_modules/@ci/peer" });
+    let src = h.path("comp2/node_modules/@ci/peer").exists();
+    assert_eq!(v, "1.1.0", "comp2 (^1.1.0), own copy in its dir: {src}:\n{out}");
+}
+
 /// The workspace policy's range moving past the locked version (edited in workspace.jsonc, as a merge brings it) is
 /// resolved again, not kept from bit.lock.
 #[test]
