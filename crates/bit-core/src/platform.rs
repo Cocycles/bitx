@@ -231,6 +231,33 @@ pub fn shell(line: &str) -> std::process::Command {
     }
 }
 
+/// Windows: this process's own standard handles (stdin, stdout, stderr) no longer inherited by every child it starts.
+/// std spawns with handle inheritance on, which passes a child *every* inheritable handle of this process - its
+/// standard ones included, whatever the child's own stdio is - and on down to what the child starts. A daemon a
+/// lifecycle script leaves running would hold the pipe a caller reads bitx's output through (a test, `execSync`)
+/// until it exits. Children still get them where asked (`Stdio::inherit`): std duplicates a handle for each child.
+/// Unix: nothing (std's descriptors are close-on-exec; a child gets only its own 0-2).
+pub fn keep_std_handles_from_children() {
+    #[cfg(windows)]
+    {
+        type Handle = *mut core::ffi::c_void;
+        extern "system" {
+            fn GetStdHandle(which: u32) -> Handle;
+            fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 0x1;
+        // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+        for which in [-10i32, -11, -12] {
+            unsafe {
+                let h = GetStdHandle(which as u32);
+                if !h.is_null() && h as isize != -1 {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+}
+
 /// The executable file name of a program (`node` → `node.exe` on Windows).
 pub fn exe(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_string() }
