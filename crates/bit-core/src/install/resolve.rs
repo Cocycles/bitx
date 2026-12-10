@@ -724,6 +724,11 @@ fn integrity_of(entry: &Value) -> Option<String> {
 impl Downloader {
     /// The registry's metadata (all versions) of a package: abbreviated, or `full` (with publish times).
     pub fn metadata(&self, regs: &Registries, name: &str, full: bool) -> Result<Value> {
+        self.metadata_tries(regs, name, full, super::registry::ATTEMPTS)
+    }
+
+    /// [`Downloader::metadata`] with at most `tries` requests (a lookup the install can do without asks once).
+    pub fn metadata_tries(&self, regs: &Registries, name: &str, full: bool, tries: u32) -> Result<Value> {
         // a file remote's component: its scope answers, before any registry
         if let Some(meta) = regs.scope_packages().packument(name)? {
             return Ok((*meta).clone());
@@ -731,11 +736,19 @@ impl Downloader {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
         let mut last: Option<anyhow::Error> = None;
-        for attempt in 0..super::registry::ATTEMPTS {
+        for attempt in 0..tries.max(1) {
             if let Some(e) = &last {
                 std::thread::sleep(super::registry::backoff(attempt, &format!("{e:#}")));
             }
+            // a registry that stopped answering (every request so far timed out or was cut): not asked again, as for
+            // downloads - a stalled host otherwise costs each package four timeouts, level after level
+            if let Some(n) = regs.host_cut_off(&url) {
+                let why = last.as_ref().map(|e| format!("{e:#}")).unwrap_or_else(|| "earlier connections failed".into());
+                bail!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why));
+            }
             let r = self.get_packument_deadline(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA });
+            // (an HTTP status is an answer; no connection, a timeout or a cut-off body is not)
+            regs.note_connection(&url, r.as_ref().err().is_some_and(|e| super::registry::host_down(&format!("{e:#}"))));
             match r {
                 Ok(v) => return Ok(v),
                 // (an answer that stays the same - a refused token - isn't asked again)

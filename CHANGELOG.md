@@ -38,6 +38,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `@babel/types` function the old copy doesn't have, and compiling the component failed with
   `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
   without a lockfile. A missing peer still takes a version the install already has.
+- `install` no longer sits for an hour in "loading dependency graphs" when the registry answers slowly or not at
+  all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
+  npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and
+  logged nothing: with ~1,400 packages the registry couldn't serve, the phase took 70 minutes. Peer variants of one
+  version no longer count as two versions, the remaining lookups run in parallel with one try each, and a line in
+  `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting off a registry host,
+  as downloads already did. A host that answered earlier in the install is also cut off after 32 failures in a row:
+  no connection, a timeout, a body that never finishes, or a gateway's 502/503/504. A package fetched only to see
+  whether it's an aspect is tried once per install. When the first pass couldn't fetch everything, install fails
+  instead of planning a second time, and it skips the slower retry of failed downloads when nothing downloaded at
+  all. Each step of the planning phase, the downloads, linking, dependency scripts and bit.lock writes now leave a
+  timed line in the log. Waiting for another bitx installing Bit's runtime is bounded at 15 minutes
+  (`BITX_RUNTIME_LOCK_TIMEOUT`), with the holder's pid logged every 30 seconds. `BITX_REGISTRY_RESPONSE_TIMEOUT` sets
+  how long a registry may take to start answering (60 seconds by default).
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with
