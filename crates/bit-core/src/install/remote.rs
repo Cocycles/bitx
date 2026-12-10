@@ -322,11 +322,16 @@ fn clone_into(url: &str, sha: &str, dest: &Path) -> Result<()> {
     if !safe_git_url(url) || !is_sha(sha) {
         bail!("{url}#{sha}: not a git repository URL and commit bitx fetches");
     }
-    let tmp = dest.with_extension(format!("git{}", uuid::Uuid::new_v4().simple()));
+    // beside the entry under a short name, not `<entry>.git<id>`: the entry's 126-character name and git's own paths
+    // inside (`.git/objects/info/alternates`) pass Windows' 260-character limit under a long home directory
+    // (`.tmp`: an interrupted one is a leftover store pruning removes)
+    let tmp = dest.with_file_name(format!("git.tmp{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
     std::fs::create_dir_all(&tmp)?;
+    // (Windows: and a repository's own deep paths past it too)
+    let long_paths: &[&str] = if cfg!(windows) { &["-c", "core.longpaths=true"] } else { &[] };
     let git = |args: &[&str]| -> Result<()> {
         let mut cmd = Command::new("git");
-        cmd.args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS);
+        cmd.args(long_paths).args(args).current_dir(&tmp).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", GIT_PROTOCOLS).stdin(std::process::Stdio::null());
         let out = crate::diag::proc::output(&mut cmd).context("running git")?;
         if !out.status.success() {
             bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());

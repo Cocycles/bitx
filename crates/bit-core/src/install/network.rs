@@ -329,6 +329,12 @@ pub(crate) fn tls_config(n: &Network) -> ureq::tls::TlsConfig {
     b.root_certs(RootCerts::new_with_certs(&certs)).build()
 }
 
+/// How long a registry may take to start answering a request (`BITX_REGISTRY_RESPONSE_TIMEOUT`, seconds; 60): a slow
+/// proxy can be given longer, and a test a registry that never answers without waiting a minute per request.
+fn response_timeout() -> Duration {
+    Duration::from_secs(std::env::var("BITX_REGISTRY_RESPONSE_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(60))
+}
+
 fn build_agents(n: &Network) -> Agents {
     let tls = tls_config(n);
     let build = |proxy: Option<&str>| -> Option<ureq::Agent> {
@@ -344,7 +350,7 @@ fn build_agents(n: &Network) -> Agents {
                 .proxy(proxy)
                 .timeout_global(Some(Duration::from_secs(300)))
                 .timeout_connect(Some(Duration::from_secs(20)))
-                .timeout_recv_response(Some(Duration::from_secs(60)))
+                .timeout_recv_response(Some(response_timeout()))
                 .timeout_recv_body(Some(Duration::from_secs(180)))
                 .http_status_as_error(false)
                 .build()
