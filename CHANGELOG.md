@@ -87,9 +87,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a
   removed main file) also get a description now, legacy's where legacy has one.
 - `bitx deps circular` exists. `status` and a tag blocked by circular dependencies pointed to it, as legacy does, but
-  bitx didn't have it. It lists each cycle as the path it runs (`a → b → a`). `--json` prints the cycles as legacy
-  does, and `--include-deps` includes cycles through components outside the workspace. The multiple-envs issue no
-  longer points to `bit aspect list`, which bitx doesn't have.
+  bitx didn't have it. Its text is legacy's: a header per cycle ("Cycle 1 of 2 - 3 components", the scope and version
+  they share), and the cycle drawn as a loop, or down the page when it doesn't fit. `--json` prints the cycles as
+  legacy does, and `--include-deps` includes cycles through components outside the workspace. The multiple-envs issue
+  no longer points to `bit aspect list`, which bitx doesn't have.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own

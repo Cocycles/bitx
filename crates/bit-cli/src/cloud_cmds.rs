@@ -361,17 +361,100 @@ pub fn deps_circular(json_out: bool, include_deps: bool) -> Result<()> {
     if json_out {
         return print_json(&cycles);
     }
-    let cycles: Vec<Vec<&str>> = cycles.as_array().into_iter().flatten().map(|c| c.as_array().into_iter().flatten().filter_map(Value::as_str).collect()).collect();
-    if cycles.is_empty() {
-        println!("No circular dependencies found");
-        return Ok(());
-    }
-    let st = Style::detect();
-    println!("{}", st.bold(&format!("{} circular {} found", cycles.len(), if cycles.len() == 1 { "dependency" } else { "dependencies" })));
-    for c in cycles {
-        println!("  {}", c.join(" → "));
-    }
+    let cycles: Vec<Vec<String>> =
+        cycles.as_array().into_iter().flatten().map(|c| c.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()).collect();
+    println!("{}", render_cycles(&cycles, &Style::detect()));
     Ok(())
+}
+
+/// legacy's renderCycles (@teambit/component-issues): each cycle (its first component repeated at the end) under a
+/// header, the scope and version they share taken out of the names, drawn as a loop - on one line when it fits in 90
+/// columns, else down the page; a component depending on itself as `name  ⟲`.
+fn render_cycles(cycles: &[Vec<String>], st: &Style) -> String {
+    const MAX_HORIZONTAL_WIDTH: usize = 90;
+    const ARROW: &str = "  ───>  ";
+    const ARROW_LEN: usize = 8;
+    if cycles.is_empty() {
+        return "No circular dependencies found".into();
+    }
+    let total = cycles.len();
+    let blocks: Vec<String> = cycles
+        .iter()
+        .enumerate()
+        .map(|(idx, cycle)| {
+            let unique = &cycle[..cycle.len().saturating_sub(1)];
+            let count = unique.len();
+            // `scope/ns/name@version` → its scope (up to the last '/'), name and version
+            let parsed: Vec<(Option<&str>, &str, Option<&str>)> = unique
+                .iter()
+                .map(|id| {
+                    let (rest, version) = match id.rfind('@') {
+                        Some(at) if at > 0 => (&id[..at], Some(&id[at + 1..])),
+                        _ => (id.as_str(), None),
+                    };
+                    match rest.rfind('/') {
+                        Some(slash) if slash > 0 => (Some(&rest[..slash]), &rest[slash + 1..], version),
+                        _ => (None, rest, version),
+                    }
+                })
+                .collect();
+            let shared = |v: Vec<Option<&str>>| -> Option<String> {
+                let first = v.first().copied().flatten();
+                v.iter().all(|x| *x == v[0]).then(|| first.map(String::from)).flatten()
+            };
+            let scope = shared(parsed.iter().map(|p| p.0).collect());
+            let version = shared(parsed.iter().map(|p| p.2).collect());
+            let names: Vec<String> = parsed
+                .iter()
+                .map(|(s, n, v)| {
+                    let mut d = match (&scope, s) {
+                        (Some(_), _) | (None, None) => n.to_string(),
+                        (None, Some(s)) => format!("{s}/{n}"),
+                    };
+                    if let (None, Some(v)) = (&version, v) {
+                        d.push_str(&format!("@{v}"));
+                    }
+                    d
+                })
+                .collect();
+            let mut header = if total > 1 { format!("Cycle {} of {total}", idx + 1) } else { "Cycle".to_string() };
+            header.push_str(&if count == 1 { " - self-dependency".to_string() } else { format!(" - {count} components") });
+            if let Some(s) = &scope {
+                header.push_str(&format!("   (scope: {s})"));
+            }
+            if let Some(v) = &version {
+                header.push_str(&format!("  @{v}"));
+            }
+            let len = |s: &str| s.chars().count();
+            let body = if count == 1 {
+                format!("  {}  ⟲", st.cyan(&names[0]))
+            } else if names.iter().map(|n| len(n)).sum::<usize>() + (names.len() - 1) * ARROW_LEN + 6 <= MAX_HORIZONTAL_WIDTH {
+                let chain: Vec<String> = names.iter().map(|n| st.cyan(n)).collect();
+                let plain = names.iter().map(|n| len(n)).sum::<usize>() + (names.len() - 1) * ARROW_LEN;
+                let width = plain + 6;
+                [
+                    st.red(&format!("┌{}┐", "─".repeat(width - 2))),
+                    format!("{}{}", " ".repeat(width - 1), st.red("│")),
+                    format!("{}{}{}", st.red("▼"), " ".repeat(width - 2), st.red("│")),
+                    format!("{}{}", chain.join(&st.dim(ARROW)), st.red("  ───┘")),
+                ]
+                .join("\n")
+            } else {
+                let mut lines = Vec::new();
+                for (i, n) in names.iter().enumerate() {
+                    lines.push(st.cyan(n));
+                    if i < names.len() - 1 {
+                        lines.push(st.dim("  │"));
+                        lines.push(st.dim("  ▼"));
+                    }
+                }
+                lines.push(format!("{}{}{}", st.red("  ╰───▶ "), st.cyan(&names[0]), st.dim("  (back to start)")));
+                lines.join("\n")
+            };
+            format!("{}\n\n{body}", st.bold(&header))
+        })
+        .collect();
+    format!("\n{}\n", blocks.join("\n\n"))
 }
 
 /// `bitx insights [names...]` (legacy InsightsCmd): `--list` the insights' names, else run them (all by default).
@@ -469,4 +552,20 @@ pub fn import_json(ids: &[String], objects: bool, run: impl FnOnce() -> Result<(
         listed.insert(id.clone());
     }
     print_json(&json!({ "importDetails": details, "missingIds": missing }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `deps circular`'s text is legacy renderCycles' (its output for these cycles, chalk aside): a shared scope and
+    /// version out of the names, a loop on one line, a self-dependency, a chain too long for one line
+    #[test]
+    fn cycles_render_as_legacy_renders_them() {
+        let plain = Style { color: false, width: 120 };
+        assert_eq!(render_cycles(&vec![vec!["my-scope/comp1@0.0.1".to_string(), "my-scope/comp2@0.0.1".to_string(), "my-scope/comp1@0.0.1".to_string()]], &plain), "\nCycle - 2 components   (scope: my-scope)  @0.0.1\n\n┌──────────────────────┐\n                       │\n▼                      │\ncomp1  ───>  comp2  ───┘\n");
+        assert_eq!(render_cycles(&vec![vec!["acme.ui/button".to_string(), "acme.ui/button".to_string()], vec!["acme.ui/button@1.0.0".to_string(), "acme.base/card@2.0.0".to_string(), "acme.ui/button@1.0.0".to_string()]], &plain), "\nCycle 1 of 2 - self-dependency   (scope: acme.ui)\n\n  button  ⟲\n\nCycle 2 of 2 - 2 components\n\n┌────────────────────────────────────────────────────┐\n                                                     │\n▼                                                    │\nacme.ui/button@1.0.0  ───>  acme.base/card@2.0.0  ───┘\n");
+        assert_eq!(render_cycles(&vec![vec!["org.design/very-long-component-name-number-one".to_string(), "org.design/very-long-component-name-number-two".to_string(), "org.design/very-long-component-name-number-three".to_string(), "org.design/very-long-component-name-number-one".to_string()]], &plain), "\nCycle - 3 components   (scope: org.design)\n\nvery-long-component-name-number-one\n  │\n  ▼\nvery-long-component-name-number-two\n  │\n  ▼\nvery-long-component-name-number-three\n  ╰───▶ very-long-component-name-number-one  (back to start)\n");
+        assert_eq!(render_cycles(&vec![], &plain), "No circular dependencies found");
+    }
 }
