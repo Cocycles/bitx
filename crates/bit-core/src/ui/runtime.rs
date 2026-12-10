@@ -881,7 +881,8 @@ fn ensure_project(
             }
             Err(e) => {
                 let text = format!("{e:#}");
-                if attempt < INSTALL_ATTEMPTS && crate::install::registry::transient(&text) {
+                // (a step stopped at its limit isn't tried again: it would wait as long again)
+                if attempt < INSTALL_ATTEMPTS && crate::install::registry::transient(&text) && e.downcast_ref::<StepStopped>().is_none() {
                     let wait = std::time::Duration::from_secs(2u64 << (attempt - 1));
                     crate::progress::log(&format!("installing {what} failed (attempt {attempt} of {INSTALL_ATTEMPTS}), trying again in {} s: {text}", wait.as_secs()));
                     std::thread::sleep(wait);
@@ -927,39 +928,18 @@ fn install_project(project: &Path, pkgs: &[String]) -> Result<()> {
 /// [`install_project`], each line the install prints to stderr (its phases among them) given to `on_line` as it comes,
 /// and `setup` run on the project once it's a workspace, before the install
 fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str) + Sync), setup: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
-    use std::io::BufRead;
     std::fs::create_dir_all(project)?;
     let exe = std::env::current_exe()?;
     let log = super::console::get().log_path().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
     let run = |args: &[String]| -> Result<()> {
         let mut child = std::process::Command::new(&exe);
         crate::program::pass_to(&mut child);
-        let mut child = child
-            .args(args)
-            .current_dir(project)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let (out, err) = std::thread::scope(|s| {
-            let out = s.spawn(move || {
-                let mut text = String::new();
-                if let Some(mut o) = stdout {
-                    let _ = std::io::Read::read_to_string(&mut o, &mut text);
-                }
-                text
-            });
-            let mut err = String::new();
-            for line in stderr.into_iter().flat_map(|e| std::io::BufReader::new(e).lines().map_while(|l| l.ok())) {
-                on_line(&line);
-                err.push_str(&line);
-                err.push('\n');
-            }
-            (out.join().unwrap_or_default(), err)
-        });
-        let status = child.wait()?;
+        child.args(args).current_dir(project);
+        let limit = runtime_install_timeout();
+        let (status, out, err) = run_streaming(&mut child, on_line, limit)?;
+        let Some(status) = status else {
+            return Err(anyhow::Error::new(StepStopped(format!("{BIT} {} didn't finish within {}s: stopped (BITX_RUNTIME_INSTALL_TIMEOUT sets the limit)", args.join(" "), limit.as_secs()))));
+        };
         let text = format!("{out}{err}");
         if let Some(mut f) = log.as_ref() {
             use std::io::Write;
@@ -980,6 +960,104 @@ fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str)
     let mut args = vec!["install".to_string()];
     args.extend(pkgs.iter().cloned());
     run(&args)
+}
+
+/// A runtime install step stopped at its time limit
+#[derive(Debug)]
+struct StepStopped(String);
+
+impl std::fmt::Display for StepStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StepStopped {}
+
+/// How long one runtime install step (`bitx init`, `bitx install` in the runtime's project) may run
+/// (`BITX_RUNTIME_INSTALL_TIMEOUT`, seconds; 30 minutes): its own network requests are bounded, this bounds the rest
+fn runtime_install_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("BITX_RUNTIME_INSTALL_TIMEOUT").ok().and_then(|v| v.parse().ok()).filter(|n: &u64| *n > 0).unwrap_or(30 * 60))
+}
+
+/// Runs `cmd` (stdin closed), each stderr line given to `on_line` as it comes: its exit status (None when `limit`
+/// passed first and it was killed), stdout and stderr. Once it exits, the output is what arrived within a moment: a
+/// process it left running that inherited the pipes (a daemon a script started) is never waited on for EOF.
+fn run_streaming(cmd: &mut std::process::Command, on_line: &(dyn Fn(&str) + Sync), limit: std::time::Duration) -> Result<(Option<std::process::ExitStatus>, String, String)> {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+    let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let out_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(child.stdout.is_none()));
+    if let Some(mut o) = child.stdout.take() {
+        let (out, done) = (out.clone(), out_done.clone());
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = std::io::Read::read(&mut o, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                out.lock().unwrap().push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    match child.stderr.take() {
+        Some(e) => {
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(e).lines().map_while(|l| l.ok()) {
+                    if tx.send(Some(line)).is_err() {
+                        return;
+                    }
+                }
+                let _ = tx.send(None);
+            });
+        }
+        None => {
+            let _ = tx.send(None);
+        }
+    }
+    let mut err = String::new();
+    let mut err_done = false;
+    let take = |line: String, err: &mut String| {
+        on_line(&line);
+        err.push_str(&line);
+        err.push('\n');
+    };
+    let started = Instant::now();
+    let status = loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(line)) => take(line, &mut err),
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => err_done = true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        if err_done {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // what's left of the output, within a moment
+    let grace = Instant::now() + Duration::from_secs(2);
+    while !err_done {
+        let Some(left) = grace.checked_duration_since(Instant::now()) else { break };
+        match rx.recv_timeout(left) {
+            Ok(Some(line)) => take(line, &mut err),
+            Ok(None) | Err(_) => err_done = true,
+        }
+    }
+    while !out_done.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = out.lock().unwrap().clone();
+    Ok((status, out, err))
 }
 
 /// The preview modules registry the link files register with (what @teambit/preview.modules.preview-modules
@@ -1040,6 +1118,30 @@ pub fn typescript(root: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A child that exits leaving a process behind holding its pipes is done when it exits, not when that process
+    /// closes them; one that never exits is stopped at the limit.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_install_step_never_waits_past_its_child() {
+        use std::time::{Duration, Instant};
+        let lines = std::sync::Mutex::new(Vec::new());
+        let on_line = |l: &str| lines.lock().unwrap().push(l.to_string());
+        let started = Instant::now();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo phase >&2; sleep 60 & exit 0"]);
+        let (status, out, err) = super::run_streaming(&mut cmd, &on_line, Duration::from_secs(30)).unwrap();
+        assert!(status.is_some_and(|s| s.success()));
+        assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+        assert_eq!((out.as_str(), err.as_str()), ("out\n", "phase\n"));
+        assert_eq!(*lines.lock().unwrap(), vec!["phase".to_string()]);
+        let started = Instant::now();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec sleep 60"]);
+        let (status, _, _) = super::run_streaming(&mut cmd, &|_| {}, Duration::from_secs(1)).unwrap();
+        assert!(status.is_none());
+        assert!(started.elapsed() < Duration::from_secs(10), "waited {:?}", started.elapsed());
+    }
+
     /// A proxy that answers (here: tunnels, then speaks garbage - as a TLS-inspecting proxy whose CA this machine
     /// doesn't trust looks) is online: only failing to connect to the proxy is offline.
     #[test]

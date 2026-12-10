@@ -428,6 +428,38 @@ fn external_pm_init_writes_config_and_package_json() {
     assert_eq!(pkg["scripts"]["postinstall"], EXTERNAL_PM_POSTINSTALL_SCRIPT);
 }
 
+/// bitx: without a terminal, an install in external package manager mode never waits for an answer - a stdin left
+/// open with nothing on it (an agent's, a CI step's) used to hold it forever
+#[test]
+fn external_pm_install_without_a_terminal_never_waits() {
+    let h = bare();
+    h.bit("init --bitmap --external-package-manager");
+    let mut child = Command::new(bin())
+        .arg("install")
+        .current_dir(&h.ws)
+        .env("HOME", h.root.join("home")).env("USERPROFILE", h.root.join("home")).env("LOCALAPPDATA", h.root.join("home").join("AppData").join("Local"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // (stdin kept open, nothing written)
+    let _stdin = child.stdin.take();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("install waited on stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("externalPackageManager") && err.contains("install"), "{err}");
+    assert_eq!(workspace_jsonc(&h)["teambit.dependencies/dependency-resolver"]["externalPackageManager"], true);
+}
+
 /// 'external package manager mode' > 'bit install in external package manager mode' > 'should throw error when
 /// answering no to prompt'
 #[test]

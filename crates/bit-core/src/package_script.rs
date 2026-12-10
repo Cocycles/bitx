@@ -96,7 +96,7 @@ pub fn run_within(root: &Path, dir: &Path, name: &str, timeout: Option<Duration>
 
 /// `cmd`'s exit status and output; None for the status when `timeout` passed first - the command and every process
 /// it started (its process group, on Unix) are killed then
-fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+pub(crate) fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
     let Some(limit) = timeout else {
         let out = cmd.output()?;
