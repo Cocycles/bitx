@@ -616,7 +616,7 @@ mod tests {
     /// the verdict's bump - what the merge tags, below 1.0 too.
     #[test]
     fn bump_column_says_what_the_merge_tags() {
-        let preview = |asked: &str, release: &str, from: &str, to: &str| bit_core::snap::TagPreview { asked: asked.into(), release: release.into(), from: Some(from.into()), to: Some(to.into()) };
+        let preview = |asked: &str, release: &str, from: &str, to: &str| bit_core::snap::TagPreview { asked: asked.into(), release: release.into(), from: Some(from.into()), to: Some(to.into()), deleted: false };
         let breaking = vec![ch("f", "removed", BREAKING, None, None, Some("export removed"))];
         let feature = vec![ch("g", "added", FEATURE, None, None, None)];
         let review = vec![ch("h", "changed", REVIEW, None, None, Some("type changed"))];
@@ -650,7 +650,7 @@ mod tests {
     /// The headline's bump is what the merge tags, as the Bump column says: below 1.0 a feature is a patch.
     #[test]
     fn the_headline_bump_matches_the_bump_column() {
-        let preview = |asked: &str, release: &str| bit_core::snap::TagPreview { asked: asked.into(), release: release.into(), from: Some("0.0.2".into()), to: Some("0.0.3".into()) };
+        let preview = |asked: &str, release: &str| bit_core::snap::TagPreview { asked: asked.into(), release: release.into(), from: Some("0.0.2".into()), to: Some("0.0.3".into()), deleted: false };
         let r = base(vec![("acme.shop/cart", vec![ch("applyCoupon", "added", FEATURE, None, Some("export function applyCoupon(code: string): void"), None)])]);
         let next: BTreeMap<String, bit_core::snap::TagPreview> = [("acme.shop/cart".to_string(), preview("minor", "patch"))].into_iter().collect();
         assert_eq!(headline_with(&r, Some(&next)), "🟢 1 API change · 1 feature (patch, 0.x)");

@@ -96,8 +96,9 @@ fn writes_the_github_workflow_for_ci_run() {
     // pushes only to the default branch (merges); a pull request's branch runs through its pull_request events
     assert_eq!(strs(&on["push"]["branches"]), ["trunk"], "{text}");
     assert_eq!(strs(&on["pull_request"]["types"]), ["opened", "synchronize", "reopened", "closed"]);
-    // one run per merge: no `delete` trigger, and a merged pull request's `closed` event starts no job
-    assert!(!on.as_hash().unwrap().contains_key(&Yaml::String("delete".into())), "{text}");
+    // a deleted branch's lane archived (a conflicted pull request gets no `closed` run); a merged pull request's
+    // `closed` event starts no job
+    assert!(on.as_hash().unwrap().contains_key(&Yaml::String("delete".into())), "{text}");
     assert_eq!(y["jobs"]["bit"]["if"].as_str(), Some("github.event.action != 'closed' || !github.event.pull_request.merged"), "{text}");
     // the actions on their Node 24 majors
     assert!(text.contains("actions/checkout@v7") && text.contains("actions/setup-node@v7") && text.contains("actions/cache@v6") && !text.contains("@v4"), "{text}");
@@ -105,7 +106,7 @@ fn writes_the_github_workflow_for_ci_run() {
     assert_eq!(y["permissions"]["contents"].as_str(), Some("write"));
     assert_eq!(y["permissions"]["pull-requests"].as_str(), Some("write"));
     assert_eq!(y["permissions"]["checks"].as_str(), Some("write"));
-    assert!(y["concurrency"]["group"].as_str().unwrap().contains("github.head_ref || github.ref_name"), "{text}");
+    assert!(y["concurrency"]["group"].as_str().unwrap().contains("github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name"), "{text}");
     assert_eq!(y["concurrency"]["cancel-in-progress"].as_bool(), Some(false));
     let job = &y["jobs"]["bit"];
     assert_eq!(job["defaults"]["run"]["working-directory"].as_str(), Some("."));
@@ -504,8 +505,8 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     let out = h.bit("ci init --check");
     assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v6") && out.contains("keeps working"), "{out}");
     assert!(!out.contains("is up to date") && out.contains("the Bit CI works (an older template"), "outdated isn't up to date: {out}");
-    // the v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
-    for v in ["v3", "v2"] {
+    // the v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
+    for v in ["v5", "v4", "v3", "v2"] {
         h.write(".gitlab-ci.yml", &current.replace("(managed, template v6)", &format!("(managed, template {v})")));
         let out = h.bit("ci init --check");
         assert!(out.contains(&format!("block is template {v}, bitx writes v6")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
@@ -579,17 +580,32 @@ fn migrate_replaces_a_legacy_gitlab_job_inside_the_pipeline() {
     assert!(out.contains("up to date"), "{out}");
 }
 
-/// A manifest-mode workspace's CI file opts its merges into the release pull request (`--release-mode pr`); a
-/// `.bitmap` one's releases on merge, as before.
+/// Every workspace's CI file releases on merge by default, manifest mode too: the release pull request is opted into
+/// with `ci init --release-mode pr` (manifest mode only), which a re-run and `--check` keep, and `--release-mode
+/// on-merge` takes out.
 #[test]
-fn a_manifest_mode_workspace_releases_through_a_release_pull_request() {
+fn the_release_pull_request_is_opt_in() {
     let h = Helper::new();
     repo_at(&h, &h.ws, "main");
     h.bit("ci init --github");
-    assert!(!fs::read_to_string(h.ws.join(WORKFLOW)).unwrap().contains("--release-mode"), ".bitmap: on merge");
+    assert!(!fs::read_to_string(h.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"), ".bitmap: on merge");
+    let out = h.fails("ci init --github --force --release-mode pr");
+    assert!(out.contains("needs a manifest-mode workspace"), "{out}");
     let m = Helper::new();
     m.remove(".bitmap");
     repo_at(&m, &m.ws, "main");
-    m.bit("ci init --github");
-    assert!(fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("bitx ci run --wait --release-mode pr"));
+    let out = m.bit("ci init --github");
+    let text = fs::read_to_string(m.ws.join(WORKFLOW)).unwrap();
+    assert!(text.contains("run: bitx ci run --wait\n") && !text.contains("ci run --wait --release-mode"), "manifest mode: on merge by default\n{text}");
+    assert!(out.contains("ci init --release-mode pr"), "the next steps say how to opt in:\n{out}");
+    let out = m.bit("ci init --github --release-mode pr");
+    assert!(fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("bitx ci run --wait --release-mode pr"), "{out}");
+    assert!(out.contains("release pull request") && out.contains("posts its \"bitx\" status"), "{out}");
+    // kept: a re-run and --check don't switch it back
+    let out = m.bit("ci init --github");
+    assert!(out.contains("up to date") && fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode pr"), "{out}");
+    let out = m.bit("ci init --check");
+    assert!(out.contains("up to date"), "{out}");
+    m.bit("ci init --github --release-mode on-merge");
+    assert!(!fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"));
 }

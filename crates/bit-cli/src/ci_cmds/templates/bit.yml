@@ -4,13 +4,12 @@
 #     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
 #     (the "bitx" comment and check run)
 #   - with --change-request, add `edited` to the pull_request types: an edited title or description updates it
-#   - a push to {{default-branch}} (a merge): with a .bitmap, the components tagged and exported, .bitmap committed back
-#     [skip ci]; in manifest mode, the release pull request (bitx/release) updated with the next versions - merging
-#     it tags and exports (it needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull
-#     requests")
-#   - a pull request closed without merging (deleting its branch closes it too): its lane archived. A merged pull
-#     request's `closed` event is skipped before any step runs: the push to {{default-branch}} releases it and archives
-#     its lane, so a merge starts one run
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap (bit.lock in manifest mode)
+#     committed back [skip ci]; with `--release-mode pr` (opt-in, manifest mode) the release pull request
+#     (bitx/release) updated with the next versions instead - merging it tags and exports (it needs Settings → Actions
+#     → General → "Allow GitHub Actions to create and approve pull requests"; its "bitx" check is posted by this run)
+#   - a pull request closed without merging, a branch deleted: its lane archived. A merged pull request's `closed`
+#     event starts no job: the push to {{default-branch}} releases it and archives the lane of each merge it releases
 name: Bit
 
 on:
@@ -18,6 +17,8 @@ on:
     branches: ['{{default-branch}}']
   pull_request:
     types: [opened, synchronize, reopened, closed]
+  # a deleted branch's lane archived: a pull request closed while it had conflicts gets no `closed` run
+  delete:
 
 permissions:
   contents: write # the .bitmap commit pushed to {{default-branch}}, or the release pull request's branch
@@ -28,7 +29,8 @@ concurrency:
   # one run per branch at a time; a running one is never cancelled mid-export. GitHub keeps one pending run per
   # group and cancels an older pending one: on {{default-branch}}, the next run releases its merge too (with a
   # .bitmap, the bump keywords of every commit since the last .bitmap commit-back)
-  group: bit-${{ github.head_ref || github.ref_name }}
+  # (a delete event's ref_name is the default branch: its group is the deleted branch's)
+  group: bit-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -67,6 +69,13 @@ jobs:
           path: ~/.bitx/runtime
           key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
           restore-keys: bitx-runtime-${{ runner.os }}-
+      - name: One annotation per error
+        # setup-node's TypeScript and ESLint problem matchers would annotate the error lines of bitx's log a second
+        # time; bitx annotates them itself, at the workspace's files
+        run: |
+          echo "::remove-matcher owner=tsc::"
+          echo "::remove-matcher owner=eslint-stylish::"
+          echo "::remove-matcher owner=eslint-compact::"
       - name: bitx ci run
         # --wait: the pull request's "bitx" check waits for the Ripple CI build and fails with it
         run: bitx ci run --wait{{release-flags}}
