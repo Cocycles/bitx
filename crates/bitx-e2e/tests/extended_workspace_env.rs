@@ -184,6 +184,37 @@ fn components_on_one_new_env_ask_it_once() {
     assert_eq!(probes, 1, "{log}");
 }
 
+/// A sibling on the same env version recorded the env's data as its build was then: after the env's code changes (a
+/// workspace env keeps its version until snapped), a new component on it gets the env's answer for the current build,
+/// as legacy loads the env as it is - in the UI before a snap, and in the snap. Legacy's values for `gadget` after the
+/// base env's preview config moved to the env strategy and it added package.json props: `sideEffects: false`, and the
+/// preview data below (the UI: `includesEnvTemplate` for the env strategy).
+#[test]
+fn a_new_component_gets_the_envs_current_data_not_a_siblings() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = extended_env_workspace();
+    h.bit("snap -m first --ignore-issues *");
+    let edited = BASE_ENV
+        .replace("strategyName: 'component'", "strategyName: 'env'")
+        .replace("  preview() {", "  package() {\n    return () => ({ packageJsonProps: { sideEffects: false } });\n  }\n  preview() {");
+    h.write("base-env/base-env.bit-env.ts", &edited);
+    h.bit("compile");
+    h.write("gadget/index.ts", "export const gadget = () => 'gadget';\n");
+    h.bit("add gadget");
+    h.bit("env set gadget my-scope/child-env");
+    assert_eq!(ui_preview(&h, "my-scope/gadget"), json!({ "includesEnvTemplate": true, "isScaling": true, "useNameParam": true }), "new");
+    h.bit("snap -m second --ignore-issues gadget");
+    let gadget = version_of(&h, "gadget");
+    assert_eq!(data(&gadget, "teambit.pkg/pkg")["packageJsonModification"], json!({ "sideEffects": false }), "{gadget:#}");
+    assert_eq!(
+        data(&gadget, "teambit.preview/preview"),
+        &json!({ "doesScaling": true, "onlyOverview": true, "useNameParam": true, "strategyName": "env", "splitComponentBundle": true }),
+        "{gadget:#}"
+    );
+}
+
 fn objects_dir(h: &Helper) -> std::path::PathBuf {
     [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).expect("local scope objects")
 }

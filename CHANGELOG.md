@@ -58,8 +58,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   a local snap can't be loaded at. An env component whose own env answered only after its Version was built gets that
   env's preview settings too. A snap records the preview settings as the env gives them now, as legacy recomputes them
   on load, not the parent's or a sibling's. The env's answer is kept per build of the env (all its compiled files and
-  the workspace envs it extends), so editing the env class, its preview config or a parent env is asked again. Components
-  on one new env ask it once, not once each in parallel. A deletion snap adds no preview data, as legacy runs no load
+  the workspace envs it extends), so editing the env class, its preview config or a parent env is asked again. A new
+  component on a workspace env takes that answer before a sibling's, whose data may be from an earlier build of the
+  env (also in `start` and `show`, where no snap refreshes it). Components on one new env ask it once, not once each
+  in parallel. A deletion snap adds no preview data, as legacy runs no load
   for a removed component.
 - A new env component's Version describes the env by its bare id (`envs` data `self.services.env.id`), as legacy does,
   not by the new snap's hash. Every new env's Version, and every component on it, differed from legacy's.

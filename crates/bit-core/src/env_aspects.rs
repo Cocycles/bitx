@@ -22,7 +22,8 @@ pub const DOCS_ASPECT: &str = "teambit.docs/docs";
 
 /// `(aspect, data)` in legacy's extension order, for a new component on `env` (`id` or `id@version`).
 /// Sources, best first: a component on the same env version, the env itself (asked through the installed
-/// Bit runtime, cached per env version), a component on another version of the env, Bit's core envs, and
+/// Bit runtime, cached per env version; for a workspace env, per build, and before the sibling), a component on
+/// another version of the env, Bit's core envs, and
 /// when the env can't be asked, what legacy records whatever the env ([`env_unreachable`]).
 pub fn for_new_component(
     root: &Path,
@@ -37,8 +38,12 @@ pub fn for_new_component(
         return readme;
     }
     let (same, other) = from_sibling(repo, components, own, env, bare);
-    let mut data = same
-        .or_else(|| from_runtime(root, env, main_file, Some(components)))
+    // a workspace env's code can change without a new version (and a new env has none), so a sibling's data on the
+    // same version may be another build's: the env's answer for its current build comes first, as legacy loads the env
+    // as it is; a sibling only when the env can't be asked
+    let workspace_env = components.contains_key(&ComponentId::parse_scoped(bare).0);
+    let first = if workspace_env { from_runtime(root, env, main_file, Some(components)).or(same) } else { same.or_else(|| from_runtime(root, env, main_file, Some(components))) };
+    let mut data = first
         .or(other)
         .or_else(|| core_defaults(bare))
         .or_else(|| from_env_host(root, env, main_file))
