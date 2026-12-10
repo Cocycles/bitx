@@ -33,6 +33,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with
   TypeScript where legacy compiles it with the team's env (Babel, say) once that env loads. `compile` now uses the env
   `status` reports and a snap records; an env that isn't installed still leaves the recorded one, as legacy falls back.
+- The build pipeline's idle guard no longer stops a build that's working quietly. It stopped the build host after 5
+  minutes without output, which a long compile or test run on a loaded machine can reach. CPU used by the host or any
+  process it started now counts as activity, as the env probe's watchdog does. Idle means no output and no CPU for
+  15 minutes (30 where CPU can't be read). `BITX_BUILD_IDLE_TIMEOUT` still sets the wait (`0` waits forever).
 - A component set to another version of an env than the rest of the workspace (`bitx env set x env@<older>` and
   `bitx install`, not snapped yet) now builds with that version. The install laid out only the env roots
   (`node_modules/.bit_roots/<env>@<version>`) of the versions the components' last snaps recorded, so Bit's runtime

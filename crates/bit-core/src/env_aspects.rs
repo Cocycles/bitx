@@ -833,7 +833,7 @@ pub(crate) fn parse_timeout(v: Option<&str>, default: std::time::Duration) -> Op
 
 /// CPU time the watchdog counts as progress: any (a probe booting Bit on a busy machine can go minutes without a word
 /// at a sliver of a core; one waiting on the network uses none)
-const CPU_PROGRESS_MS: u64 = 50;
+pub(crate) const CPU_PROGRESS_MS: u64 = 50;
 
 /// Runs a probe with a watchdog: its output collected (as `Command::output`), and the probe stopped - with every
 /// process it started (its process group; on Windows its process tree), so a child holding its pipes can't keep bitx
@@ -956,7 +956,7 @@ fn leader_exited(pid: u32) -> bool {
 
 /// Whether the probes' CPU can be read here ([`group_cpu_ms`]): not on Windows, nor on a Unix with neither /proc nor
 /// `ps`.
-fn cpu_liveness() -> bool {
+pub(crate) fn cpu_liveness() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| cfg!(unix) && ((cfg!(target_os = "linux") && Path::new("/proc/self/stat").exists()) || ps_group_cpu_ms(0).is_some()))
 }
@@ -1036,6 +1036,76 @@ fn ps_group_cpu_ms(pgid: u32) -> Option<u64> {
         }
     }
     found.then_some(total)
+}
+
+/// The CPU time (ms) of process `pid` and each of its descendants, by pid: from /proc on Linux, else as `ps` reports
+/// it. None: not known (Windows, or neither source, or `pid` isn't running).
+pub(crate) fn tree_cpu_ms(pid: u32) -> Option<std::collections::HashMap<u32, u64>> {
+    if !cfg!(unix) {
+        return None;
+    }
+    proc_table().or_else(ps_table).and_then(|table| tree_of(pid, &table))
+}
+
+/// `pid` and its descendants' CPU, from a process table of (pid, ppid, CPU ms).
+fn tree_of(pid: u32, table: &[(u32, u32, u64)]) -> Option<std::collections::HashMap<u32, u64>> {
+    let mut tree: std::collections::HashMap<u32, u64> = table.iter().filter(|(p, ..)| *p == pid).map(|(p, _, c)| (*p, *c)).collect();
+    if tree.is_empty() {
+        return None;
+    }
+    // (parents may be listed after their children: grown until nothing joins)
+    loop {
+        let before = tree.len();
+        for (p, parent, cpu) in table {
+            if !tree.contains_key(p) && tree.contains_key(parent) {
+                tree.insert(*p, *cpu);
+            }
+        }
+        if tree.len() == before {
+            return Some(tree);
+        }
+    }
+}
+
+/// Every process's (pid, ppid, CPU ms) from /proc (Linux). None elsewhere.
+fn proc_table() -> Option<Vec<(u32, u32, u64)>> {
+    #[cfg(target_os = "linux")]
+    {
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks = if ticks > 0 { ticks as u64 } else { 100 };
+        let mut table = Vec::new();
+        for e in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+            let Some((_, cpu)) = parse_proc_stat(&stat) else { continue };
+            // (the field after the state: parse_proc_stat has checked there is one)
+            let Some(ppid) = stat[stat.rfind(')').unwrap_or(0) + 1..].split_whitespace().nth(1).and_then(|p| p.parse().ok()) else { continue };
+            table.push((pid, ppid, cpu * 1000 / ticks));
+        }
+        (!table.is_empty()).then_some(table)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Every process's (pid, ppid, CPU ms) as `ps` reports it.
+fn ps_table() -> Option<Vec<(u32, u32, u64)>> {
+    let out = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,time="]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ps_table(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_ps_table(out: &str) -> Vec<(u32, u32, u64)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parse_cpu_time(parts.next()?)?))
+        })
+        .collect()
 }
 
 /// `ps`'s cumulative CPU time - `[[dd-]hh:]mm:ss[.ss]` (Linux: `hh:mm:ss`, macOS: `mm:ss.ss`) - in ms.
@@ -1882,6 +1952,16 @@ mod probe_watchdog_tests {
         assert_eq!(parse_cpu_time("01:02:03"), Some(3_723_000));
         assert_eq!(parse_cpu_time("1-00:00:01"), Some(86_401_000));
         assert_eq!(parse_cpu_time("x"), None);
+    }
+
+    /// A process tree from `ps`: the root and its descendants (parents listed after their children too), nobody else.
+    #[test]
+    fn a_process_tree_from_the_table() {
+        let table = parse_ps_table("  1     0   1:00.00\n 40    30   0:02.00\n 30    10   0:01.00\n 10     1   0:00.50\n 99     1   9:00.00\nbad line\n");
+        assert_eq!(table.len(), 5);
+        let tree = tree_of(10, &table).unwrap();
+        assert_eq!(tree, std::collections::HashMap::from([(10, 500), (30, 1000), (40, 2000)]));
+        assert_eq!(tree_of(12345, &table), None);
     }
 
     #[test]
