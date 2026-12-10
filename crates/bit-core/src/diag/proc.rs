@@ -147,7 +147,8 @@ impl Tracked {
                 line.push_str(&format!("; stderr (last {}):", tail.len()));
                 for l in tail {
                     line.push_str("\n    ");
-                    line.push_str(&crate::ripple::strip_ansi(l));
+                    // (a tool's minified bundle or JSON blob on one line: its start is enough)
+                    line.push_str(&crate::progress::clip(&crate::ripple::strip_ansi(l), 1024));
                 }
             }
             progress::log_file(&line);

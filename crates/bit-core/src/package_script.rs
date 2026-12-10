@@ -157,7 +157,7 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
     match &status {
         Some(st) => tracked.finish_output(st, &err),
         None => {
-            crate::progress::log(&format!("process: timed out after {}s: killed", limit.as_secs()));
+            crate::progress::log_file(&format!("process: timed out after {}s: killed", limit.as_secs()));
             tracked.stopped();
         }
     }

@@ -71,8 +71,9 @@ pub fn log(line: &str) {
 
 /// A line only worth writing when asked for (`--log debug`, `BITX_LOG=debug`): each HTTP request, each process.
 pub fn debug(line: &str) {
+    // (the file only: `--log`'s console output stays what it was)
     if DEBUG.load(Ordering::Relaxed) {
-        log(line);
+        log_file(line);
     }
 }
 
@@ -80,7 +81,8 @@ pub fn debug(line: &str) {
 /// drawn on the console, unlike [`phase`] (which a non-terminal prints as a line of the command's output).
 pub fn mark(name: impl Into<String>) {
     let name = name.into();
-    log(&format!("phase: {name}"));
+    // (the file only: `--log`'s console output stays what it was)
+    log_file(&format!("phase: {name}"));
     *LAST_PHASE.lock().unwrap_or_else(|p| p.into_inner()) = Some((name, std::time::Instant::now()));
 }
 
@@ -173,15 +175,43 @@ fn write_header(details: &[String]) {
     write_raw(text.as_bytes());
 }
 
+/// A logged line's longest (bytes): longer ones end with `…[N bytes]`.
+pub const MAX_LINE: usize = 4096;
+/// A logged message's longest, before it's redacted (a multi-line backtrace fits).
+const MAX_MESSAGE: usize = 64 * 1024;
+
+/// `s` cut to at most `max` bytes (at a char boundary), saying how much was left out.
+pub fn clip(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if s.len() <= max {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!("{}…[{} bytes]", &s[..end], s.len() - end))
+}
+
 fn format_line(ms: u128, line: &str) -> String {
-    let mut out = String::with_capacity(line.len() + 24);
+    let mut out = String::with_capacity(line.len().min(MAX_MESSAGE) + 24);
     let pid = std::process::id();
     // one line per line: a multi-line message (a backtrace) keeps the prefix on each, so the lines stay attributable
     // when processes write at once
     for l in line.split('\n') {
-        out.push_str(&format!("{ms:>8} ms [{pid}]  {l}\n"));
+        out.push_str(&format!("{ms:>8} ms [{pid}]  {}\n", clip(l, MAX_LINE)));
     }
     out
+}
+
+/// set when the log can't be written (its path isn't a regular file): nothing is tried again
+static LOG_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `path` can take the log: missing (it's created), or a regular file (through a link too).
+pub fn usable_log(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) => m.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// One write(2) on the O_APPEND file: concurrent bitx processes (an IDE's) never interleave within a line.
@@ -189,10 +219,29 @@ fn write_raw(bytes: &[u8]) {
     use std::io::Write;
     let mut guard = LOG_FILE.lock().unwrap_or_else(|p| p.into_inner());
     if guard.is_none() {
+        if LOG_OFF.load(Ordering::Relaxed) {
+            return;
+        }
         let path = log_path();
-        let f = std::fs::OpenOptions::new().create(true).append(true).open(&path).or_else(|_| {
+        // a FIFO, a device or a directory where the log goes would block or fail every command: no log then
+        if !usable_log(&path) {
+            LOG_OFF.store(true, Ordering::Relaxed);
+            return;
+        }
+        // (non-blocking: a FIFO put there between the check and the open fails the open instead of hanging it)
+        let open = |p: &std::path::Path| {
+            let mut o = std::fs::OpenOptions::new();
+            o.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.custom_flags(libc::O_NONBLOCK);
+            }
+            o.open(p)
+        };
+        let f = open(&path).or_else(|_| {
             let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
-            std::fs::OpenOptions::new().create(true).append(true).open(&path)
+            open(&path)
         });
         let Ok(f) = f else { return };
         #[cfg(unix)]
@@ -223,7 +272,8 @@ pub fn log_file(line: &str) {
     if first {
         write_header(&[]);
     }
-    write_raw(format_line(ms, &crate::diag::redact::text(line)).as_bytes());
+    // (cut before it's redacted: a megabytes-long line costs nothing to log)
+    write_raw(format_line(ms, &crate::diag::redact::text(&clip(line, MAX_MESSAGE))).as_bytes());
 }
 
 /// For a child process that logs into this command's lines of `~/.bitx/logs/bitx.log` (Bit's runtime, while `bitx run`
@@ -238,6 +288,9 @@ pub fn child_log_env(line: &str) -> Vec<(&'static str, String)> {
     let origin = std::time::SystemTime::now().checked_sub(start.elapsed()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis());
     let Some(origin) = origin else { return Vec::new() };
     let file = log_path();
+    if !usable_log(&file) {
+        return Vec::new();
+    }
     vec![("BITX_LOG_FILE", file.to_string_lossy().into_owned()), ("BITX_LOG_ORIGIN_MS", origin.to_string()), ("BITX_LOG_PID", std::process::id().to_string())]
 }
 
@@ -305,6 +358,31 @@ mod tests {
         assert_eq!(read("bitx.log.2").as_deref(), Some("second run, long enough"));
         let names: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn long_lines_are_cut_saying_how_much_was_left_out() {
+        let s = "x".repeat(MAX_LINE + 10);
+        let line = format_line(1, &s);
+        assert!(line.len() < MAX_LINE + 100 && line.trim_end().ends_with("…[10 bytes]"), "{}", &line[line.len() - 40..]);
+        assert_eq!(clip("héllo", 2), "h…[5 bytes]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_directory_is_no_log() {
+        let d = std::env::temp_dir().join(format!("bitx-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let fifo = d.join("bitx.log");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert!(!usable_log(&fifo));
+        assert!(!usable_log(&d));
+        assert!(usable_log(&d.join("missing.log")));
+        std::fs::write(d.join("file.log"), "").unwrap();
+        assert!(usable_log(&d.join("file.log")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
