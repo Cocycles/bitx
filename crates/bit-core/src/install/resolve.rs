@@ -1,6 +1,13 @@
-//! Resolution: `name@range` → versions, with their dependencies, from the registry's metadata. Versions
-//! already in the workspace (the components' stored graphs, or picked earlier in this run) are reused
-//! whenever they satisfy a range, so the workspace converges on one version per package where it can.
+//! Resolution: `name@range` → versions, with their dependencies, from the registry's metadata. A range takes the
+//! version pnpm's resolver prefers (its `preferredVersions`), else the highest version it allows:
+//! - the direct dependencies' versions first;
+//! - then the highest that fits among the versions already in the workspace (the components' stored graphs, an older
+//!   lock's) and the versions visible from the dependent: what its own parent and each ancestor above that depend on
+//!   (its siblings, its parent's siblings, …). pnpm hands each level's resolved versions down to the subtrees under
+//!   it, never across: a version some unrelated branch pinned isn't preferred (styled-jsx's exact @babel/types 7.15.0
+//!   is not @babel/core 7.13.0's choice for ^7.13.0 - it takes 7.29.x, and the newer Babel plugin peering on that core
+//!   finds the @babel/types API it calls);
+//! - a missing peer, installed for its dependent, takes a version this run picked first (pnpm's hoisted peers).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
@@ -104,14 +111,27 @@ pub fn resolve(
     // day) made ^4.0.0 fail instead of taking 4.0.4
     let cutoff_for = |name: &str, range: &str| cutoff.filter(|_| age.applies(name, regs) && Semver::parse(range).is_none());
     // trimmed metadata (see `keep_versions`) none of whose versions old enough fits `range`: fetched again, whole
-    let trimmed_miss = |partial: &std::collections::HashSet<String>, m: &Value, name: &str, range: &str| partial.contains(name) && pick(m, range, cutoff_for(name, range)).is_none();
+    // (or whose best kept version isn't the range's best overall: a range resolves to its highest version, not to one
+    // an earlier, narrower range happened to keep)
+    // (or that lacks the version an older lock keeps for it)
+    let trimmed_miss = |partial: &std::collections::HashSet<String>, m: &Value, name: &str, range: &str| {
+        partial.contains(name)
+            && (trimmed_short(m, range, cutoff_for(name, range))
+                || lock_preferred(prefer, name, range).is_some_and(|v| m["versions"][v.as_str()].is_null() && m["_all"].as_array().is_some_and(|all| all.iter().any(|a| a.as_str() == Some(v.as_str())))))
+    };
     let mut res = Resolution::default();
     let meta_cache: Mutex<HashMap<String, Value>> = Mutex::new(HashMap::new());
     // packages whose cached metadata holds only the versions the ranges asked so far allow (`keep_versions`): a
     // later range none of them satisfies fetches the package again, whole
     let mut partial: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // name → versions picked in this run (node ids are `name@version`)
+    // name → versions picked in this run (node ids are `name@version`): reused by an unversioned import, and by a
+    // missing peer installed for its dependent
     let mut chosen: HashMap<String, Vec<String>> = HashMap::new();
+    // (dependent, peer name) of the missing peers resolved like dependencies: what this run picked satisfies them first
+    let mut peer_fallbacks: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    // node id → the package whose dependency created it in this run (None: a root): the chain of ancestors whose
+    // dependencies a range prefers (see `visible`)
+    let mut created_by: HashMap<String, Option<String>> = HashMap::new();
     // name → (version, node id) of what the roots (the direct dependencies) resolved to: a transitive range they
     // satisfy reuses them first, as pnpm prefers its direct dependencies' versions (preferredVersions) - an
     // `@types/react: *` deep in the graph gets the workspace's 18, not the newest 19 something else pulled in
@@ -139,9 +159,10 @@ pub fn resolve(
         let need: Vec<String> = {
             let cache = meta_cache.lock().unwrap();
             let mut v: Vec<String> = Vec::new();
-            for (n, r, _, _) in &level {
+            for (n, r, parent, _) in &level {
                 let (name, range, _) = unalias(n, r);
-                if !registry_spec(&range) || reuse(existing, &chosen, &name, &range).is_some() {
+                // (one a preferred version settles needs no metadata)
+                if !registry_spec(&range) || settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, &name, &range, parent.as_deref(), n).is_some() {
                     continue;
                 }
                 match cache.get(&name) {
@@ -190,6 +211,9 @@ pub fn resolve(
                     }
                     // (a registry's answer - not found, not allowed - is reported; no answer stops the install)
                     // (a rate limit still in force after the retries is no answer, not an answer)
+                    // (metadata fetched again whole that doesn't come: the trimmed copy answers what it can, as a
+                    // range's own whole fetch falls back to it)
+                    Err(_) if whole.contains(&n) && cache.contains_key(&n) => {}
                     Err(e) if format!("{e:#}").contains("HTTP 4") && !super::registry::transient(&format!("{e:#}")) => res.failed.push(format!("{n}: {e:#}")),
                     Err(e) => res.unreachable.push(format!("{n}: {e:#}")),
                 }
@@ -228,6 +252,7 @@ pub fn resolve(
                                 let id = format!("{name}@{}", r.version);
                                 remote_ids.insert((name.clone(), range.clone()), id.clone());
                                 if !res.packages.contains_key(&id) {
+                                    created_by.insert(id.clone(), parent.clone());
                                     add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, r.version, r.integrity, prune_manifest(r.manifest));
                                 }
                                 if let Some(p) = res.packages.get_mut(&id) {
@@ -245,10 +270,7 @@ pub fn resolve(
                         }
                     }
                 }
-            // (the root the workspace keeps first - its node_modules' own version -, then what other roots resolved to)
-            } else if let Some(id) = parent.as_ref().and_then(|_| prefer_direct(roots, &name, &range).or_else(|| prefer_direct(&direct, &name, &range))) {
-                id
-            } else if let Some(id) = reuse(existing, &chosen, &name, &range) {
+            } else if let Some(id) = settled(&res, &created_by, roots, &direct, existing, &chosen, &peer_fallbacks, &name, &range, parent.as_deref(), &link_name) {
                 id
             } else {
                 // (kept versions none of which fit this range: the package's metadata again, whole)
@@ -268,12 +290,7 @@ pub fn resolve(
                 let fresh_cutoff = cutoff_for(&name, &range);
                 // the exact version a repo's own lockfile resolved this very range to (`name@range` keys: yarn.lock's,
                 // package-lock.json's), then the versions kept by name
-                let preferred = prefer
-                    .get(&format!("{name}@{range}"))
-                    .and_then(|vs| vs.first().cloned())
-                    .filter(|v| Range::parse(&range).zip(crate::semver::Semver::parse(v)).is_some_and(|(r, s)| r.satisfies(&s)))
-                    .or_else(|| prefer.get(&name).and_then(|vs| Range::parse(&range)?.max_satisfying(vs.iter().map(String::as_str)).map(String::from)))
-                    .filter(|v| !meta["versions"][v.as_str()].is_null());
+                let preferred = lock_preferred(prefer, &name, &range).filter(|v| !meta["versions"][v.as_str()].is_null());
                 let version = match preferred.clone().or_else(|| pick(meta, &range, fresh_cutoff)) {
                     Some(v) => {
                         // held back by the release-age policy (a kept version isn't)
@@ -302,12 +319,18 @@ pub fn resolve(
                         continue;
                     }
                 };
-                let entry = meta["versions"][&version].clone();
                 let id = format!("{name}@{version}");
-                let integrity = integrity_of(&entry).ok_or_else(|| anyhow!("{id} has no dist integrity"))?;
-                chosen.entry(name.clone()).or_default().push(version.clone());
-                add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, version, integrity, entry);
-                id
+                // (another range of this run picked it already)
+                if chosen.get(&name).is_some_and(|vs| vs.contains(&version)) {
+                    id
+                } else {
+                    let entry = meta["versions"][&version].clone();
+                    let integrity = integrity_of(&entry).ok_or_else(|| anyhow!("{id} has no dist integrity"))?;
+                    chosen.entry(name.clone()).or_default().push(version.clone());
+                    created_by.insert(id.clone(), parent.clone());
+                    add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, version, integrity, entry);
+                    id
+                }
             };
             match &parent {
                 Some(p) => {
@@ -343,7 +366,10 @@ pub fn resolve(
                     }
                 }
             }
-            None => queue.push_back((name, range.clone(), Some(pkg), range)),
+            None => {
+                peer_fallbacks.insert((pkg.clone(), name.clone()));
+                queue.push_back((name, range.clone(), Some(pkg), range))
+            }
         }
     }
     if queue.is_empty() {
@@ -494,12 +520,23 @@ fn keep_versions(mut doc: Value, ranges: &[String]) -> Value {
         }
     }
     let Some(versions) = doc["versions"].as_object_mut() else { return doc };
+    let all: Vec<Value> = versions.keys().map(|v| Value::String(v.clone())).collect();
     let before = versions.len();
     versions.retain(|v, _| tags.iter().any(|t| t == v) || Semver::parse(v).is_some_and(|sv| parsed.iter().any(|p| p.satisfies(&sv))));
     if versions.len() < before {
         doc["_partial"] = Value::Bool(true);
+        // (every version's number, to tell whether a later range's best version was kept)
+        doc["_all"] = Value::Array(all);
     }
     doc
+}
+
+/// Trimmed metadata (`keep_versions`) that can't answer `range`: none of its kept versions fits, or the range's best
+/// version among all of them wasn't kept.
+fn trimmed_short(meta: &Value, range: &str, cutoff: Option<i64>) -> bool {
+    let Some(kept) = pick(meta, range, cutoff) else { return true };
+    let Some(all) = meta["_all"].as_array() else { return false };
+    pick_among(meta, range, cutoff, all.iter().filter_map(Value::as_str)).is_some_and(|best| best != kept)
 }
 
 /// The version a direct dependency resolved to, for a transitive `range` it satisfies (the highest of them)
@@ -510,7 +547,61 @@ fn prefer_direct(direct: &HashMap<String, Vec<(String, String)>>, name: &str, ra
     list.iter().find(|(v, _)| v == best).map(|(_, id)| id.clone())
 }
 
-fn reuse(existing: &HashMap<String, Vec<(String, String)>>, chosen: &HashMap<String, Vec<String>>, name: &str, range: &str) -> Option<String> {
+/// The version of `name` a range takes without asking the registry, as pnpm's preferred versions settle it:
+/// - for a dependency (not a root), the direct dependencies' (the root the workspace keeps first - its node_modules'
+///   own version -, then what the other roots resolved to);
+/// - a missing peer installed for its dependent: a version this run picked;
+/// - the highest that fits among the workspace's versions (`existing`) and those visible from the dependent.
+#[allow(clippy::too_many_arguments)]
+fn settled(
+    res: &Resolution,
+    created_by: &HashMap<String, Option<String>>,
+    roots: &HashMap<String, Vec<(String, String)>>,
+    direct: &HashMap<String, Vec<(String, String)>>,
+    existing: &HashMap<String, Vec<(String, String)>>,
+    chosen: &HashMap<String, Vec<String>>,
+    peer_fallbacks: &std::collections::HashSet<(String, String)>,
+    name: &str,
+    range: &str,
+    parent: Option<&str>,
+    link_name: &str,
+) -> Option<String> {
+    if parent.is_some() {
+        if let Some(id) = prefer_direct(roots, name, range).or_else(|| prefer_direct(direct, name, range)) {
+            return Some(id);
+        }
+    }
+    let picked = parent.is_some_and(|p| peer_fallbacks.contains(&(p.to_string(), link_name.to_string())));
+    let seen = parent.map(|p| visible(res, created_by, p, name)).unwrap_or_default();
+    reuse(existing, chosen, &seen, name, range, picked)
+}
+
+/// The versions of `name` visible from `parent`'s dependencies, as pnpm hands preferred versions down the tree: what
+/// `parent`'s own parent depends on (its siblings), what that one's parent depends on, and so on up to the roots
+/// (the roots themselves are the direct dependencies, preferred first). (version, node id)
+fn visible(res: &Resolution, created_by: &HashMap<String, Option<String>>, parent: &str, name: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut cur = parent;
+    while let Some(Some(up)) = created_by.get(cur) {
+        if !seen.insert(up.as_str()) {
+            break;
+        }
+        for d in res.packages.get(up).map(|p| p.deps.as_slice()).unwrap_or(&[]) {
+            if let Some((n, v)) = super::parse_node_id(d) {
+                if n == name {
+                    out.push((v, d.clone()));
+                }
+            }
+        }
+        cur = up;
+    }
+    out
+}
+
+/// A version the workspace already has (`existing`) or one visible from the dependent (`seen`) that satisfies `range`:
+/// the highest of them; with `picked`, one this run picked first.
+fn reuse(existing: &HashMap<String, Vec<(String, String)>>, chosen: &HashMap<String, Vec<String>>, seen: &[(String, String)], name: &str, range: &str, picked: bool) -> Option<String> {
     if range == "latest" {
         // an unversioned import: whatever the workspace already has
         if let Some(v) = chosen.get(name).and_then(|v| v.first()) {
@@ -519,12 +610,22 @@ fn reuse(existing: &HashMap<String, Vec<(String, String)>>, chosen: &HashMap<Str
         return existing.get(name).and_then(|v| v.first()).map(|(_, id)| id.clone());
     }
     let r = Range::parse(range)?;
-    if let Some(v) = chosen.get(name).and_then(|vs| r.max_satisfying(vs.iter().map(String::as_str))) {
+    if let Some(v) = chosen.get(name).filter(|_| picked).and_then(|vs| r.max_satisfying(vs.iter().map(String::as_str))) {
         return Some(format!("{name}@{v}"));
     }
-    let list = existing.get(name)?;
+    let list: Vec<&(String, String)> = existing.get(name).into_iter().flatten().chain(seen.iter()).collect();
     let best = r.max_satisfying(list.iter().map(|(v, _)| v.as_str()))?;
     list.iter().find(|(v, _)| v == best).map(|(_, id)| id.clone())
+}
+
+/// The version an older lock keeps for `name@range`: the exact version a repo's own lockfile resolved this very range
+/// to (`name@range` keys: yarn.lock's, package-lock.json's), then the highest of the versions kept by name that fits.
+fn lock_preferred(prefer: &HashMap<String, Vec<String>>, name: &str, range: &str) -> Option<String> {
+    prefer
+        .get(&format!("{name}@{range}"))
+        .and_then(|vs| vs.first().cloned())
+        .filter(|v| Range::parse(range).zip(Semver::parse(v)).is_some_and(|(r, s)| r.satisfies(&s)))
+        .or_else(|| prefer.get(name).and_then(|vs| Range::parse(range)?.max_satisfying(vs.iter().map(String::as_str)).map(String::from)))
 }
 
 /// Plain semver ranges and dist-tags (not git / file: / link: / workspace: / npm: aliases / URLs).
@@ -569,6 +670,11 @@ pub fn pick_allowed(meta: &Value, name: &str, regs: &Registries, spec: &str, age
 /// falls back to the range's best older version).
 fn pick(meta: &Value, range: &str, cutoff: Option<i64>) -> Option<String> {
     let versions = meta["versions"].as_object()?;
+    pick_among(meta, range, cutoff, versions.keys().map(String::as_str))
+}
+
+/// `pick` among `versions` (the metadata's dist-tags and publish times).
+fn pick_among<'a>(meta: &Value, range: &str, cutoff: Option<i64>, versions: impl Iterator<Item = &'a str>) -> Option<String> {
     let old_enough = |v: &str| match cutoff {
         None => true,
         // no publish time known: can't tell, allow
@@ -585,7 +691,7 @@ fn pick(meta: &Value, range: &str, cutoff: Option<i64>) -> Option<String> {
             return Some(latest.to_string());
         }
     }
-    r.max_satisfying(versions.keys().map(String::as_str).filter(|v| old_enough(v))).map(String::from)
+    r.max_satisfying(versions.filter(|v| old_enough(v))).map(String::from)
 }
 
 /// `2024-05-01T12:34:56.789Z` → unix seconds.
@@ -691,5 +797,39 @@ mod tests {
         // (the check the resolver makes: nothing old enough fits → the whole metadata)
         assert_eq!(pick(&trimmed, "^4.0.0", cutoff), None);
         assert_eq!(pick(&whole, "^4.0.0", cutoff).as_deref(), Some("4.0.4"));
+    }
+
+    /// Metadata trimmed for an exact version answers a later range only when it kept that range's best version: an
+    /// exact 7.15.0 kept (latest 8.0.0 aside), a ^7.13.0 asked after it needs the whole metadata for 7.29.18
+    #[test]
+    fn trimmed_metadata_without_the_ranges_best_version_is_fetched_whole() {
+        let whole = json!({
+            "dist-tags": { "latest": "8.0.0" },
+            "versions": { "7.13.0": {}, "7.15.0": {}, "7.29.18": {}, "8.0.0": {} },
+        });
+        let trimmed = keep_versions(whole.clone(), &["7.15.0".to_string()]);
+        assert!(trimmed.get("_partial").is_some());
+        assert_eq!(pick(&trimmed, "^7.13.0", None).as_deref(), Some("7.15.0"));
+        assert!(trimmed_short(&trimmed, "^7.13.0", None));
+        assert!(!trimmed_short(&trimmed, "7.15.0", None));
+        assert!(!trimmed_short(&trimmed, "^8.0.0", None));
+        assert_eq!(pick(&whole, "^7.13.0", None).as_deref(), Some("7.29.18"));
+    }
+
+    /// A range reuses the highest fitting version among the workspace's and the visible ones; a version this run picked
+    /// elsewhere only for a missing peer
+    #[test]
+    fn reuse_takes_the_highest_preferred_version_and_picked_ones_only_for_peers() {
+        let existing: HashMap<String, Vec<(String, String)>> = HashMap::from([("t".to_string(), vec![("1.0.0".to_string(), "t@1.0.0".to_string())])]);
+        let chosen: HashMap<String, Vec<String>> = HashMap::from([("t".to_string(), vec!["1.2.0".to_string()])]);
+        let seen = vec![("1.1.0".to_string(), "t@1.1.0".to_string())];
+        assert_eq!(reuse(&existing, &chosen, &seen, "t", "^1.0.0", false).as_deref(), Some("t@1.1.0"));
+        assert_eq!(reuse(&existing, &chosen, &[], "t", "^1.0.0", false).as_deref(), Some("t@1.0.0"));
+        assert_eq!(reuse(&HashMap::new(), &chosen, &[], "t", "^1.0.0", false), None);
+        assert_eq!(reuse(&HashMap::new(), &chosen, &[], "t", "^1.0.0", true).as_deref(), Some("t@1.2.0"));
+        // (an older lock's version for this very range, else the highest it keeps by name)
+        let prefer: HashMap<String, Vec<String>> = HashMap::from([("t@^1.0.0".to_string(), vec!["1.0.1".to_string()]), ("t".to_string(), vec!["1.0.0".to_string(), "1.3.0".to_string()])]);
+        assert_eq!(lock_preferred(&prefer, "t", "^1.0.0").as_deref(), Some("1.0.1"));
+        assert_eq!(lock_preferred(&prefer, "t", "~1.3.0").as_deref(), Some("1.3.0"));
     }
 }
