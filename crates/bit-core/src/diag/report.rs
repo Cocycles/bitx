@@ -10,6 +10,14 @@ use serde_json::{json, Value};
 
 use super::redact;
 
+/// The environment variables a report shows the value of: bitx's switches and the terminal's, nothing a credential
+/// can be in.
+const SAFE_ENV: &[&str] = &[
+    "BITX_LOG", "BITX_BIT_CLOUD", "BITX_RUNTIME", "BITX_STORE", "BITX_IMPORTER", "BITX_DEPS_GRAPH", "BITX_HEARTBEAT_MS", "BITX_BUILD_IDLE_TIMEOUT",
+    "BITX_REGISTRY_RESPONSE_TIMEOUT", "BITX_REMOTE_CONNECT_TIMEOUT", "BITX_ENV_PROBE_TIMEOUT", "BITX_BUILD_OUTPUT", "BITX_CI_FORMAT", "BITX_INVOKED_AS",
+    "BITX_COMMAND", "BITX_NO_KEYCHAIN", "BITX_ERROR_TRACE", "CI", "SHELL", "TERM", "LANG", "TZ",
+];
+
 /// The commands' lines it keeps from the log.
 pub const COMMANDS: usize = 30;
 /// At most this much of the log.
@@ -59,7 +67,7 @@ pub fn collect(cwd: &Path, build: &str) -> Vec<Entry> {
         }
     }
     out.push(Entry { name: "npm-registry.txt", about: "the npm registry settings installs use, and the registry lines of the npmrc files (credentials masked)", text: npm_registry(root.as_deref().unwrap_or(cwd)) });
-    out.push(Entry { name: "processes.txt", about: "the bitx and Node processes running, with their ages", text: processes() });
+    out.push(Entry { name: "processes.txt", about: "the bitx and Node processes running, with their ages", text: processes(root.as_deref()) });
     out.push(Entry { name: "locks.txt", about: "bitx's lock files, who holds them and since when", text: locks(root.as_deref()) });
     out.push(Entry { name: "disk.txt", about: "the disk space left where bitx writes", text: disk(root.as_deref()) });
     out
@@ -105,12 +113,15 @@ fn is_header(line: &str) -> bool {
 
 /// The log from the `n`th last command's header on (the rotated file's end first, when the log has fewer), capped.
 pub fn last_commands(log: &Path, n: usize) -> String {
-    let current = std::fs::read_to_string(log).unwrap_or_default();
+    // (a regular file only: reading a FIFO there would hang)
+    let read = |p: &Path| if p.is_file() { std::fs::read_to_string(p).unwrap_or_default() } else { String::new() };
+    let current = read(log);
     let mut text = current;
     if text.lines().filter(|l| is_header(l)).count() < n {
         let mut rotated = log.as_os_str().to_owned();
         rotated.push(".1");
-        if let Ok(older) = std::fs::read_to_string(PathBuf::from(rotated)) {
+        let older = read(&PathBuf::from(rotated));
+        if !older.is_empty() {
             text = older + &text;
         }
     }
@@ -139,15 +150,18 @@ fn environment(build: &str) -> String {
         let out = std::process::Command::new(bin).arg("--version").stdin(std::process::Stdio::null()).output().ok().filter(|o| o.status.success())?;
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
+    // values only of the variables known to hold nothing secret; of the others bitx reads, their names (an unknown
+    // BIT_*/npm_config_* one can be a credential: npm_config_key is a TLS private key)
     let mut vars = serde_json::Map::new();
+    let mut set_names: Vec<String> = Vec::new();
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.sort();
     for (k, v) in env {
         let upper = k.to_ascii_uppercase();
-        let relevant = upper.starts_with("BITX_") || upper.starts_with("BIT_") || upper.starts_with("NPM_CONFIG_") || upper.starts_with("PNPM_") || matches!(upper.as_str(), "NODE_OPTIONS" | "NODE_EXTRA_CA_CERTS" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "CI" | "SHELL" | "TERM" | "LANG");
-        if relevant {
-            let v = if redact::secret_env_name(&k) { redact::MASK.to_string() } else { redact::text(&v) };
-            vars.insert(k, Value::String(v));
+        if SAFE_ENV.contains(&upper.as_str()) {
+            vars.insert(k, Value::String(redact::text(&v)));
+        } else if upper.starts_with("BITX_") || upper.starts_with("BIT_") || upper.starts_with("NPM_CONFIG_") || upper.starts_with("PNPM_") || matches!(upper.as_str(), "NODE_OPTIONS" | "NODE_EXTRA_CA_CERTS" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY") {
+            set_names.push(k);
         }
     }
     let v = json!({
@@ -160,6 +174,7 @@ fn environment(build: &str) -> String {
         "npm": version("npm"),
         "executable": std::env::current_exe().ok().map(|p| p.display().to_string()),
         "env": vars,
+        "alsoSet": set_names,
     });
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
@@ -228,33 +243,71 @@ fn is_secret_npmrc_key(k: &str) -> bool {
     matches!(last, "_auth" | "_authtoken" | "_password" | "password" | "token" | "keyfile" | "key") || last.contains("token") || last.contains("secret")
 }
 
-/// `ps`'s bitx and Node processes: pid, parent, age, command (shortened, masked).
-fn processes() -> String {
+/// The bitx processes and everything they started, and the Node processes working on this workspace or in ~/.bitx:
+/// pid, parent, age, command (shortened, masked). Nothing else running on the machine.
+fn processes(root: Option<&Path>) -> String {
     #[cfg(unix)]
     {
         let Ok(out) = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,etime=,command="]).stdin(std::process::Stdio::null()).output() else { return "(ps didn't run)\n".into() };
+        let table: Vec<PsLine> = String::from_utf8_lossy(&out.stdout).lines().filter_map(PsLine::parse).collect();
         let mut lines = vec![format!("{:>7} {:>7} {:>12}  command", "pid", "ppid", "age")];
-        for l in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut parts = l.split_whitespace();
-            let (Some(pid), Some(ppid), Some(age)) = (parts.next(), parts.next(), parts.next()) else { continue };
-            let cmd: Vec<&str> = parts.collect();
-            let Some(prog) = cmd.first() else { continue };
-            let name = prog.rsplit('/').next().unwrap_or(prog);
-            if !matches!(name, "bit" | "bitx" | "node" | "bit.exe" | "bitx.exe" | "node.exe") {
-                continue;
-            }
-            let args: Vec<String> = cmd.iter().map(|s| s.to_string()).collect();
+        let roots: Vec<String> = root.map(|r| r.display().to_string()).into_iter().chain([crate::platform::bitx_dir().display().to_string()]).collect();
+        for p in shown_processes(&table, &roots) {
+            let args: Vec<String> = p.command.split_whitespace().map(String::from).collect();
             let shown = redact::args(&args).join(" ");
             let shown: String = if shown.chars().count() > 200 { format!("{}…", shown.chars().take(200).collect::<String>()) } else { shown };
-            lines.push(format!("{pid:>7} {ppid:>7} {age:>12}  {shown}"));
+            lines.push(format!("{:>7} {:>7} {:>12}  {shown}", p.pid, p.ppid, p.age));
         }
         lines.join("\n") + "\n"
     }
     #[cfg(not(unix))]
     {
-        let Ok(out) = std::process::Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() else { return "(tasklist didn't run)\n".into() };
-        String::from_utf8_lossy(&out.stdout).lines().filter(|l| { let l = l.to_ascii_lowercase(); l.starts_with("\"bit") || l.starts_with("\"node") }).map(|l| l.to_string() + "\n").collect()
+        let _ = root;
+        "(the process list is collected on macOS and Linux)\n".into()
     }
+}
+
+/// A line of `ps -axo pid=,ppid=,etime=,command=`.
+#[derive(Clone, Debug, PartialEq)]
+struct PsLine {
+    pid: u32,
+    ppid: u32,
+    age: String,
+    command: String,
+}
+
+impl PsLine {
+    fn parse(l: &str) -> Option<PsLine> {
+        let mut parts = l.split_whitespace();
+        let pid = parts.next()?.parse().ok()?;
+        let ppid = parts.next()?.parse().ok()?;
+        let age = parts.next()?.to_string();
+        let command = parts.collect::<Vec<_>>().join(" ");
+        (!command.is_empty()).then_some(PsLine { pid, ppid, age, command })
+    }
+
+    fn program(&self) -> &str {
+        let prog = self.command.split_whitespace().next().unwrap_or("");
+        prog.rsplit('/').next().unwrap_or(prog)
+    }
+}
+
+/// The processes a report lists: every bitx (or bit) process and its descendants, and the Node processes whose
+/// command line names a path under `roots` (the workspace, ~/.bitx).
+fn shown_processes<'a>(table: &'a [PsLine], roots: &[String]) -> Vec<&'a PsLine> {
+    let mut keep: std::collections::HashSet<u32> = table.iter().filter(|p| matches!(p.program(), "bit" | "bitx" | "bit.exe" | "bitx.exe")).map(|p| p.pid).collect();
+    loop {
+        let before = keep.len();
+        for p in table {
+            if keep.contains(&p.ppid) {
+                keep.insert(p.pid);
+            }
+        }
+        if keep.len() == before {
+            break;
+        }
+    }
+    table.iter().filter(|p| keep.contains(&p.pid) || (matches!(p.program(), "node" | "node.exe") && roots.iter().any(|r| !r.is_empty() && p.command.contains(r.as_str())))).collect()
 }
 
 /// The lock files bitx uses for this workspace and its runtime: each one's holder (the pid in it, alive or not),
@@ -361,6 +414,23 @@ mod tests {
         assert!(is_secret_npmrc_key("//registry.npmjs.org/:_authToken"));
         assert!(is_secret_npmrc_key("_auth") && is_secret_npmrc_key("//r/:_password"));
         assert!(!is_secret_npmrc_key("registry") && !is_secret_npmrc_key("@scope:registry"));
+    }
+
+    #[test]
+    fn only_bitx_its_descendants_and_the_workspaces_node_processes_are_listed() {
+        let t: Vec<PsLine> = [
+            "10 1 01:00 /usr/local/bin/bitx install",
+            "11 10 00:50 /usr/local/bin/node /tmp/bitx-env-host.cjs",
+            "12 11 00:10 sh -c tsc",
+            "20 1 05:00 /usr/local/bin/node /home/u/other-project/server.js --secret-flag",
+            "21 1 05:00 /usr/local/bin/node /home/u/ws/node_modules/.bin/vite",
+            "30 1 09:00 /Applications/Slack.app/Contents/MacOS/Slack",
+        ]
+        .iter()
+        .filter_map(|l| PsLine::parse(l))
+        .collect();
+        let pids: Vec<u32> = shown_processes(&t, &["/home/u/ws".into(), "/home/u/.bitx".into()]).iter().map(|p| p.pid).collect();
+        assert_eq!(pids, vec![10, 11, 12, 21]);
     }
 
     #[test]

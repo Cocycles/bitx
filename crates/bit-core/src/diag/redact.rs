@@ -80,6 +80,22 @@ pub fn args(argv: &[String]) -> Vec<String> {
             mask_next = false;
             continue;
         }
+        // `-t <token>` (and `-t=<token>`)
+        if a == "-t" {
+            out.push(a.clone());
+            mask_next = true;
+            continue;
+        }
+        if a.starts_with("-t=") {
+            out.push(format!("-t={MASK}"));
+            continue;
+        }
+        // a secret-named setting as a positional argument: its value follows (`config set user.token <t>`)
+        if !a.starts_with('-') && secret_setting(a) {
+            out.push(a.clone());
+            mask_next = true;
+            continue;
+        }
         if let Some(flag) = a.strip_prefix("--") {
             let (name, value) = match flag.split_once('=') {
                 Some((n, v)) => (n, Some(v)),
@@ -110,11 +126,19 @@ pub fn url(u: &str) -> String {
     };
     let end = rest.find('/').unwrap_or(rest.len());
     let host = rest[..end].rsplit_once('@').map(|(_, h)| h).unwrap_or(&rest[..end]);
-    let path = &rest[end..];
+    let path = registry_path(host, &rest[end..]);
     match scheme {
         Some(s) => format!("{s}://{host}{path}"),
         None => format!("{host}{path}"),
     }
+}
+
+/// A setting's name (`user.token`, `//r/:_authToken`, `network.key`, `proxy.cert`) whose value is secret: a
+/// credential, a TLS key or certificate.
+fn secret_setting(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let last = n.rsplit(['.', ':', '/']).next().unwrap_or(&n);
+    secret_key(&n) || matches!(last, "key" | "keyfile" | "cert" | "certfile" | "_auth") || last.ends_with("_auth") || last.ends_with("-key") || last.ends_with("_key")
 }
 
 /// A setting or flag name whose value is a credential.
@@ -141,7 +165,9 @@ fn secret_key(key: &str) -> bool {
         || k == "private-key"
 }
 
-/// `scheme://user:password@host` → `scheme://***@host` (any userinfo: a token alone is a credential too).
+/// Every URL in free text as [`url`] shows one: `scheme://user:password@host` → `scheme://***@host` (any userinfo: a
+/// token alone is a credential too), its query and fragment dropped (`?key=…`, whatever the parameter's name), and a
+/// configured registry's own path segments masked ([`register_registry`]).
 fn url_passwords(s: &str) -> String {
     if !s.contains("://") {
         return s.to_string();
@@ -151,18 +177,71 @@ fn url_passwords(s: &str) -> String {
     while let Some(i) = rest.find("://") {
         out.push_str(&rest[..i + 3]);
         rest = &rest[i + 3..];
-        let end = rest.find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'' || c == '>' || c == ')').unwrap_or(rest.len());
-        match rest[..end].rfind('@') {
+        let stop = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')' | '<' | ']' | '`');
+        let end = rest.find(stop).unwrap_or(rest.len());
+        let token = &rest[..end];
+        // (`(from …)`-style punctuation right after a URL stays)
+        let token = token.trim_end_matches([',', ';', ':', '.']);
+        let tail_len = rest[..end].len() - token.len();
+        let authority_end = token.find('/').unwrap_or(token.len());
+        let authority = &token[..authority_end];
+        let host = match authority.rfind('@') {
             Some(at) if at > 0 => {
                 out.push_str(MASK);
-                out.push_str(&rest[at..end]);
+                out.push('@');
+                &authority[at + 1..]
             }
-            _ => out.push_str(&rest[..end]),
-        }
+            _ => authority,
+        };
+        let host = host.split(['?', '#']).next().unwrap_or(host);
+        out.push_str(host);
+        let path = token[authority_end..].split(['?', '#']).next().unwrap_or("");
+        out.push_str(&registry_path(host, path));
+        out.push_str(&rest[end - tail_len..end]);
         rest = &rest[end..];
     }
     out.push_str(rest);
     out
+}
+
+/// Configured registries' URLs, as (host, path segments): a registry's own path can hold a token (Gemfury's
+/// `https://npm.fury.io/<token>/`), so it's never logged.
+static REGISTRIES: Mutex<Vec<(String, Vec<String>)>> = Mutex::new(Vec::new());
+
+/// A registry URL the user configured (npmrc, workspace.jsonc): its path segments are masked wherever it's logged.
+pub fn register_registry(url: &str) {
+    let Some((_, rest)) = url.split_once("://") else { return };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_ascii_lowercase();
+    let segments: Vec<String> = path.split('/').filter(|p| !p.is_empty()).map(String::from).collect();
+    if host.is_empty() || segments.is_empty() {
+        return;
+    }
+    let mut r = REGISTRIES.lock().unwrap_or_else(|p| p.into_inner());
+    if !r.iter().any(|(h, s)| *h == host && *s == segments) {
+        r.push((host, segments));
+    }
+}
+
+/// `path` on `host`, a configured registry's own segments masked: `/<token>/react` → `/***/react`.
+fn registry_path(host: &str, path: &str) -> String {
+    let r = REGISTRIES.lock().unwrap_or_else(|p| p.into_inner());
+    if r.is_empty() || path.len() < 2 {
+        return path.to_string();
+    }
+    let host = host.to_ascii_lowercase();
+    let parts: Vec<&str> = path.split('/').collect();
+    // (parts[0] is the empty string before the leading slash)
+    for (h, segs) in r.iter() {
+        if *h == host && parts.len() > segs.len() && parts[1..=segs.len()].iter().zip(segs).all(|(a, b)| a == b) {
+            let mut out: Vec<&str> = vec![""];
+            out.extend(std::iter::repeat_n(MASK, segs.len()));
+            out.extend(&parts[segs.len() + 1..]);
+            return out.join("/");
+        }
+    }
+    path.to_string()
 }
 
 /// `Bearer <t>` / `Basic <c>` / `token <t>` after `Authorization` → the scheme kept, the credential masked.
@@ -250,10 +329,10 @@ fn key_values(s: &str) -> String {
             None => c.is_ascii_whitespace() || matches!(c, b',' | b';' | b'&' | b'"' | b'\'' | b')' | b']' | b'}'),
         };
         // `Authorization: Bearer <t>`: the scheme stays
-        let lower = s[start..].to_ascii_lowercase();
+        // (compared in place: lower-casing the rest of the line per key made a long line quadratic)
         let mut vstart = start;
         for p in ["bearer ", "basic ", "token "] {
-            if lower.starts_with(p) {
+            if bytes.len() >= start + p.len() && bytes[start..start + p.len()].eq_ignore_ascii_case(p.as_bytes()) {
                 vstart = start + p.len();
                 break;
             }
@@ -339,7 +418,13 @@ mod tests {
     #[test]
     fn urls_lose_their_passwords_and_queries() {
         assert_eq!(text("GET https://user:hunter22@registry.example/pkg failed"), "GET https://***@registry.example/pkg failed");
-        assert_eq!(text("https://registry.example/pkg?token=abcdef&x=1"), "https://registry.example/pkg?token=***&x=1");
+        assert_eq!(text("https://registry.example/pkg?token=abcdef&x=1"), "https://registry.example/pkg");
+        // a query's credential whatever its name, in an error chain too
+        assert_eq!(text("fetching https://r.example/a?key=s3cret-value refused"), "fetching https://r.example/a refused");
+        assert_eq!(text("fetching https://r.example/a?key=s3cret-value: refused."), "fetching https://r.example/a: refused.");
+        assert_eq!(text("registry https://npm.example/x/ (from npmrc)"), "registry https://npm.example/x/ (from npmrc)");
+        // tokens outside URLs keep being masked by name
+        assert_eq!(text("token=abcdef"), "token=***");
         assert_eq!(url("https://u:p@host.example:8080/a/b?access_token=x#frag"), "https://host.example:8080/a/b");
         assert_eq!(url("http://localhost:3000/"), "http://localhost:3000/");
         assert_eq!(text("time 12:30 at http://localhost:3000/x"), "time 12:30 at http://localhost:3000/x");
@@ -363,8 +448,32 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_registrys_path_is_masked() {
+        register_registry("https://npm.fury.io/FURYTOKEN123/");
+        assert_eq!(text("GET https://npm.fury.io/FURYTOKEN123/react failed"), "GET https://npm.fury.io/***/react failed");
+        assert_eq!(url("https://npm.fury.io/FURYTOKEN123/react/-/react-1.0.0.tgz?x=1"), "https://npm.fury.io/***/react/-/react-1.0.0.tgz");
+        // another host's paths stay
+        assert_eq!(text("https://registry.npmjs.org/FURYTOKEN123x"), "https://registry.npmjs.org/FURYTOKEN123x");
+    }
+
+    #[test]
+    fn a_long_line_is_redacted_in_linear_time() {
+        let line = "token=abc ".repeat(300_000);
+        let t = std::time::Instant::now();
+        let out = text(&line);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(!out.contains("abc"));
+    }
+
+    #[test]
     fn secret_flags_are_masked_in_the_command_line() {
         let a = |v: &[&str]| args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(a(&["config", "set", "user.token", "abc123secret"]), vec!["config", "set", "user.token", "***"]);
+        assert_eq!(a(&["config", "set", "//npm.example/:_authToken", "abc123secret"]), vec!["config", "set", "//npm.example/:_authToken", "***"]);
+        assert_eq!(a(&["config", "set", "network.key", "PEMDATA"]), vec!["config", "set", "network.key", "***"]);
+        assert_eq!(a(&["config", "set", "proxy.cert", "PEMDATA"]), vec!["config", "set", "proxy.cert", "***"]);
+        assert_eq!(a(&["ci", "pr", "-t", "abc123secret"]), vec!["ci", "pr", "-t", "***"]);
+        assert_eq!(a(&["config", "set", "user.name", "ran"]), vec!["config", "set", "user.name", "ran"]);
         assert_eq!(a(&["export", "--token", "abc123secret", "--json"]), vec!["export", "--token", "***", "--json"]);
         assert_eq!(a(&["login", "--auth-token=xyz", "x"]), vec!["login", "--auth-token=***", "x"]);
         assert_eq!(a(&["install", "lodash", "--verbose"]), vec!["install", "lodash", "--verbose"]);
