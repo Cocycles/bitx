@@ -265,3 +265,32 @@ fn a_harmony_apps_packages_get_its_pinned_aspect() {
     let seen = node_modules_of(&own, "xwrap").join("@acme/aspect-x").canonicalize().unwrap();
     assert_eq!(version_at(&seen), "1.0.0", "the app's xwrap sees the app's aspect-x");
 }
+
+/// An app whose type only an installed aspect registers - an aspect nothing configures, so legacy never loads it: legacy
+/// doesn't know the app and gives it no root (`.bit_roots/<app>`), nor does bitx, though `app list` shows the app.
+#[test]
+fn an_app_of_a_type_legacy_does_not_load_gets_no_root() {
+    let h = Helper::new();
+    let reg = h.npm_registry(&[]);
+    let mut aspect = Package::new("@acme/edge.edge-host", "1.0.0");
+    for (path, content) in edge_host_package_files() {
+        aspect = if path == "package.json" { aspect.manifest(serde_json::from_str(&content).unwrap()) } else { aspect.file(path, &content) };
+    }
+    reg.publish(&h, &aspect);
+    reg.route_all(&h);
+    edge_host_app_component(&h);
+    // (an app of a core type, which legacy knows: it gets its root)
+    h.write("gate/gate.bit-app.ts", "export default { name: 'gate' };\n");
+    h.write("gate/index.ts", "export {};\n");
+    h.bit("add gate");
+    let src = h.read("workspace.jsonc");
+    let dr = "\"teambit.dependencies/dependency-resolver\": {";
+    assert!(src.contains(dr), "workspace.jsonc has a dependency-resolver config");
+    h.write("workspace.jsonc", &src.replacen(dr, &format!("{dr}\n    \"rootComponents\": true,\n    \"legacyRoots\": true,"), 1));
+    h.bit("install @acme/edge.edge-host@1.0.0");
+    let apps = h.json("app list");
+    assert_eq!(apps.as_array().map(|a| a.len()), Some(2), "both apps are listed: {apps}");
+    let roots: Vec<String> = std::fs::read_dir(h.path("node_modules/.bit_roots")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    assert!(roots.iter().any(|r| r.ends_with("_gate")), "no app root for gate: {roots:?}");
+    assert!(!roots.iter().any(|r| r.ends_with("_portal")), "an app root for portal: {roots:?}");
+}

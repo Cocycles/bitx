@@ -309,6 +309,39 @@ fn a_bit_app_records_its_name_without_a_type() {
     assert_eq!(ext(&version_of(&h, "typed"), "teambit.harmony/application")["data"], json!({ "appName": "typed", "type": "gateway-app" }));
 }
 
+/// An app whose type only an installed aspect registers, an aspect legacy doesn't load (neither workspace.jsonc nor the
+/// component configures it): legacy doesn't know the type, finds no app, and records no application data - nor does
+/// bitx, though `app list` shows the app.
+#[test]
+fn an_app_type_legacy_does_not_load_is_not_recorded() {
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    assert_eq!(h.json("app list")[0]["name"], "portal", "app list shows the app");
+    h.bit("snap -m first");
+    assert_eq!(ext(&version_of(&h, "portal"), "teambit.harmony/application"), &Value::Null);
+}
+
+/// The same app with the aspect registering its type among the component's own aspects: legacy loads that aspect with
+/// the component, knows the type and records the app.
+#[test]
+fn an_app_type_of_an_aspect_the_component_configures_is_recorded() {
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    h.bit("deps set portal @acme/edge.edge-host@1.0.0");
+    edit_bitmap_config(&h, "portal", "acme.edge/edge-host@1.0.0", json!({}));
+    h.bit("snap -m first");
+    assert_eq!(ext(&version_of(&h, "portal"), "teambit.harmony/application")["data"], json!({ "appName": "portal", "type": "edge-host" }));
+}
+
+/// `.bitmap`'s config for `name`: `aspect` set to `config`.
+fn edit_bitmap_config(h: &Helper, name: &str, aspect: &str, config: Value) {
+    let text = h.read(".bitmap");
+    let start = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[start..]).unwrap();
+    bitmap[name]["config"][aspect] = config;
+    h.write(".bitmap", &format!("{}{}\n", &text[..start], serde_json::to_string_pretty(&bitmap).unwrap()));
+}
+
 // ---- offline snap ----
 
 /// `ws` uses the exported component `R/custom-env` as an extension (a dependency it doesn't have in the workspace),

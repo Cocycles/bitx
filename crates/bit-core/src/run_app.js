@@ -30,7 +30,9 @@ async function main() {
   // an app type registered by an installed aspect (not a workspace component, not in workspace.jsonc): Bit knows
   // only the types of aspects it loaded, so the app's file matches no type until that aspect is loaded. (An app
   // configuring that aspect on itself gets it loaded with its extensions below anyway; one that only imports it
-  // doesn't.) A failure here is logged: loading the app reports what is wrong.
+  // doesn't.) bitx passes it at its installed version (`scope/name@version`): a bare id of a component outside the
+  // workspace stays versionless through resolveComponentId, so Bit would load the scope's latest, importing it from
+  // the remote. A failure here is logged: loading the app reports what is wrong.
   const typeAspect = process.env.BITX_RUN_TYPE_ASPECT;
   if (typeAspect) {
     try {

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
+use serde_json::Value;
 
 use crate::models::{ComponentId, ModelComponent, Version};
 use crate::repo::Repository;
@@ -29,6 +30,7 @@ const NOT_APP_TYPES: &[&str] = &[
     "spec", "test", "e2e", "docs", "composition", "compositions", "module", "aspect", "main", "ui", "preview", "runtime",
     "config", "d", "stories", "story", "fixture", "fixtures", "mock", "mocks", "types", "type", "graphql", "schema",
     "app-root", "cmd", "service", "env", "styles", "style", "setup", "mdx", "json", "min", "esm", "cjs", "worker",
+    "app-type", "routes", "utils", "constants",
 ];
 
 #[derive(Debug, Clone)]
@@ -52,6 +54,14 @@ pub struct App {
     /// the installed aspect (component id, no version) that registers the app's type, when it isn't a workspace
     /// component: Bit's runtime loads it first to know the type (it isn't loaded unless listed in workspace.jsonc)
     pub type_aspect: Option<String>,
+    /// the installed version of `type_aspect` (its package.json componentId), what `run` asks Bit's runtime to load
+    pub type_aspect_version: Option<String>,
+    /// the type was learned statically - from an installed aspect's dist or a `*-app` file suffix - not from a core or
+    /// workspace aspect: legacy knows it only when it loads the aspect registering it ([`legacy_registers`])
+    pub static_type: bool,
+    /// the aspects the component is configured with (ids without versions): its Version's, then variants',
+    /// component.json's and .bitmap's (`"-"` removes one) - what legacy loads with it
+    pub aspects: BTreeSet<String>,
 }
 
 pub struct AppList {
@@ -88,16 +98,21 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
     // `<name>.<type>.<js|ts…>`. A `<type>-app` is taken as one (hope-mobile.react-native-app.js); another unknown
     // `<type>` is one when a package the app file imports registers it in its dist (community-cloud.bit-cloud.ts
     // importing the installed bit-cloud aspect)
-    let mut type_aspects: BTreeMap<String, String> = BTreeMap::new();
+    // (types learned here are static: legacy knows one only when it loads the aspect registering it)
+    let mut static_types: BTreeSet<String> = BTreeSet::new();
+    let mut type_aspects: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
     let mut unresolved: Vec<(String, usize, String)> = Vec::new();
     for (i, fs_list) in files.iter().enumerate() {
         for f in fs_list {
             let Some(t) = app_file_type(f) else { continue };
-            if types.contains(t) {
+            if types.contains(t) && !static_types.contains(t) {
                 continue;
             }
             if t.ends_with("-app") && t.len() > 4 {
                 types.insert(t.to_string());
+                static_types.insert(t.to_string());
+                // (its aspect, when the app file imports it)
+                unresolved.push((t.to_string(), i, f.clone()));
             } else if !NOT_APP_TYPES.contains(&t) {
                 unresolved.push((t.to_string(), i, f.clone()));
             }
@@ -105,7 +120,7 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
     }
     let mut seen_packages: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
     for (t, i, f) in unresolved {
-        if types.contains(&t) {
+        if type_aspects.contains_key(&t) || (types.contains(&t) && !static_types.contains(&t)) {
             continue;
         }
         let root_dir = entries[i].root_dir();
@@ -117,6 +132,7 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
             let registered = seen_packages.entry(dir.clone()).or_insert_with(|| installed_app_types(&dir));
             if registered.iter().any(|r| *r == t) {
                 types.insert(t.clone());
+                static_types.insert(t.clone());
                 if let Some(aspect) = package_component_id(&dir) {
                     type_aspects.insert(t.clone(), aspect);
                 }
@@ -125,6 +141,7 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
         }
     }
     let types: Vec<String> = types.into_iter().collect();
+    let ws_config = ws.config().ok().flatten().unwrap_or(Value::Null);
     let matchers: Vec<(String, GlobSet)> = types
         .iter()
         .filter_map(|t| {
@@ -154,11 +171,12 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
                     Some(n) => (n, false),
                     None => (id.name.rsplit('/').next().unwrap_or(&id.name).to_string(), true),
                 };
-                let env = repo
+                let version = repo
                     .as_ref()
                     .and_then(|r| ModelComponent::load(r, &id).ok().flatten().map(|m| (r, m)))
-                    .and_then(|(r, m)| m.resolve(e.version()).and_then(|h| Version::load(r, &h).ok().flatten()))
-                    .and_then(|v| v.env());
+                    .and_then(|(r, m)| m.resolve(e.version()).and_then(|h| Version::load(r, &h).ok().flatten()));
+                let env = version.as_ref().and_then(|v| v.env());
+                let aspects = configured_aspects(&ws.root, &ws_config, e, version.as_ref());
                 let application_type = application_type(t, &src);
                 found.push(App {
                     name,
@@ -171,7 +189,10 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
                     port: app_port(&src),
                     inferred_name: inferred,
                     script: None,
-                    type_aspect: type_aspects.get(t).cloned(),
+                    type_aspect: type_aspects.get(t).map(|(a, _)| a.clone()),
+                    type_aspect_version: type_aspects.get(t).and_then(|(_, v)| v.clone()),
+                    static_type: static_types.contains(t),
+                    aspects,
                     id,
                 });
             }
@@ -221,6 +242,9 @@ fn package_script_app(root: &Path, root_dir: &str, id: ComponentId, version: &st
         inferred_name: false,
         script: Some(script.to_string()),
         type_aspect: None,
+        type_aspect_version: None,
+        static_type: false,
+        aspects: BTreeSet::new(),
         id,
     })
 }
@@ -240,6 +264,8 @@ fn app_file_type(f: &str) -> Option<&str> {
 /// The packages a source file imports (`from '…'`, `import '…'`, `require('…')`, `import('…')`): bare specifiers only,
 /// cut to the package name (`@scope/name`, `name`).
 fn imported_packages(src: &str) -> Vec<String> {
+    let stripped = strip_comments(src);
+    let src = stripped.as_str();
     let mut out: Vec<String> = Vec::new();
     for marker in ["from ", "import ", "require(", "import("] {
         let mut rest = src;
@@ -258,6 +284,52 @@ fn imported_packages(src: &str) -> Vec<String> {
             if let Some(n) = name.filter(|n| !out.contains(n)) {
                 out.push(n);
             }
+        }
+    }
+    out
+}
+
+/// `src` without its `//` and `/* */` comments (string literals kept as they are, so `'http://…'` stays).
+fn strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == q || (c == '\n' && q != '`') {
+                quote = None;
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                while chars.peek().is_some_and(|n| *n != '\n') {
+                    chars.next();
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    if n == '\n' {
+                        out.push('\n');
+                    }
+                    prev = n;
+                }
+            }
+            ('\'' | '"' | '`', _) => {
+                quote = Some(c);
+                out.push(c);
+            }
+            _ => out.push(c),
         }
     }
     out
@@ -305,12 +377,134 @@ fn app_type_name(src: &str) -> Option<String> {
     None
 }
 
-/// An installed package's component id (`scope/name`, from its package.json `componentId`).
-fn package_component_id(pkg_dir: &Path) -> Option<String> {
+/// An installed package's component id (`scope/name`, from its package.json `componentId`) and version.
+fn package_component_id(pkg_dir: &Path) -> Option<(String, Option<String>)> {
     let src = fs::read_to_string(pkg_dir.join("package.json")).ok()?;
     let pj: serde_json::Value = serde_json::from_str(crate::workspace::manifest::strip_bom(&src)).ok()?;
     let c = &pj["componentId"];
-    Some(format!("{}/{}", c["scope"].as_str()?, c["name"].as_str()?))
+    Some((format!("{}/{}", c["scope"].as_str()?, c["name"].as_str()?), c["version"].as_str().map(String::from)))
+}
+
+/// The aspects a component is configured with, ids without versions: its Version's extensions, then the matching
+/// variants', its component.json's and its .bitmap config's (each later one wins; `"-"` removes an aspect).
+fn configured_aspects(root: &Path, ws_config: &Value, e: &crate::workspace::bitmap::BitMapEntry, version: Option<&Version>) -> BTreeSet<String> {
+    let bare = |id: &str| id.split('@').next().unwrap_or(id).to_string();
+    let mut out: BTreeSet<String> = version
+        .and_then(|v| v.value["extensions"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| crate::models::ext_id(x))
+        .map(|id| bare(&id))
+        .collect();
+    let mut apply = |id: &str, cfg: &Value| {
+        if cfg.as_str() == Some("-") {
+            out.remove(&bare(id));
+        } else {
+            out.insert(bare(id));
+        }
+    };
+    let id = e.id();
+    let variant_keys: BTreeSet<&String> = ws_config["teambit.workspace/variants"].as_object().into_iter().flat_map(|v| v.values()).filter_map(|c| c.as_object()).flat_map(|c| c.keys()).collect();
+    for key in variant_keys {
+        if let Some(cfg) = crate::fs_version::variant_aspect_config(ws_config, &id, e.root_dir(), key) {
+            apply(key, &cfg);
+        }
+    }
+    if let Ok(Some(cj)) = crate::component_json::ComponentJson::load(&root.join(e.root_dir())) {
+        for (k, v) in &cj.extensions {
+            apply(k, v);
+        }
+    }
+    for (k, v) in e.config().into_iter().flatten() {
+        apply(k, v);
+    }
+    out
+}
+
+/// Whether legacy Bit would know an app's type, so record the app (snap's application data) and give it a root
+/// (install's `.bit_roots/<app>`). Legacy knows only the types of the aspects it loaded: core aspects, workspace.jsonc's
+/// top-level aspects, the component's own aspects (`aspects`: its merged config) and its env (whose `apps()` registers
+/// types). A type found statically ([`App::static_type`]) counts only when one of those registers it - `app list`,
+/// `run` and the IDE still show the app.
+pub fn legacy_registers(ws: &Workspace, app: &App, aspects: &BTreeSet<String>) -> bool {
+    if !app.static_type {
+        return true;
+    }
+    let ws_keys: BTreeSet<String> = ws
+        .config()
+        .ok()
+        .flatten()
+        .and_then(|c| c.as_object().map(|o| o.keys().filter(|k| k.contains('/')).map(|k| k.split('@').next().unwrap_or(k).to_string()).collect()))
+        .unwrap_or_default();
+    if let Some(a) = &app.type_aspect {
+        if crate::deps::core_aspects::is_core_aspect_id(a) || ws_keys.contains(a) || aspects.contains(a) {
+            return true;
+        }
+    }
+    let t = app.app_type.as_str();
+    let loaded = ws_keys.iter().chain(aspects.iter()).chain(app.env.iter()).filter(|a| !crate::deps::core_aspects::is_core_aspect_id(a));
+    for a in loaded {
+        let (cid, _) = ComponentId::parse_scoped(a);
+        let dir = ws.root.join("node_modules").join(crate::deps::detect::component_package_name(&cid));
+        if !dir.is_dir() {
+            continue;
+        }
+        if installed_app_types(&dir).iter().any(|r| r == t) || env_provides_app_type(&dir, t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The apps legacy registers ([`legacy_registers`], each with its own configured aspects): what snap and install use.
+pub fn legacy_apps(ws: &Workspace) -> Result<Vec<App>> {
+    Ok(list(ws)?.apps.into_iter().filter(|a| legacy_registers(ws, a, &a.aspects)).collect())
+}
+
+/// An installed env whose `apps()` provides app type `t`: its compiled env file (`*.bit-env.js`, `*.env.js`) has an
+/// `apps()` naming `t`, or a package the env file requires has an app-type file naming it
+/// (`ReactNativeAppType.from()`, whose type defaults to `'react-native-app'`).
+fn env_provides_app_type(pkg_dir: &Path, t: &str) -> bool {
+    let Ok(rd) = fs::read_dir(pkg_dir.join("dist")) else { return false };
+    let quoted = [format!("'{t}'"), format!("\"{t}\"")];
+    let names = |src: &str| quoted.iter().any(|q| src.contains(q.as_str()));
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.ends_with(".bit-env.js") || name.ends_with(".env.js") || name.ends_with(".bit-env.cjs") || name.ends_with(".env.cjs")) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(entry.path()) else { continue };
+        if !src.contains("apps()") {
+            continue;
+        }
+        if names(&src) {
+            return true;
+        }
+        let base = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+        for pkg in imported_packages(&src) {
+            let Some(dir) = resolve_package(&base, &pkg) else { continue };
+            let Ok(rd) = fs::read_dir(dir.join("dist")) else { continue };
+            for f in rd.flatten() {
+                let n = f.file_name().to_string_lossy().to_string();
+                if n.contains("app-type") && (n.ends_with(".js") || n.ends_with(".cjs")) && fs::read_to_string(f.path()).is_ok_and(|s| names(&s)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A package as Node resolves it from `from` (a package's real directory): `node_modules/<pkg>` in it or an
+/// ancestor, or a sibling when an ancestor is itself a node_modules (pnpm's layout).
+fn resolve_package(from: &Path, pkg: &str) -> Option<PathBuf> {
+    for dir in from.ancestors() {
+        let candidate = if dir.file_name().is_some_and(|n| n == "node_modules") { dir.join(pkg) } else { dir.join("node_modules").join(pkg) };
+        if candidate.join("package.json").is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// App type names an aspect registers: `new XAppType('name', …)` or `getReactAppType('name')`.
@@ -461,6 +655,7 @@ mod tests {
             imported_packages("import { A } from '@acme/x.cloud/dist/a';\nimport './s.css';\nconst p = require(\"path\");\nimport b from 'lodash';"),
             vec!["@acme/x.cloud".to_string(), "lodash".to_string(), "path".to_string()]
         );
+        assert_eq!(imported_packages("// import { X } from '@acme/off';\n/* import '@acme/block'; */\nimport { Y } from '@acme/on'; // from 'trailing'\nconst u = 'http://x';"), vec!["@acme/on".to_string()]);
         assert_eq!(app_type_name("class C {\n  constructor(r) {\n    this.r = r;\n    _defineProperty(this, \"name\", 'bit-cloud');\n  }\n}").as_deref(), Some("bit-cloud"));
         assert_eq!(app_type_name("class C {\n  constructor() {\n    this.name = 'svc';\n  }\n}").as_deref(), Some("svc"));
         assert_eq!(app_type_name("export class C {\n  name = 'edge';\n}").as_deref(), Some("edge"));

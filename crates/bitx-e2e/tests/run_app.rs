@@ -307,33 +307,65 @@ fn app_list_json_ids_are_legacys() {
 }
 
 /// An app type registered by an installed aspect (a package in node_modules, not a workspace component, nothing in
-/// workspace.jsonc): the app file `<name>.<type>.ts` imports the aspect, whose compiled dist registers the type
-/// (`getReactAppType('<type>')` in its main runtime, Babel's `_defineProperty(this, "name", '<type>')` in its app type).
+/// workspace.jsonc): the app file `<name>.<type>.ts` imports the aspect, whose compiled dist registers the type.
 #[test]
 fn an_app_type_registered_by_an_installed_aspect_is_known() {
     let h = Helper::new();
-    let pkg = "node_modules/@acme/edge.edge-host";
-    h.write(
-        &format!("{pkg}/package.json"),
-        &json!({ "name": "@acme/edge.edge-host", "version": "1.0.0", "main": "dist/index.js", "componentId": { "scope": "acme.edge", "name": "edge-host", "version": "1.0.0" } }).to_string(),
-    );
-    h.write(
-        &format!("{pkg}/dist/edge-host.main.runtime.js"),
-        "\"use strict\";\nclass EdgeHostMain {\n  static async provider([react, app]) {\n    const appType = new (_edgeAppType().EdgeAppType)(react === null || react === void 0 ? void 0 : react.getReactAppType('edge-host'));\n    app.registerAppType(appType);\n  }\n}\nexports.EdgeHostMain = EdgeHostMain;\n",
-    );
-    h.write(
-        &format!("{pkg}/dist/edge.app-type.js"),
-        "\"use strict\";\nclass EdgeAppType {\n  constructor(reactAppType) {\n    this.reactAppType = reactAppType;\n    _defineProperty(this, \"name\", 'edge-host');\n  }\n}\nexports.EdgeAppType = EdgeAppType;\n",
-    );
-    h.write("portal/portal.edge-host.ts", "import type { EdgeAppOptions } from '@acme/edge.edge-host';\n\nexport const Portal: EdgeAppOptions = {\n  name: 'portal',\n  port: 4100,\n};\n\nexport default Portal;\n");
-    h.write("portal/index.ts", "export { Portal } from './portal.edge-host';\n");
-    // a file of the same shape whose suffix nothing registers is no app
-    h.write("portal/portal.helpers.ts", "export const x = 1;\n");
-    h.bit("add portal");
+    installed_app_type_fixture(&h);
     let apps = h.json("app list");
     let apps = apps.as_array().unwrap();
     assert_eq!(apps.len(), 1, "{apps:?}");
     assert_eq!(apps[0]["name"], "portal", "{apps:?}");
     assert_eq!(apps[0]["type"], "edge-host", "{apps:?}");
     assert_eq!(apps[0]["file"], "portal.edge-host.ts", "{apps:?}");
+}
+
+/// `run` of such an app has Bit's runtime load the installed aspect first, at its installed version (a bare id outside
+/// the workspace would make Bit load the scope's latest, importing it from the remote): only then does Bit know the
+/// type and register the app.
+#[test]
+fn run_loads_the_installed_aspect_registering_the_apps_type_first() {
+    if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        return;
+    }
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    h.write("node_modules/@teambit/bit/package.json", &json!({ "name": "@teambit/bit", "version": "1.0.0" }).to_string());
+    // a framework that knows the edge-host type only once its aspect is loaded
+    h.write(
+        "node_modules/@teambit/bit/dist/load-bit.js",
+        r#"const fs = require('fs');
+const path = require('path');
+exports.loadBit = async (ws) => {
+  const loaded = [];
+  const log = (line) => fs.appendFileSync(path.join(ws, 'run-log.txt'), `${line}\n`);
+  const workspace = {
+    path: ws,
+    resolveComponentId: async (id) => ({ toString: () => id }),
+    loadAspects: async (ids) => { loaded.push(...ids); log(`loadAspects ${ids.join(',')}`); return ids; },
+    setComponentPathsRegExps: async () => {},
+    get: async (id) => ({ id }),
+    getComponentPackagePath: async () => path.join(ws, 'portal'),
+    componentDir: () => path.join(ws, 'portal'),
+  };
+  const known = () => loaded.includes('acme.edge/edge-host@1.0.0');
+  const app = { name: 'portal', run: async () => { log('ran portal'); } };
+  const application = {
+    appService: {},
+    loadAllAppsAsAspects: async (ids) => (known() ? ids : []),
+    listApps: () => (known() ? [app] : []),
+  };
+  const envs = { createEnvironment: async () => ({ run: async () => ({ results: [{ data: {} }] }) }) };
+  const aspects = { 'teambit.workspace/workspace': workspace, 'teambit.harmony/application': application, 'teambit.envs/envs': envs };
+  return { get: (id) => aspects[id] };
+};
+"#,
+    );
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/package.json", &json!({ "name": "@teambit/application", "version": "1.0.0", "main": "index.js" }).to_string());
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/index.js", "module.exports = {};\n");
+    h.write("node_modules/@teambit/bit/node_modules/@teambit/application/app-context.js", "exports.AppContext = class AppContext {};\n");
+    let r = h.run_with("run portal --skip-compile --no-browser", &[("BITX_BIT_CLOUD", "off")]);
+    let log = std::fs::read_to_string(h.ws.join("run-log.txt")).unwrap_or_default();
+    assert!(r.ok, "{}\n{log}", r.out);
+    assert_eq!(log, "loadAspects acme.edge/edge-host@1.0.0\nran portal\n", "{}", r.out);
 }

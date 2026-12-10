@@ -59,9 +59,13 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     if let Some(p) = port {
         cmd.arg(p.to_string());
     }
-    // the installed aspect registering the app's type, loaded first (else Bit doesn't know the type)
+    // the installed aspect registering the app's type, loaded first (else Bit doesn't know the type) - at the version
+    // installed: a bare id makes Bit resolve it in the scope, fetching from the remote when the scope lacks it
     if let Some(aspect) = &app.type_aspect {
-        cmd.env("BITX_RUN_TYPE_ASPECT", aspect);
+        cmd.env("BITX_RUN_TYPE_ASPECT", match &app.type_aspect_version {
+            Some(v) => format!("{aspect}@{v}"),
+            None => aspect.clone(),
+        });
     }
     // the Node that runs it first on PATH, for what the app spawns
     if let (Some(dir), Some(path)) = (node.parent(), std::env::var_os("PATH")) {
