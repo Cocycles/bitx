@@ -958,7 +958,7 @@ fn env_icon(dir: &Path, url: &str) -> Option<PathBuf> {
         return Some(path);
     }
     // (bounded: a stalled download leaves the icon out rather than holding the IDE's component list)
-    let agent: ureq::Agent = bit_core::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(10))).build().into();
+    let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("ide", |c| c.timeout_global(Some(std::time::Duration::from_secs(10))));
     let svg = agent.get(url).call().ok()?.into_body().read_to_string().ok()?;
     std::fs::create_dir_all(dir).ok()?;
     std::fs::write(&path, svg).ok()?;

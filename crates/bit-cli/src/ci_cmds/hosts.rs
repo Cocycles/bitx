@@ -128,7 +128,7 @@ fn clip(s: &str, max: usize) -> String {
 
 /// A JSON REST API with fixed auth headers; non-2xx answers are errors with the API's message and a permissions hint.
 struct Http {
-    agent: ureq::Agent,
+    agent: bit_core::platform::HttpAgent,
     name: &'static str,
     headers: Vec<(&'static str, String)>,
     /// said after a 401/403/404: what the token needs
@@ -137,7 +137,7 @@ struct Http {
 
 impl Http {
     fn new(name: &'static str, headers: Vec<(&'static str, String)>, hint: &'static str) -> Self {
-        let agent = bit_core::platform::http_config().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
+        let agent = bit_core::platform::http_agent("ci-host", |c| c.timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false));
         Http { agent, name, headers, hint }
     }
 

@@ -2838,7 +2838,7 @@ fn source_branch_from_github(sha: &str) -> Option<String> {
 fn merged_pull_from_github(repo: &str, sha: &str) -> Option<Value> {
     let token = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())?;
     let api = std::env::var("GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".into());
-    let agent: ureq::Agent = bit_core::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(10))).http_status_as_error(false).build().into();
+    let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("ci", |c| c.timeout_global(Some(std::time::Duration::from_secs(10))).http_status_as_error(false));
     let mut resp = agent
         .get(&format!("{api}/repos/{repo}/commits/{sha}/pulls"))
         .header("Accept", "application/vnd.github+json")

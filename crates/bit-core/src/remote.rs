@@ -270,13 +270,13 @@ fn import_legacy_config(config_dir: &std::path::Path) -> Result<()> {
 }
 
 pub struct Remote {
-    agent: ureq::Agent,
+    agent: crate::platform::HttpAgent,
     token: Option<String>,
     symphony: String,
     scope_urls: Mutex<HashMap<String, String>>,
     /// bit.cloud's central importer (`<symphony>/importer/api/fetch/<scope>`), when enabled: opt-in
     /// (BITX_IMPORTER=1, `bitx.importer` in the config, or legacy's `features: cloud-importer`)
-    importer: Option<(String, ureq::Agent)>,
+    importer: Option<(String, crate::platform::HttpAgent)>,
     /// BITX_IMPORTER=shadow: ask both, use the scope's answer, log any difference (evidence before opting in)
     importer_shadow: bool,
     /// the importer failed once in this process: the rest of it fetches from the scopes directly
@@ -302,23 +302,19 @@ pub struct Remote {
 impl Remote {
     pub fn new() -> Self {
         let cfg = GlobalConfig::load();
-        let agent: ureq::Agent = crate::platform::http_config()
+        let agent: crate::platform::HttpAgent = crate::platform::http_agent("scope", |c| c
             .timeout_global(Some(Duration::from_secs(300)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false));
         let symphony = cfg.symphony_url();
         let importer_shadow = std::env::var("BITX_IMPORTER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("shadow"))
             || cfg.get("bitx.importer").is_some_and(|v| v.trim().eq_ignore_ascii_case("shadow"));
         let importer = (importer_shadow || importer_enabled(&cfg)).then(|| {
             // a stuck importer must not stall a command: quick to connect and to start answering, else the scope
-            let agent: ureq::Agent = crate::platform::http_config()
+            let agent: crate::platform::HttpAgent = crate::platform::http_agent("importer", |c| c
                 .timeout_connect(Some(Duration::from_secs(10)))
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 .timeout_global(Some(Duration::from_secs(300)))
-                .http_status_as_error(false)
-                .build()
-                .into();
+                .http_status_as_error(false));
             // BITX_IMPORTER_URL: another importer (self-hosted, or a test double)
             (std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{symphony}/importer/api/fetch")), agent)
         });
@@ -333,14 +329,12 @@ impl Remote {
     pub fn quick() -> Self {
         let connect = std::env::var("BITX_REMOTE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).map_or(Duration::from_secs(4), Duration::from_secs_f64);
         let mut r = Self::new();
-        r.agent = crate::platform::http_config()
+        r.agent = crate::platform::http_agent("scope", |c| c
             .timeout_resolve(Some(connect))
             .timeout_connect(Some(connect))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_global(Some(Duration::from_secs(300)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false));
         r.quick = true;
         r
     }
@@ -448,13 +442,11 @@ impl Remote {
     pub fn with_importer() -> Self {
         let mut r = Self::new();
         if r.importer.is_none() {
-            let agent: ureq::Agent = crate::platform::http_config()
+            let agent: crate::platform::HttpAgent = crate::platform::http_agent("importer", |c| c
                 .timeout_connect(Some(Duration::from_secs(10)))
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 .timeout_global(Some(Duration::from_secs(300)))
-                .http_status_as_error(false)
-                .build()
-                .into();
+                .http_status_as_error(false));
             r.importer = Some((std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{}/importer/api/fetch", r.symphony)), agent));
         }
         r
@@ -932,7 +924,7 @@ impl Remote {
     }
 
     /// POST a fetch request (`{ids, fetchOptions}`, the scope's and the importer's shared protocol) → its objects
-    fn fetch_from(&self, agent: &ureq::Agent, url: &str, scope: &str, ids: &[String], options: Value, require_framing: bool) -> Result<Vec<RawFetched>> {
+    fn fetch_from(&self, agent: &crate::platform::HttpAgent, url: &str, scope: &str, ids: &[String], options: Value, require_framing: bool) -> Result<Vec<RawFetched>> {
         let mut fetch_options = options;
         fetch_options["fetchSchema"] = FETCH_SCHEMA.into();
         let body = json!({ "ids": ids, "fetchOptions": fetch_options });
@@ -1253,8 +1245,8 @@ impl std::error::Error for AnswerLost {}
 /// the server stores it (the shared 5-minute cap counted the upload too: 76 MB took 3m42s, then bit.cloud
 /// needed more than the 1m20s left to store 3,131 objects - it stored them, bitx had given up). Only
 /// connecting is bounded.
-fn export_agent() -> ureq::Agent {
-    crate::platform::http_config().timeout_global(None).timeout_connect(Some(Duration::from_secs(30))).http_status_as_error(false).build().into()
+fn export_agent() -> crate::platform::HttpAgent {
+    crate::platform::http_agent("scope", |c| c.timeout_global(None).timeout_connect(Some(Duration::from_secs(30))).http_status_as_error(false))
 }
 
 /// A scope server export (export-scope-components): put (tar of `<hash>` entries) with a clientId, then
@@ -1735,7 +1727,7 @@ mod push_retry_tests {
 
     fn remote_at(symphony: String) -> Remote {
         Remote {
-            agent: crate::platform::http_config().build().into(),
+            agent: crate::platform::http_agent("scope", |c| c),
             token: None,
             symphony,
             scope_urls: Mutex::new(HashMap::new()),

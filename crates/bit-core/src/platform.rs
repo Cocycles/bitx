@@ -382,7 +382,17 @@ mod tests {
 
 /// An HTTP agent's configuration with the OS's trust store: certificates the system trusts (a corporate proxy's
 /// CA, a local dev CA like mkcert's for api.local.bit.cloud) verify as they do in curl and browsers - the bundled
-/// web roots alone reject them ("invalid peer certificate: UnknownIssuer").
+/// web roots alone reject them ("invalid peer certificate: UnknownIssuer"). Bit's TLS settings (`network.ca`,
+/// `network.cafile`, `network.strict-ssl`, `network.cert`/`key`) apply; no proxy - [`http_agent`] adds Bit's.
 pub fn http_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder().tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+    crate::net::base_config()
+}
+
+pub use crate::net::HttpAgent;
+
+/// The HTTP client every non-install request uses (scope servers, bit.cloud, its APIs): Bit's proxy, no-proxy and
+/// TLS settings as legacy's scope requests honor them ([`crate::net`]), `configure` adding timeouts and status
+/// handling. `purpose` labels its requests ("scope", "bit-cloud", ...).
+pub fn http_agent(purpose: &'static str, configure: impl Fn(ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> HttpAgent {
+    crate::net::http_agent(purpose, configure)
 }
