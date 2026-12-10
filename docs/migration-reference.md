@@ -236,7 +236,7 @@ has no config of its own):
 | Export | Runs no lint or type checks. |
 | Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
 | Keychain | Opt-in (`BITX_KEYCHAIN=1`) |
-| Silent builds | Stopped after 5 minutes without output (`BITX_BUILD_IDLE_TIMEOUT`) |
+| Silent builds | Stopped after 15 minutes without output or CPU use (`BITX_BUILD_IDLE_TIMEOUT`) |
 
 ## Configuration
 
@@ -269,7 +269,7 @@ has no config of its own):
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
 | `BITX_NO_BACKGROUND=1` | macOS and Linux: `status` doesn't judge the API verdicts its cache lacks with the workspace's TypeScript in the background (it never does in CI): those keep syntax's verdict. On Windows `status` judges them itself |
 | `BITX_STATUS_LIVE` | Windows: `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
-| `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
+| `BITX_BUILD_IDLE_TIMEOUT` | Wait for an idle build: no output, no CPU (default `15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
 | `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |
 | `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |

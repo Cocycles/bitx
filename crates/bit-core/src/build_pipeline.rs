@@ -650,6 +650,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("the build pipeline host has no stdin"))?;
     let stdout = read_lines(child.stdout.take().ok_or_else(|| anyhow!("the build pipeline host has no stdout"))?);
     let idle = idle_timeout();
+    let mut cpu = CpuLiveness::new(Some(child.id()), idle);
     let job = json!({
         "type": "run",
         "bitDir": bit,
@@ -675,7 +676,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
     };
     send(&mut stdin, &job)?;
     loop {
-        let Some(line) = next_line(&stdout, activity, idle)? else {
+        let Some(line) = next_line(&stdout, activity, idle, &mut cpu)? else {
             return Err(anyhow!("the build pipeline host exited without a result (its output is above)"));
         };
         if line.trim().is_empty() {
@@ -712,7 +713,8 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
 
 /// What the build host last did, and when: a line on its stdout (the protocol) or stderr (Bit's status lines, the
 /// tasks' output), or bitx's last answer to it. Bit's runtime can wait forever without a word - importing an env's
-/// objects bit.cloud can't serve (offline), retried - so a host silent for [`idle_timeout`] is stopped.
+/// objects bit.cloud can't serve (offline), retried - so a host silent, and using no CPU ([`CpuLiveness`]), for
+/// [`idle_timeout`] is stopped.
 struct HostActivity {
     at: std::time::Instant,
     /// Bit's last status line (its loader's text: "importing 1 components to load aspects …")
@@ -743,23 +745,56 @@ impl HostActivity {
 
 type Watch = std::sync::Arc<std::sync::Mutex<HostActivity>>;
 
-/// How long the build host may print nothing before it's stopped: `BITX_BUILD_IDLE_TIMEOUT` - minutes, or with a
-/// unit (`90s`, `10m`); `0` waits forever - else 5 minutes.
+/// How long the build host may sit idle - nothing printed, no CPU used by it or the processes it started - before
+/// it's stopped: `BITX_BUILD_IDLE_TIMEOUT` - minutes, or with a unit (`90s`, `10m`); `0` waits forever - else 15
+/// minutes, or 30 where its CPU can't be read (Windows, no `ps`: busy can't be told from idle there).
 fn idle_timeout() -> Option<std::time::Duration> {
-    parse_idle_timeout(std::env::var("BITX_BUILD_IDLE_TIMEOUT").ok().as_deref())
+    parse_idle_timeout(std::env::var("BITX_BUILD_IDLE_TIMEOUT").ok().as_deref(), crate::env_aspects::cpu_liveness())
 }
 
-fn parse_idle_timeout(v: Option<&str>) -> Option<std::time::Duration> {
-    const DEFAULT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(DEFAULT) };
-    let (num, unit) = match v.strip_suffix('s') {
-        Some(n) => (n, 1.0),
-        None => (v.strip_suffix('m').unwrap_or(v), 60.0),
-    };
-    match num.trim().parse::<f64>() {
-        Ok(n) if n <= 0.0 => None,
-        Ok(n) if n.is_finite() => Some(std::time::Duration::from_secs_f64(n * unit)),
-        _ => Some(DEFAULT),
+fn parse_idle_timeout(v: Option<&str>, cpu_readable: bool) -> Option<std::time::Duration> {
+    let default = std::time::Duration::from_secs(if cpu_readable { 15 } else { 30 } * 60);
+    crate::env_aspects::parse_timeout(v, default)
+}
+
+/// The idle watchdog's CPU reading: the CPU time of the build host and every process it started (the workers and
+/// compilers, test runners and bundlers its tasks run), sampled every few seconds. Any CPU used since the last sample
+/// is progress: a build busy on a loaded machine can go many minutes without a word, while a host waiting on a remote
+/// it can't reach uses none.
+struct CpuLiveness {
+    pid: Option<u32>,
+    /// each process's CPU ms at the last sample
+    last: HashMap<u32, u64>,
+    checked: std::time::Instant,
+    every: std::time::Duration,
+}
+
+impl CpuLiveness {
+    fn new(pid: Option<u32>, idle: Option<std::time::Duration>) -> Self {
+        let every = idle.map_or(std::time::Duration::from_secs(5), |i| (i / 3).min(std::time::Duration::from_secs(5)));
+        let last = pid.and_then(crate::env_aspects::tree_cpu_ms).unwrap_or_default();
+        CpuLiveness { pid, last, checked: std::time::Instant::now(), every }
+    }
+
+    /// Whether the processes used CPU since the last sample, sampling them if one is due.
+    fn progressed(&mut self) -> bool {
+        if self.checked.elapsed() < self.every {
+            return false;
+        }
+        self.checked = std::time::Instant::now();
+        match self.pid.and_then(crate::env_aspects::tree_cpu_ms) {
+            Some(now) => self.saw(now),
+            None => false,
+        }
+    }
+
+    /// Whether the sample `now` (CPU ms by pid) shows [`crate::env_aspects::CPU_PROGRESS_MS`] used since the last one,
+    /// which it becomes. A process that's new since counts all its CPU; one that exited, none (its CPU doesn't go
+    /// backwards: a worker ending while another works is still progress).
+    fn saw(&mut self, now: HashMap<u32, u64>) -> bool {
+        let used: u64 = now.iter().map(|(pid, cpu)| cpu.saturating_sub(self.last.get(pid).copied().unwrap_or(0))).sum();
+        self.last = now;
+        used >= crate::env_aspects::CPU_PROGRESS_MS
     }
 }
 
@@ -785,8 +820,9 @@ fn read_lines(out: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Rece
 }
 
 /// The host's next stdout line (None: it exited), waiting as long as it shows it's alive: a [`HostIdle`] error once
-/// it has printed nothing - on stdout or stderr - for `idle` since bitx last heard from it or answered it.
-fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: &Watch, idle: Option<std::time::Duration>) -> Result<Option<String>> {
+/// it has printed nothing - on stdout or stderr - and used no CPU ([`CpuLiveness`]) for `idle` since bitx last heard
+/// from it or answered it.
+fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: &Watch, idle: Option<std::time::Duration>, cpu: &mut CpuLiveness) -> Result<Option<String>> {
     use std::sync::mpsc::RecvTimeoutError;
     // bitx has just sent or handled something: the wait starts now
     activity.lock().unwrap().at = std::time::Instant::now();
@@ -794,12 +830,15 @@ fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: 
         return Ok(rx.recv().ok().transpose()?);
     };
     loop {
+        if cpu.progressed() {
+            activity.lock().unwrap().at = std::time::Instant::now();
+        }
         let quiet = activity.lock().unwrap().at.elapsed();
         if quiet >= idle {
             let a = activity.lock().unwrap();
             return Err(HostIdle { after: idle, status: a.status.clone(), line: a.line.clone() }.into());
         }
-        match rx.recv_timeout(idle - quiet) {
+        match rx.recv_timeout((idle - quiet).min(cpu.every)) {
             Ok(line) => return Ok(Some(line?)),
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => {}
@@ -819,7 +858,7 @@ impl std::fmt::Display for HostIdle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let secs = self.after.as_secs();
         let after = if secs >= 60 && secs % 60 == 0 { format!("{} minute{}", secs / 60, if secs == 60 { "" } else { "s" }) } else { format!("{secs}s") };
-        write!(f, "the build pipeline host printed nothing for {after} and was stopped")?;
+        write!(f, "the build pipeline host printed nothing and used no CPU for {after}, and was stopped")?;
         if let Some(s) = &self.status {
             write!(f, "; Bit was last: {s}")?;
         }
@@ -1435,12 +1474,54 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
 
     #[test]
     fn idle_timeout_values() {
-        assert_eq!(parse_idle_timeout(None), Some(Duration::from_secs(300)));
-        assert_eq!(parse_idle_timeout(Some("10")), Some(Duration::from_secs(600)));
-        assert_eq!(parse_idle_timeout(Some("90s")), Some(Duration::from_secs(90)));
-        assert_eq!(parse_idle_timeout(Some("2m")), Some(Duration::from_secs(120)));
-        assert_eq!(parse_idle_timeout(Some("0")), None);
-        assert_eq!(parse_idle_timeout(Some("soon")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_idle_timeout(None, true), Some(Duration::from_secs(900)));
+        assert_eq!(parse_idle_timeout(None, false), Some(Duration::from_secs(1800)));
+        assert_eq!(parse_idle_timeout(Some("10"), true), Some(Duration::from_secs(600)));
+        assert_eq!(parse_idle_timeout(Some("90s"), true), Some(Duration::from_secs(90)));
+        assert_eq!(parse_idle_timeout(Some("2m"), true), Some(Duration::from_secs(120)));
+        assert_eq!(parse_idle_timeout(Some("0"), true), None);
+        assert_eq!(parse_idle_timeout(Some("soon"), true), Some(Duration::from_secs(900)));
+    }
+
+    /// CPU used by the host or any process it started is progress - new workers included, exited ones not counted
+    /// against it; a sliver of CPU (the runtime's timers) isn't.
+    #[test]
+    fn cpu_liveness_counts_the_whole_tree() {
+        let mut l = CpuLiveness { pid: None, last: HashMap::from([(1, 1000), (2, 500)]), checked: std::time::Instant::now(), every: Duration::from_secs(5) };
+        // nothing used
+        assert!(!l.saw(HashMap::from([(1, 1000), (2, 500)])));
+        // under the threshold
+        assert!(!l.saw(HashMap::from([(1, 1010), (2, 510)])));
+        // a child working while the host is still
+        assert!(l.saw(HashMap::from([(1, 1010), (2, 900)])));
+        // the child exits, a new worker starts and works
+        assert!(l.saw(HashMap::from([(1, 1010), (3, 200)])));
+        // the worker exits: nothing used since
+        assert!(!l.saw(HashMap::from([(1, 1010)])));
+        // no pid: never progress (a sample can't be taken)
+        assert!(!l.progressed());
+    }
+
+    /// A quiet host busy on the CPU (a long compile or test run printing nothing) isn't stopped, though it's silent
+    /// for well past the idle time; its result comes through.
+    #[test]
+    fn a_quiet_host_using_cpu_is_waited_for() {
+        if !crate::env_aspects::cpu_liveness() {
+            return;
+        }
+        // a busy child of the host: CPU on a process the host started, the host itself asleep
+        let mut child = Command::new("sh")
+            .args(["-c", "yes > /dev/null & p=$!; sleep 4; kill $p; echo done"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let activity = Watch::default();
+        let rx = read_lines(child.stdout.take().unwrap());
+        let idle = Some(Duration::from_millis(1500));
+        let mut cpu = CpuLiveness::new(Some(child.id()), idle);
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
+        let _ = child.wait();
     }
 
     /// A host that says what it's doing, then waits on something that never comes (Bit's runtime importing an env
@@ -1463,14 +1544,15 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         });
         let rx = read_lines(child.stdout.take().unwrap());
         let start = std::time::Instant::now();
-        let e = next_line(&rx, &activity, Some(Duration::from_secs(1))).unwrap_err();
+        let mut cpu = CpuLiveness::new(Some(child.id()), Some(Duration::from_secs(1)));
+        let e = next_line(&rx, &activity, Some(Duration::from_secs(1)), &mut cpu).unwrap_err();
         let _ = child.kill();
         let _ = child.wait();
         assert!(start.elapsed() < Duration::from_secs(10), "stopped after the idle time, not the host's sleep");
         let idle = e.downcast_ref::<HostIdle>().expect("a HostIdle error");
         assert_eq!(idle.status.as_deref(), Some("importing 1 components to load aspects from the workspace"));
         let msg = e.to_string();
-        assert!(msg.contains("printed nothing for 1s") && msg.contains("importing 1 components") && msg.contains("bitx install"), "{msg}");
+        assert!(msg.contains("used no CPU for 1s") && msg.contains("importing 1 components") && msg.contains("bitx install"), "{msg}");
     }
 
     /// Output keeps the host alive (a long task printing as it goes); its lines and its exit come through.
@@ -1492,8 +1574,9 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         });
         let rx = read_lines(child.stdout.take().unwrap());
         let idle = Some(Duration::from_millis(1200));
-        assert_eq!(next_line(&rx, &activity, idle).unwrap().as_deref(), Some("done\n"));
-        assert_eq!(next_line(&rx, &activity, idle).unwrap(), None);
+        let mut cpu = CpuLiveness::new(None, idle);
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap(), None);
         let _ = child.wait();
     }
 }
