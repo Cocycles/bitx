@@ -125,10 +125,7 @@ pub fn prepare_root(ws: &Workspace) -> Result<BuildRoot> {
 fn lock_root(root: &Path) -> Result<std::fs::File> {
     let path = root.with_extension("lock");
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("locking {}", path.display()))?;
-    if f.try_lock().is_err() {
-        crate::progress::phase("waiting for another build of this workspace", 0);
-        f.lock().with_context(|| format!("locking {}", path.display()))?;
-    }
+    crate::diag::lock::flock(&f, &path, "the workspace's build lock", None, || crate::progress::phase("waiting for another build of this workspace", 0)).with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
 }
 
@@ -615,7 +612,8 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     if !std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size")) {
         cmd.arg("--max-old-space-size=8192");
     }
-    let child = cmd.arg(&script).current_dir(&ws.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    cmd.arg(&script).current_dir(&ws.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = crate::diag::proc::spawn(&mut cmd);
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -623,6 +621,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
             return Err(anyhow!("starting {}: {e}", node.display()));
         }
     };
+    let tracked = crate::diag::proc::track(&cmd, child.id());
     // the tasks' own output (Bit's logger, test runners' console, bundlers) goes to the build's output log; the
     // terminal shows its status lines on the live line and the results after (`--log` / BITX_BUILD_OUTPUT=all: all of it)
     let echo = full_build_output();
@@ -634,8 +633,14 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     });
     let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules);
     let result = drive(ws, &mut child, &bit, capsules, root, opts, &activity, &mut cache);
-    let _ = child.kill();
-    let _ = child.wait();
+    match child.try_wait() {
+        Ok(Some(status)) => tracked.finish(&status),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            tracked.stopped();
+        }
+    }
     // (a host stopped for idling may have left processes holding its stderr: not waited for)
     if let Some(t) = output.filter(|_| !result.as_ref().is_err_and(|e| e.is::<HostIdle>())) {
         let _ = t.join();

@@ -17,7 +17,7 @@ fn exit_for_issues(fail: bool) -> Result<()> {
     if fail {
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -899,7 +899,7 @@ pub fn add(paths: Vec<String>, id: Option<String>, main: Option<String>, namespa
     let ws = Workspace::find(&cwd).ok().filter(|ws| !ws.is_manifest_mode());
     let Some(ws) = ws else {
         let status = std::process::Command::new("git").arg("add").args(&paths).status().context("running git add")?;
-        std::process::exit(status.code().unwrap_or(1));
+        bit_core::diag::exit(status.code().unwrap_or(1));
     };
     let st = crate::pretty::Style::detect();
     let added = bit_core::add::add(&ws, &bit_core::add::AddOptions { paths, cwd, id, main, namespace, scope, env, root })?;

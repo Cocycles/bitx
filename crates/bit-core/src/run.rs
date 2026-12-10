@@ -71,10 +71,14 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
     }
     // stopped with bitx, however bitx ends: a plain `kill` reaches bitx alone and used to leave the app serving on
     // its own, its port taken (see `children`)
-    let status = cmd.spawn().with_context(|| format!("starting {}", node.display())).and_then(|mut child| {
+    let status = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display())).and_then(|mut child| {
         crate::children::register(child.id());
+        let tracked = crate::diag::proc::track(&cmd, child.id());
         let status = child.wait();
         crate::children::unregister(child.id());
+        if let Ok(s) = &status {
+            tracked.finish(s);
+        }
         Ok(status?)
     });
     let _ = std::fs::remove_file(&script);
@@ -107,10 +111,14 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
         if let Some(p) = port {
             cmd.env("PORT", p.to_string());
         }
-        let status = cmd.spawn().with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
+        let status = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
             crate::children::register(child.id());
+            let tracked = crate::diag::proc::track(&cmd, child.id());
             let status = child.wait();
             crate::children::unregister(child.id());
+            if let Ok(s) = &status {
+                tracked.finish(s);
+            }
             Ok(status?)
         })?;
         if !status.success() {
