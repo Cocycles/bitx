@@ -3,7 +3,9 @@
 //! Once a host fails a run of requests in a row - no answer, or headers and then a body that never comes - it isn't
 //! asked again this install, for metadata as for downloads, and the install fails saying it couldn't reach it.
 //!
-//! Offline: the registry is a server on 127.0.0.1 that takes every connection and never answers, with `BITX_REGISTRY_RESPONSE_TIMEOUT=1` so a timeout is a second, not a minute.
+//! Offline: the registry is a server on 127.0.0.1 that takes every connection and never answers, with
+//! `BITX_REGISTRY_RESPONSE_TIMEOUT=1` so a timeout is a second, not a minute. A registry overloaded for a moment (a
+//! burst of 503s, at the start or mid-download) is still a registry that answers: retried, never cut off.
 
 use crate::common;
 
@@ -80,4 +82,105 @@ fn metadata_from_a_registry_that_never_answers_stops_being_asked() {
     let asked = reg.asked.load(Ordering::SeqCst);
     assert!(asked < 200, "{asked} metadata requests to a registry that answered none:\n{}", r.out);
     assert!(took < Duration::from_secs(60), "{took:?}:\n{}", r.out);
+}
+
+/// A front for `upstream` (an npm registry on 127.0.0.1) that answers requests `from+1`..=`from+n` with HTTP 503
+/// itself - a registry overloaded for a moment - and forwards every other one. Counts the requests it got.
+struct Overloaded {
+    url: String,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Overloaded {
+    fn start(upstream: &str, from: usize, n: usize) -> Self {
+        let rest = upstream.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let (counter, host) = (counter.clone(), host.clone());
+                std::thread::spawn(move || {
+                    let k = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    overloaded_or_forwarded(client, &host, k > from && k <= from + n);
+                });
+            }
+        });
+        Overloaded { url, asked }
+    }
+}
+
+/// One client request: a 503, or the upstream's own answer (each on a connection of its own).
+fn overloaded_or_forwarded(mut client: TcpStream, upstream: &str, overloaded: bool) {
+    use std::io::Write;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match client.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    if overloaded {
+        let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        return;
+    }
+    let text = String::from_utf8_lossy(&head[..head.len() - 4]).to_string();
+    let mut lines: Vec<&str> = text.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+    lines.push("Connection: close");
+    let Ok(mut up) = TcpStream::connect(upstream) else { return };
+    if up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).is_err() {
+        return;
+    }
+    let mut answer = Vec::new();
+    let _ = up.read_to_end(&mut answer);
+    let _ = client.write_all(&answer);
+}
+
+/// `n` packages `burst-1`… published to a registry of the case, in the workspace policy.
+fn published(h: &Helper, n: usize) -> NpmRegistry {
+    let npm = h.extra_npm_registry("npm", &[]);
+    for i in 1..=n {
+        npm.publish(h, &Package::new(&format!("burst-{i}"), "1.0.0"));
+    }
+    let p = h.path("workspace.jsonc");
+    let text = std::fs::read_to_string(&p).unwrap();
+    let deps: Vec<String> = (1..=n).map(|i| format!("\"burst-{i}\": \"1.0.0\"")).collect();
+    std::fs::write(&p, text.replacen("\"dependencies\": {}", &format!("\"dependencies\": {{ {} }}", deps.join(", ")), 1)).unwrap();
+    npm
+}
+
+fn install_through(h: &Helper, registry: &str) -> Run {
+    let store = h.root.join("fresh-store").display().to_string();
+    h.run_with("install", &[("BITX_NPM_REGISTRY_URL", registry), ("BITX_BIT_CLOUD", "off"), ("BITX_MIN_RELEASE_AGE", "0"), ("BITX_STORE", &store)])
+}
+
+/// A registry that answers its first 40 requests with 503 (overloaded as the install starts, more requests than the
+/// install sends at once) is a registry that answers: each request is retried with backoff, the host is never cut
+/// off, and the install succeeds.
+#[test]
+fn a_registry_overloaded_as_the_install_starts_is_not_cut_off() {
+    let h = Helper::new();
+    let npm = published(&h, 60);
+    let front = Overloaded::start(&npm.url, 0, 40);
+    let r = install_through(&h, &front.url);
+    assert!(r.ok, "{}", r.out);
+    assert!(h.path("node_modules/burst-60/package.json").exists(), "{}", r.out);
+    assert!(front.asked.load(Ordering::SeqCst) > 40);
+}
+
+/// The same burst of 503s in the middle of the downloads: retried, never cut off, the install succeeds (it failed,
+/// saying connections were being cut, when gateway errors counted as a host that's down).
+#[test]
+fn a_registry_overloaded_mid_download_is_not_cut_off() {
+    let h = Helper::new();
+    let npm = published(&h, 60);
+    // (the 60 metadata requests answered, then the next 40 - downloads - overloaded)
+    let front = Overloaded::start(&npm.url, 60, 40);
+    let r = install_through(&h, &front.url);
+    assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains("connections are being cut"), "{}", r.out);
+    assert!(h.path("node_modules/burst-1/package.json").exists(), "{}", r.out);
 }

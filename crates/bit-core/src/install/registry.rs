@@ -67,9 +67,9 @@ pub struct Registries {
     scoped_source: HashMap<String, String>,
     npm: super::npm_config::NpmConfig,
     network: std::sync::Arc<super::network::NetworkState>,
-    /// host → (connection-level failures in a row, requests that got an answer): a host that never answered and
-    /// cut a run of connections is not asked again this install (`Downloader::fetch_from`)
-    hosts: std::sync::Mutex<HashMap<String, (u32, u32)>>,
+    /// how each host's requests went this install ([`HostRecord`]): one that stopped answering is not asked again
+    /// (`Registries::host_cut_off`)
+    hosts: std::sync::Mutex<HashMap<String, HostRecord>>,
     bit_token: Option<String>,
     /// the file remotes' components as packages: asked before any registry
     scopes: super::scope_registry::ScopePackages,
@@ -167,32 +167,43 @@ impl Registries {
         &self.network.settings
     }
 
-    /// The host of `url` cut a run of connections and never answered this install - or answered earlier and then
-    /// failed a long run in a row (it stopped answering mid-install): not asked again.
+    /// The host of `url` stopped answering: not asked again this install. A host that never answered, after
+    /// [`HOST_CUT_OFF_AFTER`] connection-level failures in a row; one that answered earlier, only once it has failed
+    /// at least [`Registries::stalled_after`] requests in a row below HTTP *and* answered nothing for
+    /// [`HOST_STALLED_FOR`] - a registry overloaded for a moment (timeouts, dropped connections, a burst of 503s)
+    /// keeps being asked, with each request's own retries and backoff.
     pub fn host_cut_off(&self, url: &str) -> Option<u32> {
         let host = super::npm_config::host_of(url)?;
         let hosts = self.hosts.lock().unwrap();
-        let (failed, answered) = *hosts.get(&host)?;
-        (failed >= if answered == 0 { HOST_CUT_OFF_AFTER } else { HOST_STALLED_AFTER }).then_some(failed)
+        let h = hosts.get(&host)?;
+        let cut = match h.last_answer {
+            None => h.failed >= HOST_CUT_OFF_AFTER,
+            Some(at) => h.failed >= self.stalled_after() && at.elapsed() >= HOST_STALLED_FOR,
+        };
+        cut.then_some(h.failed)
     }
 
-    /// Record how a request to `url` ended: answered, or failed in a way that says the host is down (`connection_failed`:
-    /// below HTTP, or a gateway error - [`host_down`]).
+    /// Connection-level failures in a row before a host that answered earlier can be cut off: at least
+    /// [`HOST_STALLED_AFTER`], and twice the requests this install has in flight at once (a full round of them can
+    /// time out together).
+    fn stalled_after(&self) -> u32 {
+        let n = self.network().metadata_concurrency().max(self.network().tarball_concurrency());
+        HOST_STALLED_AFTER.max(2 * n as u32)
+    }
+
+    /// Record how a request to `url` ended: answered (any HTTP status - a 5xx or a 429 is the registry answering, and
+    /// is retried with backoff), or failed below HTTP (`connection_failed`: no connection, a timeout, a body that
+    /// never finished - [`connection_level`]).
     pub fn note_connection(&self, url: &str, connection_failed: bool) {
         let Some(host) = super::npm_config::host_of(url) else { return };
         let mut hosts = self.hosts.lock().unwrap();
         let e = hosts.entry(host).or_default();
         if connection_failed {
-            e.0 += 1;
+            e.failed += 1;
         } else {
-            e.0 = 0;
-            e.1 += 1;
+            e.failed = 0;
+            e.last_answer = Some(std::time::Instant::now());
         }
-    }
-
-    /// Forget the hosts cut off (a second, slower pass tries them again).
-    pub fn reset_cut_off_hosts(&self) {
-        self.hosts.lock().unwrap().clear();
     }
 
     /// The packages the workspace's file remotes (bare scopes) serve.
@@ -245,6 +256,15 @@ impl Registries {
     }
 }
 
+/// How a host's requests went this install (see `Registries::host_cut_off`).
+#[derive(Default)]
+struct HostRecord {
+    /// connection-level failures in a row (no answer since)
+    failed: u32,
+    /// when it last answered (any HTTP status)
+    last_answer: Option<std::time::Instant>,
+}
+
 /// How many times a registry request is made before its failure counts (the first try included).
 pub const ATTEMPTS: u32 = 4;
 
@@ -252,17 +272,13 @@ pub const ATTEMPTS: u32 = 4;
 /// again (see `Registries::host_cut_off`).
 pub const HOST_CUT_OFF_AFTER: u32 = 24;
 
-/// Connection-level failures in a row after which a host that did answer earlier in this install isn't asked again
-/// either: a registry or proxy that stopped answering (every request waits out its timeouts, four tries each - with
-/// thousands of packages, hours).
+/// The least connection-level failures in a row after which a host that did answer earlier in this install isn't
+/// asked again (with [`HOST_STALLED_FOR`]): a registry or proxy that stopped answering - every request waits out its
+/// timeouts, four tries each, which with thousands of packages took hours.
 pub const HOST_STALLED_AFTER: u32 = 32;
 
-/// Whether a request's failure says its host isn't serving right now: a failure below HTTP ([`connection_level`]), or
-/// a gateway's 502/503/504 (a proxy whose upstream doesn't answer - an Artifactory asked for a package only another
-/// registry has can take a minute to say so, every time). These count toward cutting a host off.
-pub fn host_down(err: &str) -> bool {
-    connection_level(err) || [" responded with HTTP 502", " responded with HTTP 503", " responded with HTTP 504"].iter().any(|m| err.contains(m))
-}
+/// How long a host that answered earlier must have answered nothing before it can be cut off.
+pub const HOST_STALLED_FOR: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Whether a request's failure happened below HTTP: no connection, a connection cut or refused, no answer in time,
 /// a TLS handshake that failed - what a network that blocks a host gives (not a status the registry answered with,
@@ -607,7 +623,7 @@ impl Downloader {
                 }
                 Ok(resp) => {
                     let e = status_error(&url, &resp, auth.is_some());
-                    regs.note_connection(&url, host_down(&format!("{e:#}")));
+                    regs.note_connection(&url, false);
                     // (a 404, a refused token: the same answer next time)
                     if !transient(&format!("{e:#}")) {
                         return Err(e);
@@ -641,7 +657,12 @@ impl Downloader {
     /// (every version's readme, description, maintainers: tens of MB for a popular package) never sits in memory as
     /// JSON - 3,500 of them took a cold install of Bit's runtime to 6.5 GB, and an 8 GB CI runner down with it
     pub fn get_packument_deadline(&self, regs: &Registries, registry: &str, url: &str, accept: &str) -> Result<serde_json::Value> {
-        self.fetch_within(regs, registry, url, accept, Duration::from_secs(120), true)
+        self.get_packument_within(regs, registry, url, accept, Duration::from_secs(120))
+    }
+
+    /// `get_packument_deadline` with its own limit.
+    pub fn get_packument_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration) -> Result<serde_json::Value> {
+        self.fetch_within(regs, registry, url, accept, limit, true)
     }
 
     fn fetch_within(&self, regs: &Registries, registry: &str, url: &str, accept: &str, limit: Duration, slim: bool) -> Result<serde_json::Value> {

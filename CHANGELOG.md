@@ -74,12 +74,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
   npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and
   logged nothing: with ~1,400 packages the registry couldn't serve, the phase took 70 minutes. Peer variants of one
-  version no longer count as two versions, the remaining lookups run in parallel with one try each, and a line in
-  `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting off a registry host,
-  as downloads already did. A host that answered earlier in the install is also cut off after 32 failures in a row:
-  no connection, a timeout, a body that never finishes, or a gateway's 502/503/504. A package fetched only to see
-  whether it's an aspect is tried once per install. When the first pass couldn't fetch everything, install fails
-  instead of planning a second time, and it skips the slower retry of failed downloads when nothing downloaded at
+  version no longer count as two versions, the remaining lookups run in parallel (two tries of at most 30 seconds
+  each), and a line in `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting
+  off a registry host, as downloads already did. A host that answered earlier in the install is cut off too, once at
+  least 32 requests in a row (twice the requests in flight at once, when that's more) failed below HTTP - no
+  connection, a timeout, a body that never finishes - and it has answered nothing for 90 seconds. Any HTTP answer,
+  a 502/503/429 included, is the registry answering: retried with backoff, never a reason to cut it off, so a registry
+  overloaded for a moment doesn't fail the install. A package fetched only to see whether it's an aspect is tried once
+  per install. When the first pass couldn't fetch everything, install fails instead of planning a second time. The
+  slower retry of downloads that failed below HTTP no longer asks a host that was cut off again.
   all. Each step of the planning phase, the downloads, linking, dependency scripts and bit.lock writes now leave a
   timed line in the log. Waiting for another bitx installing Bit's runtime is bounded at 15 minutes
   (`BITX_RUNTIME_LOCK_TIMEOUT`), with the holder's pid logged every 30 seconds. `BITX_REGISTRY_RESPONSE_TIMEOUT` sets
