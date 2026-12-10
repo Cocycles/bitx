@@ -4,7 +4,7 @@
 //! build lines inside the build's groups (`Running build pipeline using …`, `✔ (1/10) [Aspect: CoreExporter]
 //! Completed successfully in …`, `✖ Total 10 tasks. …`). Offline: Bit's core node env.
 
-mod common;
+use crate::common;
 
 use common::*;
 

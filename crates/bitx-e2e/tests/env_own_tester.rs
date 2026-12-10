@@ -3,7 +3,7 @@
 //! through the env, as legacy's TesterService runs it (`env.tester()` instantiated, `test(context)` with the spec
 //! files), never as the standard Vitest tester with bitx's config.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

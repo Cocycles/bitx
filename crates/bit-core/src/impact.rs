@@ -193,7 +193,7 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
 pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
     let cfg = crate::remote::GlobalConfig::load();
     let url = format!("{}/graphql", cfg.symphony_url());
-    let agent: ureq::Agent = crate::platform::http_config().build().into();
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| c);
     let mut req = agent.post(&url).header("content-type", "application/json");
     if let Some(t) = cfg.token() {
         req = crate::device::authorize(req, "POST", &url, &t);

@@ -73,6 +73,34 @@ if [ -n "${E2E_PACK:-}" ]; then
   echo "packed $(wc -l <"$E2E_PACK/bins.txt" | tr -d ' ') test binaries into $E2E_PACK"
   exit 0
 fi
+# the suite is one binary (tests/main.rs) whose tests are named `<area>::<case>`: each area - a tests/<area>.rs - is
+# still a job of its own, run as `<binary> --exact <its cases…>` (a plain `<area>::` filter matches substrings:
+# `clone::` would run fresh_clone's too). AREAS/<area>.tests holds an area's case names; a binary whose tests have
+# no area stays one job, run whole
+AREAS=$TARGET/e2e-areas
+rm -rf "$AREAS" && mkdir -p "$AREAS"
+"$PY" - "$LIST" "$AREAS" <<'PY' | tr -d '\r' >"$LIST.a"
+import os, subprocess, sys
+for line in open(sys.argv[1]).read().splitlines():
+    if not line.strip():
+        continue
+    name, exe = line.split(" ", 1)
+    out = subprocess.run([exe, "--list", "--format", "terse"], capture_output=True, text=True, check=True).stdout
+    cases = [l[: -len(": test")] for l in out.splitlines() if l.endswith(": test")]
+    areas = {}
+    for case in cases:
+        if "::" in case:
+            areas.setdefault(case.split("::", 1)[0], []).append(case)
+    if not areas:
+        print(name, exe)
+        continue
+    for area, names in sorted(areas.items()):
+        # (\n even on Windows: a \r would end up in a case's name)
+        with open(os.path.join(sys.argv[2], area + ".tests"), "w", newline="\n") as f:
+            f.write("\n".join(names) + "\n")
+        print(area, exe)
+PY
+mv "$LIST.a" "$LIST"
 if [ $# -gt 0 ]; then
   grep -E "^\S*($(IFS='|'; echo "$*"))\S* " "$LIST" >"$LIST.f" || true
   mv "$LIST.f" "$LIST"
@@ -112,14 +140,19 @@ START=$(date +%s)
 # its `::add-mask::` and colors) into the output cases assert on - every case runs as it does locally, and one testing
 # a CI sets that CI's variables itself. (`CI` stays: the cases set it.)
 CI_UNSET=$(env | grep -oE '^(GITHUB_[A-Z0-9_]*|GITLAB_CI|CI_[A-Z0-9_]*|BUILD_[A-Z0-9_]*|SYSTEM_[A-Z0-9_]*|TF_BUILD|TEAMCITY_VERSION|BUILDKITE[A-Z0-9_]*|CIRCLECI|CIRCLE_[A-Z0-9_]*|BITBUCKET_[A-Z0-9_]*|JENKINS_URL|BITX_CI_FORMAT|FORCE_COLOR)=' | tr -d '=' | sort -u | sed 's/^/-u /' | tr '\n' ' ')
-export LOGS THREADS CI_UNSET
-# one job: run the file's binary, keep its output and its time
+export LOGS THREADS CI_UNSET AREAS
+# one job: run the file's cases (or a binary whole), keep its output and its time
 run_one() {
-  local name=$1 exe=$2 t0 t1
+  local name=$1 exe=$2 t0 t1 cases=()
+  # (a read loop, not mapfile: macOS's bash is 3.2)
+  if [ -f "$AREAS/$name.tests" ]; then
+    cases=(--exact)
+    while IFS= read -r c; do [ -n "$c" ] && cases+=("$c"); done <"$AREAS/$name.tests"
+  fi
   t0=$(date +%s)
   # without the CI the suite itself runs in (see CI_VARS)
   # shellcheck disable=SC2086
-  env $CI_UNSET "$exe" --test-threads "$THREADS" >"$LOGS/$name.log" 2>&1
+  env $CI_UNSET "$exe" --test-threads "$THREADS" ${cases[@]+"${cases[@]}"} >"$LOGS/$name.log" 2>&1
   t1=$(date +%s)
   echo "$name	$((t1 - t0))" >"$LOGS/$name.time"
 }
@@ -142,7 +175,8 @@ for f in sorted(os.listdir(logs)):
         broken.append(f[:-4])
     for p, fl, ig in results:
         passed += int(p); failed += int(fl); ignored += int(ig)
-    failures += [f"{f[:-4]}::{m}" for m in re.findall(r"^test (\S+) \.\.\. FAILED$", text, re.M)]
+    # (a case of the one binary is named `<area>::<case>` already)
+    failures += [m if m.startswith(f[:-4] + "::") else f"{f[:-4]}::{m}" for m in re.findall(r"^test (\S+) \.\.\. FAILED$", text, re.M)]
 print(f"passed {passed} · failed {failed} · ignored {ignored} · {wall // 60}m{wall % 60:02d}s")
 for x in failures:
     print(f"  FAILED {x}")

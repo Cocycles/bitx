@@ -70,7 +70,7 @@ pub fn validate(o: Options) -> Result<()> {
     }
     if failed {
         println!("\n{} Validation failed\n", st.red("✖"));
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     println!("\n {} {}\n", st.green("✓"), st.bold(&format!("All validation checks passed in {:.2} seconds", started.elapsed().as_secs_f32())));
     Ok(())

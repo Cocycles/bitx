@@ -18,6 +18,8 @@ struct Proc {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// the process in the log (bitx.log: its end, a heartbeat's in-flight list)
+    tracked: crate::diag::proc::Tracked,
 }
 
 #[derive(Default)]
@@ -84,10 +86,17 @@ fn finish(mut p: Proc) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match p.child.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
+            Ok(Some(status)) => {
+                p.tracked.finish(&status);
+                break;
+            }
+            Err(_) => break,
             Ok(None) if std::time::Instant::now() >= deadline => {
                 let _ = p.child.kill();
-                let _ = p.child.wait();
+                if let Ok(status) = p.child.wait() {
+                    crate::progress::log_file("env host: didn't end within 5 s of its input closing: killed");
+                    p.tracked.finish(&status);
+                }
                 break;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
@@ -114,16 +123,13 @@ fn spawn() -> Result<Proc> {
     if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
         cmd.env("BITX_BIT_RUNTIME_NM", nm);
     }
-    let mut child = cmd
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("starting {}", node.display()))?;
+    cmd.arg(&script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let mut child = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display()))?;
+    let tracked = crate::diag::proc::track(&cmd, child.id());
+    crate::progress::debug(&format!("env host: {} (pid {})", node.display(), child.id()));
     let stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
-    Ok(Proc { child, script, stdin, stdout, next_id: 0 })
+    Ok(Proc { child, script, stdin, stdout, next_id: 0, tracked })
 }
 
 /// Where the Node processes bitx starts keep their compile cache (Node's `NODE_COMPILE_CACHE`): one dir per Node

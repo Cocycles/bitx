@@ -2,7 +2,7 @@
 //! (`e2e/harmony/status-harmony.e2e.ts`, `e2e/commands/diff.e2e.ts`, `e2e/flows/*`, `e2e/functionalities/*`), as ported
 //! in teambit/bit#10813 (`native/cli/tests/e2e`), rewritten to assert on behavior.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

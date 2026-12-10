@@ -7,7 +7,7 @@
 //! Translation notes: `bit list --local-scope` ("found 0 components") is checked on the local scope directly: none of
 //! the components has a model object there (`cat-component` fails); bitx's list has no --local-scope.
 
-mod common;
+use crate::common;
 
 use common::*;
 

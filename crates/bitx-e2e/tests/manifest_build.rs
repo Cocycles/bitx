@@ -2,7 +2,7 @@
 //! around it, in the package's folder, workspace dependencies first, then its test script (unless --skip-tests). A
 //! workspace package's own `bin` (a repo's build tool kept as a package) is on PATH for the others' scripts.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;

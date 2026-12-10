@@ -16,7 +16,7 @@
 //!   ([`import_workspace`]); bitx's `import` requires ids.
 //! - `remoteScopeWithDot` is not reproduced: scope directories named `remote`/`remote2`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

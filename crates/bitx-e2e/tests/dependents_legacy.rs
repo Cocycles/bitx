@@ -11,7 +11,7 @@
 //!   the harness's file:// remote.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

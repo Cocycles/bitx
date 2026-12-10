@@ -1207,9 +1207,10 @@ fn descends_from(local: &Repository, remote: &Repository, objects: &[Outgoing], 
 struct ScopeExportLock(#[allow(dead_code)] fs::File);
 
 fn lock_scope_for_export(dir: &Path) -> Result<ScopeExportLock> {
-    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".bitx-export.lock")).with_context(|| format!("locking {} for the export", dir.display()))?;
-    // (flock on Unix, LockFileEx on Windows)
-    f.lock().with_context(|| format!("locking {} for the export", dir.display()))?;
+    let path = dir.join(".bitx-export.lock");
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("locking {} for the export", dir.display()))?;
+    // (flock on Unix, LockFileEx on Windows; a wait logged with its holder)
+    crate::diag::lock::flock(&f, &path, "the scope's export lock", None, || {}).with_context(|| format!("locking {} for the export", dir.display()))?;
     Ok(ScopeExportLock(f))
 }
 

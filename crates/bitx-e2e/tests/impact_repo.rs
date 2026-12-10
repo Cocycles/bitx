@@ -1,7 +1,7 @@
 //! `bitx impact --repo <path>`: what the workspace's API changes do to another repository that uses its packages -
 //! read, never installed or built there: each use of what changed, by file and line.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;

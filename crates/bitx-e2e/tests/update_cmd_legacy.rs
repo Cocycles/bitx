@@ -15,7 +15,7 @@
 //!   --build`); the other two install from the bare `file://` remote (its components are built on tag).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

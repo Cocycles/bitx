@@ -13,7 +13,7 @@
 //!   component › import … should (not) show the deprecated message": the import message is wording; translated to the
 //!   deprecation state of the imported component (`list --json` / `show --json`).
 
-mod common;
+use crate::common;
 
 use common::*;
 

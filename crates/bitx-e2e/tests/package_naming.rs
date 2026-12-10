@@ -3,7 +3,7 @@
 //! `owner.scope/a/b`, `@owner/name` → `owner.general/name`). A package Bit Cloud doesn't serve (a custom name) is
 //! said so in `status`, with the registry its build publishes to, and recorded on its version.
 
-mod common;
+use crate::common;
 
 use common::*;
 

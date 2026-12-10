@@ -4,7 +4,7 @@
 //! in add_legacy.rs. Remotes are scope directories (`file://`), registered globally: a clone runs outside any
 //! workspace.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

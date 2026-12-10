@@ -15,7 +15,7 @@
 //! - `bit build` runs the env's tester task (bitx's native Mocha run) after compiling, its output streamed.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 
