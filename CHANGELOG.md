@@ -74,8 +74,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   synchronous startup work) never ran its SIGTERM handler or its parent watchdog, so a Ctrl-C or `kill` to bitx left
   it running on its own. The app now runs in a process group of its own, and bitx stops the whole group: SIGTERM
   first, so the app's exit hooks run, then SIGKILL for whatever is still there 3 seconds later. A package-script app,
-  `bitx start`'s dev servers and the env host are stopped the same way. On Windows they're in a job object that
-  ends with bitx. The app's stdin is closed, since a process outside the terminal's foreground group can't read it.
+  `bitx start`'s dev servers and the env host are stopped the same way. On a terminal the app keeps its keyboard:
+  its group gets the terminal, as a shell's job does, so stdin, Ctrl-C and Ctrl-Z go to the app (Vite's, Expo's
+  and Next's shortcuts, a CLI's prompts). bitx takes the terminal back when the app exits, and suspends itself along
+  with the app on Ctrl-Z. Without a terminal the app runs detached with its stdin closed. On Windows each of them
+  runs in a job object of its own: killing it stops what it started, and it ends with bitx. A process started to
+  outlive it (a browser a dev server opens) can break away from the job.
 - `status` names circular dependencies. A component in a cycle was listed as "issue: <ids>", and the legacy-style
   view showed a bare "issue". It now reads "circular dependencies with <ids>", and the ISSUES section points to
   `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a

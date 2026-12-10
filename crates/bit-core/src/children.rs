@@ -106,7 +106,7 @@ pub fn own_tree(cmd: &mut std::process::Command) {
 }
 
 /// `child` (started with [`own_tree`]) and everything it starts are stopped when bitx is, however bitx ends: its
-/// group on Unix (see [`terminate_all`]); on Windows a job that the OS ends with bitx's process
+/// group on Unix (see [`terminate_all`]); on Windows a job of its own that the OS ends with bitx's process
 pub fn register_tree(child: &std::process::Child) {
     #[cfg(unix)]
     register_group(child.id());
@@ -114,15 +114,19 @@ pub fn register_tree(child: &std::process::Child) {
     win_job::contain(child);
 }
 
-/// `pid`'s tree (see [`register_tree`]) is gone, or bitx stopped it
+/// `pid`'s tree (see [`register_tree`]) is done with, or bitx stopped it: what it left running (a daemon a script
+/// started) is no longer stopped with bitx
 pub fn unregister_tree(pid: u32) {
     #[cfg(unix)]
     unregister_group(pid);
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    win_job::release(pid);
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 
-/// Kills `child` and, on Unix, every process of its group (started with [`own_tree`])
+/// Kills `child` and everything it started: its group on Unix (started with [`own_tree`]), its job on Windows
+/// (registered with [`register_tree`]; else `taskkill /T`)
 pub fn kill_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pgid) = i32::try_from(child.id()) {
@@ -130,22 +134,121 @@ pub fn kill_tree(child: &mut std::process::Child) {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
+    #[cfg(windows)]
+    if !win_job::terminate(child.id()) {
+        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
     let _ = child.kill();
 }
 
+/// Runs `cmd` (an app: `bitx run`) as a tree of its own that's stopped with bitx (see [`register_tree`]), and waits
+/// for it. On a terminal it keeps the keyboard: its group becomes the terminal's foreground, as a shell's job does -
+/// stdin, Ctrl-C and Ctrl-Z go to it - and bitx takes the terminal back when it exits, or when it's suspended (bitx
+/// suspends itself along with it, and hands the terminal back on `fg`). Without a terminal it runs detached, its
+/// stdin closed. Windows has no groups: stdin stays, the job does the stopping.
+pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let fg = unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() };
+        own_tree(cmd);
+        if fg {
+            // (in the child, before it runs: the terminal is its group's from its first read - the parent's handover
+            // below may come after. SIGTTOU ignored meanwhile: a background group's tcsetpgrp would stop it)
+            unsafe {
+                cmd.pre_exec(|| {
+                    let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                    libc::setpgid(0, 0);
+                    libc::tcsetpgrp(0, libc::getpid());
+                    libc::signal(libc::SIGTTOU, prev);
+                    Ok(())
+                });
+            }
+        } else {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        let child = crate::diag::proc::spawn(cmd)?;
+        let pid = child.id() as i32;
+        register_group(child.id());
+        let tracked = crate::diag::proc::track(cmd, child.id());
+        if fg {
+            give_terminal(pid);
+        }
+        let status = loop {
+            let mut st = 0;
+            let r = unsafe { libc::waitpid(pid, &mut st, if fg { libc::WUNTRACED } else { 0 }) };
+            if r == -1 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                unregister_group(child.id());
+                return Err(e);
+            }
+            if libc::WIFSTOPPED(st) {
+                // suspended (Ctrl-Z): bitx too, the terminal back with the shell's job; continued, the app is too -
+                // in the foreground again unless bitx was continued in the background (`bg`)
+                give_terminal(unsafe { libc::getpgrp() });
+                unsafe {
+                    libc::kill(libc::getpid(), libc::SIGSTOP);
+                    if libc::tcgetpgrp(0) == libc::getpgrp() {
+                        give_terminal(pid);
+                    }
+                    libc::kill(-pid, libc::SIGCONT);
+                }
+                continue;
+            }
+            break std::process::ExitStatus::from_raw(st);
+        };
+        if fg {
+            give_terminal(unsafe { libc::getpgrp() });
+        }
+        unregister_group(child.id());
+        tracked.finish(&status);
+        // (reaped above: nothing for the handle to wait for)
+        drop(child);
+        Ok(status)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut child = crate::diag::proc::spawn(cmd)?;
+        register_tree(&child);
+        let tracked = crate::diag::proc::track(cmd, child.id());
+        let status = child.wait();
+        unregister_tree(child.id());
+        if let Ok(s) = &status {
+            tracked.finish(s);
+        }
+        status
+    }
+}
+
+/// The terminal (stdin's) to the process group `pgid`; SIGTTOU ignored for it (bitx may be in the background then)
+#[cfg(unix)]
+fn give_terminal(pgid: i32) {
+    unsafe {
+        let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        libc::tcsetpgrp(0, pgid);
+        libc::signal(libc::SIGTTOU, prev);
+    }
+}
+
 /// Windows: a Ctrl-C reaches every process of the console, bitx's children too; this gives the contained ones (see
-/// [`register_tree`]) up to the grace period to run their exit hooks before bitx exits and the job ends them
+/// [`register_tree`]) up to the grace period to run their exit hooks before bitx exits and their jobs end them
 #[cfg(windows)]
 pub fn wait_for_contained() {
     win_job::wait_empty(std::time::Duration::from_millis(GRACE_MS as u64));
 }
 
-/// One job object for the process (created on first use, never closed): `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so
-/// the OS ends what's in it when bitx's process ends, however it ends
+/// A job object per registered tree: `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the OS ends what's in it when bitx's
+/// process ends, however it ends; `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so a process started to outlive it (a browser a dev
+/// server opens, with `CREATE_BREAKAWAY_FROM_JOB`) can. A child is assigned right after it starts (the standard
+/// library has no suspended start: a process it starts within that moment isn't in the job).
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+    use std::sync::Mutex;
 
     #[repr(C)]
     #[derive(Default)]
@@ -184,6 +287,7 @@ mod win_job {
     }
     const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x800;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
     #[link(name = "kernel32")]
@@ -192,44 +296,73 @@ mod win_job {
         fn SetInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         fn QueryInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    /// the job's handle (as an address: a raw pointer isn't Sync), 0 when it couldn't be made
-    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    /// each registered tree's root pid and its job's handle (as an address: a raw pointer isn't Send)
+    static JOBS: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
 
-    fn job() -> Option<*mut c_void> {
-        let h = *JOB.get_or_init(|| unsafe {
-            let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
-            if h.is_null() {
-                return 0;
-            }
-            let mut info = ExtendedLimit::default();
-            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(h, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, &mut info as *mut _ as *mut c_void, std::mem::size_of::<ExtendedLimit>() as u32);
-            h as usize
-        });
-        (h != 0).then_some(h as *mut c_void)
+    fn set_flags(job: *mut c_void, flags: u32) {
+        let mut info = ExtendedLimit::default();
+        info.basic.limit_flags = flags;
+        unsafe {
+            SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, &mut info as *mut _ as *mut c_void, std::mem::size_of::<ExtendedLimit>() as u32);
+        }
     }
 
     pub fn contain(child: &std::process::Child) {
-        if let Some(job) = job() {
-            unsafe {
-                AssignProcessToJobObject(job, child.as_raw_handle() as *mut c_void);
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return;
             }
+            set_flags(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+            if AssignProcessToJobObject(job, child.as_raw_handle() as *mut c_void) == 0 {
+                CloseHandle(job);
+                return;
+            }
+            JOBS.lock().unwrap_or_else(|p| p.into_inner()).push((child.id(), job as usize));
         }
     }
 
-    /// Waits (at most `limit`) until no process is left in the job
-    pub fn wait_empty(limit: std::time::Duration) {
-        let Some(&h) = JOB.get() else { return };
-        if h == 0 {
-            return;
+    /// The tree's job let go: what it left running stays (its kill-on-close flag off before the handle closes)
+    pub fn release(pid: u32) {
+        let job = {
+            let mut jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(i) = jobs.iter().position(|(p, _)| *p == pid) else { return };
+            jobs.remove(i).1
+        };
+        set_flags(job as *mut c_void, JOB_OBJECT_LIMIT_BREAKAWAY_OK);
+        unsafe {
+            CloseHandle(job as *mut c_void);
         }
+    }
+
+    /// Ends every process of `pid`'s job; false when it has none
+    pub fn terminate(pid: u32) -> bool {
+        let jobs = JOBS.lock().unwrap_or_else(|p| p.into_inner());
+        match jobs.iter().find(|(p, _)| *p == pid) {
+            Some(&(_, job)) => unsafe { TerminateJobObject(job as *mut c_void, 1) != 0 },
+            None => false,
+        }
+    }
+
+    /// Waits (at most `limit`) until no process is left in any registered job
+    pub fn wait_empty(limit: std::time::Duration) {
         let started = std::time::Instant::now();
         while started.elapsed() < limit {
-            let mut info = BasicAccounting::default();
-            let ok = unsafe { QueryInformationJobObject(h as *mut c_void, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, &mut info as *mut _ as *mut c_void, std::mem::size_of::<BasicAccounting>() as u32, std::ptr::null_mut()) };
-            if ok == 0 || info.active_processes == 0 {
+            let active: u32 = JOBS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .map(|&(_, job)| {
+                    let mut info = BasicAccounting::default();
+                    let ok = unsafe { QueryInformationJobObject(job as *mut c_void, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, &mut info as *mut _ as *mut c_void, std::mem::size_of::<BasicAccounting>() as u32, std::ptr::null_mut()) };
+                    if ok == 0 { 0 } else { info.active_processes }
+                })
+                .sum();
+            if active == 0 {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));

@@ -25,3 +25,7 @@ yaml-rust2 = "0.13.0"
 sha1_smol.workspace = true
 # (a loopback TLS registry with its own CA, for npm's cafile / strict-ssl settings)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# (a pseudo-terminal for `bitx run`: an app keeps its keyboard)
+libc = "0.2"
