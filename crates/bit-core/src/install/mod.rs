@@ -4,6 +4,7 @@
 pub mod aspects;
 pub mod hoisted;
 pub mod legacy_manifests;
+pub mod host_libc;
 pub mod lifecycle;
 pub mod network;
 pub mod npm_config;
@@ -581,7 +582,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let prune_due = nm_dir.join(PRUNE_PENDING).exists() && !apps_running(&nm_dir);
     // envs loaded from their roots: a missing env root (a switch brought another env version) is laid out even when
     // nothing else changed
-    let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps);
+    let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps, &status_report);
     if !force.replan() && !prune_due && !env_roots_missing && state["fingerprint"] == fingerprint.as_str() && state["plan"].is_string() && links_intact(&ws.root, &nm_dir, &state) && components_linked_here(&ws.root, &nm_dir, &comps) {
         // core aspects an earlier install left waiting for Bit's runtime: linked now when it's here (never installed)
         if nm_dir.join(crate::ui::runtime::CORE_ASPECTS_PENDING).exists() {
@@ -1242,11 +1243,17 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             root_votes.remove(name);
         }
     }
+    let env_peer_names: HashSet<String> = peers_new.iter().map(|(n, _)| n.clone()).collect();
     root_wanted.extend(peers_new);
     root_wanted.extend(root_deps.iter().map(|(n, r)| (n.clone(), r.clone())));
     // (a component's own config pin is its own: on a first install, with no root version yet, it's resolved next to
     // the policy's, for that component's node_modules)
     let config_pins: HashSet<(String, String)> = own_ranges(&status_report, &comps, &ws_packages, &root_deps).into_iter().map(|(_, n, raw, _)| (n, raw)).collect();
+    // (a declared range that an exact version is outside of)
+    let excludes = |declared: &str, version: &str| match (range::Range::parse(declared), crate::semver::Semver::parse(version)) {
+        (Some(r), Some(v)) => !r.satisfies(&v),
+        _ => false,
+    };
     for (name, range) in &root_wanted {
         if root_votes.contains_key(name) {
             continue;
@@ -1254,6 +1261,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // the policy's range, over a version components want (legacy: the policy sets it for all)
         match wanted.iter_mut().find(|(n, _)| n == name) {
             Some(w) if w.1 != *range && config_pins.contains(&(name.clone(), w.1.clone())) => {
+                own_extras.insert((name.clone(), w.1.clone()));
+                wanted.push((name.clone(), range.clone()));
+            }
+            // an env's peer version the components' own declared range doesn't allow (react-env's react 19.2.4, a
+            // component now declaring ^19.3.0): the components' range is resolved too, and the peer plan takes the one
+            // version every constraint allows (19.3.1: the component's range and the env's supportedRange) - as pnpm
+            // resolves a specifier again when its lockfile's version no longer satisfies it. Replacing it with the
+            // env's version kept the old one, reported as a peer conflict
+            Some(w) if w.1 != *range && env_peer_names.contains(name) && excludes(&w.1, range) => {
                 own_extras.insert((name.clone(), w.1.clone()));
                 wanted.push((name.clone(), range.clone()));
             }
@@ -1757,11 +1773,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // how many components each env speaks for: when envs disagree, the ones most of the workspace uses win
         let mut env_users: HashMap<(String, String), usize> = HashMap::new();
         for c in &comps {
-            if let Some(v) = &c.version {
-                if let Some(e) = env_with_version(v).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))) {
-                    *env_users.entry(e.clone()).or_default() += 1;
-                    envs.insert(e);
-                }
+            // (the env as configured now: a component moved to another env version brings that version's policy)
+            let st = status_report.components.iter().find(|st| st.id == c.id);
+            let e = c.version.as_ref().and_then(|_| configured_env(c, st)).map(|(env, ver)| (env, ver.unwrap_or_default()));
+            if let Some(e) = e {
+                *env_users.entry(e.clone()).or_default() += 1;
+                envs.insert(e);
             }
         }
         let mut weights: HashMap<String, usize> = HashMap::new();
@@ -3751,16 +3768,7 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
     for c in comps.iter().filter(|c| c.root_dir != ".") {
         let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
         // the component's env as configured now (its version from the stored one when the config names none)
-        let stored = c.version.as_ref().and_then(env_with_version);
-        let (env, ver) = match st.issues.env.as_deref() {
-            Some(e) => {
-                let (id, ver) = ComponentId::parse_scoped(e);
-                let id = id.to_string();
-                let ver = ver.or_else(|| stored.as_ref().filter(|(s, _)| *s == id).map(|(_, v)| v.clone()));
-                (id, ver)
-            }
-            None => stored.map(|(e, v)| (e, Some(v))).unwrap_or_else(|| ("teambit.harmony/node".to_string(), None)),
-        };
+        let (env, ver) = configured_env(c, Some(st)).unwrap_or_else(|| ("teambit.harmony/node".to_string(), None));
         let env_key = match &ver {
             Some(v) => format!("{env}@{v}"),
             None => env.clone(),
@@ -5615,6 +5623,24 @@ fn uses_bit_framework(env: &str) -> bool {
     !matches!(bare, "teambit.harmony/node" | "teambit.react/react")
 }
 
+/// A component's env as the workspace configures it now (`scope/name`, its version when known): status's - .bitmap's
+/// config, variants, component.json over the stored Version's, as legacy loads it (`bitx env set x env@1.0.0` before a
+/// snap is that version) - its version from the stored Version when the config names that env without one; the stored
+/// Version's env when status has none. A component on another version of an env than the rest has its own env root
+/// and its own peer policy by this, as legacy loads and installs each env version a component uses.
+fn configured_env(c: &WsComponent, st: Option<&crate::status::ComponentStatus>) -> Option<(String, Option<String>)> {
+    let stored = c.version.as_ref().and_then(env_with_version);
+    match st.and_then(|st| st.issues.env.as_deref()) {
+        Some(e) => {
+            let (id, ver) = ComponentId::parse_scoped(e);
+            let id = id.to_string();
+            let ver = ver.filter(|v| !v.is_empty()).or_else(|| stored.filter(|(s, _)| *s == id).map(|(_, v)| v));
+            Some((id, ver))
+        }
+        None => stored.map(|(e, v)| (e, Some(v))),
+    }
+}
+
 /// The component's env as (`scope/name`, version), from the envs aspect data and the env's extension entry.
 pub fn env_with_version(v: &Version) -> Option<(String, String)> {
     let env = v.env()?.split('@').next()?.to_string();
@@ -5908,7 +5934,8 @@ fn platform_supported(p: &Value) -> bool {
         other => other,
     };
     let libc = if os == "linux" {
-        if Path::new("/lib/ld-musl-x86_64.so.1").exists() || Path::new("/lib/ld-musl-aarch64.so.1").exists() { "musl" } else { "glibc" }
+        // (the libc the host's Node runs on, never a file's presence: see `host_libc`)
+        host_libc::host()
     } else {
         ""
     };

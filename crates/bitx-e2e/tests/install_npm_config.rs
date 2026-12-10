@@ -131,6 +131,57 @@ fn unscoped_auth_basic_credentials_go_to_the_registry() {
     assert_eq!(dead.connections(), 0);
 }
 
+/// The same unscoped `_auth` + `always-auth` next to `registry=`, from each source npm reads - the global config
+/// (`NPM_CONFIG_GLOBALCONFIG`), the user's, the project's, the environment (`npm_config__auth`) - with a registry
+/// that answers 401 to anything without them: metadata and every tarball carry them, and a scope's registry on
+/// another host never sees them.
+#[test]
+fn unscoped_basic_auth_from_every_source_reaches_the_tarballs() {
+    // base64("deployer:pa55word")
+    let b64 = "ZGVwbG95ZXI6cGE1NXdvcmQ=";
+    for source in ["global", "user", "project", "environment"] {
+        let h = Helper::new();
+        let dead = Dead::start();
+        let art = h.extra_npm_registry("art", &[]);
+        let other = h.extra_npm_registry("other", &[]);
+        // tarballs no other case or run has: the package store is shared (linked from the real ~/.bitx), and GNU tar
+        // packs the same files in the same second byte for byte - a stored integrity is never downloaded again
+        let nonce = format!("module.exports = '{source} {:?}';\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap());
+        art.publish(&h, &Package::new("ba-dep", "1.0.0").file("index.js", &nonce));
+        art.publish(&h, &Package::new("ba-pkg", "1.0.0").file("index.js", &nonce).manifest(json!({ "dependencies": { "ba-dep": "^1.0.0" } })));
+        other.publish(&h, &Package::new("@other/lib", "1.0.0").file("index.js", &nonce));
+        let front = Front::requiring(&art.url, &format!("Basic {b64}"));
+        let other_front = Front::start(&other.url);
+        let lines = format!("registry={}/\n_auth={b64}\nalways-auth=true\n@other:registry={}/\n", front.url, other_front.url);
+        let global = h.root.join("global-npmrc");
+        let (global_s, registry) = (global.display().to_string(), format!("{}/", front.url));
+        let other_registry = format!("{}/", other_front.url);
+        let mut extra: Vec<(&str, &str)> = Vec::new();
+        match source {
+            "global" => {
+                std::fs::write(&global, &lines).unwrap();
+                extra.push(("NPM_CONFIG_GLOBALCONFIG", &global_s));
+            }
+            "user" => std::fs::write(h.root.join("home/.npmrc"), &lines).unwrap(),
+            "project" => h.write(".npmrc", &lines),
+            _ => extra.extend([("npm_config_registry", registry.as_str()), ("npm_config__auth", b64), ("npm_config_always_auth", "true"), ("npm_config_@other:registry", other_registry.as_str())]),
+        }
+        let r = h.run_with("install ba-pkg@1.0.0 @other/lib@1.0.0", &env(&dead, &extra));
+        assert!(r.ok, "{source}: {}", r.out);
+        assert_eq!(installed_version(&h, "ba-pkg"), "1.0.0", "{source}");
+        assert_eq!(installed_version(&h, "@other/lib"), "1.0.0", "{source}");
+        for tgz in ["/ba-pkg/-/ba-pkg-1.0.0.tgz", "/ba-dep/-/ba-dep-1.0.0.tgz"] {
+            assert!(front.asked(tgz), "{source}: {tgz} {:?}", front.heads());
+        }
+        let heads = front.heads();
+        assert!(heads.iter().all(|r| r.contains(&format!("authorization: basic {}", b64.to_lowercase()))), "{source}: {heads:?}");
+        assert!(other_front.asked("/@other/lib/-/lib-1.0.0.tgz"), "{source}: {:?}", other_front.heads());
+        assert!(other_front.heads().iter().all(|r| !r.contains("authorization")), "{source}: {:?}", other_front.heads());
+        assert!(!r.out.contains(b64), "{source}: {}", r.out);
+        assert_eq!(dead.connections(), 0, "{source}");
+    }
+}
+
 /// A scope's registry (and its token) next to the default one, each from a different source: each package from its
 /// registry, the scope's token to the scope's registry only.
 #[test]
@@ -368,14 +419,20 @@ struct Front {
 
 impl Front {
     fn start(upstream: &str) -> Self {
-        Self::start_with(upstream, None)
+        Self::start_with(upstream, None, None)
     }
 
     fn with_delay(upstream: &str, delay: Duration) -> Self {
-        Self::start_with(upstream, Some(delay))
+        Self::start_with(upstream, Some(delay), None)
     }
 
-    fn start_with(upstream: &str, delay: Option<Duration>) -> Self {
+    /// A registry that requires `authorization` (the header's value, as an Artifactory requiring Basic auth does):
+    /// a request without it gets 401 and isn't forwarded.
+    fn requiring(upstream: &str, authorization: &str) -> Self {
+        Self::start_with(upstream, None, Some(format!("authorization: {}", authorization.to_lowercase())))
+    }
+
+    fn start_with(upstream: &str, delay: Option<Duration>, required: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let rest = upstream.strip_prefix("http://").unwrap();
@@ -385,11 +442,19 @@ impl Front {
         let (recorded, max2) = (seen.clone(), max.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let (seen, host, max, now) = (recorded.clone(), host.clone(), max2.clone(), now.clone());
+                let (seen, host, max, now, required) = (recorded.clone(), host.clone(), max2.clone(), now.clone(), required.clone());
                 std::thread::spawn(move || {
                     let mut client = client;
                     while let Some((head, body)) = read_request(&mut client) {
-                        seen.lock().unwrap().push(head.to_lowercase());
+                        let lower = head.to_lowercase();
+                        seen.lock().unwrap().push(lower.clone());
+                        if required.as_ref().is_some_and(|r| !lower.lines().any(|l| l.trim() == r)) {
+                            let denied = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"art\"\r\nContent-Length: 0\r\n\r\n";
+                            if client.write_all(denied.as_bytes()).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         let n = now.fetch_add(1, Ordering::SeqCst) + 1;
                         max.fetch_max(n, Ordering::SeqCst);
                         if let Some(d) = delay {

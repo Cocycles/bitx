@@ -500,7 +500,9 @@ fn make_targets(ws: &Workspace, repo: &Repository, entries: &[&crate::workspace:
             // (the workspace's current name first, as install links it)
             let package_name = crate::deps::detect::workspace_package_name(&id).or_else(|| version.as_ref().and_then(crate::install::recorded_package_name)).unwrap_or_else(|| component_package_name(&id));
             let env = match &version {
-                Some(v) => crate::install::env_with_version(v).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))),
+                // (an env version .bitmap sets for it - `bitx env set x env@<version>`, not snapped yet - over the
+                // stored one: the version install lays out for it and Bit's runtime loads)
+                Some(v) => bitmap_env_version(e).or_else(|| crate::install::env_with_version(v)).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))),
                 // never snapped: the env the workspace configures for it (variants / component config), else legacy's default
                 None => Some(configured_env(ctx(), e).unwrap_or_else(|| ("teambit.harmony/node".to_string(), String::new()))),
             };
@@ -584,6 +586,15 @@ fn make_profiles(ws: &Workspace, nm: &Path, entries: &[&crate::workspace::BitMap
         }
     }
     profiles
+}
+
+/// The env and its version a .bitmap entry's config sets (`teambit.envs/envs: { env }` and that env's `<id>@<version>`
+/// entry, as `bitx env set x env@1.0.0` writes them). None when it sets no env, or none with a version.
+fn bitmap_env_version(e: &crate::workspace::BitMapEntry) -> Option<(String, String)> {
+    let config = e.config()?;
+    let env = config.get("teambit.envs/envs")?["env"].as_str()?;
+    let env = env.split('@').next().unwrap_or(env);
+    config.keys().find_map(|k| k.split_once('@').filter(|(id, v)| *id == env && !v.is_empty()).map(|(id, v)| (id.to_string(), v.to_string())))
 }
 
 /// A new component's env from the workspace config (`teambit.envs/envs` in its variants), as (id, version).

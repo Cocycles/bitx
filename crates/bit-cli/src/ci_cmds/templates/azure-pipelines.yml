@@ -60,9 +60,9 @@ jobs:
     path: $(Pipeline.Workspace)/.bitx-store
 - script: |
     npm i -g @cocycles/bitx
-    echo "##vso[task.setvariable variable=BITX_VERSION]$(bitx --version | awk '{print $NF}')"
+    echo "##vso[task.setvariable variable=BITX_VERSION]$(bitx version --build)"
   displayName: Install bitx
-# Bit's runtime (~1 GB, the envs' build tools' host): one per bitx version, fetched once instead of every run
+# Bit's runtime (~1 GB, the envs' build tools' host): one per bitx build (its version and commit), fetched once instead of every run
 - task: Cache@2
   displayName: Cache Bit's runtime
   inputs:

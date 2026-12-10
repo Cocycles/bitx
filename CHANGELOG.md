@@ -28,6 +28,27 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A component set to another version of an env than the rest of the workspace (`bitx env set x env@<older>` and
+  `bitx install`, not snapped yet) now builds with that version. The install laid out only the env roots
+  (`node_modules/.bit_roots/<env>@<version>`) of the versions the components' last snaps recorded, so Bit's runtime
+  couldn't load the version the component was set to, built it with teambit.harmony/node, and every task failed for
+  it. The env roots, legacy roots and the envs' peer policies now follow each component's env as configured, as legacy
+  loads each env version a component uses from its own root. An older or a newer version works the same way.
+- `install` resolves a package again when a component's declared range no longer allows the version the workspace
+  has, as pnpm does with a lockfile whose specifier changed. When components declared different ranges for a package
+  their env peers, the env's peer version replaced their merged range: a component moving to `react ^19.3.0` kept the
+  env's React 19.2.4, reported as a peer conflict, and on a first install it silently got a version outside its
+  range. The component now gets the version its range allows, in its own copy - or as the workspace's one version
+  when the env plans that peer for the whole workspace and one version fits every range and the env's
+  supportedRange (React 19.3.1 there).
+- On Linux, `install` tells glibc from musl the way Node's tooling does, from the ELF interpreter of the `node` it
+  runs (then `/bin/sh`'s, then `/usr/bin/ldd`), never from `/lib/ld-musl-*.so.1` being there. A glibc host with
+  musl-tools installed, common on CI images, got musl builds of native packages, and every env failed to load
+  ("Failed to load the pnpm Rust engine", "Failed to load SWC binary"). bitx's own static musl binary isn't asked.
+- The Bit runtime cache in the generated GitHub Actions and Azure Pipelines workflows is keyed on the bitx build
+  (`bitx version --build`: the version plus the commit it was built from), not on the version alone. A build from
+  main before a release bumps the version shared the published release's cache key, so it never saved its own
+  runtime and fetched it again on every run. `bitx version --json` and `--verbose` show the build too.
 - Release pull request: after a release, every later pull request snapped the released components again (and the
   released deletions), and `status` showed them modified. bit.lock keeps the released versions as soft tags (nothing
   is committed back), and only `ci merge`, the release run and `tag` settled them. A soft tag whose version the

@@ -27,7 +27,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::registry::Store;
-use super::{env_peer_policy, env_with_version, hoisted, node_dir, parse_node_id, peers, range, symlink_relative, WsComponent};
+use super::{configured_env, env_peer_policy, hoisted, node_dir, parse_node_id, peers, range, symlink_relative, WsComponent};
 use crate::deps::detect::component_package_name;
 use crate::models::ComponentId;
 use crate::status::StatusReport;
@@ -147,13 +147,13 @@ impl Layout<'_> {
 
     /// The component's env as (`scope/name`, version when known).
     fn env_of(&self, c: &WsComponent) -> Option<(String, Option<String>)> {
-        if let Some((env, ver)) = c.version.as_ref().and_then(env_with_version) {
-            return Some((env, Some(ver)));
+        // (as configured now: `env set` to another version before a snap is that version's root)
+        if let Some(env) = configured_env(c, self.status_of(c)) {
+            return Some(env);
         }
         // (no env configured: legacy's default, the node env)
-        let env = self.status_of(c)?.issues.env.clone().unwrap_or_else(|| "teambit.harmony/node".to_string());
-        let (id, ver) = ComponentId::parse_scoped(&env);
-        Some((id.to_string(), ver))
+        self.status_of(c)?;
+        Some(("teambit.harmony/node".to_string(), None))
     }
 
     /// The env's forced peers (env.jsonc / core env policy), each at the node the root gets.
@@ -276,11 +276,14 @@ pub fn env_roots_configured(cfg: Option<&Value>) -> bool {
 /// The env roots a workspace that loads envs from roots needs: root dir → (env package, the env's version, the
 /// workspace components using it). Per env version not in the workspace (workspace and core envs load from the
 /// workspace and the runtime).
-fn env_roots_wanted(comps: &[WsComponent]) -> BTreeMap<String, (String, String, Vec<&WsComponent>)> {
+fn env_roots_wanted<'a>(comps: &'a [WsComponent], status: &StatusReport) -> BTreeMap<String, (String, String, Vec<&'a WsComponent>)> {
     let ws: HashSet<&str> = comps.iter().map(|c| c.package_name.as_str()).collect();
     let mut roots: BTreeMap<String, (String, String, Vec<&WsComponent>)> = BTreeMap::new();
     for c in comps {
-        let Some((env, ver)) = c.version.as_ref().and_then(env_with_version) else { continue };
+        // the env version as configured now (`bitx env set x env@<another version>`, not snapped yet): Bit's runtime
+        // loads that version, from its own root - the stored Version's root would leave it on teambit.harmony/node
+        let st = status.components.iter().find(|st| st.id == c.id);
+        let Some((env, Some(ver))) = configured_env(c, st) else { continue };
         let pkg = component_package_name(&ComponentId::parse_scoped(&env).0);
         if ws.contains(pkg.as_str()) || crate::env_policy::is_core_env(&env) {
             continue;
@@ -292,11 +295,11 @@ fn env_roots_wanted(comps: &[WsComponent]) -> BTreeMap<String, (String, String, 
 
 /// Whether every env root the workspace needs is there (`link_env_roots`): an install with nothing else to do still
 /// writes missing ones (e.g. after a switch brought a component on another env version).
-pub(super) fn env_roots_intact(ws: &Workspace, comps: &[WsComponent]) -> bool {
+pub(super) fn env_roots_intact(ws: &Workspace, comps: &[WsComponent], status: &StatusReport) -> bool {
     let base = roots_dir(ws);
     // (the components' links: the env's own is there only when the plan has the env, and one it lacks isn't asked for
     // again by every install)
-    env_roots_wanted(comps).iter().all(|(dir, (_, _, users))| {
+    env_roots_wanted(comps, status).iter().all(|(dir, (_, _, users))| {
         let rnm = base.join(dir).join("node_modules");
         users.iter().all(|c| fs::symlink_metadata(rnm.join(&c.package_name)).is_ok())
     })
@@ -312,7 +315,7 @@ pub(super) fn link_env_roots(l: &Layout, base: &Path) -> Result<usize> {
     let pnpm = l.nm.join(".pnpm");
     let is_copy = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink());
     let mut made = 0;
-    for (dir, (pkg, ver, users)) in &env_roots_wanted(l.comps) {
+    for (dir, (pkg, ver, users)) in &env_roots_wanted(l.comps, l.status) {
         // the peer variant a user's graph recorded, else any planned node of that version
         let matches = |n: &str| parse_node_id(n).is_some_and(|(name, v)| name == *pkg && v == *ver);
         let from_graph = users.iter().find_map(|c| graph_of.get(&c.id)?["edges"].as_array()?.iter().filter_map(|e| e["id"].as_str()).find(|n| matches(n) && l.nodes.contains(*n)).map(String::from));
