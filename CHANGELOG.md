@@ -28,13 +28,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- `install` resolves each dependency range to the highest version it allows, as pnpm does, not to a lower version
-  that something else in the same install pinned. An env that pins an old `@babel/core` (7.13.0) got the exact
-  `@babel/types` 7.15.0 that `styled-jsx` pins, not the newest 7.x its `^7.13.0` allows. A newer Babel plugin that
-  peers on that core (`@babel/helper-create-class-features-plugin` 7.29.18) then called a `@babel/types` function
-  the old copy doesn't have, and compiling the component failed with
-  `_core.types.getAssignmentIdentifiers is not a function`. Versions already in `bit.lock` and the workspace's direct
-  dependencies' versions are still preferred, and a missing peer still takes a version the install already has.
+- `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
+  takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
+  direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its
+  dependent's parent and the ancestors above it depend on (pnpm hands those down the tree, never across branches);
+  else the highest version the range allows. An env that pins an old `@babel/core` (7.13.0) got the exact
+  `@babel/types` 7.15.0 that `styled-jsx` pins on another branch, not the newest 7.x its `^7.13.0` allows. A newer
+  Babel plugin that peers on that core (`@babel/helper-create-class-features-plugin` 7.29.18) then called a
+  `@babel/types` function the old copy doesn't have, and compiling the component failed with
+  `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
+  without a lockfile. A missing peer still takes a version the install already has.
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with

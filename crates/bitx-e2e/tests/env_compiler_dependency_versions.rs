@@ -1,8 +1,9 @@
-//! An env's compiler loads the packages pnpm would give it: every range in the env's dependency graph takes the
-//! highest version it allows, not a lower one something else in the install pinned. As with a React env pinning an old
-//! @babel/core whose presets bring a newer class-features plugin: the plugin peers on the env's @babel/core and calls
-//! `core.types.getAssignmentIdentifiers`, which only newer @babel/types have - the old core's `@babel/types: ^7.13.0`
-//! must be the newest 7.x (legacy's pnpm layout), not the 7.15.0 styled-jsx pins exactly elsewhere in the graph.
+//! An env's compiler loads the packages pnpm would give it: a range in the env's dependency graph doesn't take a
+//! lower version only because another branch of the install pinned it (see install_preferred_versions). As with a
+//! React env pinning an old @babel/core whose presets bring a newer class-features plugin: the plugin peers on the
+//! env's @babel/core and calls `core.types.getAssignmentIdentifiers`, which only newer @babel/types have - the old
+//! core's `@babel/types: ^7.13.0` must be the newest 7.x (legacy's layout), not the 7.15.0 styled-jsx pins exactly on
+//! another branch of the graph.
 //!
 //! Offline: stand-ins for those packages from the case's local npm registry:
 //! - @ci/babel-types 1.0.0 (no `getAssignmentIdentifiers`), 1.1.0 (with it), 2.0.0 (latest, outside ^1);
