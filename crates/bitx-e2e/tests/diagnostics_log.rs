@@ -117,10 +117,25 @@ fn doctor_report_holds_what_a_bug_report_needs_and_no_secret() {
     const CLOUD_TOKEN: &str = "planted-bit-cloud-token-5678";
     const GH_TOKEN: &str = "ghp_PLANTEDplantedPLANTEDplanted0123";
     const FLAG_TOKEN: &str = "planted-flag-token-9999";
-    h.write(".npmrc", &format!("registry=https://user:{URL_PASSWORD}@registry.example.test/\n//registry.example.test/:_authToken={NPM_TOKEN}\n//other.example.test/:_auth={BASIC}\n@acme:registry=https://npm.acme.example.test/\n"));
-    let env = [("BIT_CLOUD_TOKEN", CLOUD_TOKEN), ("GITHUB_TOKEN", GH_TOKEN)];
-    // commands that saw the secrets: on the command line, in the environment
+    const SHORT_FLAG: &str = "planted-short-flag-7777";
+    const CONFIG_TOKEN: &str = "planted-config-token-6666";
+    const QUERY_KEY: &str = "planted-query-key-5555";
+    const FURY_TOKEN: &str = "plantedFuryToken4444";
+    const TLS_KEY: &str = "planted-tls-key-3333";
+    const BIT_VAR: &str = "planted-bit-var-2222";
+    h.write(
+        ".npmrc",
+        &format!("registry=https://user:{URL_PASSWORD}@registry.example.test/\n//registry.example.test/:_authToken={NPM_TOKEN}\n//other.example.test/:_auth={BASIC}\n@acme:registry=https://npm.acme.example.test/\n@q:registry=http://127.0.0.1:9/?key={QUERY_KEY}\n@fury:registry=https://npm.fury.io/{FURY_TOKEN}/\n"),
+    );
+    let env = [("BIT_CLOUD_TOKEN", CLOUD_TOKEN), ("GITHUB_TOKEN", GH_TOKEN), ("npm_config_key", TLS_KEY), ("BIT_SOME_SETTING", BIT_VAR)];
+    // commands that saw the secrets: on the command line (a flag, a short flag, a setting's value), in the
+    // environment, in an install's error chain (a registry URL with a credential in its query)
     let _ = h.run_with(&format!("status --token {FLAG_TOKEN}"), &env);
+    let _ = h.run_with(&format!("status -t {SHORT_FLAG}"), &env);
+    let _ = h.run_with(&format!("config set user.token {CONFIG_TOKEN}"), &env);
+    h.write("comp2/index.js", "module.exports = require('@q/thing');\n");
+    let _ = h.run_with("add comp2", &env);
+    let _ = h.run_with("install", &env);
     let out = h.run_with("doctor --report report.tar.gz", &env);
     assert!(out.ok, "{}", out.out);
     assert!(out.out.contains("Report written to") && out.out.contains("commands.log") && out.out.contains("npm-registry.txt"), "{}", out.out);
@@ -138,12 +153,42 @@ fn doctor_report_holds_what_a_bug_report_needs_and_no_secret() {
     for want in ["README.txt", "commands.log", "environment.json", "workspace.jsonc", ".bitmap", "npm-registry.txt", "processes.txt", "locks.txt", "disk.txt"] {
         assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
     }
-    for secret in [NPM_TOKEN, BASIC, URL_PASSWORD, CLOUD_TOKEN, GH_TOKEN, FLAG_TOKEN] {
+    let log = std::fs::read_to_string(log_path(&h)).unwrap_or_default();
+    for secret in [NPM_TOKEN, BASIC, URL_PASSWORD, CLOUD_TOKEN, GH_TOKEN, FLAG_TOKEN, SHORT_FLAG, CONFIG_TOKEN, QUERY_KEY, FURY_TOKEN, TLS_KEY, BIT_VAR] {
         assert!(!all.contains(secret), "the report has {secret}:\n{all}");
+        assert!(!log.contains(secret), "bitx.log has {secret}:\n{log}");
     }
+    // (the variables bitx reads, by name)
+    assert!(all.contains("npm_config_key") && all.contains("BIT_SOME_SETTING"), "{all}");
     assert!(!all.contains("SOURCE-CODE-MARKER-4242"), "the report has source code");
     // what it does have: the registries (credentials masked), the commands' lines, the versions
     assert!(all.contains("@acme:registry") && all.contains("_authToken=***"), "{all}");
     assert!(all.contains("] bitx status --token ***"), "{all}");
     assert!(all.contains("\"bitx\": \""), "{all}");
+}
+
+/// A FIFO (or anything but a file) where the log goes doesn't hang the command: there's no log then.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_place_of_the_log_doesnt_hang_a_command() {
+    let h = Helper::new();
+    let log = log_path(&h);
+    let _ = std::fs::remove_file(&log);
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let st = std::process::Command::new("mkfifo").arg(&log).status().unwrap();
+    assert!(st.success());
+    let mut child = h.command("status").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("bitx status hung on a FIFO bitx.log");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success());
+    let _ = std::fs::remove_file(&log);
 }
