@@ -1,13 +1,12 @@
 name: ci
 
 # pushes run CI on main only; other branches get it through their pull request (a branch without one runs nothing).
-# Pushes and pull requests run Linux only (macOS minutes count 10x, Windows 2x: full runs on every push reached the
-# account's Actions usage cap); "Run workflow" with full=true, or a pull request labelled full-ci, adds macOS and
-# Windows - before a release, or for a change that's platform-specific. A full run is free now that the repo is public,
-# but Windows takes ~2 hours and would hold up the PRs' Linux runs: it runs nightly instead, and a failure goes to Slack
+# Pushes and pull requests run Linux only; "Run workflow" with full=true, or a pull request labelled full-ci, adds macOS
+# and Windows - before a release, or for a change that's platform-specific. Windows (~2 hours) also runs nightly, alone:
+# Linux runs on every change already, and macOS is what the team develops on. A nightly failure goes to Slack
 on:
   # 04:30 UTC (11:30pm ET, 6:30am Israel): of the 3 weeks to 2026-12-07, 04:00-08:00 UTC had 5 runs and 6 commits
-  # all told - every other hour had more in a day. A full run takes ~2 hours: done before the day's work starts
+  # all told - every other hour had more in a day. The Windows run takes ~2 hours: done before the day's work starts
   schedule:
     - cron: "30 4 * * *"
   push:
@@ -34,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["windows-latest"]' || (((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]')) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -119,7 +118,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["windows-latest"]' || (((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]')) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +151,7 @@ jobs:
         # the test files dealt out by their last timings (scripts/e2e-timings.tsv): 6 Linux shards, 4 macOS - 2 ran
         # past GitHub's 2-hour job limit (the account runs 5 macOS jobs at a time: one may queue). Linux runners
         # have 8 GB: 2 tests at once there, 4 on macOS; 4 Windows shards of 2 tests (4 at once lost both runners)
-        include: ${{ fromJSON(((github.event_name == 'workflow_dispatch' && inputs.full) || github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2}]') }}
+        include: ${{ fromJSON(github.event_name == 'schedule' && '[{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || (((github.event_name == 'workflow_dispatch' && inputs.full) || contains(github.event.pull_request.labels.*.name, 'full-ci')) && '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2},{"os":"macos-latest","shard":1,"of":4,"threads":4},{"os":"macos-latest","shard":2,"of":4,"threads":4},{"os":"macos-latest","shard":3,"of":4,"threads":4},{"os":"macos-latest","shard":4,"of":4,"threads":4},{"os":"windows-latest","shard":1,"of":4,"threads":2},{"os":"windows-latest","shard":2,"of":4,"threads":2},{"os":"windows-latest","shard":3,"of":4,"threads":2},{"os":"windows-latest","shard":4,"of":4,"threads":2}]' || '[{"os":"ubuntu-latest","shard":1,"of":6,"threads":2},{"os":"ubuntu-latest","shard":2,"of":6,"threads":2},{"os":"ubuntu-latest","shard":3,"of":6,"threads":2},{"os":"ubuntu-latest","shard":4,"of":6,"threads":2},{"os":"ubuntu-latest","shard":5,"of":6,"threads":2},{"os":"ubuntu-latest","shard":6,"of":6,"threads":2}]')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     # (Windows: reported, not yet required - until the suite has been green on the Windows runners. Except nightly,
@@ -244,6 +243,6 @@ jobs:
           if [ -z "$SLACK_WEBHOOK_URL" ]; then echo "::warning::SLACK_WEBHOOK_URL isn't set - nothing posted"; exit 0; fi
           FAILED=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" \
             --jq '.jobs[] | select(.conclusion == "failure") | "• " + .name')
-          TEXT=$(printf '🚨 *bitx nightly CI failed* (Linux, macOS, Windows) on `%s`\n%s\n<%s|View the run>' \
+          TEXT=$(printf '🚨 *bitx nightly CI failed* (Windows) on `%s`\n%s\n<%s|View the run>' \
             "${GITHUB_SHA::7}" "$FAILED" "$RUN_URL")
           jq -n --arg text "$TEXT" '{text: $text}' | curl -sSf -X POST -H 'Content-Type: application/json' --data @- "$SLACK_WEBHOOK_URL"
