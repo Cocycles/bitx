@@ -104,6 +104,9 @@ pub struct InitOptions {
     pub migrate: bool,
     /// add bitx's block alongside existing Bit CI
     pub keep_existing: bool,
+    /// `--release-mode`: how merges release (None: as the existing block says, else on merge - the release pull request
+    /// is opted into)
+    pub release_mode: Option<super::ReleaseMode>,
 }
 
 /// What detection settled: the provider and why, or why it couldn't.
@@ -216,7 +219,8 @@ struct Context {
     token: TokenNames,
     /// the GitHub repository (`owner/name`) of the origin remote, for `gh secret set -R`
     github_repo: Option<String>,
-    /// a manifest-mode workspace: its merges release through a release pull request (`--release-mode pr`)
+    /// its merges release through a release pull request (`--release-mode pr`): asked for with `ci init --release-mode
+    /// pr`, or already in the CI file bitx wrote - never by default
     release_pr: bool,
 }
 
@@ -299,11 +303,24 @@ pub fn init(opts: InitOptions) -> Result<()> {
         // an existing setup's names (this provider's file first, then any Bit CI --migrate replaces): its secret stays
         token: std::fs::read_to_string(repo_root.join(provider.rel())).ok().and_then(|t| token_names_in(&t)).or_else(|| files.iter().filter(|f| f.provider == provider).find_map(|f| token_names_in(&f.text))).unwrap_or_default(),
         github_repo: origin.as_deref().and_then(remote_host).filter(|(h, _)| h == "github.com" || h.split(['.', '-']).any(|l| l == "github")).map(|(_, r)| r).filter(|r| r.matches('/').count() == 1),
-        release_pr: ws.is_manifest_mode(),
+        release_pr: false,
     };
     let rel = provider.rel();
     let path = repo_root.join(rel);
     let existing = std::fs::read_to_string(&path).ok();
+    // the release pull request is opted into: `--release-mode pr`, or a CI file bitx wrote with it (kept, so `--check`
+    // and a re-run don't switch it back); `--release-mode on-merge` takes it out. Default: release on merge, in every
+    // workspace
+    let ctx = Context {
+        release_pr: match opts.release_mode {
+            Some(super::ReleaseMode::Pr) if !ws.is_manifest_mode() => {
+                bail!("the release pull request (--release-mode pr) needs a manifest-mode workspace (bit.lock); a .bitmap workspace releases on merge")
+            }
+            Some(mode) => mode == super::ReleaseMode::Pr,
+            None => existing.as_deref().is_some_and(asks_release_pr),
+        },
+        ..ctx
+    };
     let label = if opts.check { bit_core::cmds!("{BIT} ci init --check") } else { bit_core::cmds!("{BIT} ci init") };
     println!(" {} {}  {}", st.bold(label), st.dim("·"), st.dim(&format!("{} · default branch {}{}", rel, ctx.default_branch, ctx.ws_dir.as_deref().map(|d| format!(" · workspace {d}")).unwrap_or_default())));
     if ctx.guessed {
@@ -592,6 +609,11 @@ fn workspace_dir(repo_root: &Path, ws_root: &Path) -> Option<String> {
     (!rel.is_empty()).then_some(rel)
 }
 
+/// Whether a CI file's `bitx ci run` step releases through the release pull request (`--release-mode pr`).
+fn asks_release_pr(text: &str) -> bool {
+    text.lines().any(|l| l.contains("bitx ci run") && l.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["--release-mode", "pr"]))
+}
+
 /// The template with the default branch and the workspace's directory filled in.
 fn render(template: &str, ctx: &Context) -> String {
     let (dir, prefix) = match &ctx.ws_dir {
@@ -678,6 +700,21 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider) {
             format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
         ],
     };
+    let mut steps = steps;
+    // how merges release: on merge unless asked otherwise (the release pull request is opt-in)
+    let release = if ctx.release_pr {
+        let noun = if provider == Provider::GitLab { "merge request" } else { "pull request" };
+        let allow = if provider == Provider::GitHub { " Let Actions open it: Settings → Actions → General → \"Allow GitHub Actions to create and approve pull requests\"." } else { "" };
+        format!("Merges to {db} release through the release {noun} (--release-mode pr): CI keeps it on bitx/release with the next versions, and merging it tags and exports. The run that pushes it posts its \"{p}\" status, as the host starts no pipeline for a push made with the job's token.{allow}", p = super::PRODUCT)
+    } else if ws.is_manifest_mode() {
+        format!("Merges to {db} tag, export and commit bit.lock back. To release through a release pull request instead (the next versions in one pull request; merging it releases): {}", bit_core::cmds!("{BIT} ci init --release-mode pr"))
+    } else {
+        String::new()
+    };
+    if !release.is_empty() {
+        let at = steps.len().saturating_sub(1);
+        steps.insert(at, release);
+    }
     for (i, s) in steps.iter().enumerate() {
         println!("   {}. {s}", i + 1);
     }
@@ -734,7 +771,7 @@ mod tests {
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v4) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v5) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

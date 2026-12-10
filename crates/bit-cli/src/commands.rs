@@ -3006,17 +3006,17 @@ impl Cli {
             Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None })
+                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None, release_mode: None, pull_title: None })
             }
             Cmd::Ci(CiCmd::Run { lane, dry_run, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes, release_mode }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run: dry_run || no_export, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo, release_mode })
             }
-            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
+            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing, release_mode }) => {
                 use crate::ci_cmds::CiProvider as P;
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
-                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing })
+                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
             }
             Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, .. }) => {
                 ci_create_scopes(create_scopes);
@@ -4283,8 +4283,8 @@ pub enum CiCmd {
         /// how a merge to the default branch releases: `pr` keeps a release pull request with the next versions
         /// (merging it tags and exports; nothing is pushed to the default branch), `on-merge` tags, exports and
         /// commits the versions back on every merge (legacy's). Default: workspace.jsonc's
-        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init` writes it
-        /// there)
+        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init --release-mode
+        /// pr` writes it into the CI file)
         #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode)]
         release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
@@ -4318,6 +4318,11 @@ pub enum CiCmd {
         /// add bitx's block even though other Bit CI exports too (duplicate exports)
         #[arg(long)]
         keep_existing: bool,
+        /// how merges release: `on-merge` (the default) tags, exports and commits the versions back on every merge;
+        /// `pr` (manifest mode) keeps a release pull request with the next versions, and merging it releases. Without
+        /// it, a CI file bitx wrote keeps its mode
+        #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode, conflicts_with = "check")]
+        release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
     /// Tags and exports new versions after a pull request is merged, commits .bitmap, archives the PR lane
     Merge {

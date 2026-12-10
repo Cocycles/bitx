@@ -4,10 +4,10 @@
 #     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
 #     (the "bitx" comment and check run)
 #   - with --change-request, add `edited` to the pull_request types: an edited title or description updates it
-#   - a push to {{default-branch}} (a merge): with a .bitmap, the components tagged and exported, .bitmap committed back
-#     [skip ci]; in manifest mode, the release pull request (bitx/release) updated with the next versions - merging
-#     it tags and exports (it needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull
-#     requests")
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap (bit.lock in manifest mode)
+#     committed back [skip ci]; with `--release-mode pr` (opt-in, manifest mode) the release pull request
+#     (bitx/release) updated with the next versions instead - merging it tags and exports (it needs Settings → Actions
+#     → General → "Allow GitHub Actions to create and approve pull requests"; its "bitx" check is posted by this run)
 #   - a pull request closed without merging, a branch deleted: its lane archived
 name: Bit
 

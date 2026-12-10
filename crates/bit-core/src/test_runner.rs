@@ -108,6 +108,11 @@ pub fn plan_selected(ws: &Workspace, args: &[String], unmodified: bool) -> Resul
     };
     for st in report.components.iter().filter(|st| matches(&st.id) && (!changed || st.is_new || st.is_modified() || dependents.contains(&st.id))) {
         let Some(entry) = bitmap.entries.iter().find(|e| e.id() == st.id) else { continue };
+        // (the workspace's components only, as build selects them - legacy's getAllIdsAvailableOnLane: a soft-removed
+        // one, or one only on another lane, has nothing here to test)
+        if entry.is_soft_removed() || !entry.is_available_on_current_lane() {
+            continue;
+        }
         // (spec files given by path: only their components, as legacy's getComponentsByTestFiles)
         if files.is_empty() || given.iter().any(|(_, _, owner)| owner == entry.root_dir()) {
             selected.push(st.id.clone());
@@ -266,7 +271,8 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
                 .bitmap()?
                 .entries
                 .iter()
-                .filter(|e| e.root_dir() != ".")
+                // (only directories on disk: Jest refuses a missing root - a deleted component's, `bitx delete`)
+                .filter(|e| e.root_dir() != "." && ws.root.join(e.root_dir()).is_dir())
                 .map(|e| ws.root.join(e.root_dir()).to_string_lossy().to_string())
                 .collect();
             // (a component tested elsewhere - sign's capsule-shaped copy - is a root too)
