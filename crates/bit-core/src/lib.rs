@@ -49,6 +49,7 @@ pub mod add;
 pub mod move_component;
 pub mod ui;
 pub mod children;
+pub mod diag;
 pub mod impact;
 pub mod search;
 pub mod consumers;

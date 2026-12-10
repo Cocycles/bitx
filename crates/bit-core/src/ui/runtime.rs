@@ -586,7 +586,7 @@ fn reachable_through(url: &str, proxy: &str, tls: ureq::tls::TlsConfig) -> bool 
         return false;
     }
     let Ok(p) = ureq::Proxy::new(proxy) else { return true };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::diag::http::config_builder()
         .tls_config(tls)
         .proxy(Some(p))
         .timeout_resolve(Some(std::time::Duration::from_secs(3)))
@@ -902,11 +902,9 @@ fn ensure_project(
 fn lock_project(project: &Path, what: &str) -> Result<std::fs::File> {
     let path = project.with_file_name(format!("{}.lock", project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("installing {what}: locking {}", path.display()))?;
-    if f.try_lock().is_err() {
-        // (one line that stays, the live line under it)
-        announce_line(&format!("waiting for another bitx installing {what}"));
-        f.lock().with_context(|| format!("installing {what}: locking {}", path.display()))?;
-    }
+    // (one line that stays, the live line under it, when it has to wait; the wait and its holder in the log)
+    crate::diag::lock::flock(&f, &path, &format!("the runtime lock ({what})"), None, || announce_line(&format!("waiting for another bitx installing {what}")))
+        .with_context(|| format!("installing {what}: locking {}", path.display()))?;
     Ok(f)
 }
 

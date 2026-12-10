@@ -77,10 +77,17 @@ impl GlobalConfig {
 
     /// `token`, with where it came from (for messages: never the token itself).
     pub fn token_with_source(&self) -> Option<(String, TokenSource)> {
-        if let Some(t) = env_token() {
-            return Some(t);
+        let t = env_token().or_else(|| self.login_token().map(|t| (t, TokenSource::Login)));
+        // (never in the log, wherever it came from)
+        if let Some((t, _)) = &t {
+            crate::diag::redact::register(t);
         }
-        self.login_token().map(|t| (t, TokenSource::Login))
+        t
+    }
+
+    /// The token in the config file itself (`user.token`), not the environment's or the OS store's: for masking it.
+    pub fn file_token(&self) -> Option<String> {
+        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from)
     }
 
     /// The token `bitx login` saved (the config file's `user.token`, the OS store), else the legacy CLI's login -

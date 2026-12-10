@@ -456,7 +456,12 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         }
     }
     let t0 = std::time::Instant::now();
-    let lap = |what: &str| crate::progress::log(&format!("status: {what} at {} ms", t0.elapsed().as_millis()));
+    // (a quick status's laps are debug lines - an IDE runs it every few seconds; a slow one's are always logged)
+    let lap = |what: &str| {
+        let ms = t0.elapsed().as_millis();
+        let line = format!("status: {what} at {ms} ms");
+        if ms >= 1000 { crate::progress::log(&line) } else { crate::progress::debug(&line) }
+    };
     let mut bitmap = ws.bitmap()?;
     // no scope yet is no scope; one that can't be opened (an interrupted commit that can't be recovered) is an error,
     // not every component pending import
