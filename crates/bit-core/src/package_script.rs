@@ -101,7 +101,7 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
     // (Windows: a process the script leaves running doesn't get bitx's own output, and hold its reader past bitx's exit)
     crate::platform::keep_std_handles_from_children();
     let Some(limit) = timeout else {
-        let out = cmd.output()?;
+        let out = crate::diag::proc::output(cmd)?;
         return Ok((Some(out.status), out.stdout, out.stderr));
     };
     #[cfg(unix)]
@@ -109,7 +109,9 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = crate::diag::proc::spawn(cmd)?;
+    let tracked = crate::diag::proc::track(cmd, child.id());
     // each pipe read as it comes, into a buffer shared with this thread
     let read = |mut r: Box<dyn Read + Send>| {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -153,7 +155,15 @@ fn output_within(cmd: &mut std::process::Command, timeout: Option<Duration>) -> 
         std::thread::sleep(Duration::from_millis(20));
     }
     let take = |r: &Option<(std::sync::Arc<std::sync::Mutex<Vec<u8>>>, std::thread::JoinHandle<()>)>| r.as_ref().map(|(b, _)| b.lock().unwrap().clone()).unwrap_or_default();
-    Ok((status, take(&out), take(&err)))
+    let (out, err) = (take(&out), take(&err));
+    match &status {
+        Some(st) => tracked.finish_output(st, &err),
+        None => {
+            crate::progress::log_file(&format!("process: timed out after {}s: killed", limit.as_secs()));
+            tracked.stopped();
+        }
+    }
+    Ok((status, out, err))
 }
 
 /// For each of `dirs` (package folders), the indexes of the others it depends on (by package.json name, in any

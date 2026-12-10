@@ -590,7 +590,7 @@ fn reachable_through(url: &str, proxy: &str, tls: ureq::tls::TlsConfig) -> bool 
         return false;
     }
     let Ok(p) = ureq::Proxy::new(proxy) else { return true };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::diag::http::config_builder()
         .tls_config(tls)
         .proxy(Some(p))
         .timeout_resolve(Some(std::time::Duration::from_secs(3)))
@@ -905,42 +905,16 @@ fn ensure_project(
 /// OS when the process dies): another process installing the same project is waited for - at most
 /// [`lock_wait_limit`], logged with its pid every half minute. The holder writes its pid into the file.
 fn lock_project(project: &Path, what: &str) -> Result<std::fs::File> {
-    use std::io::{Read, Seek, Write};
     let path = project.with_file_name(format!("{}.lock", project.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
-    let mut f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).with_context(|| format!("installing {what}: locking {}", path.display()))?;
-    if f.try_lock().is_err() {
-        // (one line that stays, the live line under it)
-        announce_line(&format!("waiting for another bitx installing {what}"));
-        let holder = |f: &mut std::fs::File| -> String {
-            let mut s = String::new();
-            let _ = f.seek(std::io::SeekFrom::Start(0)).and_then(|_| f.read_to_string(&mut s));
-            s.trim().parse::<u32>().map(|p| format!("pid {p}")).unwrap_or_else(|_| "pid unknown".into())
-        };
-        let started = std::time::Instant::now();
-        let limit = lock_wait_limit();
-        let mut logged: Option<std::time::Instant> = None;
-        loop {
-            if f.try_lock().is_ok() {
-                crate::progress::log(&format!("{what}: got the lock {} after {} s", path.display(), started.elapsed().as_secs()));
-                break;
-            }
-            if logged.is_none_or(|t| t.elapsed().as_secs() >= 30) {
-                crate::progress::log(&format!("{what}: waiting for another bitx ({}) holding {} for {} s", holder(&mut f), path.display(), started.elapsed().as_secs()));
-                logged = Some(std::time::Instant::now());
-            }
-            if started.elapsed() >= limit {
-                return Err(anyhow!(
-                    "installing {what}: another bitx ({}) has held {} for {} minutes - let it finish (or stop it) and try again",
-                    holder(&mut f),
-                    path.display(),
-                    limit.as_secs() / 60
-                ));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("installing {what}: locking {}", path.display()))?;
+    // (one line that stays, the live line under it, when it has to wait; the wait and its holder in the log)
+    let limit = lock_wait_limit();
+    let got = crate::diag::lock::flock(&f, &path, &format!("the runtime lock ({what})"), Some(limit), || announce_line(&format!("waiting for another bitx installing {what}")))
+        .with_context(|| format!("installing {what}: locking {}", path.display()))?;
+    if !got {
+        let holder = crate::diag::lock::holder(&path).map(|p| format!("pid {p}")).unwrap_or_else(|| "pid unknown".into());
+        return Err(anyhow!("installing {what}: another bitx ({holder}) has held {} for {} minutes - let it finish (or stop it) and try again", path.display(), limit.as_secs() / 60));
     }
-    // (who holds it, for a process that waits on it)
-    let _ = f.set_len(0).and_then(|_| f.seek(std::io::SeekFrom::Start(0))).and_then(|_| write!(f, "{}", std::process::id())).and_then(|_| f.flush());
     Ok(f)
 }
 

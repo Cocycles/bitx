@@ -313,7 +313,8 @@ type Builder = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
 
 /// A base configuration with this process's TLS settings (CAs, strict-ssl, client certificate) and no proxy.
 pub fn base_config() -> Builder {
-    ureq::Agent::config_builder().tls_config(current().tls()).proxy(None)
+    // (every request timed into the log: crate::diag::http)
+    crate::diag::http::config_builder().tls_config(current().tls()).proxy(None)
 }
 
 /// An HTTP client that sends each request through the proxy its URL takes (or none): one agent per proxy in effect.

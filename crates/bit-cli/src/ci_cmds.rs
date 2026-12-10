@@ -52,8 +52,28 @@ const COMPONENT_DIVERGENCE: &str = "merge error occurred when exporting";
 const FILE_LANE_HASH_MISMATCH: &str = "already has a different lane named";
 const FILE_COMPONENT_DIVERGENCE: &str = "this export doesn't build on";
 
+#[cfg(not(test))]
 fn ws() -> Result<Workspace> {
     Workspace::find(&std::env::current_dir()?)
+}
+
+/// Unit tests: an empty workspace of their own in the temp directory (or the one a sample asks for, BITX_SAMPLE_WS) -
+/// they run from inside this repository, itself a workspace, and found it walking up: a report's tag preview wrote a
+/// local scope at the repository's root.
+#[cfg(test)]
+fn ws() -> Result<Workspace> {
+    if std::env::var("BITX_SAMPLE_WS").is_ok_and(|v| !v.is_empty()) {
+        return Workspace::find(&std::env::current_dir()?);
+    }
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let d = std::env::temp_dir().join(format!("bitx-cli-test-ws-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join("workspace.jsonc"), r#"{ "teambit.workspace/workspace": { "name": "test", "defaultScope": "acme.shop" } }"#);
+        let _ = std::fs::write(d.join(".bitmap"), "{}");
+        d
+    });
+    Workspace::find(dir)
 }
 
 /// A phase of the run: in CI a collapsible group (a header with its time in plain output), else a bold header.
