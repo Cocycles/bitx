@@ -62,11 +62,25 @@ pub fn logout() -> Result<()> {
     Ok(())
 }
 
-pub fn version(json: bool, verbose: bool) -> Result<()> {
+/// This build's version with its id as semver build metadata (`0.1.0+1a2b3c4d5e6f`), the plain version for a build
+/// with no id (see build.rs).
+pub fn build_version() -> String {
     let v = env!("CARGO_PKG_VERSION");
+    match env!("BITX_BUILD_ID") {
+        "" => v.to_string(),
+        id => format!("{v}+{id}"),
+    }
+}
+
+pub fn version(json: bool, verbose: bool, build: bool) -> Result<()> {
+    let v = env!("CARGO_PKG_VERSION");
+    if build {
+        println!("{}", build_version());
+        return Ok(());
+    }
     if !verbose {
         if json {
-            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "bitx": v }))?);
+            println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "bitx": v, "build": env!("BITX_BUILD_ID") }))?);
         } else {
             println!("{v}");
         }
@@ -78,6 +92,7 @@ pub fn version(json: bool, verbose: bool) -> Result<()> {
     if json {
         let out = serde_json::json!({
             "bitx": v,
+            "build": env!("BITX_BUILD_ID"),
             "binary": exe.display().to_string(),
             "installedBy": method.name(),
             "upgrade": upgrade,
@@ -87,6 +102,9 @@ pub fn version(json: bool, verbose: bool) -> Result<()> {
     }
     let st = Style::detect();
     println!("{v}");
+    if !env!("BITX_BUILD_ID").is_empty() {
+        println!("   {}  {}", st.dim("build       "), env!("BITX_BUILD_ID"));
+    }
     println!("   {}  {}", st.dim("binary      "), exe.display());
     println!("   {}  {}", st.dim("installed by"), method.describe());
     println!("   {}  {}", st.dim("upgrade     "), upgrade);

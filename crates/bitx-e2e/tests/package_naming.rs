@@ -71,7 +71,10 @@ fn a_custom_name_is_said_with_its_registry_and_recorded_on_its_version() {
         ],
     );
     h.write(".npmrc", "@slice:registry=https://ws.slice.dev/\n");
-    let out = h.bit("status");
+    // said with --verbose (export's summary says it too); a plain status leaves it out - a line per package in a repo
+    // publishing to npm
+    assert!(!h.bit("status").contains("not served by Bit Cloud"));
+    let out = h.bit("status --verbose");
     assert!(out.contains("@slice/oven published to npm.slice.dev · not served by Bit Cloud: its npm scope isn't the owner cocycles"), "{out}");
     assert!(out.contains("@slice/ui.button published to ws.slice.dev · not served by Bit Cloud: its npm scope isn't the owner cocycles"), "{out}");
     assert!(!out.contains("@cocycles/slice.served published"), "a served name has nothing to say:\n{out}");

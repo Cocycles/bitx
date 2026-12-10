@@ -4,11 +4,12 @@
 #     for a pull request, its bit.cloud change request opened or updated and the Ripple CI build reported on it
 #     (the "bitx" comment and check run)
 #   - with --change-request, add `edited` to the pull_request types: an edited title or description updates it
-#   - a push to {{default-branch}} (a merge): with a .bitmap, the components tagged and exported, .bitmap committed back
-#     [skip ci]; in manifest mode, the release pull request (bitx/release) updated with the next versions - merging
-#     it tags and exports (it needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull
-#     requests")
-#   - a pull request closed without merging, a branch deleted: its lane archived
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap (bit.lock in manifest mode)
+#     committed back [skip ci]; with `--release-mode pr` (opt-in, manifest mode) the release pull request
+#     (bitx/release) updated with the next versions instead - merging it tags and exports (it needs Settings → Actions
+#     → General → "Allow GitHub Actions to create and approve pull requests"; its "bitx" check is posted by this run)
+#   - a pull request closed without merging, a branch deleted: its lane archived. A merged pull request's `closed`
+#     event starts no job: the push to {{default-branch}} releases it and archives the lane of each merge it releases
 name: Bit
 
 on:
@@ -16,6 +17,7 @@ on:
     branches: ['{{default-branch}}']
   pull_request:
     types: [opened, synchronize, reopened, closed]
+  # a deleted branch's lane archived: a pull request closed while it had conflicts gets no `closed` run
   delete:
 
 permissions:
@@ -27,24 +29,30 @@ concurrency:
   # one run per branch at a time; a running one is never cancelled mid-export. GitHub keeps one pending run per
   # group and cancels an older pending one: on {{default-branch}}, the next run releases its merge too (with a
   # .bitmap, the bump keywords of every commit since the last .bitmap commit-back)
+  # (a delete event's ref_name is the default branch: its group is the deleted branch's)
   group: bit-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   bit:
+    # a merged pull request's `closed` event: nothing to do (the push to {{default-branch}} does it), no job started
+    if: github.event.action != 'closed' || !github.event.pull_request.merged
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: {{working-directory}}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          # (bitx caches its own package store below; a package.json `packageManager` would make setup-node cache
+          # npm's too, and fail without an npm lockfile)
+          package-manager-cache: false
       - name: Cache the bitx package store
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.bitx/store
           key: bitx-store-${{ runner.os }}-${{ hashFiles('{{workspace-prefix}}bit.lock') }}
@@ -53,14 +61,21 @@ jobs:
         run: npm i -g @cocycles/bitx
       - name: bitx version
         id: bitx
-        run: echo "version=$(bitx --version | awk '{print $NF}')" >> "$GITHUB_OUTPUT"
+        run: echo "version=$(bitx version --build)" >> "$GITHUB_OUTPUT"
       - name: Cache Bit's runtime
-        # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx version, fetched once instead of every run
-        uses: actions/cache@v4
+        # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx build (its version and commit), fetched once instead of every run
+        uses: actions/cache@v6
         with:
           path: ~/.bitx/runtime
           key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
           restore-keys: bitx-runtime-${{ runner.os }}-
+      - name: One annotation per error
+        # setup-node's TypeScript and ESLint problem matchers would annotate the error lines of bitx's log a second
+        # time; bitx annotates them itself, at the workspace's files
+        run: |
+          echo "::remove-matcher owner=tsc::"
+          echo "::remove-matcher owner=eslint-stylish::"
+          echo "::remove-matcher owner=eslint-compact::"
       - name: bitx ci run
         # --wait: the pull request's "bitx" check waits for the Ripple CI build and fails with it
         run: bitx ci run --wait{{release-flags}}

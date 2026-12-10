@@ -159,7 +159,7 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 **Caching.** Cache `~/.bitx/store`, keyed on `bit.lock`. `node_modules` is linked from the store.
 
 ```yaml
-- uses: actions/cache@v4
+- uses: actions/cache@v6
   with:
     path: ~/.bitx/store
     key: bitx-store-${{ runner.os }}-${{ hashFiles('bit.lock') }}
@@ -188,7 +188,7 @@ prebuilt UI goes to `~/.bitx/store`, which the store cache above holds.)
 ```yaml
 - id: bitx
   run: echo "version=$(bitx --version)" >> "$GITHUB_OUTPUT"
-- uses: actions/cache@v4
+- uses: actions/cache@v6
   with:
     path: ~/.bitx/runtime
     key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
@@ -236,7 +236,7 @@ has no config of its own):
 | Export | Runs no lint or type checks. |
 | Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
 | Keychain | Opt-in (`BITX_KEYCHAIN=1`) |
-| Silent builds | Stopped after 5 minutes without output (`BITX_BUILD_IDLE_TIMEOUT`) |
+| Silent builds | Stopped after 15 minutes without output or CPU use (`BITX_BUILD_IDLE_TIMEOUT`) |
 
 ## Configuration
 
@@ -269,7 +269,7 @@ has no config of its own):
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
 | `BITX_NO_BACKGROUND=1` | macOS and Linux: `status` doesn't judge the API verdicts its cache lacks with the workspace's TypeScript in the background (it never does in CI): those keep syntax's verdict. On Windows `status` judges them itself |
 | `BITX_STATUS_LIVE` | Windows: `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
-| `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
+| `BITX_BUILD_IDLE_TIMEOUT` | Wait for an idle build: no output, no CPU (default `15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
 | `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |
 | `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |
@@ -326,7 +326,31 @@ bitx globals                                 # every directory bitx and Bit use
 tail -n 200 ~/.bitx/logs/bitx.log
 tail -n 200 ~/.bitx/logs/build-output.log
 bitx doctor
+bitx doctor --report                         # one archive to attach to an issue
 ```
+
+### The log
+
+`~/.bitx/logs/bitx.log` records every command: a header (`[<time>] bitx <args> (pid N)`), bitx's version, the OS,
+the cwd and workspace, and at the end the exit code, the duration and peak memory. Each line starts with the
+milliseconds since the command started and the process' pid, so the lines of commands that ran at once (an IDE's)
+can be told apart. A failure's whole error chain is there, and so is a crash's backtrace.
+
+For a command that seems stuck, look for these lines:
+
+- `heartbeat:` every 30 s in long commands: the phase, how long it has lasted, and the HTTP requests and processes in
+  flight;
+- `http:` requests that failed, were retried or took over 5 s, and a summary at the end;
+- `process:` processes that failed (with their last stderr lines) or ran over a minute;
+- `lock: waiting for …, held by pid N` when another bitx process holds a lock.
+
+Run the command with `--log debug` (or `BITX_LOG=debug`) to log every request and process. The log rotates at 10 MB
+and keeps two older files (`bitx.log.1`, `bitx.log.2`). Tokens and passwords are masked.
+
+`bitx doctor --report [path]` writes a `.tar.gz` with the last commands' log, the versions of bitx, the OS, Node and
+npm, the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings, the bitx and Node
+processes running, the lock files and their holders, and the free disk space. Secrets are masked and no source file
+is included. It prints the archive's path and what's in it.
 
 | Symptom | Fix |
 | --- | --- |
@@ -350,8 +374,7 @@ Open an issue in the bitx GitHub repository with:
 
 - `bitx --version`, your OS and `node --version`;
 - the full output, rerun with `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`;
-- the relevant lines of `~/.bitx/logs/bitx.log` (it keeps each command's error, and a crash's backtrace), or the
-  archive `bitx doctor --archive` writes, which includes it;
+- the archive `bitx doctor --report` writes (or the relevant lines of `~/.bitx/logs/bitx.log`);
 - `bitx doctor --json`;
 - for a status or install difference, the same command's output from the legacy CLI.
 

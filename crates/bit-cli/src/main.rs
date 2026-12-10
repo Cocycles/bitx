@@ -55,6 +55,7 @@ extern "C" fn on_interrupt(_: libc::c_int) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
     if bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
+        bit_core::diag::on_signal("Ctrl-C (the export goes on)");
         let msg: &[u8] = if bit_core::program::is_bit() {
             b"\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next bit export records it. Ctrl-C again to leave anyway\n"
         } else {
@@ -66,6 +67,8 @@ extern "C" fn on_interrupt(_: libc::c_int) {
         }
         return;
     }
+    // where it was, in the log
+    bit_core::diag::on_signal("Ctrl-C");
     // the dev servers it started go with it (only bitx got the signal when it came from `kill`, not the terminal)
     bit_core::children::terminate_all();
     bit_core::children::remove_temp_files();
@@ -80,6 +83,7 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 /// default action ends bitx - they used to be left building and serving on their own
 #[cfg(unix)]
 extern "C" fn on_terminate(sig: libc::c_int) {
+    bit_core::diag::on_signal(if sig == libc::SIGHUP { "SIGHUP" } else { "SIGTERM" });
     bit_core::children::terminate_all();
     bit_core::children::remove_temp_files();
     unsafe {
@@ -99,6 +103,7 @@ mod win_ctrl {
     unsafe extern "system" fn handler(ctrl: u32) -> i32 {
         static WARNED: AtomicBool = AtomicBool::new(false);
         // CTRL_C_EVENT 0, CTRL_BREAK_EVENT 1
+        bit_core::diag::on_signal(if ctrl == 0 || ctrl == 1 { "Ctrl-C" } else { "console closed" });
         if (ctrl == 0 || ctrl == 1) && bit_core::export::IN_FLIGHT.load(Ordering::SeqCst) && !WARNED.swap(true, Ordering::SeqCst) {
             eprintln!("\n ! the export is running and continues - leaving now won't stop bit.cloud, and the next {} export records it. Ctrl-C again to leave anyway", bit_core::program::name());
             return 1; // handled: keep running
@@ -115,8 +120,14 @@ mod win_ctrl {
 fn main() {
     // the name it runs as (`bit` or `bitx`), before any thread: the commands its output names are spelled with it
     bit_core::program::init();
+    // the command's first lines in ~/.bitx/logs/bitx.log: version, OS, arguments (secrets masked), cwd, workspace
+    bit_core::diag::start(env!("BITX_BUILD_ID"));
     #[cfg(windows)]
     win_ctrl::install();
+    // (Windows: bitx's own stdin/stdout/stderr aren't handed down to every process it starts - a daemon a package
+    // script leaves running would hold the caller's pipe open, and a CI step reading bitx's output waits for it)
+    #[cfg(windows)]
+    no_inherited_std_handles();
     // behave like other Unix tools when the reader goes away (`bitx list | head`)
     #[cfg(unix)]
     unsafe {
@@ -136,13 +147,17 @@ fn main() {
     bit_core::node_env::prepare(&std::env::args_os().collect::<Vec<_>>());
     mask_secrets();
     log_panics();
+    // a long command writes a heartbeat line every 30 s: its phase, what's in flight
+    if command_name().is_some_and(|c| bit_core::diag::long_running(&c)) {
+        bit_core::diag::heartbeat();
+    }
     let r = run();
     // (a failure shows outside any collapsed CI group)
     bit_core::ci_format::end_group();
     if let Err(e) = r {
-        // the log keeps what failed, for `bitx doctor --archive` and bug reports (the file only: it's printed below,
-        // and `--log` would print it twice)
-        bit_core::progress::log_file(&format!("error: {e:#}"));
+        // the log keeps what failed - the error's whole chain - for `bitx doctor --report` and bug reports (the file
+        // only: it's printed below, and `--log` would print it twice)
+        bit_core::diag::end(1, Some(&e));
         // BITX_ERROR_TRACE=1 (with RUST_BACKTRACE=1): where the error came from, for bug reports
         if std::env::var_os("BITX_ERROR_TRACE").is_some() {
             eprintln!("{e:?}");
@@ -153,6 +168,26 @@ fn main() {
         }
         std::process::exit(1);
     }
+    bit_core::diag::end(0, None);
+}
+
+/// The command's name: the first argument that isn't a flag (`bitx --log install` → `install`).
+fn command_name() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        // (the global flags that take a value)
+        if a == "--token" || a == "--log" && args.get(i + 1).is_some_and(|v| matches!(v.as_str(), "debug" | "trace" | "info" | "warn" | "error" | "silly")) {
+            i += 2;
+            continue;
+        }
+        if !a.starts_with('-') {
+            return Some(a.clone());
+        }
+        i += 1;
+    }
+    None
 }
 
 /// A panic (on any thread) is written to `~/.bitx/logs/bitx.log` with its backtrace, then printed as Rust prints it,
@@ -160,10 +195,11 @@ fn main() {
 fn log_panics() {
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        bit_core::progress::log(&format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture()));
+        // its message, where, the backtrace (and, on the main thread, the command's end)
+        bit_core::diag::panicked(info);
         print(info);
         let log = bit_core::platform::bitx_dir().join("logs").join("bitx.log");
-        eprintln!("bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --archive`)", log.display());
+        eprintln!("bitx crashed: this is a bug. Please report it with {} (or `{BIT} doctor --report`)", log.display());
     }));
 }
 
@@ -190,8 +226,15 @@ fn run() -> Result<()> {
         help_view::print(&req, bit_core::program::name());
         return Ok(());
     }
-    let matches = commands::command().get_matches_from(default_subcommands(args));
-    <commands::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit()).run()
+    // (clap's own exits - help, version, a usage error - logged with their code)
+    let matches = commands::command().try_get_matches_from(default_subcommands(args)).unwrap_or_else(|e| clap_exit(e));
+    <commands::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| clap_exit(e)).run()
+}
+
+/// clap's `Error::exit`, the command's end logged first.
+fn clap_exit(e: clap::Error) -> ! {
+    let _ = e.print();
+    bit_core::diag::exit(e.exit_code())
 }
 
 /// Legacy's `bit lane` without a sub-command lists the lanes, taking `lane list`'s flags (`bit lane -d`).
@@ -207,4 +250,27 @@ fn default_subcommands(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStr
         }
     }
     args
+}
+
+/// Windows: every inheritable handle of a process goes to each child it starts (Rust spawns with handle inheritance
+/// on), its own stdout among them - a grandchild that outlives bitx (a daemon a lifecycle script starts) then keeps the
+/// caller's pipe open after bitx exits. Clearing the flag on bitx's standard handles stops that; a child meant to share
+/// them (`Stdio::inherit`, the default) still gets them - Rust duplicates an inheritable copy for exactly that child.
+#[cfg(windows)]
+fn no_inherited_std_handles() {
+    use std::ffi::c_void;
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+    for which in [-10i32, -11, -12] {
+        unsafe {
+            let h = GetStdHandle(which as u32);
+            if !h.is_null() && h as isize != -1 {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }

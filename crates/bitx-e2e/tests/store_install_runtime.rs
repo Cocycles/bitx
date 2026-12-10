@@ -177,10 +177,10 @@ fn another_bit_version_is_refused() {
     assert_eq!(before, after);
 }
 
-/// `p` last modified `days` ago
+/// `p` last modified `days` ago (opened for writing: Windows sets a time only through a handle that may write)
 fn age_by(p: &Path, days: u64) {
     let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
-    fs::File::open(p).unwrap().set_modified(t).unwrap();
+    fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
 }
 
 /// Every `.complete` marker of the package store `v1` (one per package)

@@ -128,7 +128,7 @@ fn clip(s: &str, max: usize) -> String {
 
 /// A JSON REST API with fixed auth headers; non-2xx answers are errors with the API's message and a permissions hint.
 struct Http {
-    agent: ureq::Agent,
+    agent: bit_core::platform::HttpAgent,
     name: &'static str,
     headers: Vec<(&'static str, String)>,
     /// said after a 401/403/404: what the token needs
@@ -137,7 +137,7 @@ struct Http {
 
 impl Http {
     fn new(name: &'static str, headers: Vec<(&'static str, String)>, hint: &'static str) -> Self {
-        let agent = bit_core::platform::http_config().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
+        let agent = bit_core::platform::http_agent("ci-host", |c| c.timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false));
         Http { agent, name, headers, hint }
     }
 
@@ -333,7 +333,7 @@ impl Host for GitLab {
         let list = self.http.get(&self.url(&format!("/repository/commits/{sha}/merge_requests")))?;
         let list = list.as_array()?;
         let mr = list.iter().find(|m| m["state"] == "merged").or_else(|| list.first())?;
-        Some(json!({ "number": mr["iid"], "head": { "ref": mr["source_branch"] }, "base": { "ref": mr["target_branch"] }, "merged_at": mr["merged_at"], "html_url": mr["web_url"] }))
+        Some(json!({ "number": mr["iid"], "head": { "ref": mr["source_branch"] }, "base": { "ref": mr["target_branch"] }, "merged_at": mr["merged_at"], "html_url": mr["web_url"], "title": mr["title"], "merge_commit_sha": mr["merge_commit_sha"] }))
     }
 
     fn pull_details(&self, iid: u64) -> Option<(String, String, Option<String>)> {
@@ -491,7 +491,7 @@ impl Host for Azure {
         };
         let pr = query("lastMergeCommit").or_else(|| query("commit"))?;
         let merged = pr["status"] == "completed";
-        Some(json!({ "number": pr["pullRequestId"], "head": { "ref": ref_branch(&pr["sourceRefName"]) }, "base": { "ref": ref_branch(&pr["targetRefName"]) }, "merged_at": if merged { pr["closedDate"].clone() } else { Value::Null } }))
+        Some(json!({ "number": pr["pullRequestId"], "head": { "ref": ref_branch(&pr["sourceRefName"]) }, "base": { "ref": ref_branch(&pr["targetRefName"]) }, "merged_at": if merged { pr["closedDate"].clone() } else { Value::Null }, "title": pr["title"] }))
     }
 
     fn pull_details(&self, id: u64) -> Option<(String, String, Option<String>)> {
@@ -626,7 +626,7 @@ impl Host for Bitbucket {
         let list = v["values"].as_array()?;
         let pr = list.iter().find(|p| p["state"] == "MERGED").or_else(|| list.first())?;
         let merged = pr["state"] == "MERGED";
-        Some(json!({ "number": pr["id"], "head": { "ref": pr["source"]["branch"]["name"] }, "base": { "ref": pr["destination"]["branch"]["name"] }, "merged_at": if merged { pr["updated_on"].clone() } else { Value::Null } }))
+        Some(json!({ "number": pr["id"], "head": { "ref": pr["source"]["branch"]["name"] }, "base": { "ref": pr["destination"]["branch"]["name"] }, "merged_at": if merged { pr["updated_on"].clone() } else { Value::Null }, "title": pr["title"] }))
     }
 
     fn pull_details(&self, id: u64) -> Option<(String, String, Option<String>)> {

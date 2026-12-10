@@ -26,6 +26,8 @@ pub fn units_json(view: &UnitsView) -> Value {
             "exports": u.exports,
             "dependents": u.dependents,
             "modified": u.modified,
+            "deleted": u.deleted,
+            "restored": u.restored,
             "customPackage": u.custom_package.as_ref().map(|c| json!({ "name": c.name, "registry": c.registry, "note": c.note() })),
         }))
         .collect::<Vec<_>>())
@@ -76,6 +78,12 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
         if used_w > 0 {
             cells.push(st.dim(&format!("{:<used_w$}", used_text(u))));
         }
+        if u.deleted {
+            cells.push(st.red("✖ deleted · the next snap/tag removes it from its scope"));
+        }
+        if u.restored {
+            cells.push(st.green("↺ restored · the next snap/tag recovers it"));
+        }
         if u.modified {
             let verdict = match u.api_bump {
                 Some("major") => format!(" {}", st.red("· ⚠ breaking")),
@@ -90,8 +98,9 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
             cells.push(st.dim(&format!("({})", u.kind.reason)));
         }
         out.push_str(&format!("   {}\n", cells.join("   ").trim_end()));
-        // information, not a problem: the package is Bit's to host, its registry's to serve
-        if let Some(c) = &u.custom_package {
+        // information, not a problem: the package is Bit's to host, its registry's to serve - with --verbose (and in
+        // export's summary, where it's decided): on every status of a repo publishing to npm it's a line per package
+        if let Some(c) = u.custom_package.as_ref().filter(|_| opts.verbose) {
             out.push_str(&format!("     {}\n", st.dim(&format!("↳ {} {}", c.name, c.note()))));
         }
     }
@@ -159,8 +168,15 @@ pub fn render(report: &StatusReport, view: &UnitsView, workspace_name: &str, ela
         }
     }
 
+    // tracked, not on disk, and git doesn't show them deleted: said, never removed
+    if !view.missing.is_empty() {
+        out.push_str(&format!("\n {} {}\n", st.yellow("⚠"), st.dim(&format!("{} tracked unit{} not on disk, and git doesn't show {} deleted (a sparse checkout, a submodule not checked out, files removed without git): kept, not removed", view.missing.len(), if view.missing.len() == 1 { "" } else { "s" }, if view.missing.len() == 1 { "it" } else { "them" }))));
+        for (path, id) in view.missing.iter().take(if opts.all { usize::MAX } else { 5 }) {
+            out.push_str(&format!("   {} {id}  {}\n", st.dim("?"), st.dim(path)));
+        }
+    }
     // next step: what the changes mean for the units using them
-    let changed = units.iter().filter(|u| u.modified).count();
+    let changed = units.iter().filter(|u| u.modified || u.deleted || u.restored).count();
     if changed > 0 {
         let what = if changed == 1 { "1 unit changed".to_string() } else { format!("{changed} units changed") };
         out.push_str(&format!("\n {} {}  {}\n", st.dim("next ›"), st.bold(bit_core::cmds!("{BIT} impact")), st.dim(&format!("{what} · who uses the changes, and what they break"))));

@@ -250,6 +250,13 @@ impl WorkspaceContext {
             })
     }
 
+    /// Whether the workspace configures anything for a component - its .bitmap config, a merge's config, its
+    /// component.json, a matching variant: what could set its env over the one its Version records.
+    pub fn may_set_env(&self, e: &BitMapEntry) -> bool {
+        let id = e.id();
+        e.config().is_some() || self.merge_configs.contains_key(&id) || self.root.join(e.root_dir()).join("component.json").is_file() || !self.matching_variants(&id, e.root_dir()).is_empty()
+    }
+
     /// The local scope has `id` and its latest version's env is `teambit.envs/env` (legacy isUsingEnvEnv).
     /// [`Self::is_env_id`] for an aspect at a version: an exported env is one when that version of it is (legacy's
     /// findFirstEnv loads the env component at the version the component's aspect names).
@@ -316,6 +323,13 @@ impl WorkspaceContext {
             .unwrap_or_default();
         let bitmap_versions = components.iter().map(|(id, (v, _))| (id.clone(), v.clone())).collect();
         let package_root = entries.iter().find(|e| e.is_package_root()).map(|e| e.id());
+        // the workspace policy: workspace.jsonc's, with a .bitmap workspace's root package.json over it per package and
+        // lifecycle (legacy's merged root policy, which applyWorkspacePolicy gives the components' dependencies)
+        let mut policy_dependencies = policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default();
+        let mut policy_peers = policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default();
+        let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(root);
+        policy_dependencies.extend(pj_deps);
+        policy_peers.extend(pj_peers);
         Self {
             root: root.to_path_buf(),
             components,
@@ -323,8 +337,8 @@ impl WorkspaceContext {
             packages,
             soft_removed,
             package_root,
-            policy_dependencies: policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default(),
-            policy_peers: policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default(),
+            policy_dependencies,
+            policy_peers,
             variants,
             pkg_json_cache: Mutex::new(HashMap::new()),
             pkg_dir_cache: Mutex::new(HashMap::new()),
@@ -1158,7 +1172,13 @@ pub fn from_filesystem(
                 None => eid.clone(),
             });
         }
-        if let Some(clean) = clean_config(cfg) {
+        if let Some(mut clean) = clean_config(cfg) {
+            // (manifest mode: the snap leaves out a package name Bit derives anyway, so the comparison does too -
+            // else every tagged package reads as modified. A Version tagged before that, which recorded the derived
+            // name, still compares equal: the name is the same either way)
+            if eid == "teambit.pkg/pkg" && !ctx.root.join(crate::workspace::BITMAP).exists() && !model_c.extensions.get(eid).is_some_and(|m| m["packageJson"]["name"] == clean["packageJson"]["name"]) {
+                crate::version_builder::drop_derived_package_name(&mut clean, &id);
+            }
             c.extensions.insert(eid.clone(), clean);
         }
     }

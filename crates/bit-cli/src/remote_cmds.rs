@@ -131,18 +131,43 @@ pub fn fetch_pending_objects() {
 /// ([`Remote::quick`]), a remote that can't be reached is said once and the rest skipped, and one scope or component
 /// that's refused doesn't keep the others' from coming (`BITX_BIT_CLOUD=off`: only the workspace's own remotes). A
 /// manifest-mode workspace's are bit.lock's ([`fetch_pending_objects`]).
-/// The main heads' requests run on a thread (they write nothing) while the install's packages install;
-/// [`HeadRefresh::finish`] writes what came back and says what failed.
+/// The main heads' requests run on a thread (they write nothing) from the start - beside the lane's sync and the
+/// .bitmap versions' fetch, then the install's packages; [`HeadRefresh::finish`] writes what came back and says what
+/// failed. On a terminal a line says what's waited on while nothing else is drawn ([`HeadsLine`]).
 pub fn import_current_objects_start() -> HeadRefresh {
     start_head_refresh()
 }
 
 /// The head refresh of [`import_current_objects_start`] under way.
 pub struct HeadRefresh {
-    job: Option<(std::path::PathBuf, std::thread::JoinHandle<Option<bit_core::import::HeadDeltas>>, Instant, usize)>,
+    job: Option<(std::path::PathBuf, std::thread::JoinHandle<Option<bit_core::import::HeadDeltas>>, Instant, usize, usize)>,
 }
 
-/// The remote lane merged and the .bitmap versions the scope lacks fetched, then the main heads' requests started.
+/// "checking remote heads (N scopes)" as install's live line, on a terminal only (elsewhere, nothing: the refresh
+/// says only what failed), while the refresh is waited on before the install or after it. Gone when dropped.
+struct HeadsLine(Option<crate::progress_view::Progress>);
+
+impl HeadsLine {
+    fn show(scopes: usize) -> Self {
+        use std::io::IsTerminal;
+        if !std::io::stderr().is_terminal() || std::env::var_os("CI").is_some() {
+            return HeadsLine(None);
+        }
+        // (the label stays: what the lane's fetch is doing meanwhile shows after it)
+        bit_core::progress::clear();
+        HeadsLine(Some(crate::progress_view::Progress::start(&format!("install · checking remote heads ({scopes} scope{})", if scopes == 1 { "" } else { "s" }))))
+    }
+}
+
+impl Drop for HeadsLine {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            p.finish();
+        }
+    }
+}
+
+/// The main heads' requests started, then the remote lane merged and the .bitmap versions the scope lacks fetched.
 fn start_head_refresh() -> HeadRefresh {
     let none = HeadRefresh { job: None };
     let Ok(cwd) = std::env::current_dir() else { return none };
@@ -165,19 +190,25 @@ fn start_head_refresh() -> HeadRefresh {
         return none;
     }
     let t = Instant::now();
-    // on an exported lane: the remote lane merged into the local one first (legacy imports with the current remote
-    // lane) - its components came with it, at their lane heads
+    let scopes = all.iter().map(|id| id.scope.as_str()).collect::<std::collections::BTreeSet<_>>().len();
+    let line = HeadsLine::show(scopes);
+    // main's heads asked for right away, on a thread (it writes nothing): beside the lane's sync and the .bitmap
+    // versions' fetch below, then the install. On an exported lane, its components aren't asked: they come with the
+    // lane - those of the local lane, and the .bitmap entries only on lanes (a component new on the lane, pulled with
+    // .bitmap). A lane not exported yet syncs nothing: its components are asked on main, as legacy's
     let mut on_lane: std::collections::HashSet<bit_core::models::ComponentId> = Default::default();
-    if bitmap.lane_id().is_some() {
-        match bit_core::checkout::sync_current_lane_fetched(&ws, &remote) {
-            Ok((_, Some(fetched))) => on_lane.extend(fetched.components.into_iter().map(|(id, _)| id)),
-            Ok((_, None)) => {}
-            // (unreachable or not, said; the rest goes on, best effort - the .bitmap versions, main's heads: another
-            // host may answer, and one that can't be reached costs a bounded connect timeout)
-            Err(e) => warn_refresh(&format!("{e:#}").lines().next().unwrap_or_default().to_string()),
+    if let Some(id) = bitmap.lane_id().and_then(|l| bit_core::heads::LaneId::parse(&l)) {
+        let local = bit_core::repo::Repository::open(&ws.scope_path).ok().and_then(|r| bit_core::heads::Lane::load(&r, &id).ok().flatten());
+        // (as the sync below decides: a local lane that isn't new, or one the scope lost that .bitmap says is exported)
+        let exported = match &local {
+            Some(lane) => !lane.is_new,
+            None => bitmap.lane.as_ref().is_some_and(|l| l["exported"] != false),
+        };
+        if exported {
+            on_lane.extend(bitmap.entries.iter().filter(|e| e.value["onLanesOnly"] == true).map(|e| e.id()));
+            on_lane.extend(local.into_iter().flat_map(|lane| lane.components.into_keys()));
         }
     }
-    fetch_bitmap_objects_with(&remote);
     let main: Vec<bit_core::models::ComponentId> = all.into_iter().filter(|id| !on_lane.contains(id)).collect();
     let count = main.len();
     let scope_path = ws.scope_path.clone();
@@ -186,15 +217,35 @@ fn start_head_refresh() -> HeadRefresh {
         let repo = bit_core::repo::Repository::open(&path).ok()?;
         Some(bit_core::import::fetch_main_head_deltas(&repo, &Remote::quick(), &main))
     });
-    HeadRefresh { job: Some((scope_path, handle, t, count)) }
+    // on an exported lane: the remote lane merged into the local one (legacy imports with the current remote lane)
+    let lane_failed = match bitmap.lane_id() {
+        Some(_) => bit_core::checkout::sync_current_lane_fetched(&ws, &remote).err(),
+        None => None,
+    };
+    drop(line);
+    // (the lane fetch's phases are done: the install's live line starts with its own)
+    bit_core::progress::clear();
+    // (unreachable or not, said; the rest goes on, best effort - the .bitmap versions, main's heads: another host may
+    // answer, and one that can't be reached costs a bounded connect timeout)
+    if let Some(e) = lane_failed {
+        warn_refresh(&format!("{e:#}").lines().next().unwrap_or_default().to_string());
+    }
+    fetch_bitmap_objects_with(&remote);
+    HeadRefresh { job: Some((scope_path, handle, t, count, scopes)) }
 }
 
 impl HeadRefresh {
     /// What the requests brought, written into the local scope (the Components, remote refs and index), and what
     /// failed said once.
     pub fn finish(self) {
-        let Some((scope_path, handle, t, count)) = self.job else { return };
-        let Some(deltas) = handle.join().ok().flatten() else { return };
+        let Some((scope_path, handle, t, count, scopes)) = self.job else { return };
+        // (still answering after the install: said on a terminal, not a silent wait)
+        let waited = Instant::now();
+        let line = (!handle.is_finished()).then(|| HeadsLine::show(scopes));
+        let deltas = handle.join().ok().flatten();
+        drop(line);
+        bit_core::progress::log(&format!("head refresh: waited {:?} for it after the install", waited.elapsed()));
+        let Some(deltas) = deltas else { return };
         let Ok(repo) = bit_core::repo::Repository::open(&scope_path) else { return };
         let r = bit_core::import::write_main_head_deltas(&repo, &Remote::quick(), deltas);
         bit_core::progress::log(&format!("head refresh: {count} components in {} requests, {} moved, {} failed{} in {:?}", r.requests, r.updated.len(), r.failed.len(), r.unreachable.as_ref().map(|u| format!(", unreachable ({u})")).unwrap_or_default(), t.elapsed()));
@@ -1431,7 +1482,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {}", st.dim(&format!("+ {} more", r.failures.len() - 10)));
         }
         // an incomplete install fails the command (scripts, CI): it's not recorded as installed either
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     prune_after_install(&st, &ws);
     Ok(())
@@ -1687,14 +1738,14 @@ pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         println!("{}", serde_json::to_string_pretty(&out)?);
     }
     if failed {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
 
 pub fn test(args: &[String], unmodified: bool, junit: Option<&std::path::Path>, opts: &TestOptions) -> Result<()> {
     if !run_tests(args, unmodified, junit, opts)? {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -1790,6 +1841,12 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         }
     }
     println!(" {}", st.dim(&format!("{} ms", started.elapsed().as_millis())));
+    if failed {
+        let labels: Vec<&str> = results.iter().filter(|(_, _, ok, _)| *ok == Some(false)).map(|(l, _, _, _)| l.as_str()).collect();
+        if let Ok(mut last) = LAST_TEST_FAILURE.lock() {
+            *last = Some(tests_failed_message(&labels, &failures));
+        }
+    }
     if ci {
         for a in &failures {
             bit_core::ci_format::annotate(a);
@@ -1798,6 +1855,44 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         bit_core::ci_format::finish("test");
     }
     Ok(!failed)
+}
+
+/// The last `run_tests`' failure, said: what failed, for a report that doesn't show the tests' output.
+static LAST_TEST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The last failed `run_tests`' failed tests (their files, names and assertions; in CI, where they're collected), or
+/// the runners that failed.
+pub fn last_test_failure() -> Option<String> {
+    LAST_TEST_FAILURE.lock().ok().and_then(|l| l.clone())
+}
+
+/// How many failed tests a failure message lists, and how many lines of each one's error.
+const FAILED_TESTS_SHOWN: usize = 10;
+const FAILED_TEST_LINES: usize = 6;
+
+/// Tests failed: the first failed tests, each at its file and line with its error's first lines, and how many more;
+/// without them (outside CI, a runner without results) the runners that failed.
+fn tests_failed_message(labels: &[&str], failures: &[bit_core::ci_format::Annotation]) -> String {
+    let runners = labels.join(", ");
+    // (a runner's failure without its tests' results is no failed test to show)
+    let failures: Vec<&bit_core::ci_format::Annotation> = failures.iter().filter(|a| a.title.starts_with("Test failed · ") || a.file.is_some()).collect();
+    if failures.is_empty() {
+        return format!("tests failed in {runners}: their output is in the log above");
+    }
+    let n = failures.len();
+    let mut out = format!("tests failed: {n} failed test{} in {runners}", if n == 1 { "" } else { "s" });
+    for a in failures.iter().take(FAILED_TESTS_SHOWN) {
+        let name = a.title.strip_prefix("Test failed · ").unwrap_or(&a.title);
+        let at = a.file.as_ref().map(|f| format!("{f}{} · ", a.line.map(|l| format!(":{l}")).unwrap_or_default())).unwrap_or_default();
+        out.push_str(&format!("\n✗ {at}{name}"));
+        for l in a.message.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).take(FAILED_TEST_LINES) {
+            out.push_str(&format!("\n    {l}"));
+        }
+    }
+    if n > FAILED_TESTS_SHOWN {
+        out.push_str(&format!("\n… {} more failed tests in the log", n - FAILED_TESTS_SHOWN));
+    }
+    out
 }
 
 /// A test group's failed tests as annotations: each failed test of the runner's results at its stack's frame in the
@@ -1963,7 +2058,8 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
     let file_scopes = bit_core::file_remote::remotes_at(&ws.root);
     let versions: Vec<(bit_core::models::ComponentId, String)> = snapped
         .iter()
-        .filter(|s| explicit || (!opts.skip_build && file_scopes.contains_key(&s.id.scope)))
+        // (a deletion has nothing to build)
+        .filter(|s| !s.removed && (explicit || (!opts.skip_build && file_scopes.contains_key(&s.id.scope))))
         .map(|s| (s.id.clone(), s.hash.clone()))
         .collect();
     if versions.is_empty() {
@@ -2150,7 +2246,7 @@ fn print_build_task(st: &Style, t: &bit_core::local_build::TaskRun, loose: bool,
 /// snapped along with them as a count per scope - `bitx log` / `bitx export --dry-run` list them all.
 fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snapped], started: Instant, change: impl Fn(&bit_core::snap::Snapped) -> String) {
     // dependents snapped along change no files (a component whose only change is config shows with them)
-    let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0);
+    let (direct, auto): (Vec<_>, Vec<_>) = snapped.iter().partition(|s| s.files_changed > 0 || s.removed);
     let mut counts = vec![format!("{} changed", direct.len())];
     if !auto.is_empty() {
         counts.push(format!("{} dependent{}", auto.len(), if auto.len() == 1 { "" } else { "s" }));
@@ -2159,7 +2255,7 @@ fn print_new_versions(st: &Style, title: &str, snapped: &[bit_core::snap::Snappe
     println!(" {} {}  {}", st.green("✓"), st.bold(title), st.dim(&counts.join(" · ")));
     const SHOWN: usize = 12;
     for s in direct.iter().take(SHOWN) {
-        println!("   {} {}  {}", st.cyan("◆"), s.id, change(s));
+        println!("   {} {}  {}{}", st.cyan("◆"), s.id, change(s), if s.removed { st.dim(" (deleted)") } else { String::new() });
     }
     if direct.len() > SHOWN {
         println!("   {}", st.dim(&format!("… {} more changed", direct.len() - SHOWN)));
@@ -2305,7 +2401,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
                 format!("  {}", st.dim(&n))
             }
         });
-        println!("   {} {}  {} → {}{auto}{}", st.cyan("◆"), s.id, st.dim(&from), version, note.unwrap_or_default());
+        let deleted = if s.removed { st.dim(" (deleted)") } else { String::new() };
+        println!("   {} {}  {} → {}{auto}{deleted}{}", st.cyan("◆"), s.id, st.dim(&from), version, note.unwrap_or_default());
     }
     // manifest mode: the versions went into the manifests too
     if !r.manifests.is_empty() {
@@ -2383,6 +2480,7 @@ pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
     let prog = crate::progress_view::Progress::start("compile");
+    bit_core::progress::mark("compile: finding what changed");
     let r = bit_core::compile::compile(&ws, ids, force);
     prog.finish();
     let r = r?;
@@ -2431,7 +2529,7 @@ pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
         }
     }
     if !ok {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -2497,7 +2595,7 @@ pub fn sign(ids: &[String], opts: &bit_core::sign::SignOptions, always_succeed: 
     }
     result?;
     if code != 0 {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     Ok(())
 }
@@ -2592,7 +2690,7 @@ pub fn merge_lane_from_scope(from: &str, to: Option<&str>, pattern: Option<Strin
         out.write_all(bit_core::json::stringify_indent(&value, 2)?.as_bytes())?;
         out.flush()?;
         if code != 0 {
-            std::process::exit(code);
+            bit_core::diag::exit(code);
         }
         return Ok(());
     }
@@ -2636,6 +2734,7 @@ fn write_exit_code(path: Option<&std::path::Path>, code: i32) -> Result<()> {
 pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Option<&str>, skip_tasks: Option<&str>, skip_tests: bool, loose: bool) -> Result<()> {
     let ws = Workspace::find(&std::env::current_dir()?)?;
     let st = Style::detect();
+    bit_core::progress::mark("build: selecting the components");
     // a pattern wins over --unmodified; neither: the new and modified components, with their dependents
     let selection: Vec<String>;
     let ids = if ids.is_empty() && !unmodified {
@@ -2651,9 +2750,11 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
         // ids and patterns (`scope/**`, `ui/*`): what each names in the workspace - a name matching none is an error,
         // a pattern matching none says so, instead of a build of nothing reported as a success
         let bitmap = ws.bitmap()?;
+        // (the workspace's components: a soft-removed one has nothing to build - legacy's getAllIdsAvailableOnLane)
+        let available: Vec<bit_core::workspace::BitMapEntry> = bitmap.available_on_lane().cloned().collect();
         let mut matched: Vec<String> = Vec::new();
         for i in ids {
-            let found = bit_core::deprecation::matching_any(&ws, &bitmap.entries, i)?;
+            let found = bit_core::deprecation::matching_any(&ws, &available, i)?;
             if found.is_empty() {
                 let is_pattern = i.contains(['*', '?', '{', '[', ',', '!', '$']);
                 if is_pattern {
@@ -2669,9 +2770,10 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
         &selection[..]
     };
     let bitmap = ws.bitmap()?;
+    // the workspace's components (legacy's getAllIdsAvailableOnLane): a soft-removed one (`bitx delete`, its files
+    // gone) isn't built - its capsule would have no dist for the others' previews to load
     let selected: Vec<&bit_core::workspace::BitMapEntry> = bitmap
-        .entries
-        .iter()
+        .available_on_lane()
         .filter(|e| ids.is_empty() || ids.iter().any(|i| e.id().to_string() == *i || e.name() == i.as_str() || e.id().to_string().ends_with(&format!("/{i}"))))
         .collect();
     // crates, Python projects, Java modules: each built on its own by its core env (wheel, jar, cargo build)
@@ -2830,6 +2932,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             print_build_summary(&st, &report.tasks, ids.len(), loose, started.elapsed());
         }
         if let Some(msg) = report.error_message(loose) {
+            // (the files named by their workspace paths, not the build's capsules')
+            let msg = bit_core::ci_format::workspace_paths(&ws, &report.tasks, &msg);
             if compact {
                 println!("\n {}", st.dim("details:"));
                 println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
@@ -2953,7 +3057,7 @@ pub fn run_app_watching(app: Option<&str>, port: Option<u16>, skip_compile: bool
     });
     let code = bit_core::run::start(&ws, &p.app, port)?;
     if code != 0 {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     Ok(())
 }
@@ -2977,7 +3081,7 @@ pub fn run_app(app: Option<&str>, port: Option<u16>, skip_compile: bool) -> Resu
     );
     let code = bit_core::run::start(&ws, &p.app, port)?;
     if code != 0 {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     Ok(())
 }

@@ -483,6 +483,10 @@ enum Cmd {
         /// also the binary's path, how it was installed (npm, Homebrew, the installer) and how to upgrade it
         #[arg(long)]
         verbose: bool,
+        /// the version with this build's id (`<version>+<commit>`): what tells two builds with one version apart (CI
+        /// keys its cache of Bit's runtime on it)
+        #[arg(long, conflicts_with_all = ["json", "verbose"])]
+        build: bool,
     },
     /// Upgrade bitx the way it was installed (npm, Homebrew, the installer, cargo)
     ///
@@ -1980,6 +1984,10 @@ enum Cmd {
         /// run doctor checks on a remote scope
         #[arg(short, long, value_name = "remoteName")]
         remote: Option<String>,
+        /// write a tar.gz for a bug report: the last commands' log, versions, the workspace's config files, npm
+        /// registry settings, running processes, locks and disk space - secrets masked, no source files
+        #[arg(long, value_name = "path", num_args = 0..=1, default_missing_value = "")]
+        report: Option<String>,
     },
     /// Add an aspect to workspace.jsonc so the workspace loads it
     Use {
@@ -3006,17 +3014,17 @@ impl Cli {
             Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None })
+                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None, release_mode: None, pull_title: None })
             }
             Cmd::Ci(CiCmd::Run { lane, dry_run, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes, release_mode }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
                 crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run: dry_run || no_export, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo, release_mode })
             }
-            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
+            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing, release_mode }) => {
                 use crate::ci_cmds::CiProvider as P;
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
-                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing })
+                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
             }
             Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, .. }) => {
                 ci_create_scopes(create_scopes);
@@ -3135,7 +3143,10 @@ impl Cli {
                 }
                 crate::graph_view::graph(id.as_deref(), remote.as_deref(), &crate::graph_view::GraphOpts { layout, png, svg, mermaid, dot, json, cycles, include_dependencies, depth, dependents, dependencies, changed })
             }
-            Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote } => {
+            Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote, report } => {
+                if let Some(path) = report {
+                    return crate::doctor_view::report(&path, json);
+                }
                 let flags = crate::doctor_view::DoctorFlags { json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote };
                 crate::doctor_view::doctor(diagnosis_name.as_deref(), flags)
             }
@@ -3425,6 +3436,8 @@ impl Cli {
             Cmd::InternalApiTypesRefresh => crate::api_refresh::run(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
+                // (the heartbeat's top-level phase; the install's own steps follow it)
+                bit_core::progress::mark("install");
                 // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
                 // the versions a `git pull` brought into .bitmap (CI's merge commit) - the heads' requests running
                 // while the packages install, what they brought written after
@@ -3601,7 +3614,7 @@ impl Cli {
                 crate::account_cmds::login(&bit_core::account::LoginOptions { port, no_browser, skip_config_update, machine_name, refresh_token })
             }
             Cmd::Logout => crate::account_cmds::logout(),
-            Cmd::Version { json, verbose } => crate::account_cmds::version(json, verbose),
+            Cmd::Version { json, verbose, build } => crate::account_cmds::version(json, verbose, build),
             Cmd::Upgrade { check, version, dry_run } => crate::upgrade_cmd::run(crate::upgrade_cmd::Opts { check, version, dry_run }),
             Cmd::Config { action, json } => match action {
                 None => crate::account_cmds::config_list(None, json),
@@ -3984,7 +3997,7 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
         return run_tool("git", args);
     }
     if let Some(code) = aspect_command(&first, &args[1..])? {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     let mut known: Vec<String> = <Cli as clap::CommandFactory>::command()
         .get_subcommands()
@@ -4283,8 +4296,8 @@ pub enum CiCmd {
         /// how a merge to the default branch releases: `pr` keeps a release pull request with the next versions
         /// (merging it tags and exports; nothing is pushed to the default branch), `on-merge` tags, exports and
         /// commits the versions back on every merge (legacy's). Default: workspace.jsonc's
-        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init` writes it
-        /// there)
+        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init --release-mode
+        /// pr` writes it into the CI file)
         #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode)]
         release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
@@ -4318,6 +4331,11 @@ pub enum CiCmd {
         /// add bitx's block even though other Bit CI exports too (duplicate exports)
         #[arg(long)]
         keep_existing: bool,
+        /// how merges release: `on-merge` (the default) tags, exports and commits the versions back on every merge;
+        /// `pr` (manifest mode) keeps a release pull request with the next versions, and merging it releases. Without
+        /// it, a CI file bitx wrote keeps its mode
+        #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode, conflicts_with = "check")]
+        release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
     /// Tags and exports new versions after a pull request is merged, commits .bitmap, archives the PR lane
     Merge {
@@ -4471,6 +4489,6 @@ fn run_tool(tool: &str, args: Vec<OsString>) -> Result<()> {
     #[cfg(not(unix))]
     {
         let status = cmd.status().with_context(|| format!("running {tool}"))?;
-        std::process::exit(status.code().unwrap_or(1));
+        bit_core::diag::exit(status.code().unwrap_or(1));
     }
 }

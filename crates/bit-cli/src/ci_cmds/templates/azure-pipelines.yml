@@ -18,9 +18,10 @@ jobs:
 #   - a push to a branch, a pull request's build: the branch's lane snapped and exported; for a pull request, its
 #     bit.cloud change request opened or updated and the Ripple CI build reported on it (the "bitx" comment and pull
 #     request status)
-#   - a push to {{default-branch}} (a merge): with a .bitmap, the components tagged and exported, .bitmap committed back
-#     [skip ci]; in manifest mode, the release pull request (bitx/release) updated with the next versions - merging it
-#     tags and exports; the merged branch's lane archived
+#   - a push to {{default-branch}} (a merge): the components tagged and exported, .bitmap (bit.lock in manifest mode)
+#     committed back [skip ci]; with `--release-mode pr` (opt-in, manifest mode) the release pull request
+#     (bitx/release) updated with the next versions instead - merging it tags and exports; the merged branch's lane
+#     archived
 # Azure Pipelines runs no build for a pull request closed without merging or a deleted branch: archive such a lane
 # with `bitx lane remove --remote <lane>`.
 #
@@ -59,9 +60,9 @@ jobs:
     path: $(Pipeline.Workspace)/.bitx-store
 - script: |
     npm i -g @cocycles/bitx
-    echo "##vso[task.setvariable variable=BITX_VERSION]$(bitx --version | awk '{print $NF}')"
+    echo "##vso[task.setvariable variable=BITX_VERSION]$(bitx version --build)"
   displayName: Install bitx
-# Bit's runtime (~1 GB, the envs' build tools' host): one per bitx version, fetched once instead of every run
+# Bit's runtime (~1 GB, the envs' build tools' host): one per bitx build (its version and commit), fetched once instead of every run
 - task: Cache@2
   displayName: Cache Bit's runtime
   inputs:

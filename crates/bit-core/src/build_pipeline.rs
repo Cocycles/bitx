@@ -125,10 +125,7 @@ pub fn prepare_root(ws: &Workspace) -> Result<BuildRoot> {
 fn lock_root(root: &Path) -> Result<std::fs::File> {
     let path = root.with_extension("lock");
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("locking {}", path.display()))?;
-    if f.try_lock().is_err() {
-        crate::progress::phase("waiting for another build of this workspace", 0);
-        f.lock().with_context(|| format!("locking {}", path.display()))?;
-    }
+    crate::diag::lock::flock(&f, &path, "the workspace's build lock", None, || crate::progress::phase("waiting for another build of this workspace", 0)).with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
 }
 
@@ -319,14 +316,41 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         }
         at_root.insert(p, target);
     }
-    for (pkg, dir) in own {
+    for (pkg, dir) in &own {
         crate::platform::link_dir_absolute(dir, &nm.join(pkg))?;
     }
     if let Some(store) = &store {
         link_capsule_versions(ws, capsules, store, &at_root)?;
+        for (pkg, dir) in components_reached(&ws_nm, capsules, &own) {
+            store.materialize(&dir, &nm.join(&pkg))?;
+        }
     }
     crate::progress::log(&format!("capsules root node_modules linked in {} ms", started.elapsed().as_millis()));
     Ok(())
+}
+
+/// The workspace components outside the build that its capsules reach (by package name: their dependencies, and
+/// those components' own, transitively) and their package dirs in the workspace's node_modules (bitx's component
+/// links, real dirs): what the build root gets a copy of ([`crate::build_store::StoreMap::materialize`]) rather
+/// than a link. Only those reached: a workspace has hundreds of components, a build needs few of them.
+fn components_reached(ws_nm: &Path, capsules: &[Capsule], own: &HashMap<&str, &Path>) -> Vec<(String, PathBuf)> {
+    let names = |pj: &Path| -> Vec<String> {
+        let Some(v) = std::fs::read(pj).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
+        ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().flat_map(|k| v[*k].as_object().into_iter().flat_map(|o| o.keys().cloned())).collect()
+    };
+    let mut queue: Vec<String> = capsules.iter().flat_map(|c| names(&c.dir.join("package.json"))).collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    while let Some(name) = queue.pop() {
+        if own.contains_key(name.as_str()) || !seen.insert(name.clone()) || !crate::compile::is_component_link_dir(ws_nm, &name) {
+            continue;
+        }
+        let dir = ws_nm.join(&name);
+        queue.extend(names(&dir.join("package.json")));
+        out.push((name, dir));
+    }
+    out.sort();
+    out
 }
 
 /// The packages the workspace's install put at its root (bitx records them with the install); None when it doesn't
@@ -588,7 +612,8 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     if !std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size")) {
         cmd.arg("--max-old-space-size=8192");
     }
-    let child = cmd.arg(&script).current_dir(&ws.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    cmd.arg(&script).current_dir(&ws.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = crate::diag::proc::spawn(&mut cmd);
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -596,6 +621,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
             return Err(anyhow!("starting {}: {e}", node.display()));
         }
     };
+    let tracked = crate::diag::proc::track(&cmd, child.id());
     // the tasks' own output (Bit's logger, test runners' console, bundlers) goes to the build's output log; the
     // terminal shows its status lines on the live line and the results after (`--log` / BITX_BUILD_OUTPUT=all: all of it)
     let echo = full_build_output();
@@ -607,8 +633,14 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     });
     let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules);
     let result = drive(ws, &mut child, &bit, capsules, root, opts, &activity, &mut cache);
-    let _ = child.kill();
-    let _ = child.wait();
+    match child.try_wait() {
+        Ok(Some(status)) => tracked.finish(&status),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            tracked.stopped();
+        }
+    }
     // (a host stopped for idling may have left processes holding its stderr: not waited for)
     if let Some(t) = output.filter(|_| !result.as_ref().is_err_and(|e| e.is::<HostIdle>())) {
         let _ = t.join();
@@ -623,6 +655,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("the build pipeline host has no stdin"))?;
     let stdout = read_lines(child.stdout.take().ok_or_else(|| anyhow!("the build pipeline host has no stdout"))?);
     let idle = idle_timeout();
+    let mut cpu = CpuLiveness::new(Some(child.id()), idle);
     let job = json!({
         "type": "run",
         "bitDir": bit,
@@ -648,7 +681,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
     };
     send(&mut stdin, &job)?;
     loop {
-        let Some(line) = next_line(&stdout, activity, idle)? else {
+        let Some(line) = next_line(&stdout, activity, idle, &mut cpu)? else {
             return Err(anyhow!("the build pipeline host exited without a result (its output is above)"));
         };
         if line.trim().is_empty() {
@@ -685,7 +718,8 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
 
 /// What the build host last did, and when: a line on its stdout (the protocol) or stderr (Bit's status lines, the
 /// tasks' output), or bitx's last answer to it. Bit's runtime can wait forever without a word - importing an env's
-/// objects bit.cloud can't serve (offline), retried - so a host silent for [`idle_timeout`] is stopped.
+/// objects bit.cloud can't serve (offline), retried - so a host silent, and using no CPU ([`CpuLiveness`]), for
+/// [`idle_timeout`] is stopped.
 struct HostActivity {
     at: std::time::Instant,
     /// Bit's last status line (its loader's text: "importing 1 components to load aspects …")
@@ -716,23 +750,56 @@ impl HostActivity {
 
 type Watch = std::sync::Arc<std::sync::Mutex<HostActivity>>;
 
-/// How long the build host may print nothing before it's stopped: `BITX_BUILD_IDLE_TIMEOUT` - minutes, or with a
-/// unit (`90s`, `10m`); `0` waits forever - else 5 minutes.
+/// How long the build host may sit idle - nothing printed, no CPU used by it or the processes it started - before
+/// it's stopped: `BITX_BUILD_IDLE_TIMEOUT` - minutes, or with a unit (`90s`, `10m`); `0` waits forever - else 15
+/// minutes, or 30 where its CPU can't be read (Windows, no `ps`: busy can't be told from idle there).
 fn idle_timeout() -> Option<std::time::Duration> {
-    parse_idle_timeout(std::env::var("BITX_BUILD_IDLE_TIMEOUT").ok().as_deref())
+    parse_idle_timeout(std::env::var("BITX_BUILD_IDLE_TIMEOUT").ok().as_deref(), crate::env_aspects::cpu_liveness())
 }
 
-fn parse_idle_timeout(v: Option<&str>) -> Option<std::time::Duration> {
-    const DEFAULT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(DEFAULT) };
-    let (num, unit) = match v.strip_suffix('s') {
-        Some(n) => (n, 1.0),
-        None => (v.strip_suffix('m').unwrap_or(v), 60.0),
-    };
-    match num.trim().parse::<f64>() {
-        Ok(n) if n <= 0.0 => None,
-        Ok(n) if n.is_finite() => Some(std::time::Duration::from_secs_f64(n * unit)),
-        _ => Some(DEFAULT),
+fn parse_idle_timeout(v: Option<&str>, cpu_readable: bool) -> Option<std::time::Duration> {
+    let default = std::time::Duration::from_secs(if cpu_readable { 15 } else { 30 } * 60);
+    crate::env_aspects::parse_timeout(v, default)
+}
+
+/// The idle watchdog's CPU reading: the CPU time of the build host and every process it started (the workers and
+/// compilers, test runners and bundlers its tasks run), sampled every few seconds. Any CPU used since the last sample
+/// is progress: a build busy on a loaded machine can go many minutes without a word, while a host waiting on a remote
+/// it can't reach uses none.
+struct CpuLiveness {
+    pid: Option<u32>,
+    /// each process's CPU ms at the last sample
+    last: HashMap<u32, u64>,
+    checked: std::time::Instant,
+    every: std::time::Duration,
+}
+
+impl CpuLiveness {
+    fn new(pid: Option<u32>, idle: Option<std::time::Duration>) -> Self {
+        let every = idle.map_or(std::time::Duration::from_secs(5), |i| (i / 3).min(std::time::Duration::from_secs(5)));
+        let last = pid.and_then(crate::env_aspects::tree_cpu_ms).unwrap_or_default();
+        CpuLiveness { pid, last, checked: std::time::Instant::now(), every }
+    }
+
+    /// Whether the processes used CPU since the last sample, sampling them if one is due.
+    fn progressed(&mut self) -> bool {
+        if self.checked.elapsed() < self.every {
+            return false;
+        }
+        self.checked = std::time::Instant::now();
+        match self.pid.and_then(crate::env_aspects::tree_cpu_ms) {
+            Some(now) => self.saw(now),
+            None => false,
+        }
+    }
+
+    /// Whether the sample `now` (CPU ms by pid) shows [`crate::env_aspects::CPU_PROGRESS_MS`] used since the last one,
+    /// which it becomes. A process that's new since counts all its CPU; one that exited, none (its CPU doesn't go
+    /// backwards: a worker ending while another works is still progress).
+    fn saw(&mut self, now: HashMap<u32, u64>) -> bool {
+        let used: u64 = now.iter().map(|(pid, cpu)| cpu.saturating_sub(self.last.get(pid).copied().unwrap_or(0))).sum();
+        self.last = now;
+        used >= crate::env_aspects::CPU_PROGRESS_MS
     }
 }
 
@@ -758,8 +825,9 @@ fn read_lines(out: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Rece
 }
 
 /// The host's next stdout line (None: it exited), waiting as long as it shows it's alive: a [`HostIdle`] error once
-/// it has printed nothing - on stdout or stderr - for `idle` since bitx last heard from it or answered it.
-fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: &Watch, idle: Option<std::time::Duration>) -> Result<Option<String>> {
+/// it has printed nothing - on stdout or stderr - and used no CPU ([`CpuLiveness`]) for `idle` since bitx last heard
+/// from it or answered it.
+fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: &Watch, idle: Option<std::time::Duration>, cpu: &mut CpuLiveness) -> Result<Option<String>> {
     use std::sync::mpsc::RecvTimeoutError;
     // bitx has just sent or handled something: the wait starts now
     activity.lock().unwrap().at = std::time::Instant::now();
@@ -767,12 +835,15 @@ fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: 
         return Ok(rx.recv().ok().transpose()?);
     };
     loop {
+        if cpu.progressed() {
+            activity.lock().unwrap().at = std::time::Instant::now();
+        }
         let quiet = activity.lock().unwrap().at.elapsed();
         if quiet >= idle {
             let a = activity.lock().unwrap();
             return Err(HostIdle { after: idle, status: a.status.clone(), line: a.line.clone() }.into());
         }
-        match rx.recv_timeout(idle - quiet) {
+        match rx.recv_timeout((idle - quiet).min(cpu.every)) {
             Ok(line) => return Ok(Some(line?)),
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => {}
@@ -792,7 +863,7 @@ impl std::fmt::Display for HostIdle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let secs = self.after.as_secs();
         let after = if secs >= 60 && secs % 60 == 0 { format!("{} minute{}", secs / 60, if secs == 60 { "" } else { "s" }) } else { format!("{secs}s") };
-        write!(f, "the build pipeline host printed nothing for {after} and was stopped")?;
+        write!(f, "the build pipeline host printed nothing and used no CPU for {after}, and was stopped")?;
         if let Some(s) = &self.status {
             write!(f, "; Bit was last: {s}")?;
         }
@@ -1078,7 +1149,7 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics"];
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "importsTsExtensions", "versionAtLeast", "entryIsTsSource", "allowTsExtensionSources"];
         let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\n");
         for n in names {
             out.push_str(&host_function(n));
@@ -1292,6 +1363,92 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         assert_eq!(out, "[[1],[0],[1]]");
     }
 
+    /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't
+    /// TypeScript's: a no-op compiler copying sources for Node's type stripping) is dropped: TypeScript stops the
+    /// whole compile on it ("TS5083: Cannot read file"). References to a tsconfig that's there stay.
+    #[test]
+    fn a_reference_to_a_capsule_without_a_tsconfig_is_dropped() {
+        let root = std::env::temp_dir().join(format!("bitx-refs-{}", uuid::Uuid::new_v4().simple()));
+        for d in ["app", "ts-lib", "plain-lib", "esm-lib"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("ts-lib/tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("esm-lib/tsconfig.esm.json"), "{}").unwrap();
+        let refs = |r: &[&str]| r.iter().map(|p| serde_json::json!({ "path": root.join(p).to_string_lossy() })).collect::<Vec<_>>();
+        let config = serde_json::json!({ "compilerOptions": { "composite": true }, "references": refs(&["ts-lib", "plain-lib", "esm-lib/tsconfig.esm.json", "missing/tsconfig.json"]) });
+        std::fs::write(root.join("app/tsconfig.json"), config.to_string()).unwrap();
+        std::fs::write(root.join("ts-lib/tsconfig.build.json"), serde_json::json!({ "references": refs(&["ts-lib"]) }).to_string()).unwrap();
+        let body = format!(
+            "const root = {root:?};\n\
+             const changed = dropMissingReferences(['app', 'ts-lib', 'plain-lib'].map((d) => path.join(root, d)));\n\
+             const app = JSON.parse(fs.readFileSync(path.join(root, 'app/tsconfig.json'), 'utf8'));\n\
+             const rel = (f) => path.relative(root, f).split(path.sep).join('/');\n\
+             console.log(JSON.stringify([changed.map(rel), app.references.map((r) => rel(r.path)), app.compilerOptions]));\n",
+            root = root.to_string_lossy(),
+        );
+        let out = run_host_script("refs", &body);
+        let _ = std::fs::remove_dir_all(&root);
+        let Some(out) = out else { return };
+        assert_eq!(out, r#"[["app/tsconfig.json"],["ts-lib","esm-lib/tsconfig.esm.json"],{"composite":true}]"#);
+    }
+
+    /// A TypeScript compile whose program reads a dependency's TypeScript source importing by `.ts` paths (a package
+    /// for Node's type stripping, not referenced as a project) gets `rewriteRelativeImportExtensions` - from
+    /// TypeScript 5.7, and only where the tsconfig sets neither it nor `allowImportingTsExtensions`; a dependency
+    /// importing by `.js` paths, a referenced one, one TypeScript resolves to declarations (shipped or compiled), or an
+    /// older TypeScript leave the tsconfig as it is.
+    #[test]
+    fn a_dependency_importing_by_ts_paths_gets_the_dependent_rewrite_relative_import_extensions() {
+        let root = std::env::temp_dir().join(format!("bitx-tsext-{}", uuid::Uuid::new_v4().simple()));
+        let write = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        write("dough/src/index.ts", "export type { Dough } from \"./dough.ts\";\nexport { knead } from './knead.ts';\n");
+        write("dough/package.json", r#"{"name":"@s/dough","main":"src/index.ts","exports":"./src/index.ts"}"#);
+        // the same source, but the package resolves to declarations it ships: its source isn't in the program
+        write("typed/src/index.ts", "export { knead } from './knead.ts';\n");
+        write("typed/package.json", r#"{"name":"@s/typed","main":"dist/index.js","exports":{".":{"types":"./dist/index.d.ts","default":"./dist/index.js"}}}"#);
+        write("typed/dist/index.d.ts", "export declare const knead: number;\n");
+        // a compiled entry with its declarations beside it
+        write("built/src/index.ts", "export { knead } from './knead.ts';\n");
+        write("built/package.json", r#"{"name":"@s/built","main":"dist/index.js"}"#);
+        write("built/dist/index.d.ts", "export declare const knead: number;\n");
+        write("money/src/index.ts", "export { add } from './add.js';\n");
+        write("money/package.json", r#"{"name":"@s/money","types":"src/index.ts","main":"src/index.ts"}"#);
+        write("money/dist/index.ts", "export { add } from './add.ts';\n");
+        write("money/types/x.d.ts", "import './y.ts';\n");
+        write("oven/src/index.ts", "import { knead } from '@s/dough';\n");
+        for app in ["menu", "set", "old", "refd", "plain", "decl"] {
+            write(&format!("{app}/src/index.ts", ), "export const a = 1;\n");
+        }
+        let tsconfig = |extra: serde_json::Value| serde_json::json!({ "compilerOptions": extra, "references": [] }).to_string();
+        write("menu/tsconfig.json", &tsconfig(serde_json::json!({ "outDir": "dist" })));
+        write("set/tsconfig.json", &tsconfig(serde_json::json!({ "allowImportingTsExtensions": true, "noEmit": true })));
+        write("old/tsconfig.json", &tsconfig(serde_json::json!({})));
+        write("plain/tsconfig.json", &tsconfig(serde_json::json!({})));
+        write("decl/tsconfig.json", &tsconfig(serde_json::json!({})));
+        write("refd/tsconfig.json", &serde_json::json!({ "compilerOptions": {}, "references": [{ "path": root.join("dough").to_string_lossy() }, { "path": root.join("oven").to_string_lossy() }] }).to_string());
+        let body = format!(
+            "const root = {root:?};\n\
+             const deps = {{ menu: ['oven'], oven: ['dough'], set: ['dough'], old: ['dough'], plain: ['money'], refd: ['oven'], decl: ['typed', 'built'] }};\n\
+             const reaches = (id) => {{ const seen = new Set([id]); const stack = [id]; while (stack.length) for (const d of deps[stack.pop()] || []) if (!seen.has(d)) seen.add(d), stack.push(d); return [...seen]; }};\n\
+             const dirOf = (id) => path.join(root, id);\n\
+             const seeders = (ids) => ids.map((id) => ({{ id, dir: dirOf(id) }}));\n\
+             const changed = allowTsExtensionSources(seeders(['menu', 'set', 'plain', 'refd', 'decl']), reaches, dirOf, '5.9.3');\n\
+             const older = allowTsExtensionSources(seeders(['old']), reaches, dirOf, '5.6.2');\n\
+             const menu = JSON.parse(fs.readFileSync(path.join(root, 'menu/tsconfig.json'), 'utf8')).compilerOptions;\n\
+             const entries = ['dough', 'money', 'typed', 'built'].map((id) => entryIsTsSource(dirOf(id)));\n\
+             console.log(JSON.stringify([changed.map((f) => path.basename(path.dirname(f))), older.length, menu, importsTsExtensions(dirOf('money')), entries]));\n",
+            root = root.to_string_lossy(),
+        );
+        let out = run_host_script("tsext", &body);
+        let _ = std::fs::remove_dir_all(&root);
+        let Some(out) = out else { return };
+        assert_eq!(out, r#"[["menu"],0,{"outDir":"dist","rewriteRelativeImportExtensions":true},false,[true,true,false,false]]"#);
+    }
+
     /// The end of a pipeline in which a task failed or threw says it failed (legacy's builder says "Succeeded"
     /// whatever its tasks did); the next pipeline starts clean.
     #[test]
@@ -1322,12 +1479,54 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
 
     #[test]
     fn idle_timeout_values() {
-        assert_eq!(parse_idle_timeout(None), Some(Duration::from_secs(300)));
-        assert_eq!(parse_idle_timeout(Some("10")), Some(Duration::from_secs(600)));
-        assert_eq!(parse_idle_timeout(Some("90s")), Some(Duration::from_secs(90)));
-        assert_eq!(parse_idle_timeout(Some("2m")), Some(Duration::from_secs(120)));
-        assert_eq!(parse_idle_timeout(Some("0")), None);
-        assert_eq!(parse_idle_timeout(Some("soon")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_idle_timeout(None, true), Some(Duration::from_secs(900)));
+        assert_eq!(parse_idle_timeout(None, false), Some(Duration::from_secs(1800)));
+        assert_eq!(parse_idle_timeout(Some("10"), true), Some(Duration::from_secs(600)));
+        assert_eq!(parse_idle_timeout(Some("90s"), true), Some(Duration::from_secs(90)));
+        assert_eq!(parse_idle_timeout(Some("2m"), true), Some(Duration::from_secs(120)));
+        assert_eq!(parse_idle_timeout(Some("0"), true), None);
+        assert_eq!(parse_idle_timeout(Some("soon"), true), Some(Duration::from_secs(900)));
+    }
+
+    /// CPU used by the host or any process it started is progress - new workers included, exited ones not counted
+    /// against it; a sliver of CPU (the runtime's timers) isn't.
+    #[test]
+    fn cpu_liveness_counts_the_whole_tree() {
+        let mut l = CpuLiveness { pid: None, last: HashMap::from([(1, 1000), (2, 500)]), checked: std::time::Instant::now(), every: Duration::from_secs(5) };
+        // nothing used
+        assert!(!l.saw(HashMap::from([(1, 1000), (2, 500)])));
+        // under the threshold
+        assert!(!l.saw(HashMap::from([(1, 1010), (2, 510)])));
+        // a child working while the host is still
+        assert!(l.saw(HashMap::from([(1, 1010), (2, 900)])));
+        // the child exits, a new worker starts and works
+        assert!(l.saw(HashMap::from([(1, 1010), (3, 200)])));
+        // the worker exits: nothing used since
+        assert!(!l.saw(HashMap::from([(1, 1010)])));
+        // no pid: never progress (a sample can't be taken)
+        assert!(!l.progressed());
+    }
+
+    /// A quiet host busy on the CPU (a long compile or test run printing nothing) isn't stopped, though it's silent
+    /// for well past the idle time; its result comes through.
+    #[test]
+    fn a_quiet_host_using_cpu_is_waited_for() {
+        if !crate::env_aspects::cpu_liveness() {
+            return;
+        }
+        // a busy child of the host: CPU on a process the host started, the host itself asleep
+        let mut child = Command::new("sh")
+            .args(["-c", "yes > /dev/null & p=$!; sleep 4; kill $p; echo done"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let activity = Watch::default();
+        let rx = read_lines(child.stdout.take().unwrap());
+        let idle = Some(Duration::from_millis(1500));
+        let mut cpu = CpuLiveness::new(Some(child.id()), idle);
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
+        let _ = child.wait();
     }
 
     /// A host that says what it's doing, then waits on something that never comes (Bit's runtime importing an env
@@ -1350,14 +1549,15 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         });
         let rx = read_lines(child.stdout.take().unwrap());
         let start = std::time::Instant::now();
-        let e = next_line(&rx, &activity, Some(Duration::from_secs(1))).unwrap_err();
+        let mut cpu = CpuLiveness::new(Some(child.id()), Some(Duration::from_secs(1)));
+        let e = next_line(&rx, &activity, Some(Duration::from_secs(1)), &mut cpu).unwrap_err();
         let _ = child.kill();
         let _ = child.wait();
         assert!(start.elapsed() < Duration::from_secs(10), "stopped after the idle time, not the host's sleep");
         let idle = e.downcast_ref::<HostIdle>().expect("a HostIdle error");
         assert_eq!(idle.status.as_deref(), Some("importing 1 components to load aspects from the workspace"));
         let msg = e.to_string();
-        assert!(msg.contains("printed nothing for 1s") && msg.contains("importing 1 components") && msg.contains("bitx install"), "{msg}");
+        assert!(msg.contains("used no CPU for 1s") && msg.contains("importing 1 components") && msg.contains("bitx install"), "{msg}");
     }
 
     /// Output keeps the host alive (a long task printing as it goes); its lines and its exit come through.
@@ -1379,8 +1579,9 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         });
         let rx = read_lines(child.stdout.take().unwrap());
         let idle = Some(Duration::from_millis(1200));
-        assert_eq!(next_line(&rx, &activity, idle).unwrap().as_deref(), Some("done\n"));
-        assert_eq!(next_line(&rx, &activity, idle).unwrap(), None);
+        let mut cpu = CpuLiveness::new(None, idle);
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap(), None);
         let _ = child.wait();
     }
 }

@@ -195,7 +195,11 @@ fn run_event(st: &Style, opts: &RunOptions, det: &Detected, sum: &mut Summary, g
             sum.status = "no-action";
             sum.set_git(None);
             println!(" {} nothing to do: {reason}", st.dim("·"));
-            note(st, bit_core::cmds!("the explicit steps: {BIT} ci verify (every commit) · {BIT} ci pr (a pull request's lane) · {BIT} ci merge (after a merge)"));
+            // (an event the workflow bitx writes doesn't send - a manual dispatch, a schedule: the steps to run
+            // instead; a pull request's or a branch's event it sends has none to point to)
+            if !(det.name.starts_with("pull_request") || det.name.starts_with("push") || det.name.starts_with("delete")) {
+                note(st, bit_core::cmds!("the explicit steps: {BIT} ci verify (every commit) · {BIT} ci pr (a pull request's lane) · {BIT} ci merge (after a merge)"));
+            }
             Ok(())
         }
     }
@@ -248,7 +252,7 @@ fn update_lane(st: &Style, opts: &RunOptions, det: &Detected, branch: &str, pull
     let message = pull.and_then(|p| p.head_sha.as_deref().and_then(commit_message).or_else(|| Some(p.title.clone()).filter(|t| !t.is_empty())));
     // (a pull request's run only: a push's run touches no change request, not even to read one)
     let recreate_hash = if opts.change_request && !opts.dry_run && pull.is_some() && target.is_some() { archived_lane_hash(st, &lane, pr_action) } else { None };
-    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, mirror: target, recreate_hash, ..PrOptions::default() };
+    let pr_opts = PrOptions { message, lane: Some(lane.to_string()), build: opts.build, strict: false, dry_run: opts.dry_run, keep_lane: true, skip_cleanup: false, skip_tasks: None, json: false, change_request: false, mirror: target, recreate_hash, release_mode: opts.release_mode, pull_title: pull.map(|p| p.title.clone()).filter(|t| !t.trim().is_empty()), ..PrOptions::default() };
     run_pr(st, &pr_opts, sum, guard)?;
     // (nothing snapped - a rerun, a push with nothing new - so no build pipeline ran: verify as without --build)
     if !opts.no_verify && pipeline_verifies(opts) && sum.local_build.is_none() {
@@ -491,24 +495,25 @@ fn close_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) ->
         println!(" {} dry-run: would close the change request of {lane} and archive the lane", st.yellow("◌"));
         return Ok(());
     }
-    sum.phase("change request");
-    section(st, "📝 Change Request");
-    if !opts.change_request {
-        note(st, "change requests are off (--change-request turns them on)");
-    } else if let Some(api) = api(st, sum)? {
-        match api.find_by_lane(&lane.to_string())? {
-            Some(cr) if cr.is_open() => {
-                let closed = api.close(&cr)?;
-                println!(" {} change request #{} closed", st.green("✓"), closed.number);
-                sum.change_request = Some(outcome("closed", &closed, &api));
-            }
-            Some(cr) => {
-                note(st, &format!("change request #{} is already {}", cr.number, cr.status.to_lowercase()));
-                sum.change_request = Some(outcome(&format!("already-{}", cr.status.to_lowercase()), &cr, &api));
-            }
-            None => {
-                note(st, &format!("lane {lane} has no change request"));
-                sum.change_request = Some(CrOutcome::new("none"));
+    // (change requests off: no section for them)
+    if opts.change_request {
+        sum.phase("change request");
+        section(st, "📝 Change Request");
+        if let Some(api) = api(st, sum)? {
+            match api.find_by_lane(&lane.to_string())? {
+                Some(cr) if cr.is_open() => {
+                    let closed = api.close(&cr)?;
+                    println!(" {} change request #{} closed", st.green("✓"), closed.number);
+                    sum.change_request = Some(outcome("closed", &closed, &api));
+                }
+                Some(cr) => {
+                    note(st, &format!("change request #{} is already {}", cr.number, cr.status.to_lowercase()));
+                    sum.change_request = Some(outcome(&format!("already-{}", cr.status.to_lowercase()), &cr, &api));
+                }
+                None => {
+                    note(st, &format!("lane {lane} has no change request"));
+                    sum.change_request = Some(CrOutcome::new("none"));
+                }
             }
         }
     }
@@ -533,7 +538,7 @@ fn delete_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) -
 fn remove_remote_lane(st: &Style, lane: &LaneId) -> Result<()> {
     section(st, "🧹 Lane Cleanup");
     if !remote_has_lane(lane)? {
-        println!(" {} lane '{lane}' isn't on the remote (already removed)", st.dim("·"));
+        println!(" {} lane '{lane}' isn't on the remote: nothing to archive", st.dim("·"));
         return Ok(());
     }
     if !archive_lane(st, lane)? && remote_has_lane(lane)? {

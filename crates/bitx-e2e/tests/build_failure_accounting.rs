@@ -140,7 +140,8 @@ fn a_type_error_another_envs_compile_doesnt_check_fails_the_build_run_after_run(
     h.write("comp2/index.js", "// TYPE_ERROR\nmodule.exports = () => 'comp2';\n");
     let first = build(&h, &[]);
     assert_failed(&first, "error TS2322: Type 'string' is not assignable to type 'number'.");
-    assert!(first.out.contains("comp2/index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
+    // (the env joins the capsule's path with node's `path`: `\` on Windows)
+    assert!(first.out.contains("comp2/index.js(1,1)") || first.out.contains("comp2\\index.js(1,1)"), "the diagnostic names comp2's file:\n{}", first.out);
     // a failed run leaves nothing a later one replays as a success
     let second = build(&h, &[]);
     assert_failed(&second, "error TS2322");
@@ -208,6 +209,9 @@ fn ci_verify_and_ci_pr_build_fail_on_the_compile_failure_and_export_nothing() {
     let verify = h.run("ci verify");
     assert!(!verify.ok, "ci verify passed:\n{}", verify.out);
     assert!(verify.out.contains("error TS2322"), "{}", verify.out);
+    // the error names the workspace's file, not the build's capsule
+    assert!(verify.out.contains("comp2/index.js(1,1): error TS2322"), "{}", verify.out);
+    assert!(!verify.out.lines().any(|l| l.contains("/capsules/") && l.contains("error TS2322")), "{}", verify.out);
 
     let r = h.run("ci pr --build");
     assert!(!r.ok, "ci pr --build passed:\n{}", r.out);

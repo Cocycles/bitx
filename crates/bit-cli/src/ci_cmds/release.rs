@@ -17,8 +17,9 @@
 //! and commit the versions back on every merge - a CI file written before the release pull request keeps that.
 //!
 //! The release pull request's own runs only verify (no lane). GitHub starts no workflow for a push made with the job's
-//! GITHUB_TOKEN: for its checks to run, check the repository out with a token that can (a GitHub App's or a fine-grained
-//! one with contents and pull requests write).
+//! GITHUB_TOKEN (nor GitLab for CI_JOB_TOKEN's): the run that pushes it posts its "bitx" status on its commit
+//! (`post_status`), so a required "bitx" check doesn't block it. For the workflow itself to run on it, check the
+//! repository out with a token that can (a GitHub App's or a fine-grained one with contents and pull requests write).
 
 use anyhow::{anyhow, bail, Result};
 use bit_core::heads::LaneId;
@@ -147,7 +148,7 @@ fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut 
     sum.record_released(&tagged.snapped);
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("tagged {} component{}", tagged.snapped.len(), if tagged.snapped.len() == 1 { "" } else { "s" })), st.dim(&crate::progress_view::duration(t.elapsed())));
     for s in tagged.snapped.iter().take(20) {
-        println!("   {} {}@{}", st.cyan("◆"), s.id, s.tag.as_deref().unwrap_or(&s.hash));
+        println!("   {} {}@{}{}", st.cyan("◆"), s.id, s.tag.as_deref().unwrap_or(&s.hash), if s.removed { st.dim(" (deleted)") } else { String::new() });
     }
     if tagged.snapped.is_empty() {
         return Ok(Default::default());
@@ -168,6 +169,8 @@ struct Planned {
     from: String,
     to: String,
     why: String,
+    /// the version records the component's deletion
+    removed: bool,
 }
 
 /// The release pull request regenerated from the head: `tag --soft` on the release branch, committed, pushed, and
@@ -183,8 +186,12 @@ fn refresh(st: &Style, opts: &super::RunOptions, sum: &mut Summary, release_bran
     if let Some(why) = sum.impact.as_ref().and_then(|i| i.types.as_ref()).and_then(|t| t.api_error.clone()) {
         bail!("API not checked: {why}\n  the release pull request bumps each component by its API change and couldn't work it out: fix the cause, then rerun");
     }
-    let releases: std::collections::HashMap<String, String> = sum.api.iter().map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
-    let pending: Vec<String> = bit_core::status::status(&w)?.components.iter().filter(|c| c.is_new || c.is_modified() || c.snapped_head.is_some()).map(|c| c.id.to_string()).collect();
+    let status = bit_core::status::status(&w)?;
+    // (a deletion is a patch, as a merge on release tags it: its version only records the removal)
+    let deleted: std::collections::HashSet<String> = status.components.iter().filter(|c| c.pending_delete).map(|c| c.id.to_string()).collect();
+    let releases: std::collections::HashMap<String, String> = sum.api.iter().filter(|(id, _)| !deleted.contains(*id)).map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
+    // (a deletion alone is a release too: its next version records the removal)
+    let pending: Vec<String> = status.components.iter().filter(|c| c.is_new || c.is_modified() || c.snapped_head.is_some() || c.pending_delete).map(|c| c.id.to_string()).collect();
     if pending.is_empty() {
         note(st, "nothing to release since the last versions");
         return close_open(st, opts, release_branch, default);
@@ -203,7 +210,7 @@ fn refresh(st: &Style, opts: &super::RunOptions, sum: &mut Summary, release_bran
         Some(b) => git(&["checkout", "-q", "-f", b]),
         None => git(&["checkout", "-q", "-f", "--detach", &head]),
     };
-    let planned = r?;
+    let (planned, release_sha) = r?;
     back?;
     let (title, body) = describe(&planned, sum, default);
     let host = match report::pr_host() {
@@ -228,12 +235,31 @@ fn refresh(st: &Style, opts: &super::RunOptions, sum: &mut Summary, release_bran
         }
     };
     println!(" {} {} {verb}: {title}  {}", st.green("✓"), host.pull_label(n), st.dim(url.as_deref().unwrap_or("")));
+    post_status(st, host.as_ref(), n, &release_sha, &planned, default);
     Ok(())
+}
+
+/// The release pull request's "bitx" status, posted on its commit by the run that pushed it: the host starts no
+/// pipeline for a push made with the job's own token (GitHub's GITHUB_TOKEN, GitLab's CI_JOB_TOKEN), so nothing else
+/// reports one - and with "bitx" a required check, the pull request couldn't be merged. Its commit is the default
+/// branch's head (whose merges passed their own pull requests' checks) with only the versions written: what it
+/// verifies is that they're the versions the release will tag. Merging it builds them (`--build`) and exports.
+fn post_status(st: &Style, host: &dyn super::hosts::PrHost, number: u64, sha: &str, planned: &[Planned], default: &str) {
+    let title = format!("release: {} version(s), ready to merge", planned.len());
+    let summary = format!(
+        "The release {noun}'s commit is `{default}`'s head with only the next versions written (bit.lock and the manifests), each change in it already checked on its own {noun}. Merging it tags and exports these versions: the run on `{default}` builds them first.\n\nPosted by the `bitx ci run` that pushed the branch: the host runs no pipeline for a push made with the job's token.",
+        noun = host.pull_noun()
+    );
+    let post = super::hosts::StatusPost { sha, number: Some(number), conclusion: Some("success"), title: &title, summary: &summary, url: None, annotations: &[] };
+    match host.upsert_status(&post, None) {
+        Ok(_) => println!(" {} {} posted on the release {}'s commit", st.green("✓"), host.status_label(), host.pull_noun()),
+        Err(e) => println!(" {} the release {}'s {} isn't posted ({e:#}): with it required, the {} can't be merged", st.yellow("⚠"), host.pull_noun(), host.status_label(), host.pull_noun()),
+    }
 }
 
 /// On the release branch: the next versions soft-tagged (written in bit.lock and the manifests), committed and
 /// pushed over the branch (CI owns it).
-fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashMap<String, String>, release_branch: &str) -> Result<Vec<Planned>> {
+fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashMap<String, String>, release_branch: &str) -> Result<(Vec<Planned>, String)> {
     let tag_opts = bit_core::snap::TagOpts { soft: true, releases: Some(releases.clone()), ..bit_core::snap::TagOpts::default() };
     let soft = bit_core::snap::tag(w, "release", &[], &tag_opts)?;
     if soft.snapped.is_empty() {
@@ -246,7 +272,14 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
             id: s.id.to_string(),
             from: s.previous_version.clone(),
             to: s.tag.clone().unwrap_or_default(),
-            why: if s.auto { "dependency bumped".into() } else { releases.get(&s.id.to_string()).cloned().unwrap_or_else(|| "patch".into()) },
+            why: if s.removed {
+                "🗑️ deleted".into()
+            } else if s.auto {
+                "dependency bumped".into()
+            } else {
+                releases.get(&s.id.to_string()).cloned().unwrap_or_else(|| "patch".into())
+            },
+            removed: s.removed,
         })
         .collect();
     let mut paths: Vec<String> = soft.manifests.clone();
@@ -267,13 +300,14 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
     };
     git(&["push", "-q", &lease, "origin", &format!("HEAD:refs/heads/{release_branch}")]).map_err(|e| anyhow!("pushing the release branch {release_branch}: {e:#} (the job's token needs contents: write)"))?;
     println!(" {} {}  {}", st.green("✓"), st.bold(&format!("{release_branch}: {}", subject)), st.dim(&format!("{} file(s)", paths.len())));
-    Ok(planned)
+    let sha = git(&["rev-parse", "HEAD"])?;
+    Ok((planned, sha))
 }
 
 fn title(planned: &[Planned]) -> String {
     match planned.len() {
         0 => "release".into(),
-        1..=3 => format!("release: {}", planned.iter().map(|p| format!("{} {}", p.id.rsplit('/').next().unwrap_or(&p.id), p.to)).collect::<Vec<_>>().join(", ")),
+        1..=3 => format!("release: {}", planned.iter().map(|p| format!("{} {}{}", p.id.rsplit('/').next().unwrap_or(&p.id), p.to, if p.removed { " (deleted)" } else { "" })).collect::<Vec<_>>().join(", ")),
         n => format!("release: {n} components"),
     }
 }
@@ -283,8 +317,12 @@ fn describe(planned: &[Planned], sum: &Summary, default: &str) -> (String, Strin
     let mut md = format!("{MARKER}\n### 🚀 Release\n\nMerging this pull request tags and exports these versions (`bitx ci run` on `{default}`):\n\n| component | version | change |\n|---|---|---|\n");
     for p in planned {
         let from = if p.from.is_empty() { "new".to_string() } else { format!("`{}`", p.from) };
-        let api = sum.api.get(&p.id).map(|(_, line)| format!(" · {line}")).unwrap_or_default();
+        // (a deletion's API change is its whole API gone: said as the deletion)
+        let api = sum.api.get(&p.id).filter(|_| !p.removed).map(|(_, line)| format!(" · {line}")).unwrap_or_default();
         md.push_str(&format!("| `{}` | {from} → **`{}`** | {}{api} |\n", p.id, p.to, p.why));
+    }
+    if planned.iter().any(|p| p.removed) {
+        md.push_str("\nA deleted component's version records its deletion: its scope marks it deleted.\n");
     }
     md.push_str(&format!("\n<sub>Regenerated by `bitx ci run` after every merge to `{default}` (edits here are replaced). To pick a version, run `bitx tag --soft <id>@<version>` in a pull request.</sub>\n"));
     (title(planned), md)

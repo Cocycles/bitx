@@ -1069,6 +1069,41 @@ pub fn build_annotations(ws: &crate::workspace::Workspace, tasks: &[crate::local
     out
 }
 
+/// A build's error text with the capsule paths in it workspace-relative (`…/capsules/<hash>/ui.button/button.tsx(3,1)`
+/// → `ui/button/button.tsx(3,1)`): a reader, and a problem matcher reading the log, find the file. A path outside
+/// the workspace and its capsules is left as it is.
+pub fn workspace_paths(ws: &crate::workspace::Workspace, tasks: &[crate::local_build::TaskRun], text: &str) -> String {
+    map_text(text, &build_paths(ws, tasks))
+}
+
+/// `text`'s absolute paths workspace-relative, line by line (each line's indent kept); others left as they are.
+fn map_text(text: &str, paths: &PathMap) -> String {
+    text.lines()
+        .map(|l| {
+            let indent = &l[..l.len() - l.trim_start().len()];
+            let mapped: Vec<String> = l.trim_start().split(' ').map(|w| map_word(w, paths, None).unwrap_or_else(|| w.to_string())).collect();
+            format!("{indent}{}", mapped.join(" "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A word that is (or starts with) an absolute path, the path workspace-relative; None when it isn't one, or isn't
+/// the workspace's.
+fn map_word(w: &str, paths: &PathMap, root: Option<&str>) -> Option<String> {
+    let (lead, rest) = w.split_at(w.find('/')?);
+    // (a path's own word, maybe quoted or in parentheses: not the end of a relative path)
+    if rest.len() < 2 || lead.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let end = rest.find(['(', ':', '\'', '"', ',']).unwrap_or(rest.len());
+    let (p, tail) = rest.split_at(end);
+    if !p.starts_with('/') {
+        return None;
+    }
+    paths.to_workspace(p, root).map(|mapped| format!("{lead}{mapped}{tail}"))
+}
+
 /// `text` with each absolute path in it workspace-relative (or its file name, when it isn't the workspace's).
 fn map_paths(text: &str, paths: &PathMap, root: Option<&str>) -> String {
     text.split(' ')
@@ -1288,6 +1323,16 @@ mod tests {
         let vitest = " FAIL  comp4/comp4.spec.ts > comp4 > works\nAssertionError: expected 1 to be 2\n ❯ comp4/comp4.spec.ts:4:15\n";
         let f = parse_test_failures(vitest);
         assert_eq!((f[0].test.as_deref(), f[0].file.as_deref(), f[0].line, f[0].col), (Some("comp4 › works"), Some("comp4/comp4.spec.ts"), Some(4), Some(15)));
+    }
+
+    #[test]
+    fn build_errors_name_workspace_files_not_capsules() {
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/ui.price-tag"), "shop/ui/price-tag");
+        let text = "Failed task 1: \"compiler:TypescriptCompile\"\ncomponent: acme/ui/price-tag\n/home/runner/cache/capsules/de41/ui.price-tag/price-tag.tsx(16,39): error TS2322: Type 'number'\n  at (/cache/capsules/abc/ui.price-tag/x.ts:3:1)\nsee /etc/passwd and a/b/c";
+        assert_eq!(
+            map_text(text, &m),
+            "Failed task 1: \"compiler:TypescriptCompile\"\ncomponent: acme/ui/price-tag\nshop/ui/price-tag/price-tag.tsx(16,39): error TS2322: Type 'number'\n  at (shop/ui/price-tag/x.ts:3:1)\nsee /etc/passwd and a/b/c"
+        );
     }
 
     #[test]

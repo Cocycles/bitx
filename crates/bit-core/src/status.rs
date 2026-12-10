@@ -316,11 +316,23 @@ pub fn status_derived_deps(ws: &Workspace) -> Result<StatusReport> {
 /// would write a second history from 0.0.1 - and an exported component's entry carries its scope. Writes .bitmap
 /// when it changed; returns whether it did. Not on a lane.
 pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::BitMap, r: &Repository) -> Result<bool> {
+    // manifest mode: a release pull request's soft tags already released, and its deletions (bit.lock isn't committed
+    // back after the release): the released versions are the current ones - else every later change would read the
+    // released ones as changes and snap them again
+    let released = if ws.is_manifest_mode() {
+        let (settled, dropped) = crate::snap::settle_in(bitmap, r);
+        !settled.is_empty() || !dropped.is_empty()
+    } else {
+        false
+    };
     if bitmap.lane_id().is_some() {
-        return Ok(false);
+        if released {
+            ws.write_bitmap(bitmap)?;
+        }
+        return Ok(released);
     }
     {
-        let mut synced = false;
+        let mut synced = released;
         for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()) {
             let id = e.id();
             let model = match ModelComponent::load(r, &id) {
@@ -335,10 +347,19 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
             let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
             let exported = model.value["remotes"].as_array().is_some_and(|a| !a.is_empty());
             let new = e.is_new();
+            // manifest mode: a package added back after its deletion was released - its scope's head records the
+            // deletion: recovered by the next tag (legacy `bit recover`), not left deleted with unchanged files
+            let recovering = new && ws.is_manifest_mode() && crate::import::head_is_deleted(r, &head);
             if let Some(o) = e.value.as_object_mut() {
                 if new {
                     o.insert("version".into(), model.display_version(&head).into());
                     synced = true;
+                }
+                if recovering {
+                    let config = o.entry("config").or_insert_with(|| serde_json::json!({}));
+                    if let Some(c) = config.as_object_mut() {
+                        c.insert("teambit.component/remove".into(), serde_json::json!({ "removed": false }));
+                    }
                 }
                 // exported: the entry carries its scope (export writes it; an older .bitmap may not)
                 if exported && o.get("scope").and_then(|s| s.as_str()).is_none_or(str::is_empty) {
@@ -435,7 +456,13 @@ fn status_with(ws: &Workspace, lock_first: bool, derive_manifest_deps: bool) -> 
         }
     }
     let t0 = std::time::Instant::now();
-    let lap = |what: &str| crate::progress::log(&format!("status: {what} at {} ms", t0.elapsed().as_millis()));
+    // (a quick status's laps are debug lines in the file - an IDE runs it every few seconds; a slow one's are always
+    // logged, and `--log` shows them all on the console as it always did)
+    let lap = |what: &str| {
+        let ms = t0.elapsed().as_millis();
+        let line = format!("status: {what} at {ms} ms");
+        if ms >= 1000 || crate::progress::logs_to_console() { crate::progress::log(&line) } else { crate::progress::debug(&line) }
+    };
     let mut bitmap = ws.bitmap()?;
     // no scope yet is no scope; one that can't be opened (an interrupted commit that can't be recovered) is an error,
     // not every component pending import

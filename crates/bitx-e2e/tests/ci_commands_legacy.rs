@@ -1735,12 +1735,23 @@ fn same_component_both_runners_succeed() {
     assert!(r.b.ok, "runner B output:\n{}", r.b.out);
 }
 
-/// … SAME component … › the loser should rebase its snap onto the winner's head.
+/// … SAME component … › the loser should rebase its snap onto the winner's head. (The runs can also not overlap: the
+/// second fetches the lane after the first exported, and snaps on top of it with nothing to adopt. Either way the
+/// later snap's parent is the earlier one's.)
 #[test]
 fn same_component_loser_rebases() {
     let r = concurrent_same_component();
     let m = "adopting the remote lane and rebasing local snaps";
-    assert!(lower(&r.a.out).contains(m) || lower(&r.b.out).contains(m), "runner A:\n{}\nrunner B:\n{}", r.a.out, r.b.out);
+    if lower(&r.a.out).contains(m) || lower(&r.b.out).contains(m) {
+        return;
+    }
+    let w = imported_lane(&r.h, "feature-concurrent-same-component", "fresh");
+    let log = log_at(&w, &w.ws, &format!("{R}/comp1"));
+    let entry = |m: &str| log.iter().find(|e| e["message"].as_str().is_some_and(|s| s.contains(m))).cloned();
+    let (a, b) = (entry("same-A"), entry("same-B"));
+    let (Some(a), Some(b)) = (a, b) else { panic!("both snaps in the lane's history: {log:?}\nrunner A:\n{}\nrunner B:\n{}", r.a.out, r.b.out) };
+    let on_top = |x: &Value, y: &Value| x["parents"].as_array().is_some_and(|p| p.iter().any(|h| h == &y["hash"]));
+    assert!(on_top(&a, &b) || on_top(&b, &a), "the later snap builds on the earlier one: {log:?}");
 }
 
 /// … SAME component … › after the race … › should preserve BOTH conflicting snaps of comp1 (winner in history, loser

@@ -4,6 +4,7 @@
 pub mod aspects;
 pub mod hoisted;
 pub mod legacy_manifests;
+pub mod host_libc;
 pub mod lifecycle;
 pub mod network;
 pub mod npm_config;
@@ -327,7 +328,13 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     let first = install_once(ws, remote, if force { Force::Repair } else { Force::No }, legacy_roots, frozen, accept_registry_integrity, false)?;
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
-    if (first.envs_unplanned || first.aspects_unplanned) && first.seeded_from.is_none() && !frozen {
+    // (not after a pass that couldn't fetch: the envs it didn't get are still missing, and planning everything again
+    // only asks the failing registry for all of it once more - a failed install took twice as long to say so)
+    let failed = first.fetch_failed || !first.failures.is_empty();
+    if failed && !frozen && (first.envs_unplanned || first.aspects_unplanned || first.seeded_from.is_some()) {
+        crate::progress::log("install: the first pass couldn't fetch everything: no second planning pass");
+    }
+    if (first.envs_unplanned || first.aspects_unplanned) && first.seeded_from.is_none() && !frozen && !failed {
         // (planned for real: the fast path's fingerprint covers manifests and locks, not an env that just arrived;
         // the packages the first pass linked stay - relinking all of them again cost minutes on Windows)
         let mut second = install_once(ws, remote, Force::Replan, legacy_roots, frozen, accept_registry_integrity, false)?;
@@ -346,7 +353,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
         }
         return Ok(second);
     }
-    if first.seeded_from.is_none() || frozen {
+    if first.seeded_from.is_none() || frozen || failed {
         return Ok(first);
     }
     // adopted from pnpm-lock.yaml: its peer choices are pnpm's, which bit.lock's own resolution then
@@ -476,6 +483,8 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     });
     // (the generator's envs are the root's too, as legacy installs them)
     let policy_packages = policy_packages || ws.config()?.is_some_and(|c| !generator_env_packages(ws, &c).is_empty());
+    // (and a .bitmap workspace's root package.json: legacy's root policy)
+    let policy_packages = policy_packages || !root_package_json_policy(ws).is_empty() || !root_package_json_peers(ws).is_empty();
     if comps.is_empty() && !policy_packages {
         report.up_to_date = true;
         lock.node_modules_unchanged();
@@ -502,6 +511,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             // (nodeLinker: switching layouts lays node_modules out again)
             h.push_str(&format!("{}\n{}\n{}\n{}\n", dr["policy"], dr["overrides"], dr["aspectsAsPeers"], dr["nodeLinker"]));
             h.push_str(&format!("{}\n", cfg["teambit.generator/generator"]["envs"]));
+        }
+        // (a .bitmap workspace's root package.json is policy too)
+        for (name, range) in root_package_json_policy(ws) {
+            h.push_str(&format!("root package.json {name}@{range}\n"));
+        }
+        for (name, range) in root_package_json_peers(ws) {
+            h.push_str(&format!("root package.json peer {name}@{range}\n"));
         }
         for c in &comps {
             let graph = c.version.as_ref().and_then(|v| v.value["dependenciesGraphRef"].as_str()).unwrap_or("");
@@ -572,7 +588,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     let prune_due = nm_dir.join(PRUNE_PENDING).exists() && !apps_running(&nm_dir);
     // envs loaded from their roots: a missing env root (a switch brought another env version) is laid out even when
     // nothing else changed
-    let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps);
+    let env_roots_missing = !legacy_roots && roots::env_roots_configured(ws.config()?.as_ref()) && !roots::env_roots_intact(ws, &comps, &status_report);
     if !force.replan() && !prune_due && !env_roots_missing && state["fingerprint"] == fingerprint.as_str() && state["plan"].is_string() && links_intact(&ws.root, &nm_dir, &state) && components_linked_here(&ws.root, &nm_dir, &comps) {
         // core aspects an earlier install left waiting for Bit's runtime: linked now when it's here (never installed)
         if nm_dir.join(crate::ui::runtime::CORE_ASPECTS_PENDING).exists() {
@@ -601,7 +617,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
     for (scope, hashes) in &missing {
-        crate::import::fetch_objects_into(&repo, remote, scope, lane.as_deref(), hashes)?;
+        let t = Instant::now();
+        let n = crate::import::fetch_objects_into(&repo, remote, scope, lane.as_deref(), hashes)?;
+        crate::progress::log(&format!("install: {} dependency graphs fetched from {scope} ({n} objects) in {} ms", hashes.len(), t.elapsed().as_millis()));
     }
     // BITX_INSTALL_NO_GRAPHS=1 (bitx sign): no stored graph - every range resolved now, as legacy's capsule install
     // does (even with its deps-graph feature: a capsule gets today's versions, not the snap's)
@@ -615,6 +633,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             Some((c.id.clone(), obj.json_value().ok()?))
         })
         .collect();
+    crate::progress::log(&format!("install: {} stored dependency graphs loaded", graphs.len()));
     let with_graph: HashSet<&ComponentId> = graphs.iter().map(|(id, _)| id).collect();
     report.components_without_graph =
         comps.iter().filter(|c| c.version.is_some() && !with_graph.contains(&c.id)).map(|c| c.id.clone()).collect();
@@ -1159,7 +1178,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         .chain(env_pkgs.keys().cloned())
         .chain([BIT_RUNTIME.to_string(), "@teambit/harmony".to_string(), "@teambit/legacy".to_string()])
         .collect();
+    let t_aspects = Instant::now();
     let mut aspect_rule = aspect_rule_for(ws, &aspect_detector, &comps, &status_report, &edges, &root_votes, &integrity, &foreign, &root_deps, &aspect_exempt);
+    let (fetched, fetch_failed) = aspect_detector.fetch_stats();
+    crate::progress::log(&format!("install: aspects read: {fetched} packages fetched to read ({fetch_failed} failed) in {} ms", t_aspects.elapsed().as_millis()));
     {
         let applied = aspects::apply(&aspect_rule, &mut edges, &mut root_votes, &mut graphs, &mut cache_pkgs, &mut cache_roots);
         lock_changed |= applied.lock_changed;
@@ -1215,7 +1237,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         store_package_dir(&regs, &detector_downloader, store, name, version, recorded.as_deref())
     };
     let env_dir: Option<&dyn Fn(&str, &str) -> Option<PathBuf>> = if plan_only || lockfile_only { None } else { Some(&env_store_dir) };
+    let t_envs = Instant::now();
     let (env_peers, envs_unplanned) = env_peers_to_root(ws, &status_report, &comps, &ws_packages, &root_deps, env_dir);
+    crate::progress::log(&format!("install: envs' peers read in {} ms{}", t_envs.elapsed().as_millis(), if envs_unplanned { " (an env not in the store yet)" } else { "" }));
     report.envs_unplanned = envs_unplanned;
     let peers_new: Vec<(String, String)> = env_peers.into_iter().filter(|(n, _)| !root_wanted.iter().any(|(w, _)| w == n)).collect();
     // an env peer the root has at another version only because a component's peer range resolved it (to the newest it
@@ -1233,11 +1257,17 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             root_votes.remove(name);
         }
     }
+    let env_peer_names: HashSet<String> = peers_new.iter().map(|(n, _)| n.clone()).collect();
     root_wanted.extend(peers_new);
     root_wanted.extend(root_deps.iter().map(|(n, r)| (n.clone(), r.clone())));
     // (a component's own config pin is its own: on a first install, with no root version yet, it's resolved next to
     // the policy's, for that component's node_modules)
     let config_pins: HashSet<(String, String)> = own_ranges(&status_report, &comps, &ws_packages, &root_deps).into_iter().map(|(_, n, raw, _)| (n, raw)).collect();
+    // (a declared range that an exact version is outside of)
+    let excludes = |declared: &str, version: &str| match (range::Range::parse(declared), crate::semver::Semver::parse(version)) {
+        (Some(r), Some(v)) => !r.satisfies(&v),
+        _ => false,
+    };
     for (name, range) in &root_wanted {
         if root_votes.contains_key(name) {
             continue;
@@ -1245,6 +1275,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // the policy's range, over a version components want (legacy: the policy sets it for all)
         match wanted.iter_mut().find(|(n, _)| n == name) {
             Some(w) if w.1 != *range && config_pins.contains(&(name.clone(), w.1.clone())) => {
+                own_extras.insert((name.clone(), w.1.clone()));
+                wanted.push((name.clone(), range.clone()));
+            }
+            // an env's peer version the components' own declared range doesn't allow (react-env's react 19.2.4, a
+            // component now declaring ^19.3.0): the components' range is resolved too, and the peer plan takes the one
+            // version every constraint allows (19.3.1: the component's range and the env's supportedRange) - as pnpm
+            // resolves a specifier again when its lockfile's version no longer satisfies it. Replacing it with the
+            // env's version kept the old one, reported as a peer conflict
+            Some(w) if w.1 != *range && env_peer_names.contains(name) && excludes(&w.1, range) => {
                 own_extras.insert((name.clone(), w.1.clone()));
                 wanted.push((name.clone(), range.clone()));
             }
@@ -1748,11 +1787,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // how many components each env speaks for: when envs disagree, the ones most of the workspace uses win
         let mut env_users: HashMap<(String, String), usize> = HashMap::new();
         for c in &comps {
-            if let Some(v) = &c.version {
-                if let Some(e) = env_with_version(v).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))) {
-                    *env_users.entry(e.clone()).or_default() += 1;
-                    envs.insert(e);
-                }
+            // (the env as configured now: a component moved to another env version brings that version's policy)
+            let st = status_report.components.iter().find(|st| st.id == c.id);
+            let e = c.version.as_ref().and_then(|_| configured_env(c, st)).map(|(env, ver)| (env, ver.unwrap_or_default()));
+            if let Some(e) = e {
+                *env_users.entry(e.clone()).or_default() += 1;
+                envs.insert(e);
             }
         }
         let mut weights: HashMap<String, usize> = HashMap::new();
@@ -1818,16 +1858,26 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             }
         }
         // workspace pins (dependency-resolver policy) win
+        // (a .bitmap workspace's root package.json wins over workspace.jsonc's for what it names, as legacy's merged
+        // policy)
+        let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(&ws.root);
         if let Some(cfg) = ws.config()? {
             let policy = &cfg["teambit.dependencies/dependency-resolver"]["policy"];
             for key in ["peerDependencies", "dependencies", "devDependencies"] {
                 for (name, range) in policy[key].as_object().into_iter().flatten() {
-                    if peer_names.contains(name) {
+                    if peer_names.contains(name) && !pj_deps.contains_key(name) && !pj_peers.contains_key(name) {
                         if let Some(r) = range.as_str().or(range["version"].as_str()) {
                             constraints.entry(name.clone()).or_default().push(("workspace.jsonc".into(), r.to_string()));
                         }
                     }
                 }
+            }
+        }
+        let pj_peers_names: HashSet<String> = pj_peers.keys().cloned().collect();
+        for (name, r) in pj_peers.into_iter().chain(pj_deps.into_iter().filter(|(n, _)| !pj_peers_names.contains(n))) {
+            if peer_names.contains(&name) {
+                // (the workspace's own pin, as workspace.jsonc's: the root's version)
+                constraints.entry(name).or_default().push(("workspace.jsonc".into(), r));
             }
         }
         peer_names.retain(|n| !ws_packages.contains_key(n) && !aspect_rule.is_aspect(n));
@@ -2703,9 +2753,22 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // ...recorded with the install for what installs the components apart (the build's capsules root, which tells them
     // from links an older install left; pnpm mode: pnpm's layout decides the root, none recorded)
     let components_roots: Option<BTreeSet<&str>> = (!pnpm_mode).then(|| planned_roots.iter().copied().filter(|n| !undeclared_types(n)).collect());
-    if same_layout && !pnpm_lock_stale && !pnpm_lock_due {
+    // the version each root link is planned at: a root added or moved among packages the graph already has (a policy or
+    // root package.json entry that's already a transitive dependency) leaves the nodes - and the plan's hash - as they
+    // were, but not its links. Recorded with the install; an install recorded before it has its roots checked on disk
+    let root_nodes: BTreeMap<String, String> = root_votes.iter().filter(|(name, _)| planned_roots.contains(name.as_str())).filter_map(|(name, votes)| Some((name.clone(), top_vote(votes)?.0.clone()))).collect();
+    let roots_same = match state["rootNodes"].as_object() {
+        Some(recorded) => recorded.len() == root_nodes.len() && root_nodes.iter().all(|(name, node)| recorded.get(name).and_then(Value::as_str) == Some(node.as_str())),
+        None => planned_roots.iter().all(|name| fs::symlink_metadata(nm.join(name)).is_ok()),
+    };
+    let root_nodes_json = json!(root_nodes);
+    let state_with_roots = |mut v: Value| {
+        v["rootNodes"] = root_nodes_json.clone();
+        v
+    };
+    if same_layout && roots_same && !pnpm_lock_stale && !pnpm_lock_due {
         // same layout: record the fingerprint so the next run takes the fast path
-        fs::write(&state_path, serde_json::to_string_pretty(&install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots))?)?;
+        fs::write(&state_path, serde_json::to_string_pretty(&state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, false)?, &components_roots)))?)?;
         report.up_to_date = true;
         report.components_linked = comps.len();
         return Ok(report);
@@ -2874,7 +2937,13 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // downloads that failed below HTTP (connections cut, refused, timed out): once more, a few at a time - a
         // proxy or firewall that drops connections under load lets fewer through
         let cut: HashSet<String> = failed.iter().filter(|(_, e)| registry::connection_level(e)).map(|(id, _)| id.clone()).collect();
-        if !cut.is_empty() {
+        // (not when nothing came at all: a registry that's down for every package isn't up for a slower pass either -
+        // it only waited out the timeouts once more)
+        let any_came = failed.len() < all.len();
+        if !cut.is_empty() && !any_came {
+            crate::progress::log(&format!("install: no download succeeded ({} failed below HTTP): no slower second pass", cut.len()));
+        }
+        if !cut.is_empty() && any_came {
             regs.reset_cut_off_hosts();
             let again: Vec<&((String, String), String)> = to_fetch.iter().filter(|((n, v), _)| cut.contains(&format!("{n}@{v}"))).collect();
             let slow = rayon::ThreadPoolBuilder::new().num_threads(4.min(regs.network().tarball_concurrency())).build()?;
@@ -2892,6 +2961,15 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         report.packages_downloaded = to_fetch.len().saturating_sub(download_failures);
         report.bytes_downloaded = bytes.into_inner();
         report.fetch_ms = t1.elapsed().as_millis();
+        crate::progress::log(&format!(
+            "install: downloaded and extracted {} of {} packages ({} bytes, {} failed, {} from the store) in {} ms",
+            report.packages_downloaded,
+            to_fetch.len(),
+            report.bytes_downloaded,
+            download_failures,
+            report.packages_cached,
+            report.fetch_ms
+        ));
         // versions the registry doesn't have (404: a private package of another registry, an unpublished version) -
         // a version a component's dependency graph pins as much as one resolved from a range: reported as packages
         // the registry couldn't resolve, the rest installed without them. Anything else (network, integrity) still
@@ -3529,7 +3607,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 scripts::isolated_location(&pnpm, n)
             }
         };
-        match scripts::run(&nm, &policy, &nodes, &edges, &location) {
+        let t_scripts = Instant::now();
+        let ran = scripts::run(&nm, &policy, &nodes, &edges, &location);
+        crate::progress::log(&format!(
+            "install: dependency install scripts: {} in {} ms",
+            match &ran { Ok(r) => format!("{} built, {} not allowed", r.built.len(), r.ignored.len() + r.warned.len()), Err(e) => format!("failed: {e:#}") },
+            t_scripts.elapsed().as_millis()
+        ));
+        match ran {
             Ok(r) => {
                 report.scripts_built = r.built;
                 report.scripts_ignored = r.ignored;
@@ -3539,6 +3624,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
     }
     report.link_ms = t2.elapsed().as_millis();
+    crate::progress::log(&format!("install: linked in {} ms", report.link_ms));
     // the installed graph, for `bitx why`: packages and their dependencies, what each component uses
     // directly, the root versions, and the workspace's peers
     {
@@ -3680,7 +3766,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     }
     // (nor after packages that didn't resolve: the next install plans again, and resolves them again)
     if report.failures.is_empty() && report.unresolved.is_empty() {
-        fs::write(&state_path, serde_json::to_string_pretty(&install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots))?)?;
+        fs::write(&state_path, serde_json::to_string_pretty(&state_with_roots(install_state(&ws.root, &nm, &plan_hash, &nodes, fingerprint_now(&report, dirs_relinked)?, &components_roots)))?)?;
     }
     Ok(report)
 }
@@ -3692,8 +3778,21 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
     let mut inp = Inputs::default();
     let cfg = ws.config()?.unwrap_or(Value::Null);
     let dr = &cfg["teambit.dependencies/dependency-resolver"];
+    // a .bitmap workspace's root package.json first, over workspace.jsonc's per package and lifecycle (legacy's
+    // mergeWorkspacePolices: its entries come before the config's, and the first one is kept); workspace components
+    // aren't packages
+    let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(&ws.root);
+    for (deps, lifecycle) in [(&pj_deps, "runtime"), (&pj_peers, "peer")] {
+        for (name, version) in deps.iter().filter(|(n, _)| !ws_packages.contains_key(*n)) {
+            inp.root_policy.push((name.clone(), version.clone(), lifecycle.to_string()));
+        }
+    }
     for (key, lifecycle) in [("dependencies", "runtime"), ("devDependencies", "dev"), ("peerDependencies", "peer")] {
         for (name, v) in dr["policy"][key].as_object().into_iter().flatten() {
+            let from_package_json = if lifecycle == "peer" { pj_peers.contains_key(name) } else { pj_deps.contains_key(name) };
+            if from_package_json {
+                continue;
+            }
             let version = v.as_str().map(String::from).or_else(|| v["version"].as_str().map(String::from)).unwrap_or_default();
             inp.root_policy.push((name.clone(), version, lifecycle.to_string()));
         }
@@ -3706,16 +3805,7 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
     for c in comps.iter().filter(|c| c.root_dir != ".") {
         let Some(st) = status_report.components.iter().find(|st| st.id == c.id) else { continue };
         // the component's env as configured now (its version from the stored one when the config names none)
-        let stored = c.version.as_ref().and_then(env_with_version);
-        let (env, ver) = match st.issues.env.as_deref() {
-            Some(e) => {
-                let (id, ver) = ComponentId::parse_scoped(e);
-                let id = id.to_string();
-                let ver = ver.or_else(|| stored.as_ref().filter(|(s, _)| *s == id).map(|(_, v)| v.clone()));
-                (id, ver)
-            }
-            None => stored.map(|(e, v)| (e, Some(v))).unwrap_or_else(|| ("teambit.harmony/node".to_string(), None)),
-        };
+        let (env, ver) = configured_env(c, Some(st)).unwrap_or_else(|| ("teambit.harmony/node".to_string(), None));
         let env_key = match &ver {
             Some(v) => format!("{env}@{v}"),
             None => env.clone(),
@@ -4045,6 +4135,7 @@ fn write_lock_if_changed(root: &Path, packages: Value) -> Result<bool> {
         return Ok(false);
     }
     crate::workspace::manifest::write_packages(root, &packages)?;
+    crate::progress::log(&format!("install: bit.lock written ({} packages)", packages["resolved"].as_object().map_or(0, |m| m.len())));
     Ok(true)
 }
 
@@ -4075,7 +4166,19 @@ pub fn swap_lock_for_lane(root: &Path, from: &str, to: &str) -> Result<bool> {
         restored = true;
     }
     if key(to).exists() {
-        fs::copy(key(to), &lock)?;
+        // the packages install resolved on that lane; the components' versions are the ones the switch just wrote
+        // (manifest mode keeps them in bit.lock too): never the copy's, saved before that lane's last snaps
+        // (manifest mode only, and only when both copies read: a .bitmap workspace, or a bit.lock that doesn't
+        // parse - conflict markers - gets the saved copy as before)
+        let manifest = !root.join(crate::workspace::BITMAP).exists();
+        let current = if manifest { crate::workspace::manifest::read_lock_value(root).ok() } else { None };
+        let saved = fs::read_to_string(key(to)).ok().and_then(|s| crate::workspace::jsonc::parse(&s.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).ok());
+        match (current.filter(|c| c["components"].is_object()), saved) {
+            (Some(_), Some(saved)) => crate::workspace::manifest::write_packages(root, &saved["packages"])?,
+            _ => {
+                fs::copy(key(to), &lock)?;
+            }
+        }
         restored = true;
     }
     Ok(restored)
@@ -4154,6 +4257,12 @@ fn manifest_aliases(
 /// `string-width-cjs`, string-width 4): one of them is an npm alias, named before anything is planned by name - else
 /// the plan keeps one of the two (each dependent links one package per name). From the package's manifest: the store's
 /// copy, else the registry's.
+///
+/// Only two different versions count (peer variants of one version - `x@1(react@17)` and `x@1(react@18)` - are never
+/// an alias), and the registry is asked for the packages the store lacks all at once, each name once: asked one at a
+/// time, a registry that answers slowly - or not at all, four timeouts per package - kept an install in "loading
+/// dependency graphs" for over an hour with nothing in the log. One request each: the lookup is a refinement (a
+/// package it can't read is planned without its aliases, as before).
 fn duplicate_name_aliases(
     edges: &BTreeMap<String, BTreeSet<String>>,
     integrity: &BTreeMap<String, String>,
@@ -4161,34 +4270,65 @@ fn duplicate_name_aliases(
     store: Option<&Store>,
     aliases: &mut HashMap<(String, String), String>,
 ) {
-    let dl = Downloader::new();
+    let t0 = Instant::now();
     let mut done: HashSet<&str> = HashSet::new();
+    // (package base id, its dependencies) to read a manifest for
+    let mut candidates: Vec<(&str, &BTreeSet<String>)> = Vec::new();
     for (id, deps) in edges {
         let base = peers::split_node_id(id).0;
-        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut versions: HashMap<String, HashSet<String>> = HashMap::new();
         for d in deps {
-            if let Some((n, _)) = parse_node_id(d) {
-                *names.entry(n).or_default() += 1;
+            if let Some((n, v)) = parse_node_id(peers::split_node_id(d).0) {
+                versions.entry(n).or_default().insert(v);
             }
         }
-        if !names.values().any(|n| *n > 1) || !done.insert(base) {
+        if !versions.values().any(|v| v.len() > 1) || !done.insert(base) {
             continue;
         }
         if deps.iter().any(|d| aliases.contains_key(&(base.to_string(), peers::split_node_id(d).0.to_string()))) {
             continue;
         }
-        let Some((name, ver)) = parse_node_id(base) else { continue };
-        let from_store = store
+        candidates.push((base, deps));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let from_store = |base: &str| {
+        store
             .zip(integrity.get(base))
             .filter(|(st, i)| st.has(i))
             .and_then(|(st, i)| st.path_for(i).ok())
             .and_then(|d| fs::read(d.join("package.json")).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        let manifest = from_store.or_else(|| dl.metadata(regs, &name, false).ok().map(|m| m["versions"][&ver].clone()).filter(|m| m.is_object()));
-        if let Some(m) = manifest {
-            aliases_from_manifest(base, deps, &m, aliases);
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    };
+    let mut manifests: Vec<(&str, &BTreeSet<String>, Option<Value>)> = candidates.iter().map(|(base, deps)| (*base, *deps, from_store(base))).collect();
+    let names: BTreeSet<String> = manifests.iter().filter(|(_, _, m)| m.is_none()).filter_map(|(base, _, _)| parse_node_id(base).map(|(n, _)| n)).collect();
+    let mut failed = 0;
+    if !names.is_empty() {
+        let dl = Downloader::new();
+        let fetched: HashMap<String, Value> = match rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build() {
+            Ok(pool) => pool.install(|| names.par_iter().filter_map(|n| dl.metadata_tries(regs, n, false, 1).ok().map(|m| (n.clone(), m))).collect()),
+            Err(_) => HashMap::new(),
+        };
+        failed = names.len() - fetched.len();
+        for (base, _, m) in manifests.iter_mut().filter(|(_, _, m)| m.is_none()) {
+            if let Some((n, v)) = parse_node_id(base) {
+                *m = fetched.get(&n).map(|meta| meta["versions"][&v].clone()).filter(|m| m.is_object());
+            }
         }
     }
+    for (base, deps, m) in &manifests {
+        if let Some(m) = m {
+            aliases_from_manifest(base, deps, m, aliases);
+        }
+    }
+    crate::progress::log(&format!(
+        "install: npm aliases: {} packages depend on two versions of one name, {} manifests from the registry ({} failed) in {} ms",
+        candidates.len(),
+        names.len(),
+        failed,
+        t0.elapsed().as_millis()
+    ));
 }
 
 /// The npm aliases `manifest` declares, for the dependencies of `base` among `deps`: (base, dependency) → alias. A
@@ -4473,6 +4613,8 @@ impl InstallLock {
         let path = nm.join(".bitx-install.lock");
         let started = Instant::now();
         let mut said = false;
+        // (the wait in the log: the holder, every 30 s)
+        let mut waiter: Option<crate::diag::lock::Waiter> = None;
         loop {
             // (as it is once the install this one waited for is done)
             let mtime = NodeModulesMtime::capture(nm);
@@ -4480,6 +4622,9 @@ impl InstallLock {
                 Ok(mut f) => {
                     use std::io::Write;
                     let _ = write!(f, "{}", std::process::id());
+                    if let Some(w) = waiter {
+                        w.acquired();
+                    }
                     return Ok(Self { path, mtime, unchanged: false });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -4495,7 +4640,11 @@ impl InstallLock {
                         eprintln!("bitx: waiting for another {BIT} install in this workspace (pid {})…", owner.unwrap_or(0));
                         said = true;
                     }
+                    waiter.get_or_insert_with(|| crate::diag::lock::Waiter::new("the workspace's install lock", &path)).waiting(owner);
                     if started.elapsed().as_secs() > 15 * 60 {
+                        if let Some(w) = waiter.take() {
+                            w.gave_up("15 minutes");
+                        }
                         return Err(anyhow::anyhow!("another {BIT} install (pid {}) has held this workspace for 15 minutes", owner.unwrap_or(0)));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -4718,6 +4867,9 @@ pub(crate) enum OwnLayout<'a> {
 }
 
 fn link_own_version(ws_root: &Path, nm: &Path, forced_harmony: bool, c: &WsComponent, name: &str, node: &str, layout: &OwnLayout) -> Result<bool> {
+    if is_root_dir(c) {
+        return Ok(false);
+    }
     let dir = ws_root.join(&c.root_dir);
     let at = dir.join("node_modules").join(name);
     let target = match layout {
@@ -4870,11 +5022,23 @@ fn installed_version_at(dir: &Path) -> Option<String> {
     fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["version"].as_str().map(String::from))
 }
 
+/// The component at the workspace's root (a single-package repo's app, kept as a component when a second one is
+/// created): it has no folder of its own - its node_modules is the workspace's, whose links are the root's (the root
+/// package.json's versions). No own-version rule links or unlinks there: an unlink would take the root's own link
+/// (react, next) away.
+fn is_root_dir(c: &WsComponent) -> bool {
+    let d = c.root_dir.to_string();
+    d.is_empty() || d == "."
+}
+
 /// A component's own version of `name` unlinked (the root's is its version now): from its package's `node_modules`,
 /// and from its dir's when it's a link into the virtual store (bitx's, or an earlier pnpm install's) - or, in the
 /// hoisted layout, a copy it placed there goes with the record of them (OWN_COPIES, after linking). Whether the dir's
 /// went.
 fn unlink_own_version(ws_root: &Path, nm: &Path, c: &WsComponent, name: &str, layout: &OwnLayout) -> bool {
+    if is_root_dir(c) {
+        return false;
+    }
     crate::platform::remove_link(&nm.join(&c.package_name).join("node_modules").join(name));
     let at = ws_root.join(&c.root_dir).join("node_modules").join(name);
     // (hoisted: a copy this install placed earlier, by another rule, goes now - out of the placed ones, so the record
@@ -5543,6 +5707,24 @@ fn uses_bit_framework(env: &str) -> bool {
     !matches!(bare, "teambit.harmony/node" | "teambit.react/react")
 }
 
+/// A component's env as the workspace configures it now (`scope/name`, its version when known): status's - .bitmap's
+/// config, variants, component.json over the stored Version's, as legacy loads it (`bitx env set x env@1.0.0` before a
+/// snap is that version) - its version from the stored Version when the config names that env without one; the stored
+/// Version's env when status has none. A component on another version of an env than the rest has its own env root
+/// and its own peer policy by this, as legacy loads and installs each env version a component uses.
+fn configured_env(c: &WsComponent, st: Option<&crate::status::ComponentStatus>) -> Option<(String, Option<String>)> {
+    let stored = c.version.as_ref().and_then(env_with_version);
+    match st.and_then(|st| st.issues.env.as_deref()) {
+        Some(e) => {
+            let (id, ver) = ComponentId::parse_scoped(e);
+            let id = id.to_string();
+            let ver = ver.filter(|v| !v.is_empty()).or_else(|| stored.filter(|(s, _)| *s == id).map(|(_, v)| v));
+            Some((id, ver))
+        }
+        None => stored.map(|(e, v)| (e, Some(v))),
+    }
+}
+
 /// The component's env as (`scope/name`, version), from the envs aspect data and the env's extension entry.
 pub fn env_with_version(v: &Version) -> Option<(String, String)> {
     let env = v.env()?.split('@').next()?.to_string();
@@ -5554,9 +5736,9 @@ pub fn env_with_version(v: &Version) -> Option<(String, String)> {
 /// What needs resolving: each component's declared packages (name, range) that nothing installed
 /// provides, and imports with no version anywhere (`latest`; also returned per component dir, to record).
 #[allow(clippy::type_complexity)]
-/// Dependencies of the workspace itself: workspace.jsonc's dependency-resolver policy, and in manifest
-/// mode the root package.json (tools like typescript or eslint). Components and workspace links aren't
-/// packages to install.
+/// Dependencies of the workspace itself: workspace.jsonc's dependency-resolver policy and the root package.json
+/// (in a .bitmap workspace as legacy's root policy, [`root_package_json_policy`]; in manifest mode the repo's tools,
+/// like typescript or eslint). Components and workspace links aren't packages to install.
 fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponent>) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     if let Some(cfg) = ws.config()? {
@@ -5573,6 +5755,12 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
             }
         }
     }
+    // a .bitmap workspace's root package.json is policy too, over workspace.jsonc's (legacy's root policy)
+    for (name, range) in root_package_json_policy(ws) {
+        if !ws_packages.contains_key(&name) {
+            out.insert(name, range);
+        }
+    }
     if ws.is_manifest_mode() {
         if let Some(pj) = fs::read_to_string(ws.root.join("package.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
             for key in ["dependencies", "devDependencies", "optionalDependencies"] {
@@ -5587,6 +5775,18 @@ fn workspace_root_deps(ws: &Workspace, ws_packages: &HashMap<String, &WsComponen
         }
     }
     Ok(out)
+}
+
+/// A .bitmap workspace's root package.json dependencies, as legacy's root policy has them
+/// ([`crate::workspace::root_package_json_policy`]): installed at the root whether a component imports them or not,
+/// as legacy's install does.
+pub(crate) fn root_package_json_policy(ws: &Workspace) -> BTreeMap<String, String> {
+    crate::workspace::root_package_json_policy(&ws.root).0
+}
+
+/// [`root_package_json_policy`]'s peerDependencies (legacy's root peer policy).
+fn root_package_json_peers(ws: &Workspace) -> BTreeMap<String, String> {
+    crate::workspace::root_package_json_policy(&ws.root).1
 }
 
 /// The packages of the envs workspace.jsonc configures for the generator (`teambit.generator/generator.envs`) and
@@ -5818,7 +6018,8 @@ fn platform_supported(p: &Value) -> bool {
         other => other,
     };
     let libc = if os == "linux" {
-        if Path::new("/lib/ld-musl-x86_64.so.1").exists() || Path::new("/lib/ld-musl-aarch64.so.1").exists() { "musl" } else { "glibc" }
+        // (the libc the host's Node runs on, never a file's presence: see `host_libc`)
+        host_libc::host()
     } else {
         ""
     };

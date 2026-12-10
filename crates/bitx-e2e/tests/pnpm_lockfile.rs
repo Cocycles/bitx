@@ -608,7 +608,15 @@ fn a_packages_own_version_brings_its_own_bin() {
     h.bit("init --manifest");
     h.bit("install");
     let bin_version = |rel: &str| -> Option<String> {
-        let real = std::fs::canonicalize(h.ws.join(rel)).ok()?;
+        let bin = h.ws.join(rel);
+        // (Windows: a shim running its script - `exec node "$(dirname "$0")/<script>"` -, not a link to it)
+        let script = if cfg!(windows) {
+            let text = std::fs::read_to_string(&bin).ok()?;
+            bin.parent()?.join(text.split("$(dirname \"$0\")/").nth(1)?.split('"').next()?)
+        } else {
+            bin
+        };
+        let real = std::fs::canonicalize(script).ok()?;
         let pj = real.parent()?.join("package.json");
         Some(serde_json::from_str::<Value>(&std::fs::read_to_string(pj).ok()?).ok()?["version"].as_str()?.to_string())
     };
@@ -655,4 +663,33 @@ fn a_packages_own_peer_version_reaches_what_peers_on_it() {
     assert_eq!(host_seen_by("a", "pl-peer-any"), "2.0.0", "the root's stays against the root's host");
     let out = h.bit("install");
     assert!(out.contains("up to date"), "{out}");
+}
+
+/// A single-package app with a second package created next to it: the root package is still a component, and its
+/// node_modules is the workspace's - its own dependencies stay linked there (they were unlinked as if they were a
+/// component's own versions: a Next.js app lost react when a React component was added)
+#[test]
+fn the_root_package_keeps_its_links_when_a_second_package_is_added() {
+    let h = Helper::new();
+    let (url, _) = mock_registry(&h);
+    h.remove(".bitmap");
+    h.remove("workspace.jsonc");
+    h.write(".npmrc", &format!("registry={url}/\n"));
+    h.write("package.json", &json!({ "name": "app", "version": "1.0.0", "private": true, "main": "index.js", "scripts": { "build": "node index.js" }, "dependencies": { "pl-major": "1.0.0" } }).to_string());
+    h.write("index.js", "module.exports = require('pl-major');\n");
+    h.bit("init --manifest");
+    h.bit("install");
+    // a second package, wanting the other major
+    h.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    h.write("packages/b/package.json", &json!({ "name": "@acme/b", "version": "1.0.0", "main": "index.js", "dependencies": { "pl-major": "^2.0.0" } }).to_string());
+    h.write("packages/b/index.js", "module.exports = require('pl-major');\n");
+    let out = h.bit("install");
+    let status = h.bit("status");
+    assert!(status.contains("app"), "the root package is still a component: {status}");
+    let version_from = |dir: &str| -> String {
+        let o = std::process::Command::new("node").current_dir(h.ws.join(dir)).args(["-p", "require('pl-major/package.json').version"]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    assert_eq!(version_from("."), "1.0.0", "the root's own version, linked at the root: {out}");
+    assert!(!status.contains("not installed"), "{status}");
 }

@@ -145,7 +145,10 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
             .map(|(_, groups)| {
                 let (node, script, root, cache, default_types, default_declarations, default_paths, forced_paths, salt, bit_ts) = (node.clone(), script.clone(), ws.root.clone(), cache.clone(), default_types.clone(), default_declarations.clone(), default_paths.clone(), forced_paths.clone(), salt.clone(), bit_ts.clone());
                 s.spawn(move || -> Result<Value> {
-                    let mut child = crate::env_host::node_command(node).arg(&script).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting node")?;
+                    let mut cmd = crate::env_host::node_command(node);
+                    cmd.arg(&script).current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+                    let mut child = crate::diag::proc::spawn(&mut cmd).context("starting node")?;
+                    let tracked = crate::diag::proc::track(&cmd, child.id());
                     let projects: Vec<String> = groups.iter().map(|g| g["project"].as_str().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_else(|| "default".into())).collect();
                     child.stdin.take().expect("stdin").write_all(json!({ "root": root, "cacheDir": cache, "groups": groups, "defaultTypes": default_types, "defaultDeclarations": default_declarations, "defaultPaths": default_paths, "forcedPaths": forced_paths, "salt": salt, "bitTsDir": bit_ts }).to_string().as_bytes())?;
                     // stdout (the result) drains on its own thread while stderr carries the worker's progress
@@ -175,6 +178,7 @@ pub fn check(ws: &Workspace, ids: &[ComponentId]) -> Result<CheckReport> {
                         }
                     }
                     let status = child.wait()?;
+                    tracked.finish_output(&status, err.as_bytes());
                     let out = reader.join().map_err(|_| anyhow!("reading check-types output"))??;
                     if !status.success() {
                         let first = err.lines().find(|l| l.contains("Error")).unwrap_or_else(|| err.lines().next().unwrap_or("")).to_string();
