@@ -52,6 +52,7 @@ pub fn install(options: InstallOptions) -> engine_error::Result<String> {
 /// the same `State` / `Install` construction. The mode selects the
 /// fresh-resolve (`install`) versus frozen rebuild path, and carries the
 /// per-mode payload the engine needs.
+#[allow(dead_code)] // Rebuild and PeerIssues: engine modes not wired to a command yet
 enum EngineMode {
     /// Plain install, with the out-slot for `returnListOfDepsRequiringBuild`
     /// when the embedder asked for the list.

@@ -3684,7 +3684,7 @@ impl Cli {
                     }
                     None => args,
                 };
-                let opts = crate::remote_cmds::TestOptions { json, summary, env };
+                let opts = crate::remote_cmds::TestOptions { summary, env };
                 if json {
                     crate::remote_cmds::test_json(&args, unmodified || all, junit.as_deref(), &opts)
                 } else {
