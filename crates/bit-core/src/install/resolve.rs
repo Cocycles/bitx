@@ -326,6 +326,10 @@ pub fn resolve(
                 } else {
                     let entry = meta["versions"][&version].clone();
                     let integrity = integrity_of(&entry).ok_or_else(|| anyhow!("{id} has no dist integrity"))?;
+                    // (its tarball is downloaded from where the packument says, as pnpm does)
+                    if let Some(t) = entry["dist"]["tarball"].as_str() {
+                        regs.remember_tarball(&name, &version, t);
+                    }
                     chosen.entry(name.clone()).or_default().push(version.clone());
                     created_by.insert(id.clone(), parent.clone());
                     add_package(&mut res, &mut queue, &mut peer_requests, overrides, &name, version, integrity, entry);

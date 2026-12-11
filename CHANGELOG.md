@@ -28,6 +28,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
+  instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
+  or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
+  failed request plus a metadata request for every package, and failed when `dist.tarball` was on another host. It
+  now makes one tarball request per package. A version bit.lock or a dependency graph records only by integrity tries
+  the standard path first, then the packument's `dist.tarball` on any failure (not just a 404, and whatever its host).
+  bit.lock (and pnpm-lock.yaml in pnpm mode) records tarball URLs that aren't at the standard path, as pnpm does.
+  Credentials go only to a URL configured for them or on the registry's own host, never to another host.
+
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has and the ones its

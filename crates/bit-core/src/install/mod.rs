@@ -782,6 +782,19 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for (id, p) in cached["resolved"].as_object().into_iter().flatten() {
         cache_pkgs.insert(id.clone(), p.clone());
     }
+    // tarballs recorded where the registry's standard path isn't theirs (pnpm leaves standard ones out): downloaded
+    // from there - the stored graphs' `resolution.tarball`, then bit.lock's `tarball`
+    let recorded_tarballs = graphs
+        .iter()
+        .flat_map(|(_, g)| g["packages"].as_object().into_iter().flatten().map(|(id, p)| (id, &p["resolution"]["tarball"])))
+        .chain(cache_pkgs.iter().map(|(id, p)| (id, &p["tarball"])));
+    for (id, t) in recorded_tarballs {
+        if let (Some((name, version)), Some(t)) = (parse_node_id(peers::split_node_id(id).0), t.as_str()) {
+            if !remote::is_remote_version(&version) {
+                regs.remember_tarball(&name, &version, t);
+            }
+        }
+    }
     // `--force`: a recorded package missing a dependency its manifest declares (a lock an earlier install wrote
     // when that dependency didn't resolve) isn't reused - it's resolved again, its dependency with it
     let mut cached = cached;
@@ -1430,6 +1443,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // (a package missing a dependency that didn't resolve isn't recorded: the next install resolves it again)
         for p in r.packages.values().filter(|p| !r.incomplete.contains(&p.id)) {
             let mut v = json!({ "integrity": p.integrity, "deps": p.deps, "hasBin": p.has_bin });
+            if let Some(t) = regs.tarball_to_record(&p.name, &p.version) {
+                v["tarball"] = t.into();
+            }
             // (a tarball's or a repository's: its own version, which its id doesn't say)
             if remote::is_remote_version(&p.version) {
                 v["version"] = p.meta["version"].clone();
@@ -1560,6 +1576,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                     aliases.insert((p.id.clone(), target.clone()), alias.clone());
                 }
                 let mut v = json!({ "integrity": p.integrity, "deps": p.deps, "hasBin": p.has_bin });
+                if let Some(t) = regs.tarball_to_record(&p.name, &p.version) {
+                    v["tarball"] = t.into();
+                }
                 record_peers(&mut v, &p.meta);
                 if !p.aliases.is_empty() {
                     v["aliases"] = json!(p.aliases);
