@@ -202,7 +202,7 @@ impl Layout<'_> {
             }
             roots.insert(dir, root);
         }
-        for app in crate::apps::list(self.ws)?.apps {
+        for app in crate::apps::legacy_apps(self.ws)? {
             let Some(c) = self.comps.iter().find(|c| c.id == app.id) else { continue };
             let dir = app.id.to_string().replace('/', "_");
             if roots.contains_key(&dir) {
@@ -353,8 +353,7 @@ pub(super) fn hint(l: &Layout) -> Result<Option<String>> {
     if !l.comps.iter().any(|c| !l.peers_of(c).is_empty()) {
         return Ok(None);
     }
-    let apps: Vec<(&WsComponent, BTreeSet<String>, BTreeMap<String, String>)> = crate::apps::list(l.ws)?
-        .apps
+    let apps: Vec<(&WsComponent, BTreeSet<String>, BTreeMap<String, String>)> = crate::apps::legacy_apps(l.ws)?
         .iter()
         .filter_map(|a| l.comps.iter().find(|c| c.id == a.id))
         .map(|c| (c, l.closure(c), l.declared(c)))

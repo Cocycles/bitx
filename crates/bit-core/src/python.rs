@@ -205,31 +205,16 @@ pub fn git_version_overrides(version: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The projects of a repository with no workspace: every tracked `pyproject.toml` with a project table (git's list;
-/// a walk where there's no git), relative to `root` - none under tests, fixtures, templates or generated folders.
+/// none where there's no git), relative to `root` - none under tests, fixtures, templates or generated folders.
 pub fn independent_projects(root: &Path) -> Vec<String> {
     let skip = |rel: &str| {
         rel.split('/').any(|seg| matches!(seg, "tests" | "test" | "testing" | "fixtures" | "testdata" | "test_data" | "templates" | "template" | "node_modules" | "site-packages") || seg.starts_with('.') || seg.contains("{{") || generated_dir(seg))
     };
     let files: Vec<String> = match Command::new("git").args(["ls-files", "-z", "--", "*pyproject.toml", "pyproject.toml"]).current_dir(root).output() {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).split('\0').filter(|f| !f.is_empty()).map(String::from).collect(),
-        _ => {
-            let mut out = Vec::new();
-            let mut stack = vec![root.to_path_buf()];
-            while let Some(d) = stack.pop() {
-                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                    let p = e.path();
-                    let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-                    if e.file_type().is_ok_and(|t| t.is_dir()) {
-                        if !skip(&rel) {
-                            stack.push(p);
-                        }
-                    } else if e.file_name() == PYPROJECT {
-                        out.push(rel);
-                    }
-                }
-            }
-            out
-        }
+        // no git: none. The projects of a repository are git's list; outside one (a command run in /tmp or a home
+        // folder) a walk for pyproject.toml files read the whole tree, minutes before anything ran
+        _ => return Vec::new(),
     };
     let mut dirs: Vec<String> = files
         .iter()
@@ -1431,6 +1416,21 @@ wheels = [{ url = "https://files.pythonhosted.org/b.whl", hash = "sha256:bbbb", 
         assert_eq!(independent_projects(&d), vec!["libs/core", "libs/partners/openai"]);
         assert_eq!(lock_root(&d, &d.join("libs/core")), d.join("libs/core"));
         assert_eq!(lock_root(&d, &d.join("libs/partners/openai")), d);
+    }
+
+    /// without git, no tree is walked for projects: a folder outside any repository (/tmp, a home folder) isn't read
+    /// to its bottom
+    #[test]
+    fn independent_projects_need_git() {
+        let d = tmp();
+        let proj = |rel: &str| {
+            std::fs::create_dir_all(d.join(rel)).unwrap();
+            std::fs::write(d.join(rel).join(PYPROJECT), "[project]\nname = \"p\"\nversion = \"1.0.0\"\n").unwrap();
+        };
+        proj("libs/partners/openai");
+        proj("a/b/c/d/e/f/g/deep");
+        assert!(!d.ancestors().any(|a| a.join(".git").exists()));
+        assert!(independent_projects(&d).is_empty());
     }
 
     /// the ignore rules above a project that apply anywhere below (dagster's root ignores `tags`), not anchored ones
