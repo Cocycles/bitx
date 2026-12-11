@@ -50,6 +50,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Release-PR mode: a component first released through the release pull request is now settled. bit.lock records it
+  as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
+  skip or refuse it. Now the settle records its released version and its scope, as for the other released
+  components. Deleting it afterwards is detected and released through the next release pull request like any other
+  exported component's deletion.
+- In a fresh clone after a release pull request's release, `bitx status` and `bitx install` showed the released soft
+  tags as modified, even as breaking, until `bitx import` ran. This also showed in every CI run's status before its
+  import. Both now fetch the released versions and settle bit.lock as the import does. An unreleased soft tag isn't
+  looked up again until bit.lock's soft tags change.
+- Release-PR mode: after a release that deleted a component, main's bit.lock kept the entry (with its version and
+  soft tag) for a directory that no longer exists. The release pull request's commit now drops it, and the run on
+  the default branch finds the deletion in the parent commit's bit.lock to release it.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a

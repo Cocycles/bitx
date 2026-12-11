@@ -105,18 +105,45 @@ pub fn fetch_pending_objects() {
         })
         .map(|(id, v)| format!("{id}@{v}"))
         .collect();
+    // and its soft tags (a release pull request's, new packages' too) whose exact version the scope doesn't have:
+    // released since, they're the current versions - settled as the CI import settles them, so status shows them, not
+    // changes since the previous ones. An unreleased one isn't asked again until bit.lock's soft tags change (a pull,
+    // a new soft tag): status runs often
+    let soft: Vec<String> = lock
+        .values()
+        .filter_map(|c| Some((c["id"].as_str()?, c["nextVersion"]["version"].as_str().filter(|v| bit_core::semver::Semver::parse(v).is_some())?)))
+        .filter(|(id, v)| {
+            let cid = bit_core::models::ComponentId::parse_scoped(id).0;
+            !cid.scope.is_empty() && !have(&cid, v)
+        })
+        .map(|(id, v)| format!("{id}@{v}"))
+        .collect();
+    let asked = ws.scope_path.join("cache").join("nbit").join("soft-tags-asked");
+    let key = soft.join("\n");
+    let ask_soft = !soft.is_empty() && !bit_core::read_only::on() && (!wanted.is_empty() || std::fs::read_to_string(&asked).ok().as_deref() != Some(key.as_str()));
     let wanted: Vec<String> = if cloud_off {
         let remote = Remote::new();
         wanted.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
     } else {
         wanted
     };
-    if wanted.is_empty() {
-        return;
-    }
     let st = Style::detect();
-    eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
-    let _ = import_quiet(wanted);
+    if !wanted.is_empty() {
+        eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
+        let _ = import_quiet(wanted);
+    }
+    if ask_soft {
+        bit_core::progress::log(&format!("looking up whether bit.lock's soft tags are released: {}", soft.join(", ")));
+        if let Ok(settled) = bit_core::snap::settle_soft_tags(&ws, Some(&Remote::new())) {
+            if !settled.is_empty() {
+                eprintln!(" {} {}", st.dim("·"), st.dim(&format!("{} soft tag(s) already released: bit.lock settled at {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", "))));
+            }
+        }
+        if let Some(dir) = asked.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&asked, &key);
+    }
 }
 
 /// Legacy's install imports first: its importer's pre-install hook runs `importCurrentObjects` - `bit import` with no
@@ -322,6 +349,15 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     } else {
         ids
     };
+    // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first release)
+    // settled first, as CI's import settles them - the components are at those versions, exported, before the import
+    // reads the workspace (a new package's would otherwise be skipped, and asked for by id, refused as never exported)
+    if ws.is_manifest_mode() {
+        let settled = bit_core::snap::settle_soft_tags(&ws, Some(&remote))?;
+        if !settled.is_empty() {
+            println!(" {} {}", st.green("✓"), st.bold(&format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", "))));
+        }
+    }
     let prog = crate::progress_view::Progress::start("import");
     let opts = ImportOptions { path, objects_only: objects, include_deprecated, override_local, write_to_empty_dir, track_only, save_in_lane, merge, missing: Some(Default::default()), ..Default::default() };
     let imported = do_import(&ws, &remote, &ids, &opts);

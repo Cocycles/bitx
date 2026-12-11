@@ -291,17 +291,27 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
 /// Returns the settled (component, version) and the deletions left out.
 pub(crate) fn settle_in(bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>) {
     let mut settled = Vec::new();
-    for e in bitmap.entries.iter_mut().filter(|e| !e.is_new()) {
+    // (a new package's too: its first release came through the release pull request - it's exported now, in its
+    // default scope)
+    for e in bitmap.entries.iter_mut() {
         let Some(next) = e.next_version().and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from) else { continue };
         let id = e.id();
+        if id.scope.is_empty() {
+            continue;
+        }
         // (the Version too: a version the workspace is on must be loadable - else it'd read as pending import)
         let released = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.tags().into_iter().find(|(t, _)| *t == next).map(|(_, h)| h)).is_some_and(|h| repo.has(&h));
         if !released {
             continue;
         }
+        let new = e.is_new();
         e.value["version"] = next.clone().into();
         if let Some(o) = e.value.as_object_mut() {
             o.shift_remove("nextVersion");
+            if new {
+                o.insert("scope".into(), id.scope.clone().into());
+                o.shift_remove("defaultScope");
+            }
         }
         settled.push((id, next));
     }
@@ -388,8 +398,18 @@ pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) 
     if !ws.is_manifest_mode() {
         return Ok(Vec::new());
     }
+    // (new packages' too - a first release through the release pull request - and bit.lock's soft tags of new
+    // packages deleted since, which the workspace leaves out until their scope says they were released)
     let soft = |ws: &Workspace| -> Result<Vec<(ComponentId, String)>> {
-        Ok(ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty()).filter_map(|e| Some((e.id(), e.next_version()?["version"].as_str().filter(|v| Semver::parse(v).is_some())?.to_string()))).collect())
+        let exact = |n: Option<&serde_json::Value>| n.and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from);
+        let mut out: Vec<(ComponentId, String)> = ws.bitmap()?.entries.iter().filter(|e| !e.id().scope.is_empty()).filter_map(|e| Some((e.id(), exact(e.next_version())?))).collect();
+        for l in crate::workspace::manifest::read_lock(&ws.root)?.values() {
+            let Some((id, v)) = l["id"].as_str().map(|i| ComponentId::parse_scoped(i).0).filter(|i| !i.scope.is_empty()).zip(exact(l.get("nextVersion"))) else { continue };
+            if !out.iter().any(|(i, _)| *i == id) {
+                out.push((id, v));
+            }
+        }
+        Ok(out)
     };
     // what the local scope has of the soft tag's version: (the model has the tag, its Version object is local)
     let local = |repo: &Repository, id: &ComponentId, v: &str| -> (bool, bool) {

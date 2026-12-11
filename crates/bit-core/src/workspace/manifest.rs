@@ -1043,6 +1043,65 @@ pub fn write_packages(root: &Path, packages: &Value) -> Result<()> {
     Ok(())
 }
 
+/// bit.lock's text as JSON (its comment lines left out).
+fn parse_lock_text(src: &str) -> Result<Value> {
+    super::jsonc::parse(&src.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).context("parsing bit.lock")
+}
+
+/// The entries of the components `ids` (scoped ids) taken out of bit.lock; returns their paths. The release pull
+/// request's commit: a deletion it releases leaves bit.lock with it, so main doesn't keep an entry for a directory
+/// that's gone ([`restore_released_deletions`] finds it again for the release).
+pub fn drop_lock_entries(root: &Path, ids: &HashSet<String>) -> Result<Vec<String>> {
+    let v = read_lock_value(root)?;
+    let Some(mut components) = v["components"].as_object().cloned() else { return Ok(Vec::new()) };
+    let dropped: Vec<String> = components.iter().filter(|(_, l)| l["id"].as_str().is_some_and(|i| ids.contains(i))).map(|(p, _)| p.clone()).collect();
+    if dropped.is_empty() {
+        return Ok(dropped);
+    }
+    for p in &dropped {
+        components.shift_remove(p);
+    }
+    fs::write(root.join(LOCK), render_lock(Some(&components), Some(&v["packages"]))?)?;
+    Ok(dropped)
+}
+
+/// Release-PR mode, on the default branch: the deletions the head's commit released by taking them out of bit.lock
+/// ([`drop_lock_entries`]) - entries of `parent_lock` (bit.lock as the first parent has it) that bit.lock no longer
+/// has, whose directory is gone - put back in bit.lock (the working copy, not committed) with the soft tag the release
+/// pull request planned: a deletion is a patch of the version it was on. The release's tag then records the deletions
+/// and takes them out again; one already released is settled and left out (`snap::settle_in`). Returns their ids.
+pub fn restore_released_deletions(root: &Path, parent_lock: &str) -> Result<Vec<String>> {
+    let parent = parse_lock_text(parent_lock)?;
+    let Some(before) = parent["components"].as_object() else { return Ok(Vec::new()) };
+    let v = read_lock_value(root)?;
+    let mut components = v["components"].as_object().cloned().unwrap_or_default();
+    let ids: HashSet<&str> = components.values().filter_map(|l| l["id"].as_str()).collect();
+    let mut restored: Vec<(String, Value)> = Vec::new();
+    for (path, l) in before {
+        let Some(id) = l["id"].as_str() else { continue };
+        if components.contains_key(path) || ids.contains(id) || path == crate::workspace::files::WORKSPACE_ROOT_DIR || l["packageRoot"] == true || root.join(path).exists() {
+            continue;
+        }
+        // (the version it's on: bit.lock's, or a first release's soft tag - main's bit.lock isn't committed back)
+        let base = l["version"].as_str().filter(|v| !v.is_empty()).or_else(|| l["nextVersion"]["version"].as_str());
+        let Some(next) = base.and_then(crate::semver::Semver::parse).and_then(|s| s.inc("patch", None)) else { continue };
+        let mut e = l.clone();
+        let Some(o) = e.as_object_mut() else { continue };
+        o.insert("version".into(), json!(base));
+        o.insert("exported".into(), json!(true));
+        o.insert("nextVersion".into(), json!({ "version": next.to_string(), "message": "release" }));
+        restored.push((path.clone(), e));
+    }
+    if restored.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out: Vec<String> = restored.iter().filter_map(|(_, l)| l["id"].as_str().map(String::from)).collect();
+    components.extend(restored);
+    components.sort_keys();
+    fs::write(root.join(LOCK), render_lock(Some(&components), Some(&v["packages"]))?)?;
+    Ok(out)
+}
+
 /// The lock text: components pretty-printed, packages one entry per line (readable diffs, easy merges).
 fn render_lock(components: Option<&Map<String, Value>>, packages: Option<&Value>) -> Result<String> {
     // 2: packages record npm aliases (version 1 locks didn't, see install's migration)
@@ -1248,6 +1307,30 @@ fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     Some(BitMapEntry { key: name.to_string(), value: Value::Object(value) })
 }
 
+/// A new package's bit.lock entry (no version) whose soft tag a release pull request released - its exact version is
+/// in the local scope - as the exported entry at that version: what it is since that release, though bit.lock (not
+/// committed back) still says new. Deleted after it, it's then a deletion of a released component, not a new
+/// package removed.
+fn first_released(scope_path: &Path, l: &Value) -> Option<Value> {
+    if l["version"].as_str().is_some_and(|v| !v.is_empty()) || l["exported"].as_bool() == Some(true) {
+        return None;
+    }
+    let next = l["nextVersion"]["version"].as_str().filter(|v| crate::semver::Semver::parse(v).is_some())?;
+    let id = crate::models::ComponentId::parse_scoped(l["id"].as_str()?).0;
+    if id.scope.is_empty() {
+        return None;
+    }
+    let repo = crate::repo::Repository::open(scope_path).ok()?;
+    let model = crate::models::ModelComponent::load(&repo, &id).ok().flatten()?;
+    model.tags().into_iter().find(|(t, _)| t == next).filter(|(_, h)| repo.has(h))?;
+    let mut out = l.clone();
+    let o = out.as_object_mut()?;
+    o.insert("version".into(), json!(next));
+    o.insert("exported".into(), json!(true));
+    o.shift_remove("nextVersion");
+    Some(out)
+}
+
 /// The recovery a package back in the repo gets when the version it's on records its deletion (deleted on a lane,
 /// then restored; legacy `bit recover`): the next snap or tag records `removed: false`.
 fn recovered_config() -> Value {
@@ -1327,7 +1410,8 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     for (path, l) in &lock {
         if absent.contains(path) {
             if gone.get(path) == Some(&super::gone::Gone::Deleted) {
-                if let Some(e) = deleted_entry(path, l, on_lane) {
+                let first_release = first_released(scope_path, l);
+                if let Some(e) = deleted_entry(path, first_release.as_ref().unwrap_or(l), on_lane) {
                     entries.insert(path.clone(), e);
                 }
             }

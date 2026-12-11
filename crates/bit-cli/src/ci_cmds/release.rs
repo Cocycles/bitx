@@ -85,6 +85,21 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     *guard = Some(Rollback::capture(&w)?);
     let guard = guard.as_mut().expect("captured above");
 
+    // the deletions the release pull request's commit released by taking them out of bit.lock (main keeps no entry
+    // for a directory that's gone): back with their planned versions, for the tag below to record them
+    if !opts.dry_run {
+        let root = w.root.to_string_lossy().to_string();
+        let parent_lock = || git(&["-C", &root, "show", "HEAD^1:./bit.lock"]);
+        // (a shallow checkout: the parent fetched)
+        let parent = parent_lock().or_else(|_| git(&["-C", &root, "fetch", "-q", "--deepen=1", "origin"]).and_then(|_| parent_lock()));
+        if let Ok(parent) = parent {
+            let restored = bit_core::workspace::manifest::restore_released_deletions(&w.root, &parent)?;
+            if !restored.is_empty() {
+                bit_core::progress::log(&format!("ci: deletions the release commit took out of bit.lock: {}", restored.join(", ")));
+            }
+        }
+    }
+
     sum.phase("import");
     import_current_objects()?;
     let w = ws()?;
@@ -282,6 +297,12 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
             removed: s.removed,
         })
         .collect();
+    // a deletion's entry out of bit.lock: merged, main keeps none for the directory that's gone (the run on the
+    // default branch finds it in the parent's bit.lock to release it)
+    let removed: std::collections::HashSet<String> = soft.snapped.iter().filter(|s| s.removed).map(|s| s.id.to_string()).collect();
+    if !removed.is_empty() {
+        bit_core::workspace::manifest::drop_lock_entries(&w.root, &removed)?;
+    }
     let mut paths: Vec<String> = soft.manifests.clone();
     for f in [bit_core::workspace::manifest::LOCK, bit_core::workspace::BITMAP] {
         if w.root.join(f).exists() {
