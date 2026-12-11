@@ -553,8 +553,12 @@ fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
     });
     snap(&h, "comp1 --unmodified");
     let answer = if runtime {
-        let cache = h.root.join("home/.bitx/env-data").join(format!("{}_my-env_0.0.1_.v4.json", R));
-        serde_json::from_str(&fs::read_to_string(&cache).unwrap_or_else(|e| panic!("Bit's runtime didn't answer for my-env ({e}): {}", cache.display()))).unwrap()
+        // (the workspace env's answer, keyed by its version and its build)
+        let dir = h.root.join("home/.bitx/env-data");
+        let prefix = format!("{}_my-env_0.0.1_", R);
+        let cache = fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix) && n.to_string_lossy().ends_with(".v4.json")));
+        let cache = cache.unwrap_or_else(|| panic!("Bit's runtime didn't answer for my-env: no {prefix}*.v4.json in {}", dir.display()));
+        serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap()
     } else {
         Value::Null
     };

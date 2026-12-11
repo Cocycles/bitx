@@ -109,6 +109,7 @@ mod export_harmony_legacy;
 mod export_import;
 mod export_legacy;
 mod export_size;
+mod extended_workspace_env;
 mod extensions_config_diff_legacy;
 mod extensions_config_legacy;
 mod fork_legacy;
