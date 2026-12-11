@@ -4,7 +4,7 @@
 //! ran shows it: the app `bitx run` starts in Bit's runtime and what that app forks, a package-script app's
 //! scripts, and a package's test script under `bitx test`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::PathBuf;

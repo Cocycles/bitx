@@ -3,7 +3,7 @@
 //! passing it; a base's namespace-qualified type arguments aren't type parameters; an implicit constructor isn't
 //! removed; and a read of a member whose type changed is reviewed.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;

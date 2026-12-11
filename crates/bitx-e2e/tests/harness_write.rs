@@ -1,7 +1,7 @@
 //! The harness's own guard: a case's stand-in files never land outside its directory, even when bitx linked the
 //! path to a package in the user's real ~/.bitx (a runtime's or the store's).
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::fs;

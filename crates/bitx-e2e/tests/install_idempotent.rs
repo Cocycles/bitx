@@ -13,7 +13,7 @@
 //!
 //! And the hidden hoist (`node_modules/.pnpm/node_modules`) keeps no link to a node the plan no longer has.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::collections::BTreeMap;

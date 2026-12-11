@@ -13,7 +13,7 @@
 //! legacy sets `buildStatus: skipped` on removed components whatever the build flag (version-maker.ts
 //! `addBuildStatus`), so the assertion stands.
 
-mod common;
+use crate::common;
 
 use common::*;
 

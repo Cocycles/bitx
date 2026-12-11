@@ -6,7 +6,7 @@
 //! commands aren't in any released Bit since (they live in Bit Cloud's CLI), so these assert legacy's semantics read
 //! from its source instead of running it. JavaScript builds run with `--partial` (the preview isn't native yet).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

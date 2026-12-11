@@ -927,13 +927,13 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
         println!("{}", serde_json::to_string_pretty(&out)?);
         let errors = out["lintResults"]["totalErrorCount"].as_u64().unwrap_or(0) + out["lintResults"]["totalFatalErrorCount"].as_u64().unwrap_or(0);
         if errors > 0 {
-            std::process::exit(1);
+            bit_core::diag::exit(1);
         }
     } else if json_out {
         // legacy's `bit format --json`; with --check, exit code 1 when a file isn't formatted
         println!("{}", serde_json::to_string_pretty(&format_json(&ws, &r)?)?);
         if !r.errors.is_empty() || (check && r.results.iter().any(|c| !c.unformatted.is_empty())) {
-            std::process::exit(1);
+            bit_core::diag::exit(1);
         }
     } else if lint {
         // a component whose env's build pipeline has no lint task: legacy's `bit lint` reports it all the same, but a
@@ -1017,11 +1017,11 @@ pub fn defender(lint: bool, pattern: Option<&str>, changed: bool, fix: bool, fix
         }
     }
     if !r.unsupported.is_empty() {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     let failed = !r.errors.is_empty() || if lint { r.results.iter().any(|c| c.errors > 0) } else { check && r.results.iter().any(|c| !c.unformatted.is_empty()) };
     if failed {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
@@ -1136,7 +1136,7 @@ pub fn check_types(pattern: Option<&str>, unmodified: bool, strict: bool, json_o
         }
     }
     if strict && !r.diagnostics.is_empty() {
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }

@@ -18,7 +18,7 @@
 //!   scope `my-scope`) connected to the remote.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

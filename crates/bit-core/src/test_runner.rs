@@ -216,9 +216,9 @@ pub fn script_path(root: &Path, dir: &Path) -> Result<std::ffi::OsString> {
 /// A tester's run: streamed to the terminal, or kept for `run_captured`.
 pub(crate) fn exec(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
     if CAPTURE.with(|c| c.borrow().is_none()) {
-        return cmd.status();
+        return crate::diag::proc::status(cmd);
     }
-    let out = cmd.stdin(std::process::Stdio::null()).output()?;
+    let out = crate::diag::proc::output(cmd)?;
     CAPTURE.with(|c| {
         if let Some(buf) = c.borrow_mut().as_mut() {
             buf.push_str(&String::from_utf8_lossy(&out.stdout));
@@ -239,6 +239,7 @@ pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Re
 /// Run one group, its output streamed. `Ok(true)` when every test passed. With `results`, a tester that can
 /// report per-file results (Jest) writes them there as JSON (an array of [`FileResult`]).
 pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool> {
+    crate::progress::mark(format!("test: {} ({} components)", group.label, group.components.len()));
     // (only the env's testers need Node: a Python-only workspace may not have it)
     let node = || crate::env_host::node_binary().ok_or_else(|| anyhow!("node isn't installed ({BIT} test runs the env's tester with it)"));
     let status = match &group.runner {

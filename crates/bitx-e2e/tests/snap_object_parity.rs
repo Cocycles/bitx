@@ -19,7 +19,7 @@
 //!   runtime), placed where legacy places it - after the dev files, before the compositions on a new component, appended
 //!   to a Version an older bitx made without it, and given to a new component whose sibling's Version lacks it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -405,7 +405,7 @@ fn env_with_package_json(runtime: bool) -> Helper {
     h.bit("install");
     if !runtime {
         let nm = h.ws.join("node_modules");
-        let _ = fs::remove_file(nm.join("@teambit/bit"));
+        unlink(&nm.join("@teambit/bit"));
         let _ = fs::remove_file(nm.join(".bitx-core-aspects-pending"));
     }
     h
@@ -537,7 +537,7 @@ fn comp1_on_full_env(runtime: bool) -> (Value, Value, Value) {
     h.bit("install");
     if !runtime {
         let nm = h.ws.join("node_modules");
-        let _ = fs::remove_file(nm.join("@teambit/bit"));
+        unlink(&nm.join("@teambit/bit"));
         let _ = fs::remove_file(nm.join(".bitx-core-aspects-pending"));
     }
     snap(&h, "comp1");

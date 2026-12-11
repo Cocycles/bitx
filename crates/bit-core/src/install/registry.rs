@@ -111,6 +111,11 @@ impl Registries {
             None => (npm_registry(), "npm's default".to_string(), false),
         };
         let scoped_full = npm.scoped_registries();
+        // (a registry's own path may hold a token - Gemfury's - so the log never shows it)
+        crate::diag::redact::register_registry(&default);
+        for (r, _) in scoped_full.values() {
+            crate::diag::redact::register_registry(r);
+        }
         Registries {
             default,
             default_source,
@@ -166,15 +171,17 @@ impl Registries {
         &self.network.settings
     }
 
-    /// The host of `url` cut a run of connections and never answered this install: not asked again.
+    /// The host of `url` cut a run of connections and never answered this install - or answered earlier and then
+    /// failed a long run in a row (it stopped answering mid-install): not asked again.
     pub fn host_cut_off(&self, url: &str) -> Option<u32> {
         let host = super::npm_config::host_of(url)?;
         let hosts = self.hosts.lock().unwrap();
         let (failed, answered) = *hosts.get(&host)?;
-        (answered == 0 && failed >= HOST_CUT_OFF_AFTER).then_some(failed)
+        (failed >= if answered == 0 { HOST_CUT_OFF_AFTER } else { HOST_STALLED_AFTER }).then_some(failed)
     }
 
-    /// Record how a request to `url` ended: answered (any HTTP status), or failed below HTTP (`connection_failed`).
+    /// Record how a request to `url` ended: answered, or failed in a way that says the host is down (`connection_failed`:
+    /// below HTTP, or a gateway error - [`host_down`]).
     pub fn note_connection(&self, url: &str, connection_failed: bool) {
         let Some(host) = super::npm_config::host_of(url) else { return };
         let mut hosts = self.hosts.lock().unwrap();
@@ -301,6 +308,18 @@ pub const ATTEMPTS: u32 = 4;
 /// Connection-level failures in a row, from a host that never answered this install, after which it isn't asked
 /// again (see `Registries::host_cut_off`).
 pub const HOST_CUT_OFF_AFTER: u32 = 24;
+
+/// Connection-level failures in a row after which a host that did answer earlier in this install isn't asked again
+/// either: a registry or proxy that stopped answering (every request waits out its timeouts, four tries each - with
+/// thousands of packages, hours).
+pub const HOST_STALLED_AFTER: u32 = 32;
+
+/// Whether a request's failure says its host isn't serving right now: a failure below HTTP ([`connection_level`]), or
+/// a gateway's 502/503/504 (a proxy whose upstream doesn't answer - an Artifactory asked for a package only another
+/// registry has can take a minute to say so, every time). These count toward cutting a host off.
+pub fn host_down(err: &str) -> bool {
+    connection_level(err) || [" responded with HTTP 502", " responded with HTTP 503", " responded with HTTP 504"].iter().any(|m| err.contains(m))
+}
 
 /// Whether a request's failure happened below HTTP: no connection, a connection cut or refused, no answer in time,
 /// a TLS handshake that failed - what a network that blocks a host gives (not a status the registry answered with,
@@ -642,26 +661,32 @@ impl Downloader {
                 req = req.header("Authorization", h);
             }
             let call = req.call();
-            regs.note_connection(&url, call.is_err());
             match call {
                 Ok(mut resp) if resp.status().is_success() => {
                     let mut bytes = Vec::new();
-                    // a body cut off part-way (a connection reset, a stalled read) is tried again, like no answer
+                    // a body cut off part-way (a connection reset, a stalled read) is tried again, like no answer - and
+                    // counts as one (a proxy that sends headers, then stalls every body, answers nothing)
                     if let Err(e) = resp.body_mut().with_config().limit(2 * 1024 * 1024 * 1024).reader().read_to_end(&mut bytes) {
+                        regs.note_connection(&url, true);
                         last = Some(anyhow!("{url}: the download broke off after {} bytes: {e}", bytes.len()));
                         continue;
                     }
+                    regs.note_connection(&url, false);
                     return Ok(bytes);
                 }
                 Ok(resp) => {
                     let e = status_error(&url, &resp, auth.is_some());
+                    regs.note_connection(&url, host_down(&format!("{e:#}")));
                     // (a 404, a refused token: the same answer next time)
                     if !transient(&format!("{e:#}")) {
                         return Err(e);
                     }
                     last = Some(e);
                 }
-                Err(e) => last = Some(anyhow!("{url}: {e}")),
+                Err(e) => {
+                    regs.note_connection(&url, true);
+                    last = Some(anyhow!("{url}: {e}"));
+                }
             }
         }
         Err(last.unwrap())

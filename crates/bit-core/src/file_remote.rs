@@ -99,7 +99,7 @@ pub fn resolve_url(url: &str) -> Result<(String, String)> {
 
 /// A scope server's name, from its GraphQL (`{ scope { name } }`, legacy's describeScope).
 fn scope_server_name(url: &str) -> Result<String> {
-    let agent: ureq::Agent = crate::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(30))).http_status_as_error(false).build().into();
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("scope", |c| c.timeout_global(Some(std::time::Duration::from_secs(30))).http_status_as_error(false));
     let mut resp = agent
         .post(&format!("{url}/graphql"))
         .header("content-type", "application/json")

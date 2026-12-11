@@ -2,7 +2,7 @@
 //! imports, extracted APIs, TypeScript's verdicts) as computed from scratch - with the caches removed, and under
 //! `BITX_NO_CACHE=1` - after each kind of edit a workspace sees.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

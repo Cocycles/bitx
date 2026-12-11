@@ -5,7 +5,7 @@
 //! empty env has no linter or formatter, so it reports nothing. None of it runs another `bit`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

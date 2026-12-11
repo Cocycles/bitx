@@ -15,8 +15,8 @@
 //! - "testing total of 1 components" (legacy's summary line) is Jest's output naming only comp1's spec.
 
 #[allow(unused_imports)]
-mod common;
-mod harmony_helpers;
+use crate::common;
+use crate::harmony_helpers;
 
 use common::*;
 use harmony_helpers::*;

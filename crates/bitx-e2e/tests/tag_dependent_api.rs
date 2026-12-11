@@ -4,7 +4,7 @@
 //! renderer) says the version the tag gives. An API that couldn't be worked out stops a tag bumping by it, never
 //! reading as "no API change".
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::path::{Path, PathBuf};
@@ -167,9 +167,11 @@ fn dependent_bumps_are_the_same_cold_and_warm() {
 
 /// The object of a file of the tooltip's version, by its content's hash (a source's object hash is its sha1).
 fn file_object(h: &Helper, content: &str) -> PathBuf {
-    let tmp = h.root.join("content.tmp");
-    std::fs::write(&tmp, content).unwrap();
-    let out = std::process::Command::new(common::sha1_tool()).arg(&tmp).output().unwrap();
+    use std::io::Write;
+    // (fed on stdin: GNU sha1sum escapes a file name with backslashes, a Windows path, and prefixes the hash with `\`)
+    let mut child = std::process::Command::new(common::sha1_tool()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(content.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
     let hash = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_string();
     h.ws.join(".bit").join("objects").join(&hash[..2]).join(&hash[2..])
 }

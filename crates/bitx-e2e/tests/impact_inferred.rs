@@ -2,7 +2,7 @@
 //! type flowing into `export const total = () => helper()`). TypeScript compares them when the workspace has it;
 //! without it, `impact` and `tag` say they weren't compared instead of reporting no change.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;
