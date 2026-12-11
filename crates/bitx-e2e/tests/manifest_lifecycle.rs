@@ -97,6 +97,39 @@ fn a_script_that_never_finishes_is_stopped() {
     assert!(ran(&h).contains(&"ui:postinstall".to_string()), "{}", r.out);
 }
 
+/// bitx stopped (a Ctrl-C, a kill) while a script runs: the script and what it started stop with it. It ran in a
+/// process group of its own that nothing stopped, and went on running after bitx was gone.
+#[cfg(unix)]
+#[test]
+fn a_script_running_when_bitx_is_stopped_stops_with_it() {
+    let h = workspace();
+    let mut pj: serde_json::Value = serde_json::from_str(&h.read("packages/core/package.json")).unwrap();
+    pj["scripts"]["postinstall"] = json!("node -e \"require('fs').writeFileSync('script.pid', String(process.pid)); setInterval(() => {}, 1000)\"");
+    h.write("packages/core/package.json", &pj.to_string());
+    let mut bitx = h.spawn_with("install", &[("BITX_LIFECYCLE_TIMEOUT", "600")]);
+    let pid_file = h.ws.join("packages/core/script.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let pid: i32 = loop {
+        if let Some(p) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok()) {
+            break p;
+        }
+        assert!(std::time::Instant::now() < deadline, "the script didn't start");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let alive = |p: i32| std::process::Command::new("kill").args(["-0", &p.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+    assert!(std::process::Command::new("kill").args(["-TERM", &bitx.id().to_string()]).status().unwrap().success());
+    let _ = bitx.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let left = alive(pid);
+    if left {
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+    }
+    assert!(!left, "the script (pid {pid}) outlived bitx");
+}
+
 /// A script that starts a daemon and exits (the daemon keeping its output open) doesn't hold the install
 #[test]
 fn a_daemon_a_script_leaves_running_doesnt_hold_the_install() {

@@ -74,17 +74,10 @@ pub fn start(ws: &Workspace, app: &App, port: Option<u16>) -> Result<i32> {
         cmd.env("PATH", std::env::join_paths(paths)?);
     }
     // stopped with bitx, however bitx ends: a plain `kill` reaches bitx alone and used to leave the app serving on
-    // its own, its port taken (see `children`)
-    let status = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("starting {}", node.display())).and_then(|mut child| {
-        crate::children::register(child.id());
-        let tracked = crate::diag::proc::track(&cmd, child.id());
-        let status = child.wait();
-        crate::children::unregister(child.id());
-        if let Ok(s) = &status {
-            tracked.finish(s);
-        }
-        Ok(status?)
-    });
+    // its own, its port taken. Its whole tree, killed if it doesn't exit within a grace period: an app whose startup
+    // blocks Node's event loop never runs its SIGTERM handler, and was left running. On a terminal it keeps the
+    // keyboard (see `children::run_tree`).
+    let status = crate::children::run_tree(&mut cmd).with_context(|| format!("starting {}", node.display()));
     let _ = std::fs::remove_file(&script);
     crate::children::unregister_temp_file(&script);
     Ok(status?.code().unwrap_or(1))
@@ -115,16 +108,9 @@ fn run_package_script(ws: &Workspace, app: &App, script: &str, port: Option<u16>
         if let Some(p) = port {
             cmd.env("PORT", p.to_string());
         }
-        let status = crate::diag::proc::spawn(&mut cmd).with_context(|| format!("running {}'s {name} script ({command})", app.name)).and_then(|mut child| {
-            crate::children::register(child.id());
-            let tracked = crate::diag::proc::track(&cmd, child.id());
-            let status = child.wait();
-            crate::children::unregister(child.id());
-            if let Ok(s) = &status {
-                tracked.finish(s);
-            }
-            Ok(status?)
-        })?;
+        // (the shell and what it starts, stopped together: a shell doesn't pass a SIGTERM on to its dev server; on a
+        // terminal it keeps the keyboard)
+        let status = crate::children::run_tree(&mut cmd).with_context(|| format!("running {}'s {name} script ({command})", app.name))?;
         if !status.success() {
             return Ok(status.code().unwrap_or(1));
         }
