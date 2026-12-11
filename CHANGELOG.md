@@ -62,6 +62,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   docs file's line in the workspace with the loader's message. The comment and the terminal name the loader by its
   package and the file by its workspace path and line, instead of the loader chain's capsule and `.pnpm` paths. A
   relative path in a build error (`./node_modules/…`, `../…`) is no longer mangled into `.index.js` or `..ui/…`.
+- Less noise in CI runs: a merge whose lane is already gone (the branch's deletion archived it, or the branch had no
+  lane) and the release pull request's merge say nothing about it. A branch behind the default branch is mentioned
+  only when main has newer config of the lane's components, and the note names them. In GitHub Actions and the other
+  CI services, `bitx install` doesn't repeat the `pnpm-lock.yaml` warning and lists peer conflicts on one line. The
+  bit.lock line in CI says the next release commits it. Vitest no longer warns that `envFile` is deprecated (bitx
+  passes `envDir: false` to Vite 6.3 and later).
+- The `ci init` GitHub workflow is template v7: a deleted branch's run and an unmerged pull request's `closed` run,
+  which only archive a lane, skip restoring the package store and runtime caches (about 20 s each).
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a

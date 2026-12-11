@@ -550,6 +550,12 @@ pub struct ConfigSync {
 /// wins a genuine conflict), and an unmerged.json entry recorded with main's head - so the next snap is a merge snap
 /// carrying the merged config. Source files stay git's. Best-effort per component.
 pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> Result<Vec<ConfigSync>> {
+    config_from_main(ws, remote, true)
+}
+
+/// `sync_config_from_main`, applied (`write`: the unmerged.json entries recorded) or only worked out - what it would
+/// sync.
+pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: bool) -> Result<Vec<ConfigSync>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
     let Some(lane_id) = bitmap.lane_id().and_then(|l| LaneId::parse(&l)) else { return Ok(Vec::new()) };
@@ -628,7 +634,9 @@ pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> 
             Err(e) => out.push(skip(format!("{e:#}"))),
         }
     }
-    unmerged.write(&repo)?;
+    if write {
+        unmerged.write(&repo)?;
+    }
     Ok(out)
 }
 

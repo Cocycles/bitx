@@ -776,9 +776,9 @@ fn a_bump_keyword_in_the_squashed_pull_requests_title_counts() {
 }
 
 /// The merged branch's deletion often archives its lane before the merge run gets to it: gone is what the cleanup
-/// wants, not an error.
+/// wants - not an error, and nothing to say on every merge.
 #[test]
-fn a_merge_whose_lane_the_branch_deletion_archived_first_says_so_quietly() {
+fn a_merge_whose_lane_the_branch_deletion_archived_first_says_nothing_of_it() {
     let h = on_branch();
     let cloud = Cloud::start();
     ci_run(&h, &cloud, "push", push("fix/cart"), "--no-verify");
@@ -793,7 +793,8 @@ fn a_merge_whose_lane_the_branch_deletion_archived_first_says_so_quietly() {
     let sha = git(&h, &["rev-parse", "HEAD"]);
     let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("tagged 1 component") && r.out.contains("isn't on the remote: nothing to archive"), "{}", r.out);
+    assert!(r.out.contains("tagged 1 component"), "{}", r.out);
+    assert!(!r.out.contains("nothing to archive") && !r.out.contains("attempting to archive"), "{}", r.out);
     assert!(!r.out.contains("error archiving") && !r.out.contains("✖"), "{}", r.out);
 }
 

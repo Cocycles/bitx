@@ -19,12 +19,15 @@ const viteExports = JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'
 const viteEntry = typeof viteExports === 'string' ? viteExports : viteExports.import?.default || viteExports.import || viteExports.default;
 const { mergeConfig, loadConfigFromFile } = await importFrom(viteDir, viteEntry);
 
-const viteMajor = Number(JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'), 'utf8')).version.split('.')[0]);
+const [viteMajor, viteMinor] = JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'), 'utf8')).version.split('.').map(Number);
+// no .env files loaded, as legacy's tester asks with `envFile: false` - which Vite 8 deprecates ("The `envFile` option is
+// deprecated, please use `envDir: false` instead", every run): `envDir: false` where Vite reads it (6.3 on)
+const noEnvFiles = viteMajor > 6 || (viteMajor === 6 && viteMinor >= 3) ? { envDir: false } : { envFile: false };
 
 const base = {
   root: wsRoot,
   configFile: false,
-  envFile: false,
+  ...noEnvFiles,
   plugins: [],
   server: { fs: { strict: false } },
   cacheDir: path.resolve(wsRoot, 'node_modules', '.vitest'),

@@ -1174,7 +1174,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.repaired_components > 0 {
         println!(" {} {}", st.green("✓"), repaired_components_line(r.repaired_components));
     }
-    if r.pnpm_lock_unsynced {
+    // (not in CI: the developer keeps the file or drops it; a CI run's checkout can do neither, and said it every run)
+    if r.pnpm_lock_unsynced && !ci_service() {
         println!(" {} pnpm-lock.yaml isn't updated by bitx: set \"lockfile\": \"pnpm\" in workspace.jsonc to keep it in sync, or delete it", st.yellow("⚠"));
     }
     lifecycle_lines(&st, &r.lifecycle);
@@ -1305,10 +1306,11 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     } else if r.migrated_lock {
         lock.push("resolved again once to record npm aliases (locked versions kept where ranges allow)".into());
     }
-    // (in CI the checkout is thrown away: the committed lockfile is what's out of date - `bitx ci merge` commits it)
-    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
+    // (in CI the checkout is thrown away: the committed lockfile is what's out of date - a release commits it: the
+    // merge's commit-back, or the release pull request)
+    let ci = ci_env();
     if r.lock_written && ci {
-        lock.push(bit_core::cmds!("updated: the committed one doesn't match the workspace - run {BIT} install and commit it").into());
+        lock.push(bit_core::cmds!("updated in this checkout: the committed one is behind the workspace (the next release commits it; or run {BIT} install and commit it)").into());
     } else if r.lock_written {
         lock.push("updated: commit it so every machine and CI install these versions".into());
     }
@@ -1362,9 +1364,12 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     };
     let seen_before = std::fs::read(&notes_path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["peerConflicts"] == conflicts_key.as_str());
     let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflicts": conflicts_key }))?);
-    if !r.peer_conflicts.is_empty() && seen_before && !verbose {
+    // (CI: one line - a fresh checkout every run has never seen them, and would list them in full every time)
+    let fresh_each_run = ci_service();
+    if !r.peer_conflicts.is_empty() && (seen_before || fresh_each_run) && !verbose {
         let n = r.peer_conflicts.len();
-        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(bit_core::cmds!("unchanged · {BIT} install --verbose")));
+        let why = if seen_before { bit_core::cmds!("unchanged · {BIT} install --verbose") } else { bit_core::cmds!("{BIT} install --verbose lists them") };
+        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(why));
     } else if !r.peer_conflicts.is_empty() {
         let n = r.peer_conflicts.len();
         println!(
@@ -1876,6 +1881,17 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         bit_core::ci_format::finish("test");
     }
     Ok(!failed)
+}
+
+/// A CI job (the `CI` variable every CI provider sets): its checkout is thrown away after the run.
+fn ci_env() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0")
+}
+
+/// A CI service's job (GitHub Actions, GitLab, Azure, …: its own variable, not only `CI`): a fresh checkout every run,
+/// where a note for the developer's machine would repeat on every run.
+fn ci_service() -> bool {
+    bit_core::ci_format::ci().is_some_and(|c| c.provider != bit_core::ci_format::Provider::Generic)
 }
 
 /// The last `run_tests`' failure, said: what failed, for a report that doesn't show the tests' output.

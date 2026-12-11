@@ -52,6 +52,8 @@ jobs:
           # npm's too, and fail without an npm lockfile)
           package-manager-cache: false
       - name: Cache the bitx package store
+        # (a deleted branch, a pull request closed unmerged: only its lane archived - no install, no envs)
+        if: github.event_name != 'delete' && github.event.action != 'closed'
         uses: actions/cache@v6
         with:
           path: ~/.bitx/store
@@ -64,6 +66,7 @@ jobs:
         run: echo "version=$(bitx version --build)" >> "$GITHUB_OUTPUT"
       - name: Cache Bit's runtime
         # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx build (its version and commit), fetched once instead of every run
+        if: github.event_name != 'delete' && github.event.action != 'closed'
         uses: actions/cache@v6
         with:
           path: ~/.bitx/runtime
