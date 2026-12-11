@@ -23,6 +23,7 @@ const TOKEN: &str = "dist-tarball-e2e-token";
 enum Answer {
     Body(&'static str, Vec<u8>),
     NotFound,
+    Unauthorized,
     /// 302 to the URL
     Redirect(String),
     /// takes the connection, never answers
@@ -33,6 +34,8 @@ struct Server {
     url: String,
     seen: Arc<Mutex<Vec<String>>>,
     routes: Arc<Mutex<HashMap<String, Answer>>>,
+    /// a header line (lowercase) every request must carry, else HTTP 401
+    require: Arc<Mutex<Option<String>>>,
 }
 
 impl Server {
@@ -41,14 +44,15 @@ impl Server {
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let seen: Arc<Mutex<Vec<String>>> = Arc::default();
         let routes: Arc<Mutex<HashMap<String, Answer>>> = Arc::default();
-        let (s, r) = (seen.clone(), routes.clone());
+        let require: Arc<Mutex<Option<String>>> = Arc::default();
+        let (s, r, q) = (seen.clone(), routes.clone(), require.clone());
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
-                let (s, r) = (s.clone(), r.clone());
-                std::thread::spawn(move || serve(client, &s, &r));
+                let (s, r, q) = (s.clone(), r.clone(), q.clone());
+                std::thread::spawn(move || serve(client, &s, &r, &q));
             }
         });
-        Server { url, seen, routes }
+        Server { url, seen, routes, require }
     }
 
     fn route(&self, path: &str, answer: Answer) {
@@ -70,7 +74,7 @@ impl Server {
     }
 }
 
-fn serve(mut client: TcpStream, seen: &Mutex<Vec<String>>, routes: &Mutex<HashMap<String, Answer>>) {
+fn serve(mut client: TcpStream, seen: &Mutex<Vec<String>>, routes: &Mutex<HashMap<String, Answer>>, require: &Mutex<Option<String>>) {
     loop {
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
@@ -83,12 +87,14 @@ fn serve(mut client: TcpStream, seen: &Mutex<Vec<String>>, routes: &Mutex<HashMa
         let head = String::from_utf8_lossy(&buf).to_lowercase().replace("%2f", "/");
         seen.lock().unwrap().push(head.clone());
         let path = head.lines().next().and_then(|l| l.split(' ').nth(1)).unwrap_or("").to_string();
-        let answer = routes.lock().unwrap().get(&path).cloned().unwrap_or(Answer::NotFound);
+        let allowed = require.lock().unwrap().as_ref().is_none_or(|h| head.contains(h.as_str()));
+        let answer = if allowed { routes.lock().unwrap().get(&path).cloned().unwrap_or(Answer::NotFound) } else { Answer::Unauthorized };
         let written = match answer {
             Answer::Body(ty, body) => client
                 .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: {ty}\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes())
                 .and_then(|_| client.write_all(&body)),
             Answer::Redirect(to) => client.write_all(format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\n\r\n").as_bytes()),
+            Answer::Unauthorized => client.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"),
             Answer::NotFound => client.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"),
             Answer::Hang => {
                 std::thread::sleep(std::time::Duration::from_secs(600));
@@ -380,4 +386,32 @@ fn a_recorded_tarball_that_moved_is_rewritten_in_the_lock() {
     let after = reg.heads()[before..].to_vec();
     assert!(after.iter().all(|x| !x.contains(&s.b_path)), "{after:?}");
     assert_eq!(after.iter().filter(|x| x.starts_with(&format!("get {moved} "))).count(), 1, "{after:?}");
+}
+
+/// A registry configured with `user:pass@` in its URL that requires them, its packuments' dist.tarball without them
+/// (a registry builds them from the Host header): the tarballs get its Basic credential, nothing is recorded in
+/// bit.lock (the standard path), and a fresh install from bit.lock works the same.
+#[test]
+fn a_registry_url_with_userinfo_authenticates_its_tarballs() {
+    let h = Helper::new();
+    let reg = Server::start();
+    // (`b64("user:p@ss")`, the password percent-encoded in the URL)
+    *reg.require.lock().unwrap() = Some("authorization: basic dxnlcjpwqhnz".into());
+    let s = publish_at(&h, &reg, "/npm", |p| format!("{}{p}", reg.url), "/npm/dt-a/-/dt-a-1.0.0.tgz", "/npm/@acme/dt-b/-/dt-b-1.0.0.tgz", Answer::NotFound);
+    reg.route(&s.a_path, s.a_tgz.clone());
+    reg.route(&s.b_path, s.b_tgz.clone());
+    let with_userinfo = reg.url.replacen("http://", "http://user:p%40ss@", 1);
+    h.write(".npmrc", &format!("registry={with_userinfo}/npm/\n"));
+    let r = install(&h, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(!h.read("bit.lock").contains("tarball"), "{}", h.read("bit.lock"));
+    // (every tarball request carried it)
+    assert!(reg.heads().iter().filter(|x| x.contains(".tgz")).all(|x| x.contains("authorization: basic dxnlcjpwqhnz")), "{:?}", reg.heads());
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    std::fs::remove_dir_all(h.root.join("store")).unwrap();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(!h.read("bit.lock").contains("tarball"), "{}", h.read("bit.lock"));
 }

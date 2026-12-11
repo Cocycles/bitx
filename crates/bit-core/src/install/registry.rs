@@ -356,7 +356,8 @@ impl Registries {
     /// was for every registry that serves the standard path.
     pub fn tarball_to_record(&self, name: &str, version: &str) -> Option<String> {
         let (url, known) = self.tarball_for(name, version);
-        let bare = |u: &str| u.replace("%2f", "/").replace("%2F", "/").split_once("://").map(|(_, r)| r.to_string()).unwrap_or_default();
+        // (without the protocol, and without a registry's `user:pass@`: the packument's URLs carry none)
+        let bare = |u: &str| super::npm_config::without_userinfo(u).replace("%2f", "/").replace("%2F", "/").split_once("://").map(|(_, r)| r.to_string()).unwrap_or_default();
         (known && bare(&url) != bare(&self.tarball_url(name, version))).then_some(url)
     }
 }
@@ -755,9 +756,11 @@ impl Downloader {
         // path prefix or host), or keeps a version's key normalized but its file as published (esprima-fb's
         // `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) - the packument's
         // dist.tarball says where, whatever its host (credentials go only where they're configured for: see
-        // `auth_header`). Not when the registry's host is cut off: its packument wouldn't come either
+        // `auth_header`). Not when the registry's host is cut off, or didn't answer: its packument wouldn't come either
         let first = match first {
-            Err(e) if !integrity_failed(&e) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
+            // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
+            // it again only adds to what a resetting registry is sent)
+            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
                 Some(alt) => {
                     regs.remember_tarball(name, version, &alt);
                     let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
@@ -1340,6 +1343,25 @@ mod retry_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A registry configured with `user:pass@` in its URL: that's its Basic credential, sent to its own scheme, host
+    /// and port also where the packument's URLs carry none; never elsewhere, and a URL with other userinfo gets none.
+    /// The standard path it compares tarballs against has no userinfo either, so nothing is recorded.
+    #[test]
+    fn a_registry_url_with_userinfo_is_its_basic_credential() {
+        let (regs, dir) = regs_with("http://user:p%40ss@reg.test/npm", false, &[]);
+        let reg = "http://user:p%40ss@reg.test/npm";
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("user:p@ss"));
+        assert_eq!(regs.auth_header("http://reg.test/npm/sa/-/sa-1.0.0.tgz", reg), Some(basic.clone()));
+        assert_eq!(regs.auth_header("http://reg.test/files/sa-1.0.0.tgz", reg), Some(basic.clone()));
+        assert_eq!(regs.auth_header(&format!("{reg}/sa"), reg), Some(basic));
+        for url in ["http://cdn.test/sa-1.0.0.tgz", "http://reg.test:8080/npm/sa-1.0.0.tgz", "https://reg.test/npm/sa-1.0.0.tgz", "http://other:x@reg.test/npm/sa-1.0.0.tgz", "http://reg.test@evil.test/npm/sa-1.0.0.tgz"] {
+            assert_eq!(regs.auth_header(url, reg), None, "{url}");
+        }
+        regs.remember_tarball("sa", "1.0.0", "http://reg.test/npm/sa/-/sa-1.0.0.tgz");
+        assert_eq!(regs.tarball_to_record("sa", "1.0.0"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The bit.cloud token: Bit's registry's scheme, host, port and path only - never a lookalike
     #[test]
     fn the_bit_token_never_goes_to_a_lookalike() {
@@ -1358,7 +1380,8 @@ mod retry_tests {
             format!("{scheme}://evil.com\\@{host}/x.tgz"),
         ] {
             assert_eq!(regs.auth_header(&url, &bit), None, "{url}");
-            assert_eq!(regs.auth_header(&url, &url), None, "{url} as its own registry");
+            // (as its own registry, a URL's own `user:pass@` is all it may get - what it carries anyway - never the token)
+            assert!(regs.auth_header(&url, &url).is_none_or(|h| !h.contains("test-token")), "{url} as its own registry");
         }
         // a stand-in on a port: one port is not another that starts with it
         assert!(!super::super::npm_config::under("http://127.0.0.1:47310/x", "http://127.0.0.1:4731"));

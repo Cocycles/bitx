@@ -58,7 +58,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the standard path first, then the packument's `dist.tarball` on any failure (not just a 404, and whatever its host).
   bit.lock (and pnpm-lock.yaml in pnpm mode) records tarball URLs that aren't at the standard path, as pnpm does.
   Credentials go only to a URL configured for them or on the registry's own scheme, host and port, never to another
-  host. A recorded tarball URL the registry no longer serves is rewritten in bit.lock once the packument's one works.
+  host. A registry configured with `user:pass@` in its URL sends them as its Basic credential to its own scheme, host
+  and port, also for tarball URLs its packuments give without them. A recorded tarball URL the registry no longer
+  serves is rewritten in bit.lock once the packument's one works.
 - The bit.cloud token could go to another host. It was sent to any URL that merely started with Bit's registry
   address: `https://node-registry.bit.cloud.example.com/…`, `https://node-registry.bit.cloud@example.com/…`, or
   another port. Such a URL can come from a package's metadata, a bit.lock, or a dependency graph. The token now goes

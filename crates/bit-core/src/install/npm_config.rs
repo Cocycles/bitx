@@ -231,8 +231,19 @@ impl NpmConfig {
             return Some(c);
         }
         let registry = registry?;
-        if registry != url && same_origin(registry, url) {
-            return self.credential_by_prefix(&format!("{}/", registry.trim_end_matches('/')));
+        // (a registry configured as `https://user:pass@host/`: compared, and its credentials looked up, without them)
+        let bare = without_userinfo(registry);
+        // (a URL that passed the check above: plain, or with exactly the registry's userinfo)
+        let own_origin = same_origin(&bare, &without_userinfo(url));
+        if registry != url && own_origin {
+            if let Some(c) = self.credential_by_prefix(&format!("{}/", bare.trim_end_matches('/'))) {
+                return Some(c);
+            }
+        }
+        // its `user:pass@` is the registry's Basic credential, for its own scheme, host and port (pnpm's auth header
+        // reads it off the URL; a tarball the registry's packument names on its host carries none)
+        if own_origin {
+            return userinfo_basic(registry).map(Credential::Basic);
         }
         None
     }
@@ -335,6 +346,41 @@ pub fn split_url(url: &str) -> Option<(&str, String, String)> {
     let path = after.split(['?', '#']).next().unwrap_or("");
     let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
     (!host.is_empty()).then_some((scheme, host, path))
+}
+
+/// `url` without the `user:pass@` of its authority.
+pub fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[end..]),
+        None => url.to_string(),
+    }
+}
+
+/// The base64 `user:password` of a URL's userinfo (percent-decoded, as a URL parser gives them), when it has one.
+fn userinfo_basic(url: &str) -> Option<String> {
+    let a = authority(url)?;
+    let (info, _) = a.rsplit_once('@')?;
+    let (user, pass) = info.split_once(':').unwrap_or((info, ""));
+    let decode = |v: &str| -> String {
+        let b = v.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(x) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                    out.push(x);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    (!user.is_empty() || !pass.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", decode(user), decode(pass))))
 }
 
 /// A URL's raw authority (`user:pass@host:port` as written), when it has one.
