@@ -351,6 +351,11 @@ fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
         }
     };
     let seeded = release_lock(ver);
+    if seeded.is_none() && ver == RELEASE_LOCK.0 {
+        if let Some(r) = crate::install::registry::not_bit_cloud(dir) {
+            crate::progress::log(&format!("Bit's runtime: resolved from {r}, not from Bit's release lockfile (bit.cloud's tarballs: other integrities than a company registry's copies)"));
+        }
+    }
     let t = std::time::Instant::now();
     crate::progress::log(&format!("Bit's runtime: installing Bit {ver} into {}", dir.display()));
     let made = install_project_with(dir, &[format!("{}@{ver}", crate::install::BIT_RUNTIME)], &on_line, &|dir| {
@@ -381,18 +386,19 @@ const RELEASE_LOCK: (&str, &[u8]) = ("2.2.164", include_bytes!("bit-2.2.164.pnpm
 pub const RELEASE_LOCK_MARKER: &str = ".bitx-release-lock";
 
 /// The lockfile Bit `version`'s runtime installs from, and its id (its sha1): [`RELEASE_LOCK`] when it's that version
-/// and bit.cloud's registry can be used - the release's `@teambit` packages are bit.cloud's tarballs (their integrities
-/// aren't npm's copies'); `BITX_RUNTIME_LOCK` names another (a pnpm-lock.yaml: a release candidate's, a test's - an
-/// explicit choice, used with `BITX_BIT_CLOUD=off` too). None otherwise - `BITX_BIT_CLOUD=off` (offline, or no
-/// bit.cloud) among them: the install resolves the runtime's dependencies itself, and an existing runtime is never
-/// updated ([`outdated`]).
+/// and the runtime's packages come from bit.cloud's registry - the release's `@teambit` packages (and a few others) are
+/// bit.cloud's tarballs, whose integrities aren't npm's copies'; `BITX_RUNTIME_LOCK` names another (a pnpm-lock.yaml:
+/// a release candidate's, a test's - an explicit choice, used with `BITX_BIT_CLOUD=off` too). None otherwise -
+/// `BITX_BIT_CLOUD=off` (offline, or no bit.cloud), or npm's configuration pointing elsewhere (a company registry:
+/// [`crate::install::registry::not_bit_cloud`]): the install resolves the runtime's dependencies itself from that
+/// registry, and an existing runtime is never updated ([`outdated`]).
 fn release_lock(version: &str) -> Option<(Vec<u8>, String)> {
     if let Some(path) = std::env::var_os("BITX_RUNTIME_LOCK").filter(|p| !p.is_empty()) {
         let lock = std::fs::read(path).ok()?;
         let id = crate::hash::sha1_hex(&lock);
         return Some((lock, id));
     }
-    if version != RELEASE_LOCK.0 || crate::remote::bit_cloud_off() {
+    if version != RELEASE_LOCK.0 || crate::remote::bit_cloud_off() || crate::install::registry::not_bit_cloud(&runtime_dir().join(bit_core_project())).is_some() {
         return None;
     }
     let mut out = Vec::new();
