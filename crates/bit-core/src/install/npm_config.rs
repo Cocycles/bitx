@@ -218,12 +218,20 @@ impl NpmConfig {
     /// The credentials npm sends with a request to `url`: those of the longest `//host/path` prefix of it that has
     /// any (npm-registry-fetch's `regKeyFromURI`), else - a request to the host of `registry`, a tarball an
     /// Artifactory serves somewhere else on its host - the registry's.
+    /// A URL that could name another host than it seems to (userinfo, a backslash: `https://registry@evil.com/`,
+    /// `https://evil.com\@registry/`) gets none, unless its authority is exactly the registry's own (a registry
+    /// configured with `user:pass@` in its URL); the registry's own credentials go only to the same scheme, host and
+    /// port.
     pub fn credential_for(&self, url: &str, registry: Option<&str>) -> Option<Credential> {
+        let own_authority = registry.is_some_and(|r| authority(r).is_some() && authority(r) == authority(url));
+        if !own_authority && credential_origin(url).is_none() {
+            return None;
+        }
         if let Some(c) = self.credential_by_prefix(url) {
             return Some(c);
         }
         let registry = registry?;
-        if registry != url && host_of(registry).is_some() && host_of(registry) == host_of(url) {
+        if registry != url && same_origin(registry, url) {
             return self.credential_by_prefix(&format!("{}/", registry.trim_end_matches('/')));
         }
         None
@@ -327,6 +335,51 @@ pub fn split_url(url: &str) -> Option<(&str, String, String)> {
     let path = after.split(['?', '#']).next().unwrap_or("");
     let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
     (!host.is_empty()).then_some((scheme, host, path))
+}
+
+/// A URL's raw authority (`user:pass@host:port` as written), when it has one.
+fn authority(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|a| !a.is_empty())
+}
+
+/// A URL's scheme (lowercase) and `host[:port]` (as [`split_url`]), for deciding where credentials may go: None for
+/// anything but plain `http(s)://host[:port]` - userinfo (`https://registry@evil.com/` is evil.com's), a backslash
+/// (`https://evil.com\@registry/`: a URL parser that reads it as `/` asks evil.com), whitespace or control
+/// characters anywhere, or an empty host.
+pub fn credential_origin(url: &str) -> Option<(String, String)> {
+    if url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let a = authority(url)?;
+    if a.contains('@') || a.starts_with(':') || a.ends_with(':') {
+        return None;
+    }
+    let (_, host, _) = split_url(url)?;
+    Some((scheme, host))
+}
+
+/// Same scheme, host and port (default ports as their scheme's), each a plain URL ([`credential_origin`]).
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((credential_origin(a), credential_origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// `url` is at or under `base` (a registry, a server's URL): the same origin ([`same_origin`]), and its path `base`'s
+/// path or below it at a `/` boundary (`/npm` holds `/npm` and `/npm/x`, not `/npm-evil`).
+pub fn under(url: &str, base: &str) -> bool {
+    if !same_origin(url, base) {
+        return false;
+    }
+    let path = |u: &str| split_url(u).map(|(_, _, p)| p).unwrap_or_default();
+    let (p, b) = (path(url), path(base));
+    let b = b.trim_end_matches('/');
+    b.is_empty() || p == b || p.starts_with(&format!("{b}/"))
 }
 
 /// A URL's `host[:port]` (as [`split_url`]).

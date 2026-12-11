@@ -79,6 +79,9 @@ pub struct Registries {
     /// `name@version` → where its tarball is: the packument's `dist.tarball` (read while resolving, or recorded in a
     /// dependency graph's or bit.lock's `resolution`), downloaded from as pnpm does (see `Registries::tarball_for`)
     tarballs: std::sync::Mutex<HashMap<String, String>>,
+    /// `name@version`s whose tarball wasn't where it was looked for, and came from the packument's dist.tarball
+    /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
+    moved: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Whether a default registry is npm's, the one legacy replaces with Bit's: registry.npmjs.org (legacy compares with
@@ -136,6 +139,7 @@ impl Registries {
             bit_token,
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
             tarballs: Default::default(),
+            moved: Default::default(),
         }
     }
 
@@ -314,8 +318,10 @@ impl Registries {
         if let Some(c) = self.npm.credential_for(url, Some(registry)) {
             return Some(c.header());
         }
+        // (the same scheme, host and port as Bit's registry, at or under its path, for the registry and the URL
+        // alike: never `node-registry.bit.cloud.evil.com`, `node-registry.bit.cloud@evil.com` or another port)
         let bit = [bit_registry(), BIT_REGISTRY.to_string()];
-        if bit.iter().any(|b| registry.starts_with(b.as_str()) && url.starts_with(b.as_str())) {
+        if bit.iter().any(|b| super::npm_config::under(registry, b) && super::npm_config::under(url, b)) {
             return self.bit_token.as_ref().map(|t| format!("Bearer {t}"));
         }
         None
@@ -342,6 +348,12 @@ impl Registries {
             Some(u) => (u.clone(), true),
             None => (self.tarball_url(name, version), false),
         }
+    }
+
+    /// Whether `name@version`'s tarball came from somewhere else than first tried this install (a recorded URL, or
+    /// the standard path, that didn't serve it): its lockfile entry says where it is now.
+    pub fn tarball_moved(&self, name: &str, version: &str) -> bool {
+        self.moved.lock().unwrap().contains(&format!("{name}@{version}"))
     }
 
     /// The tarball URL known for `name@version` to record in a lockfile entry: only one the registry's standard path
@@ -742,7 +754,11 @@ impl Downloader {
             Err(e) if !integrity_failed(&e) && regs.host_cut_off(&registry).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
                 Some(alt) => {
                     regs.remember_tarball(name, version, &alt);
-                    self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"))
+                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
+                    if r.is_ok() {
+                        regs.moved.lock().unwrap().insert(format!("{name}@{version}"));
+                    }
+                    r
                 }
                 None => Err(e),
             },
@@ -1226,6 +1242,7 @@ mod retry_tests {
             bit_token: Some("test-token".into()),
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
             tarballs: Default::default(),
+            moved: Default::default(),
         };
         (regs, dir)
     }
@@ -1273,6 +1290,44 @@ mod retry_tests {
         assert_eq!(regs.auth_header("https://art.example.com/files/p-1.0.0.tgz", reg).as_deref(), Some("Bearer secret"));
         assert_eq!(regs.auth_header("https://cdn.example.com/npm/p-1.0.0.tgz", reg), None);
         assert_eq!(regs.auth_header("https://art.example.com:8443/npm/p-1.0.0.tgz", reg), None);
+        // hostile shapes: a suffix host, userinfo, a backslash, the other scheme on the registry's host
+        for url in [
+            "https://art.example.com.evil.com/npm/p-1.0.0.tgz",
+            "https://art.example.com@evil.com/npm/p-1.0.0.tgz",
+            "https://art.example.com:443@evil.com/npm/p-1.0.0.tgz",
+            "https://evil.com\\@art.example.com/npm/p-1.0.0.tgz",
+            "http://art.example.com/files/p-1.0.0.tgz",
+        ] {
+            assert_eq!(regs.auth_header(url, reg), None, "{url}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The bit.cloud token: Bit's registry's scheme, host, port and path only - never a lookalike
+    #[test]
+    fn the_bit_token_never_goes_to_a_lookalike() {
+        let (regs, dir) = regs_with("http://127.0.0.1:4731", true, &[]);
+        let bit = bit_registry();
+        assert!(regs.auth_header(&format!("{bit}/react/-/react-1.0.0.tgz"), &bit).is_some());
+        let (scheme, host) = bit.split_once("://").map(|(s, h)| (s.to_string(), h.to_string())).unwrap();
+        let other_scheme = if scheme == "https" { "http" } else { "https" };
+        for url in [
+            format!("{bit}.evil.com/x.tgz"),
+            format!("{bit}@evil.com/x.tgz"),
+            format!("{bit}0/x.tgz"),
+            format!("{bit}:8443/x.tgz"),
+            format!("{bit}-evil/x.tgz"),
+            format!("{other_scheme}://{host}/x.tgz"),
+            format!("{scheme}://evil.com\\@{host}/x.tgz"),
+        ] {
+            assert_eq!(regs.auth_header(&url, &bit), None, "{url}");
+            assert_eq!(regs.auth_header(&url, &url), None, "{url} as its own registry");
+        }
+        // a stand-in on a port: one port is not another that starts with it
+        assert!(!super::super::npm_config::under("http://127.0.0.1:47310/x", "http://127.0.0.1:4731"));
+        assert!(super::super::npm_config::under("http://127.0.0.1:4731/x", "http://127.0.0.1:4731"));
+        assert!(!super::super::npm_config::under("http://127.0.0.1:4731/npm-evil/x", "http://127.0.0.1:4731/npm"));
+        assert!(super::super::npm_config::under("http://127.0.0.1:4731/npm/x", "http://127.0.0.1:4731/npm/"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

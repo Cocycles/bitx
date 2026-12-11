@@ -3022,7 +3022,26 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             report.integrity_replaced.push(format!("{}@{}", key.0, key.1));
         }
         report.integrity_replaced.sort();
-        if lock_due || (!replaced.is_empty() && !frozen) {
+        // a recorded tarball that didn't serve its package (the registry moved it): bit.lock says where it came from
+        // instead, or nothing when that's the standard path - not a failed request and a packument on every fresh
+        // install from it
+        let mut tarballs_moved = false;
+        for (id, p) in cache_pkgs.iter_mut() {
+            let Some((name, ver)) = parse_node_id(peers::split_node_id(id).0) else { continue };
+            if p["tarball"].is_null() || !regs.tarball_moved(&name, &ver) {
+                continue;
+            }
+            match regs.tarball_to_record(&name, &ver) {
+                Some(t) => p["tarball"] = t.into(),
+                None => {
+                    if let Some(o) = p.as_object_mut() {
+                        o.remove("tarball");
+                    }
+                }
+            }
+            tarballs_moved = true;
+        }
+        if lock_due || ((!replaced.is_empty() || tarballs_moved) && !frozen) {
             report.lock_written |= write_lock_if_changed(&ws.root, json!({ "roots": cache_roots, "resolved": cache_pkgs, "overrides": cache_overrides, "integrity": cached_integrity }))?;
             let _ = fs::remove_file(&old_cache);
         }

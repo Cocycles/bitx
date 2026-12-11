@@ -57,7 +57,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   now makes one tarball request per package. A version bit.lock or a dependency graph records only by integrity tries
   the standard path first, then the packument's `dist.tarball` on any failure (not just a 404, and whatever its host).
   bit.lock (and pnpm-lock.yaml in pnpm mode) records tarball URLs that aren't at the standard path, as pnpm does.
-  Credentials go only to a URL configured for them or on the registry's own host, never to another host.
+  Credentials go only to a URL configured for them or on the registry's own scheme, host and port, never to another
+  host. A recorded tarball URL the registry no longer serves is rewritten in bit.lock once the packument's one works.
+- The bit.cloud token could go to another host. It was sent to any URL that merely started with Bit's registry
+  address: `https://node-registry.bit.cloud.example.com/…`, `https://node-registry.bit.cloud@example.com/…`, or
+  another port. Such a URL can come from a package's metadata, a bit.lock, or a dependency graph. The token now goes
+  only to Bit's registry's exact scheme, host and port, at or under its path. A URL with userinfo or a backslash gets
+  no credentials at all, and the npm credentials for a registry's own host go only to its own scheme and port.
 - `install` waits out a registry that rate-limits it (HTTP 429, or a 503 with `Retry-After`) instead of giving up after
   four tries: a rate-limited request keeps being tried until its waits add up to about two minutes, honouring
   `Retry-After` up to 60 seconds, and the host gets half as many requests at once after each 429, recovering

@@ -23,6 +23,8 @@ const TOKEN: &str = "dist-tarball-e2e-token";
 enum Answer {
     Body(&'static str, Vec<u8>),
     NotFound,
+    /// 302 to the URL
+    Redirect(String),
     /// takes the connection, never answers
     Hang,
 }
@@ -86,6 +88,7 @@ fn serve(mut client: TcpStream, seen: &Mutex<Vec<String>>, routes: &Mutex<HashMa
             Answer::Body(ty, body) => client
                 .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: {ty}\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes())
                 .and_then(|_| client.write_all(&body)),
+            Answer::Redirect(to) => client.write_all(format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\n\r\n").as_bytes()),
             Answer::NotFound => client.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"),
             Answer::Hang => {
                 std::thread::sleep(std::time::Duration::from_secs(600));
@@ -120,9 +123,22 @@ fn pack(dir: &Path, name: &str, version: &str, deps: serde_json::Value) -> (Vec<
 struct Setup {
     a_path: String,
     b_path: String,
+    a_tgz: Answer,
+    b_tgz: Answer,
 }
 
 fn publish(h: &Helper, reg: &Server, holder: &Server, a_path: &str, b_path: &str, standard: Answer) -> Setup {
+    let s = publish_at(h, reg, "/npm", |p| format!("{}{p}", holder.url), a_path, b_path, standard);
+    holder.route(a_path, s.a_tgz.clone());
+    holder.route(b_path, s.b_tgz.clone());
+    // the registry and its token (npm's nerf-dart key: this host and path only)
+    let host = reg.url.trim_start_matches("http:");
+    h.write(".npmrc", &format!("registry={}/npm/\n{host}/npm/:_authToken={TOKEN}\n", reg.url));
+    s
+}
+
+/// The two packages on `reg` under `prefix`, their dist.tarball `url_of(path)`; the tarballs to serve where those are.
+fn publish_at(h: &Helper, reg: &Server, prefix: &str, url_of: impl Fn(&str) -> String, a_path: &str, b_path: &str, standard: Answer) -> Setup {
     let (a_tgz, a_int) = pack(&h.root.join("pkgs"), "dt-a", "1.0.0", json!({ "@acme/dt-b": "^1.0.0" }));
     let (b_tgz, b_int) = pack(&h.root.join("pkgs"), "@acme/dt-b", "1.0.0", json!({}));
     let packument = |name: &str, tarball: String, integrity: &str, deps: serde_json::Value| {
@@ -134,16 +150,16 @@ fn publish(h: &Helper, reg: &Server, holder: &Server, a_path: &str, b_path: &str
         .to_string()
         .into_bytes()
     };
-    reg.route("/npm/dt-a", Answer::Body("application/json", packument("dt-a", format!("{}{a_path}", holder.url), &a_int, json!({ "@acme/dt-b": "^1.0.0" }))));
-    reg.route("/npm/@acme/dt-b", Answer::Body("application/json", packument("@acme/dt-b", format!("{}{b_path}", holder.url), &b_int, json!({}))));
-    holder.route(a_path, Answer::Body("application/octet-stream", a_tgz));
-    holder.route(b_path, Answer::Body("application/octet-stream", b_tgz));
-    reg.route("/npm/dt-a/-/dt-a-1.0.0.tgz", standard.clone());
-    reg.route("/npm/@acme/dt-b/-/dt-b-1.0.0.tgz", standard);
-    // the registry and its token (npm's nerf-dart key: this host and path only)
-    let host = reg.url.trim_start_matches("http:");
-    h.write(".npmrc", &format!("registry={}/npm/\n{host}/npm/:_authToken={TOKEN}\n", reg.url));
-    Setup { a_path: a_path.into(), b_path: b_path.into() }
+    reg.route(&format!("{prefix}/dt-a"), Answer::Body("application/json", packument("dt-a", url_of(a_path), &a_int, json!({ "@acme/dt-b": "^1.0.0" }))));
+    reg.route(&format!("{prefix}/@acme/dt-b"), Answer::Body("application/json", packument("@acme/dt-b", url_of(b_path), &b_int, json!({}))));
+    reg.route(&format!("{prefix}/dt-a/-/dt-a-1.0.0.tgz"), standard.clone());
+    reg.route(&format!("{prefix}/@acme/dt-b/-/dt-b-1.0.0.tgz"), standard);
+    Setup {
+        a_path: a_path.into(),
+        b_path: b_path.into(),
+        a_tgz: Answer::Body("application/octet-stream", a_tgz),
+        b_tgz: Answer::Body("application/octet-stream", b_tgz),
+    }
 }
 
 /// `bitx <line>` against the stand-ins, with a store of the case's own
@@ -244,4 +260,124 @@ fn an_integrity_only_lock_tries_the_standard_path_then_dist_tarball() {
         assert_eq!(cdn_after.iter().filter(|h| h.starts_with(&format!("get {p} "))).count(), 1, "{cdn_after:?}");
     }
     assert!(cdn_after.iter().all(|h| !h.contains("authorization:")), "{cdn_after:?}");
+}
+
+/// Bit's registry as the default (a loopback stand-in) with the user's bit.cloud token; the cases' own store
+fn install_bit_default(h: &Helper, bit_registry: &str, line: &str) -> Run {
+    let globals = h.root.join("home/bit-globals");
+    std::fs::create_dir_all(globals.join("config")).unwrap();
+    std::fs::write(globals.join("config/config.json"), json!({ "user.token": TOKEN }).to_string()).unwrap();
+    let store = h.root.join("store");
+    h.run_with(
+        line,
+        &[
+            ("BITX_BIT_CLOUD", "off"),
+            ("BITX_MIN_RELEASE_AGE", "0"),
+            ("BITX_STORE", store.to_str().unwrap()),
+            ("BITX_BIT_REGISTRY_URL", bit_registry),
+            ("BITX_NPM_REGISTRY_URL", bit_registry),
+            ("BIT_GLOBALS_DIR", globals.to_str().unwrap()),
+        ],
+    )
+}
+
+/// A tarball URL that starts with Bit's registry but is another host's - `http://127.0.0.1:<bit>@127.0.0.1:<other>/`
+/// (userinfo), in a packument's dist.tarball and in a bit.lock `tarball` (both writable by whoever publishes a package
+/// or opens a pull request) - never gets the bit.cloud token.
+#[test]
+fn a_lookalike_tarball_url_never_gets_the_bit_token() {
+    let h = Helper::new();
+    let bit = Server::start();
+    let evil = Server::start();
+    let evil_authority = evil.url.trim_start_matches("http://").to_string();
+    let lookalike = |p: &str| format!("{}@{evil_authority}{p}", bit.url);
+    let s = publish_at(&h, &bit, "", lookalike, "/x/dt-a-1.0.0.tgz", "/x/dt-b-1.0.0.tgz", Answer::NotFound);
+    evil.route(&s.a_path, s.a_tgz.clone());
+    evil.route(&s.b_path, s.b_tgz.clone());
+    let _ = install_bit_default(&h, &bit.url, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    // (the packuments got it: Bit's registry itself)
+    assert!(bit.asked("/dt-a").iter().all(|h| h.contains(&format!("authorization: bearer {}", TOKEN.to_lowercase()))) && !bit.asked("/dt-a").is_empty(), "{:?}", bit.heads());
+    // (the lookalike host was asked: the URL is one the HTTP client follows, so the case would catch a leak)
+    assert!(!evil.asked(&s.a_path).is_empty(), "{:?} / {:?}", evil.heads(), bit.heads());
+    assert!(evil.heads().iter().all(|h| !h.contains(&TOKEN.to_lowercase())), "the bit.cloud token went to another host: {:?}", evil.heads());
+
+    // bit.lock recording the lookalike (a pull request's): the same
+    let h = Helper::new();
+    let s = publish_at(&h, &bit, "", |p| format!("{}{p}", bit.url), "/y/dt-a-1.0.0.tgz", "/y/dt-b-1.0.0.tgz", Answer::NotFound);
+    bit.route(&s.a_path, s.a_tgz.clone());
+    bit.route(&s.b_path, s.b_tgz.clone());
+    evil.route("/z/dt-b-1.0.0.tgz", s.b_tgz.clone());
+    let r = install_bit_default(&h, &bit.url, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    let lock = h.read("bit.lock");
+    let recorded = format!("\"tarball\":\"{}{}\"", bit.url, s.b_path);
+    assert!(lock.contains(&recorded), "{lock}");
+    h.write("bit.lock", &lock.replace(&recorded, &format!("\"tarball\":\"{}\"", lookalike("/z/dt-b-1.0.0.tgz"))));
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    std::fs::remove_dir_all(h.root.join("store")).unwrap();
+    let evil_before = evil.heads().len();
+    let _ = install_bit_default(&h, &bit.url, "install");
+    let after = evil.heads()[evil_before..].to_vec();
+    assert!(after.iter().any(|x| x.starts_with("get /z/dt-b-1.0.0.tgz ")), "{after:?}");
+    assert!(after.iter().all(|h| !h.contains(&TOKEN.to_lowercase())), "the bit.cloud token went to another host: {after:?}");
+}
+
+/// A tarball on the registry's host that redirects to another host: the redirect is followed without the registry's
+/// token (the HTTP client drops it across hosts).
+#[test]
+fn a_redirect_to_another_host_carries_no_token() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let cdn = Server::start();
+    // the packuments say the registry's own host (`/r/...`), which redirects to the CDN
+    let s = publish_at(&h, &reg, "/npm", |p| format!("{}/r{p}", reg.url), "/cdn/dt-a-1.0.0.tgz", "/cdn/dt-b-1.0.0.tgz", Answer::NotFound);
+    cdn.route(&s.a_path, s.a_tgz.clone());
+    cdn.route(&s.b_path, s.b_tgz.clone());
+    reg.route(&format!("/r{}", s.a_path), Answer::Redirect(format!("{}{}", cdn.url, s.a_path)));
+    reg.route(&format!("/r{}", s.b_path), Answer::Redirect(format!("{}{}", cdn.url, s.b_path)));
+    // a token for the registry's whole host (so the `/r/...` request carries it)
+    let host = reg.url.trim_start_matches("http:");
+    h.write(".npmrc", &format!("registry={}/npm/\n{host}/:_authToken={TOKEN}\n", reg.url));
+    let r = install(&h, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    let to_reg = reg.asked(&format!("/r{}", s.a_path));
+    assert!(to_reg.len() == 1 && to_reg[0].contains(&format!("authorization: bearer {}", TOKEN.to_lowercase())), "{:?}", reg.heads());
+    assert_eq!(cdn.asked(&s.a_path).len(), 1, "{:?}", cdn.heads());
+    assert!(cdn.heads().iter().all(|h| !h.contains("authorization:")), "the registry's token followed the redirect: {:?}", cdn.heads());
+}
+
+/// A tarball bit.lock records that the registry no longer serves there: the packument's dist.tarball serves it, and
+/// bit.lock is rewritten to say so - the next fresh install asks no dead URL first.
+#[test]
+fn a_recorded_tarball_that_moved_is_rewritten_in_the_lock() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let s = publish(&h, &reg, &reg, "/npm/old/dt-a-1.0.0.tgz", "/npm/old/dt-b-1.0.0.tgz", Answer::NotFound);
+    let r = install(&h, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    assert!(h.read("bit.lock").contains("/npm/old/dt-b-1.0.0.tgz"));
+    // the registry moves dt-b's tarball: the old URL 404s, the packument says where it is now
+    let moved = "/npm/new/dt-b-1.0.0.tgz";
+    reg.route(moved, s.b_tgz.clone());
+    reg.route(&s.b_path, Answer::NotFound);
+    let pk = reg.routes.lock().unwrap().get("/npm/@acme/dt-b").cloned().unwrap();
+    let Answer::Body(ty, body) = pk else { panic!() };
+    let body = String::from_utf8(body).unwrap().replace(&s.b_path, moved);
+    reg.route("/npm/@acme/dt-b", Answer::Body(ty, body.into_bytes()));
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    std::fs::remove_dir_all(h.root.join("store")).unwrap();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    let lock = h.read("bit.lock");
+    assert!(lock.contains(&format!("\"tarball\":\"{}{moved}\"", reg.url)) && !lock.contains(&s.b_path), "{lock}");
+    // next fresh install: straight to the new URL
+    std::fs::remove_dir_all(h.path("node_modules")).unwrap();
+    std::fs::remove_dir_all(h.root.join("store")).unwrap();
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    let after = reg.heads()[before..].to_vec();
+    assert!(after.iter().all(|x| !x.contains(&s.b_path)), "{after:?}");
+    assert_eq!(after.iter().filter(|x| x.starts_with(&format!("get {moved} "))).count(), 1, "{after:?}");
 }
