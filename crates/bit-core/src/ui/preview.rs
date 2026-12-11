@@ -171,7 +171,10 @@ fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<
         Ok(f) => Stdio::from(f),
         Err(_) => Stdio::null(),
     };
-    let child = crate::env_host::node_command(node)
+    let mut cmd = crate::env_host::node_command(node);
+    // (its own group: its workers go with it, see `children`)
+    crate::children::own_tree(&mut cmd);
+    let child = cmd
         .arg("--max-old-space-size=4096")
         .arg(script)
         .arg("serve")
@@ -185,7 +188,7 @@ fn spawn_server(node: &Path, script: &Path, root: &Path, pre: &Value) -> Result<
         .spawn()
         .with_context(|| format!("starting {}", node.display()))?;
     // stopped with bitx, however bitx ends (a closed terminal, a kill): see `children`
-    crate::children::register(child.id());
+    crate::children::register_tree(&child);
     Ok(child)
 }
 
@@ -197,9 +200,9 @@ fn send_job(c: &mut Child, line: &str) -> Result<()> {
 }
 
 fn stop(c: &mut Child) {
-    let _ = c.kill();
+    crate::children::kill_tree(c);
     let _ = c.wait();
-    crate::children::unregister(c.id());
+    crate::children::unregister_tree(c.id());
 }
 
 /// Dev server processes started at the very start of `bitx start` (before compiling and loading the workspace): the
@@ -748,7 +751,7 @@ impl Previews {
                     }
                 }
                 // (its output ended: it exited)
-                crate::children::unregister(pid);
+                crate::children::unregister_tree(pid);
                 if let Some(file) = stale.take() {
                     super::console::get().detail(&format!("[preview] {name}: its early process loaded code compiled since ({file}): starting a new one"));
                     if let Ok(mut c) = fresh() {
