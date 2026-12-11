@@ -44,6 +44,9 @@ pub struct ExportReport {
     pub nothing_to_export: bool,
     /// the Ripple CI jobs bit.cloud started for the export
     pub ripple_jobs: Vec<String>,
+    /// bit.cloud answered the export: its answer lists every Ripple CI job it started (none listed: it started none,
+    /// as for an export that only deletes). False for an export elsewhere, or whose answer was lost.
+    pub ripple_answered: bool,
     /// the scopes this export created on bit.cloud (see scope_create)
     pub created_scopes: Vec<String>,
     /// the exported components whose package name Bit Cloud doesn't serve, with the registry their build publishes
@@ -492,6 +495,8 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     report.custom_packages = crate::package_naming::custom_packages(&ws.root, &bitmap.entries).into_iter().filter(|(id, _)| exporting.contains(id)).collect();
     let date = crate::lane::now_ms();
     let mut sent_components: HashMap<ComponentId, Value> = HashMap::new();
+    // (every push to bit.cloud answered: Some(true); one answer lost: Some(false) - its Ripple CI jobs are unknown)
+    let mut hub_answers: Option<bool> = None;
     for (scope, comps) in &by_scope {
         let collect_started = std::time::Instant::now();
         crate::progress::phase(format!("collecting {} component{} for {scope}", comps.len(), if comps.len() == 1 { "" } else { "s" }), 0);
@@ -651,10 +656,14 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                     let pushed = remote.push_hub_with(&entries, push_options.clone());
                     IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
                     let data = match pushed {
-                        Ok(d) => d,
+                        Ok(d) => {
+                            hub_answers.get_or_insert(true);
+                            d
+                        }
                         // the objects sent, the answer lost: bit.cloud may store them yet - wait for its heads
                         // (no time limit) and record the export then, instead of failing a stored export
                         Err(e) if e.downcast_ref::<crate::remote::AnswerLost>().is_some() => {
+                            hub_answers = Some(false);
                             wait_for_remote_heads(remote, scope, lane_id.as_ref(), comps, &format!("{e:#}"), &|| {
                                 IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
                                 let r = remote.push_hub_with(&entries, push_options.clone()).map(|_| ());
@@ -676,6 +685,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             comps.iter().map(|p| ExportedComponent { id: p.id.clone(), head: p.head.clone(), versions: p.versions.len(), version_names: p.versions.iter().map(|v| p.model.display_version(v)).collect(), new_component: p.new_component }).collect(),
         );
     }
+    report.ripple_answered = hub_answers == Some(true);
     if dry_run {
         return Ok(report);
     }

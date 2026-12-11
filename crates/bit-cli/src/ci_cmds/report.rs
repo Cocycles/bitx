@@ -71,6 +71,9 @@ pub(super) enum BuildState {
     NoJob,
     /// Ripple CI couldn't be asked (not logged in, unreachable)
     Unknown,
+    /// the build failed only because its lane was archived while it ran: the pull request was merged (or closed)
+    /// and the merge's build replaces it - not the change's failure
+    Superseded,
 }
 
 impl BuildState {
@@ -96,6 +99,7 @@ impl BuildState {
             BuildState::TimedOut => "timed out",
             BuildState::NoJob => "no Ripple CI job",
             BuildState::Unknown => "not checked",
+            BuildState::Superseded => "superseded",
         }
     }
 
@@ -104,7 +108,7 @@ impl BuildState {
             BuildState::Running => "⏳",
             BuildState::Success => "✅",
             BuildState::Failed => "❌",
-            BuildState::Stopped => "⏹️",
+            BuildState::Stopped | BuildState::Superseded => "⏹️",
             BuildState::TimedOut => "⌛",
             BuildState::NoJob | BuildState::Unknown => "➖",
         }
@@ -118,7 +122,7 @@ impl BuildState {
             BuildState::Failed => Some("failure"),
             BuildState::Stopped => Some("cancelled"),
             BuildState::TimedOut => Some("timed_out"),
-            BuildState::NoJob | BuildState::Unknown => Some("neutral"),
+            BuildState::NoJob | BuildState::Unknown | BuildState::Superseded => Some("neutral"),
         }
     }
 }
@@ -178,6 +182,8 @@ impl Job {
         let phase = Some(node.phase.as_str());
         Some(if ripple::is_success_phase(phase) {
             "✅ built".into()
+        } else if ripple::is_failed_phase(phase) && self.state == BuildState::Superseded {
+            "⏹️ superseded".into()
         } else if ripple::is_failed_phase(phase) {
             match self.failed_tasks.iter().find(|(c, _)| ripple::strip_component_version(c) == id).map(|(_, t)| t).filter(|t| !t.is_empty()) {
                 Some(tasks) => format!("❌ failed: {}", tasks.join(", ")),
@@ -425,6 +431,9 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     }
     if let (Ok(c), true) = (&client, waiting) {
         b.build = wait(st, c, b.build, opts, started, "build");
+        if let Some(lane) = &sum.lane {
+            supersede(&mut b.build, lane);
+        }
         if let Some(s) = b.simulation.take() {
             b.simulation = Some(wait(st, c, s, opts, started, "simulation"));
         }
@@ -459,6 +468,11 @@ fn failed_list(sum: &Summary) -> String {
 fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportOptions, started: Instant) -> Job {
     let Some(lane) = sum.lane.clone() else { return Job::none(BuildState::NoJob, "no lane") };
     let exported = !sum.exported.is_empty();
+    // nothing in the export for Ripple CI to build: no job to wait for (nor an older one of the lane to report)
+    if let Some(why) = nothing_to_build(sum) {
+        println!(" {} {why}", st.green("✓"));
+        return Job::none(BuildState::NoJob, why);
+    }
     loop {
         let found = if sum.ripple_jobs.is_empty() { client.find_latest_job_for_lane(&lane, None) } else { client.find_job_for_export(&sum.ripple_jobs) };
         match found {
@@ -469,6 +483,7 @@ fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportO
                 println!(" {} Ripple CI job {}  {}", st.cyan("◆"), j.slug(), st.dim(j.url.as_deref().unwrap_or("")));
                 if j.state != BuildState::Running {
                     read_results(client, &mut j);
+                    supersede(&mut j, &lane);
                 }
                 return j;
             }
@@ -493,6 +508,41 @@ fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportO
                 return Job { url: Some(lane_ripple_url(client, &lane)), ..Job::none(BuildState::Unknown, why) };
             }
         }
+    }
+}
+
+/// Why Ripple CI has nothing to build in the run's export (None: it has): every version exported deletes its
+/// component - Ripple CI starts no job for a removed version - or bit.cloud answered the export, listing no job
+/// (it started none: a deprecation, ...). Waiting for a job then would wait for nothing until `--wait-timeout`.
+fn nothing_to_build(sum: &Summary) -> Option<&'static str> {
+    if sum.exported.is_empty() {
+        return None;
+    }
+    if !sum.components.is_empty() && sum.components.iter().chain(&sum.dependents).all(|r| r.removed) {
+        return Some("nothing for Ripple CI to build: the export only deletes components");
+    }
+    if sum.ripple_answered && sum.ripple_jobs.is_empty() {
+        return Some("nothing for Ripple CI to build: bit.cloud started no Ripple CI job for the export");
+    }
+    None
+}
+
+/// Why a superseded build ended as it did, for the pull request and the job's log.
+const SUPERSEDED: &str = "the pull request was merged (or closed) and its lane archived while Ripple CI built it: the lane's build was superseded";
+
+/// A failed build whose every failed container failed only because the lane isn't on its scope any more (`lane "…"
+/// was not found`): the lane was archived while Ripple CI built it - the pull request merged, the merge run archiving
+/// it - so the build is superseded, not failed, and nothing in the change is to blame.
+fn supersede(j: &mut Job, lane: &str) {
+    if j.state != BuildState::Failed {
+        return;
+    }
+    let name = lane.split_once('/').map_or(lane, |(_, n)| n);
+    let gone = format!("lane \"{name}\" was not found");
+    let Some(r) = &j.report else { return };
+    if !r.failed.is_empty() && r.failed.iter().all(|f| f.log.as_ref().is_some_and(|l| l.iter().any(|m| m.contains(&gone)))) {
+        j.state = BuildState::Superseded;
+        j.note = Some(SUPERSEDED.into());
     }
 }
 
@@ -604,7 +654,7 @@ fn print_build(st: &Style, b: &Build) {
         BuildState::Failed | BuildState::TimedOut => println!(" {} {}", st.red("✖"), st.bold(&line)),
         _ => println!(" {} {line}", st.dim("·")),
     }
-    for f in b.build.report.iter().flat_map(|r| &r.failed) {
+    for f in b.build.report.iter().filter(|_| b.build.state != BuildState::Superseded).flat_map(|r| &r.failed) {
         println!("   {} {}", st.red("✖"), f.component_ids.join(", "));
         for l in f.error_lines(false).iter().take(12) {
             println!("     {}", st.dim(l));
@@ -717,6 +767,8 @@ fn build_headline(sum: &Summary, b: &Build) -> String {
         (BuildState::Failed, _) if local_only => "❌ build failed in CI".into(),
         (BuildState::NoJob | BuildState::Unknown, "no-changes") => "➖ no new build: nothing new exported".into(),
         (BuildState::NoJob, _) if sum.exported.is_empty() => "➖ no Ripple CI job".into(),
+        (BuildState::NoJob, _) if nothing_to_build(sum).is_some() => "➖ nothing for Ripple CI to build".into(),
+        (BuildState::Superseded, _) => "⏹️ Ripple CI build superseded: the pull request was merged".into(),
         (BuildState::NoJob, _) => "➖ exported, no Ripple CI job".into(),
         (BuildState::Running, _) => "⏳ running on Ripple CI".into(),
         (BuildState::Success, _) => "✅ Ripple CI passed".into(),
@@ -1043,6 +1095,10 @@ pub(super) fn failure_details(b: &Build) -> String {
 
 fn job_failures(j: &Job) -> String {
     let mut md = String::new();
+    // (the lane archived under the build: nothing in the change failed)
+    if j.state == BuildState::Superseded {
+        return md;
+    }
     for f in j.report.iter().flat_map(|r| &r.failed) {
         let lines = f.error_lines(false);
         let ids = f.component_ids.iter().map(|c| imd::code(c)).collect::<Vec<_>>().join(", ");

@@ -190,6 +190,8 @@ struct Summary {
     ripple_urls: Vec<String>,
     /// the export's Ripple CI job slugs (the last one is the latest)
     ripple_jobs: Vec<String>,
+    /// bit.cloud answered the export, listing every Ripple CI job it started (`ripple_jobs`: empty when none)
+    ripple_answered: bool,
     git: Option<GitContext>,
     /// HEAD's sha and branch when there's no git context (not GitHub)
     sha: Option<String>,
@@ -355,6 +357,7 @@ impl Summary {
             lane_url: None,
             ripple_urls: Vec::new(),
             ripple_jobs: Vec::new(),
+            ripple_answered: false,
             git: None,
             sha: None,
             branch: None,
@@ -530,6 +533,7 @@ impl Summary {
         }
         self.ripple_urls = r.ripple_jobs.iter().map(|j| bit_core::export::ripple_job_url(r.lane.as_ref(), j)).collect();
         self.ripple_jobs = r.ripple_jobs.clone();
+        self.ripple_answered = r.ripple_answered;
     }
 
     /// The lane is on bit.cloud already (a run with nothing new to export still links it): its page.
@@ -1299,7 +1303,7 @@ fn build_in_ci(st: &Style, sum: &mut Summary, versions: &[(bit_core::models::Com
         println!(" {} {}", st.yellow("⚠"), st.dim(&format!("--ignore-build-errors: exporting anyway, {failed} component(s) without their build artifacts")));
         return Ok(());
     }
-    bail!("{}\n\nthe tasks' full output: {}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::output_log().display())
+    bail!("{}\n\n{}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::show_output_log())
 }
 
 // ------------------------------------------------------------------------------------------------------------------

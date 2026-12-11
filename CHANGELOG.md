@@ -50,6 +50,26 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx ci run --wait` no longer waits for a Ripple CI build that never starts. When an export has nothing for Ripple
+  CI to build (it only deletes components, or bit.cloud's answer to the export lists no Ripple CI job), the run says
+  "nothing for Ripple CI to build" and passes at once with a neutral check. It used to wait until `--wait-timeout`
+  (30 minutes by default) and then fail the pull request's check.
+- A bit.cloud scope lookup that glitches is asked again, with a growing wait: a 5xx, an empty or garbled answer, or a
+  200 without the scope (bit.cloud answers like that for a moment under load). "Scope … was not found on bit.cloud"
+  now appears only when bit.cloud says so, in an error or with no scope on three answers in a row. When bit.cloud
+  never gives a usable answer, the error says it couldn't get one from bit.cloud. A lookup host that refuses the
+  connection is still not retried, and still counts as down for 45 seconds.
+- Ripple CI reads (finding the export's job, polling it while waiting) are asked again when they fail in transit: a
+  dropped or reset connection, a timeout, a 5xx, or an answer that isn't JSON. The waits are 1, 2, 4 and 8 seconds,
+  so about 15 seconds at most. One dropped connection no longer ends a `--wait`. Answers such as access denied, and
+  mutations, aren't retried.
+- A pull request merged while Ripple CI builds its lane no longer gets a red check that blames a component. The merge
+  run archives the lane, so the build's sign fails with `lane "…" was not found`. bitx now reports this as "Ripple CI
+  build superseded: the pull request was merged". The check is neutral, the components show as superseded, and the
+  run passes. A failure for any other reason still fails.
+- A build that fails in CI no longer ends with `the tasks' full output: ~/.bitx/logs/build-output.log`, a file that
+  disappears with the runner. The output's last 80 lines are printed to the job's log in a collapsible group, and the
+  error points there. On a developer's machine, the error still gives the file's path.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
