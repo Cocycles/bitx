@@ -254,7 +254,8 @@ fn a_snap_on_an_aspect_based_env_installs_the_runtime_for_its_env_data() {
     aspect_env_workspace(&blocked);
     fs::write(blocked.root.join("home/.npmrc"), "registry=http://127.0.0.1:9/\n").unwrap();
     fake_bvm(&blocked);
-    let r = blocked.run("snap --message first");
+    // (bit.cloud off: else its registry, not the blocked one, can install the runtime)
+    let r = blocked.run_with("snap --message first", &[("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
     assert!(r.out.contains("Bit's runtime couldn't be installed"), "{}", r.out);
     assert_ne!(recorded_env_data(&blocked), expected, "the env's data without Bit's runtime is the same: the case doesn't tell them apart");
@@ -280,7 +281,7 @@ fn install_gets_the_runtime_for_a_workspace_that_needs_it() {
         let rt = runtime_project(&h).join("node_modules");
         assert_eq!(resolved(&h, "@teambit/component"), Some(canonical(&rt.join("@teambit/component"))));
         assert_eq!(resolved(&h, "@teambit/bit"), Some(canonical(&rt.join("@teambit/bit"))));
-        let again = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", ci)]);
+        let again = h.run_with("install", &[("BITX_RUNTIME", ""), ("CI", ci), ("BITX_BIT_CLOUD", "off")]);
         assert!(again.ok && !again.out.contains("Bit's runtime") && !again.out.contains("core aspects are linked once"), "{}", again.out);
     }
 }
