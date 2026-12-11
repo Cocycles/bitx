@@ -237,6 +237,42 @@ fn an_env_compiler_that_fails_is_an_error_not_a_skip() {
     assert!(!r.out.contains("comp1 ... not compiled"), "{}", r.out);
 }
 
+/// A per-file compiler whose transpileFile runs `body` (on `.tpl` files)
+fn compiler_env(body: &str) -> String {
+    format!(
+        "class C {{\n  constructor() {{ this.shouldCopyNonSupportedFiles = true; this.distDir = 'dist'; }}\n  isFileSupported(p) {{ return p.endsWith('.tpl'); }}\n  getDistPathBySrcPath(p) {{ return 'dist/' + p.replace(/\\.tpl$/, '.js'); }}\n  async transpileFile(content, {{ filePath }}) {{\n    {body}\n    return [{{ outputPath: filePath.replace(/\\.tpl$/, '.js'), outputText: 'module.exports = 1;\\n' }}];\n  }}\n}}\nclass E {{\n  compiler() {{ return () => new C(); }}\n}}\nmodule.exports.default = new E();\n"
+    )
+}
+
+/// An env compiler stuck in a loop: its host is stopped once silent for the limit, and the compile fails naming the
+/// env and the request - it used to wait forever (install's compile step with it)
+#[test]
+fn an_env_compiler_that_never_returns_is_stopped() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let h = env_and_component("stuck-env", &compiler_env("for (;;) {}"), &[], &[("index.js", "module.exports = 1;\n"), ("a.tpl", "x\n")]);
+    let started = std::time::Instant::now();
+    let r = h.run_with("compile", &[("BITX_ENV_HOST_TIMEOUT", "3")]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(90), "{:?}", started.elapsed());
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("my-scope/stuck-env") && r.out.contains("env-compile") && r.out.contains("BITX_ENV_HOST_TIMEOUT"), "{}", r.out);
+}
+
+/// An env compiler that takes longer than the limit while its process stays responsive (awaiting its own work) is
+/// waited for: the limit is on silence, not on how long a request takes
+#[test]
+fn a_slow_but_responsive_env_compiler_is_waited_for() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let h = env_and_component("slow-env", &compiler_env("await new Promise((r) => setTimeout(r, 15000));"), &[], &[("index.js", "module.exports = 1;\n"), ("a.tpl", "x\n")]);
+    // (a limit well above a loaded machine's pauses, a wait three times as long)
+    let r = h.run_with("compile", &[("BITX_ENV_HOST_TIMEOUT", "5")]);
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(h.read("node_modules/@my-scope/comp1/dist/a.js"), "module.exports = 1;\n");
+}
+
 /// An env extending another workspace env that has to be compiled first (TypeScript, its env file only in its dist):
 /// one compile compiles the base env before the env is loaded, and the components on it, in the same run - a fresh
 /// clone or install leaves nothing for a second compile.

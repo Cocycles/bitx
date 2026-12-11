@@ -1408,8 +1408,12 @@ pub fn issue_text(t: &str) -> (&'static str, &'static str) {
         "NonLoadedEnv" => ("failed loading env", "run \"bit install\""),
         "MissingDists" => ("missing dists", "run \"bit compile\""),
         "MissingLinksFromNodeModulesToSrc" => ("missing links from node_modules to the source", "run \"bit link\" to build missing links"),
+        "CircularDependencies" => ("circular dependencies", "run `bit deps circular` to get the component-ids participating in the circular"),
         "RemovedDependencies" => ("dependencies used in the code were deleted", "if the dependencies are no longer needed, remove them from the code. otherwise, to get it installed from main run \"bit install <missing dep>\". to undo the delete, run \"bit recover\""),
         "RemovedEnv" => ("the env of this component is deleted", "use \"bit env set/replace\" to set a new env or a different version of this env. to undo the delete, run \"bit recover\""),
-        _ => ("issue", ""),
+        "MultipleEnvs" => ("multiple envs", "set the desired env by running \"bit env set <component> <env>\", if it doesn't work, run \"bit aspect unset <component> <unwanted-env-id>\""),
+        "MainFileRemoved" => ("the main file was removed", "restore the file, or set another main file in .bitmap"),
+        // the rest as legacy describes them (an issue printed as just "issue" says nothing)
+        _ => legacy_issue_text(t).unwrap_or(("issue", "")),
     }
 }
