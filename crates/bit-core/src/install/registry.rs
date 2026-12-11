@@ -71,8 +71,9 @@ pub struct Registries {
     /// (`Registries::host_cut_off`)
     hosts: std::sync::Mutex<HashMap<String, HostRecord>>,
     /// requests in flight per host, and how many a host that rate-limited this install is given at once ([`Gate`])
-    gates: std::sync::Mutex<HashMap<String, Gate>>,
-    gate_freed: std::sync::Condvar,
+    /// (shared with the turns handed out: a turn can outlive the call that took it - see `Downloader::fetch_within`)
+    gates: std::sync::Arc<std::sync::Mutex<HashMap<String, Gate>>>,
+    gate_freed: std::sync::Arc<std::sync::Condvar>,
     bit_token: Option<String>,
     /// the file remotes' components as packages: asked before any registry
     scopes: super::scope_registry::ScopePackages,
@@ -177,27 +178,21 @@ impl Registries {
 
     /// The host of `url` stopped answering: not asked again this install. A host that never answered, after
     /// [`HOST_CUT_OFF_AFTER`] connection-level failures in a row; one that answered earlier, only once it has failed
-    /// at least [`Registries::stalled_after`] requests in a row below HTTP *and* answered nothing for
-    /// [`HOST_STALLED_FOR`] - a registry overloaded for a moment (timeouts, dropped connections, a burst of 503s)
-    /// keeps being asked, with each request's own retries and backoff.
-    pub fn host_cut_off(&self, url: &str) -> Option<u32> {
+    /// at least [`stalled_after`] requests in a row below HTTP *and* answered nothing for [`HOST_STALLED_FOR`] - a
+    /// registry overloaded for a moment (timeouts, dropped connections, a burst of 503s) keeps being asked, with each
+    /// request's own retries and backoff. `in_flight`: how many requests the asking pool sends at once (downloads'
+    /// and metadata's differ), so a stalled host is cut after about two rounds of timeouts whichever pool meets it.
+    pub fn host_cut_off(&self, url: &str, in_flight: usize) -> Option<u32> {
         let host = super::npm_config::host_of(url)?;
         let hosts = self.hosts.lock().unwrap();
         let h = hosts.get(&host)?;
         let cut = match h.last_answer {
             None => h.failed >= HOST_CUT_OFF_AFTER && h.first_failure.is_some_and(|t| t.elapsed() >= HOST_CUT_OFF_FOR),
-            Some(at) => h.failed >= self.stalled_after() && at.elapsed() >= HOST_STALLED_FOR,
+            Some(at) => h.failed >= stalled_after(in_flight) && at.elapsed() >= HOST_STALLED_FOR,
         };
         cut.then_some(h.failed)
     }
 
-    /// Connection-level failures in a row before a host that answered earlier can be cut off: at least
-    /// [`HOST_STALLED_AFTER`], and twice the requests this install has in flight at once (a full round of them can
-    /// time out together).
-    fn stalled_after(&self) -> u32 {
-        let n = self.network().metadata_concurrency().max(self.network().tarball_concurrency());
-        HOST_STALLED_AFTER.max(2 * n as u32)
-    }
 
     /// Record how a request to `url` ended: answered (any HTTP status - a 5xx or a 429 is the registry answering, and
     /// is retried with backoff), or failed below HTTP (`connection_failed`: no connection, a timeout, a body that
@@ -220,7 +215,7 @@ impl Registries {
 
     /// A turn to send a request to `url`'s host: at once, unless the host rate-limited this install and already has as
     /// many requests in flight as it's given now ([`Registries::note_rate_limited`]). Given back when dropped.
-    pub(crate) fn host_turn(&self, url: &str) -> HostTurn<'_> {
+    pub(crate) fn host_turn(&self, url: &str) -> HostTurn {
         let host = super::npm_config::host_of(url).unwrap_or_default();
         let mut gates = self.gates.lock().unwrap();
         loop {
@@ -231,7 +226,7 @@ impl Registries {
             }
             gates = self.gate_freed.wait(gates).unwrap();
         }
-        HostTurn { regs: self, host }
+        HostTurn { gates: self.gates.clone(), freed: self.gate_freed.clone(), host }
     }
 
     /// `url`'s host answered 429 (or 503 with a Retry-After): it's given half the requests it has in flight from now on,
@@ -336,18 +331,20 @@ struct Gate {
     said: Option<std::time::Instant>,
 }
 
-/// A request's turn at its host ([`Registries::host_turn`]): given back when dropped.
-pub(crate) struct HostTurn<'a> {
-    regs: &'a Registries,
+/// A request's turn at its host ([`Registries::host_turn`]): given back when dropped - by whatever thread ends up
+/// running the request (it can be moved into one).
+pub(crate) struct HostTurn {
+    gates: std::sync::Arc<std::sync::Mutex<HashMap<String, Gate>>>,
+    freed: std::sync::Arc<std::sync::Condvar>,
     host: String,
 }
 
-impl Drop for HostTurn<'_> {
+impl Drop for HostTurn {
     fn drop(&mut self) {
-        if let Some(g) = self.regs.gates.lock().unwrap().get_mut(&self.host) {
+        if let Some(g) = self.gates.lock().unwrap().get_mut(&self.host) {
             g.in_flight = g.in_flight.saturating_sub(1);
         }
-        self.regs.gate_freed.notify_all();
+        self.freed.notify_all();
     }
 }
 
@@ -399,6 +396,13 @@ pub const HOST_CUT_OFF_FOR: Duration = Duration::from_secs(20);
 /// timeouts, four tries each, which with thousands of packages took hours.
 pub const HOST_STALLED_AFTER: u32 = 32;
 
+/// Connection-level failures in a row before a host that answered earlier can be cut off: at least
+/// [`HOST_STALLED_AFTER`], and two rounds of the requests the asking pool has in flight at once (a full round can time
+/// out together, as one wave).
+pub fn stalled_after(in_flight: usize) -> u32 {
+    HOST_STALLED_AFTER.max(2 * in_flight as u32)
+}
+
 /// How long a host that answered earlier must have answered nothing before it can be cut off.
 pub const HOST_STALLED_FOR: std::time::Duration = std::time::Duration::from_secs(90);
 
@@ -422,7 +426,9 @@ pub fn connection_level(err: &str) -> bool {
 /// answer leaves a package out.
 pub fn transient(err: &str) -> bool {
     if let Some(status) = err.split("HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()) {
-        return matches!(status, 408 | 409 | 425 | 429) || status >= 500;
+        // (a 400 from a registry that isn't bit.cloud answering a token-less request: a proxy's hiccup as often as
+        // not - retried, then it fails the install; see `definitive`)
+        return matches!(status, 408 | 409 | 425 | 429) || status >= 500 || (status == 400 && !definitive(err));
     }
     let e = err.to_lowercase();
     ["timed out", "timeout", "no complete response", "connection", "broke off", "reset", "broken pipe", "unexpected eof", "dns", "lookup", "temporarily", "network", "io error", "io:", "os error", "tls"]
@@ -748,7 +754,7 @@ impl Downloader {
             attempt += 1;
             // a host that cut every connection so far: not asked again (an install of 1,400 packages would otherwise
             // spend minutes retrying each against a network that blocks it)
-            if let Some(n) = regs.host_cut_off(&url) {
+            if let Some(n) = regs.host_cut_off(&url, regs.network().tarball_concurrency()) {
                 let why = last.as_ref().map(|e| format!("{e:#}")).unwrap_or_else(|| "earlier connections failed".into());
                 return Err(anyhow!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why)));
             }
@@ -825,7 +831,11 @@ impl Downloader {
         let auth = regs.auth_header(url, registry);
         let (url_s, accept_s) = (url.to_string(), accept.to_string());
         let (tx, rx) = std::sync::mpsc::channel();
+        // (the host turn goes with the request's thread: a request past `limit` that's still running still counts
+        // against its host's in-flight limit until it ends)
+        let turn = regs.host_turn(url);
         std::thread::spawn(move || {
+            let _turn = turn;
             let _ = tx.send(if slim { Self::fetch_packument(&agent, auth.as_deref(), &url_s, &accept_s) } else { Self::fetch_json(&agent, auth.as_deref(), &url_s, &accept_s) });
         });
         rx.recv_timeout(limit).unwrap_or_else(|_| Err(anyhow!("{url}: no complete response within {} s", limit.as_secs())))
@@ -1068,6 +1078,7 @@ mod retry_tests {
             "https://node-registry.bit.cloud/@jsonjoy.com%2Fbase64 responded with HTTP 409 Conflict",
             "https://registry.npmjs.org/x responded with HTTP 408 Request Timeout",
             "https://registry.npmjs.org/x responded with HTTP 425 Too Early",
+            "https://artifactory.example/x responded with HTTP 400 Bad Request",
             "https://registry.npmjs.org/x: no complete response within 120 s",
             "https://registry.npmjs.org/x: timeout: global",
             "https://registry.npmjs.org/x.tgz: the download broke off after 1024 bytes: connection reset by peer",
@@ -1105,6 +1116,32 @@ mod retry_tests {
         assert!(!try_again(10, limited, RATE_LIMIT_BUDGET));
         assert!(try_again(ATTEMPTS - 1, "x responded with HTTP 503", Duration::ZERO));
         assert!(!try_again(ATTEMPTS, "x responded with HTTP 503", Duration::ZERO));
+    }
+
+    /// A metadata request past its deadline still counts against its host until its thread ends: the turn goes with
+    /// the thread, not with the call that gave up on it.
+    #[test]
+    fn a_request_past_its_deadline_keeps_its_host_turn() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let held: Vec<_> = l.incoming().flatten().collect();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+        let (regs, _dir) = regs_with("http://127.0.0.1", false, &[]);
+        let host = super::super::npm_config::host_of(&url).unwrap();
+        let r = Downloader::new().get_packument_within(&regs, "http://127.0.0.1", &url, ABBREVIATED_METADATA, Duration::from_millis(300));
+        assert!(r.is_err());
+        assert_eq!(regs.gates.lock().unwrap()[&host].in_flight, 1, "the request is still running");
+    }
+
+    /// A stalled host is cut after two rounds of the asking pool's requests: downloads' 16 at once, metadata's 32.
+    #[test]
+    fn the_stall_threshold_follows_the_pool() {
+        assert_eq!(stalled_after(16), 32);
+        assert_eq!(stalled_after(32), 64);
+        assert_eq!(stalled_after(4), HOST_STALLED_AFTER);
     }
 
     /// A host that rate-limited the install is given half its requests in flight, then more back as it answers.
