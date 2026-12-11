@@ -59,6 +59,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   bit.lock (and pnpm-lock.yaml in pnpm mode) records tarball URLs that aren't at the standard path, as pnpm does.
   Credentials go only to a URL configured for them or on the registry's own host, never to another host.
 
+- `BITX_BIT_CLOUD=off` keeps the everyday commands off bit.cloud. `bitx add` still looked the new components' scope
+  up on bit.cloud's API (its check for a remote component with the same id): with the setting off it checks only the
+  workspace's own remotes. bit.cloud's GraphQL queries (account, owner listings, impact, scope settings) check the
+  setting too, and every HTTP client refuses a request to bit.cloud's registry - an npmrc route to it included - as a
+  last guard, logged in `~/.bitx/logs/bitx.log`. Only bit.cloud's own registry hosts are refused: Bit's `registry`
+  set to a company's registry (an Artifactory) is never refused, and it stays the default npm registry with the
+  setting off, as legacy has it (bitx used npm's default registry instead). A loopback stand-in still answers, and
+  components a command needs from a scope (an env to import, a remote to export to) are still fetched.
+
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own
