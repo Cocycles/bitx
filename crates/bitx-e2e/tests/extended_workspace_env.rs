@@ -235,6 +235,38 @@ fn a_preview_setting_the_env_drops_leaves_the_next_snap() {
     );
 }
 
+/// The probe lines (an env answered, or its probe stopped) the last bitx command in the case's log wrote for `env`.
+fn probes_in_last_command(h: &Helper, env: &str) -> usize {
+    let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    let last = log.rfind("] bitx ").map(|i| &log[i..]).unwrap_or("");
+    last.lines().filter(|l| l.contains(&format!("{env}@")) && (l.contains(" answered at ") || l.contains("stopped the probe"))).count()
+}
+
+/// An exported workspace env snapped again only as a dependent (a component it imports changed) gets a new local
+/// version in its package.json, but the probe loads it at its exported head with the same build: the next snap reuses
+/// that answer instead of asking the env again.
+#[test]
+fn a_dependent_snap_of_an_exported_env_doesnt_ask_it_again() {
+    let h = Helper::with_remote("remote-scope");
+    h.write("shared/index.ts", "export const label = 'shared';\n");
+    h.write("my-env/my-env.bit-env.ts", &BASE_ENV.replace("export class BaseEnv {\n  name = 'base-env';", "import { label } from '@remote-scope/shared';\nexport class MyEnv {\n  name = 'my-env';\n  label = label;").replace("new BaseEnv()", "new MyEnv()"));
+    h.write("my-env/index.ts", "export { MyEnv } from './my-env.bit-env';\n");
+    h.write("widget/index.ts", "export const widget = () => 'widget';\n");
+    h.bit("add shared my-env widget");
+    h.bit("env set my-env teambit.envs/env");
+    h.bit("env set widget remote-scope/my-env");
+    h.bit("install");
+    h.bit("snap -m first --ignore-issues *");
+    h.bit("export");
+    // the env snapped again as a dependent of `shared`: a new local version, the same build
+    h.write("shared/index.ts", "export const label = 'shared';\nexport const more = 1;\n");
+    h.bit("snap -m second --ignore-issues *");
+    h.write("widget/index.ts", "export const widget = () => 'widget';\nexport const more = 1;\n");
+    h.bit("snap -m third --ignore-issues *");
+    assert_eq!(probes_in_last_command(&h, "remote-scope/my-env"), 0, "{}", std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default());
+    assert!(names(&version_of(&h, "widget")).contains(&"teambit.preview/preview".to_string()));
+}
+
 fn objects_dir(h: &Helper) -> std::path::PathBuf {
     [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).expect("local scope objects")
 }

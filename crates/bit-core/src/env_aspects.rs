@@ -546,9 +546,11 @@ fn installed_env(root: &Path, env: &str) -> Option<(String, String)> {
     let mut stamp: Stamp = vec![(dir.join("package.json"), modified(&dir.join("package.json")))];
     let built = crate::hash::sha1_hex(build_fingerprint(&nm, &pkg, &envs, &mut Default::default(), &mut stamp).as_bytes())[..12].to_string();
     // asked at a version Bit can load: a local snap that isn't exported yet is unknown outside this workspace,
-    // so the env is asked at its exported head (the key keeps the build, which is what the answer depends on)
+    // so the env is asked at its exported head. The key is what the probe loads - that version and the build - not
+    // the installed version: each snap of the env writes a new local version into its package.json, and the answer
+    // for the same build at the same exported head is the same
     let probe = exported_version(root, id, &ver).unwrap_or_else(|| ver.clone());
-    let out = (format!("{id}@{probe}"), format!("{id}@{ver}#{built}"));
+    let out = (format!("{id}@{probe}"), format!("{id}@{probe}#{built}"));
     INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, (out.clone(), stamp));
     Some(out)
 }
