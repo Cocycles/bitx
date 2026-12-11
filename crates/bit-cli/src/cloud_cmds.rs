@@ -374,12 +374,14 @@ fn render_cycles(cycles: &[Vec<String>], st: &Style) -> String {
     const MAX_HORIZONTAL_WIDTH: usize = 90;
     const ARROW: &str = "  ───>  ";
     const ARROW_LEN: usize = 8;
+    // (a cycle is at least a component and its repeat: anything shorter isn't one)
+    let cycles: Vec<&Vec<String>> = cycles.iter().filter(|c| c.len() >= 2).collect();
     if cycles.is_empty() {
         return "No circular dependencies found".into();
     }
     let total = cycles.len();
     let blocks: Vec<String> = cycles
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(idx, cycle)| {
             let unique = &cycle[..cycle.len().saturating_sub(1)];
@@ -567,5 +569,7 @@ mod tests {
         assert_eq!(render_cycles(&vec![vec!["acme.ui/button".to_string(), "acme.ui/button".to_string()], vec!["acme.ui/button@1.0.0".to_string(), "acme.base/card@2.0.0".to_string(), "acme.ui/button@1.0.0".to_string()]], &plain), "\nCycle 1 of 2 - self-dependency   (scope: acme.ui)\n\n  button  ⟲\n\nCycle 2 of 2 - 2 components\n\n┌────────────────────────────────────────────────────┐\n                                                     │\n▼                                                    │\nacme.ui/button@1.0.0  ───>  acme.base/card@2.0.0  ───┘\n");
         assert_eq!(render_cycles(&vec![vec!["org.design/very-long-component-name-number-one".to_string(), "org.design/very-long-component-name-number-two".to_string(), "org.design/very-long-component-name-number-three".to_string(), "org.design/very-long-component-name-number-one".to_string()]], &plain), "\nCycle - 3 components   (scope: org.design)\n\nvery-long-component-name-number-one\n  │\n  ▼\nvery-long-component-name-number-two\n  │\n  ▼\nvery-long-component-name-number-three\n  ╰───▶ very-long-component-name-number-one  (back to start)\n");
         assert_eq!(render_cycles(&vec![], &plain), "No circular dependencies found");
+        // (no cycle in an empty list, nor a one-entry one)
+        assert_eq!(render_cycles(&vec![vec![], vec!["a/b".to_string()]], &plain), "No circular dependencies found");
     }
 }
