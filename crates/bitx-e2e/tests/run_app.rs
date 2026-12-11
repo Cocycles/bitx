@@ -281,7 +281,8 @@ fn an_app_continued_in_the_background_leaves_the_shell_its_terminal() {
         r#"const fs = require('fs');
 const path = require('path');
 exports.loadBit = async (ws) => {
-  fs.writeFileSync(path.join(ws, 'ready.txt'), String(process.pid));
+  fs.writeFileSync(path.join(ws, 'ready.tmp'), String(process.pid));
+  fs.renameSync(path.join(ws, 'ready.tmp'), path.join(ws, 'ready.txt'));
   setInterval(() => { if (fs.existsSync(path.join(ws, 'exit.txt'))) process.exit(0); }, 100);
   return new Promise(() => {});
 };
@@ -349,7 +350,9 @@ exports.loadBit = async (ws) => {
     process.stdin.on('data', (d) => { got += d; if (got.includes('\n')) resolve(got.split(/\r?\n/)[0]); });
     process.stdin.on('end', () => resolve('<eof>'));
   });
-  fs.writeFileSync(path.join(ws, 'ready.txt'), String(process.stdin.isTTY));
+  // (written whole, then renamed: the case reads it as soon as it's there)
+  fs.writeFileSync(path.join(ws, 'ready.tmp'), String(process.stdin.isTTY));
+  fs.renameSync(path.join(ws, 'ready.tmp'), path.join(ws, 'ready.txt'));
   fs.writeFileSync(path.join(ws, 'line.txt'), await line);
   process.exit(0);
 };
@@ -369,7 +372,8 @@ exports.loadBit = async (ws) => {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(h.read("ready.txt"), "true", "the app's stdin isn't the terminal");
+    let tty = h.read("ready.txt");
+    assert_eq!(tty, "true", "the app's stdin isn't the terminal (isTTY: {tty:?})");
     // Ctrl-Z suspends the app, and bitx with it (a shell sees its job stopped); continued (`fg`), both go on
     let state = |pid: u32| String::from_utf8_lossy(&Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout).trim().to_string();
     term.write_all(b"\x1a").unwrap();
