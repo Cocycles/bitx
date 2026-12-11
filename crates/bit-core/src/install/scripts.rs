@@ -170,7 +170,7 @@ pub fn run(
         private_dir(dir, nm).with_context(|| format!("preparing {name}@{version} for its install scripts"))?;
         own_copy(dir).with_context(|| format!("preparing {name}@{version} for its install scripts"))?;
         for (event, script) in scripts {
-            run_script(dir, nm, ws_root, &name, &version, event, script, node_gyp.as_deref())
+            run_script(dir, nm, ws_root, &name, &version, event, script, node_gyp.as_deref(), super::lifecycle::timeout())
                 .with_context(|| format!("{name}@{version}: its {event} script failed (`{script}`) - block it with allowScripts: {{\"{name}\": false}}"))?;
         }
         fs::write(dir.join(BUILT_MARKER), "")?;
@@ -359,7 +359,7 @@ fn link_dependency_bins(dir: &Path, name: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, event: &str, script: &str, node_gyp: Option<&Path>) -> Result<()> {
+fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, event: &str, script: &str, node_gyp: Option<&Path>, limit: std::time::Duration) -> Result<()> {
     link_dependency_bins(dir, name);
     // PATH: the package's own bins, the workspace's, and node-gyp's directory when one was found
     let mut path_dirs: Vec<PathBuf> = vec![dir.join("node_modules").join(".bin"), nm.join(".bin")];
@@ -386,12 +386,18 @@ fn run_script(dir: &Path, nm: &Path, ws_root: &Path, name: &str, version: &str, 
     if let Some(g) = node_gyp {
         cmd.env("npm_config_node_gyp", g);
     }
-    let out = crate::diag::proc::output(&mut cmd).with_context(|| format!("running {event} of {name}"))?;
-    if !out.status.success() {
-        let tail: String = String::from_utf8_lossy(&out.stderr).lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        anyhow::bail!("exit {}{}", out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()), if tail.is_empty() { String::new() } else { format!(":\n{tail}") });
+    // bounded as the workspace's own lifecycle scripts are: one that never finishes (it waits on input, or starts a
+    // server) is stopped with everything it started, instead of holding the install forever (`limit`:
+    // BITX_LIFECYCLE_TIMEOUT)
+    cmd.stdin(std::process::Stdio::null());
+    let (status, _, stderr) = crate::package_script::output_within(&mut cmd, Some(limit)).with_context(|| format!("running {event} of {name}"))?;
+    let tail: String = String::from_utf8_lossy(&stderr).lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    let tail = if tail.is_empty() { String::new() } else { format!(":\n{tail}") };
+    match status {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => anyhow::bail!("exit {}{tail}", st.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into())),
+        None => anyhow::bail!("{name}@{version}'s {event} script didn't finish within {}s: stopped (BITX_LIFECYCLE_TIMEOUT sets the limit){tail}", limit.as_secs()),
     }
-    Ok(())
 }
 
 /// The isolated layout's directory of a node: `node_modules/.pnpm/<node>/node_modules/<name>`.
@@ -435,6 +441,23 @@ mod tests {
         own_copy(&pkg).unwrap();
         fs::write(pkg.join("index.js"), "changed by a script").unwrap();
         assert_eq!(fs::read_to_string(&store).unwrap(), "original");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_never_finishes_is_stopped() {
+        let base = std::env::temp_dir().join(format!("bitx-scripts-hang-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let pkg = base.join("node_modules").join("hangs");
+        fs::create_dir_all(&pkg).unwrap();
+        // a grandchild holding the pipes too: the kill takes the whole group, and the run doesn't wait on it
+        let started = std::time::Instant::now();
+        let e = run_script(&pkg, &base.join("node_modules"), &base, "hangs", "1.0.0", "postinstall", "sleep 60 & sleep 60", None, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+        let msg = format!("{e:#}");
+        assert!(msg.contains("hangs@1.0.0's postinstall script didn't finish within 1s"), "{msg}");
+        assert!(msg.contains("BITX_LIFECYCLE_TIMEOUT"), "{msg}");
         let _ = fs::remove_dir_all(&base);
     }
 }

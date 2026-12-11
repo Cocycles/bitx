@@ -531,6 +531,7 @@ name = "bitx-e2e"
 version = "0.1.0-alpha.19"
 dependencies = [
  "flate2",
+ "libc",
  "rustls",
  "serde_json",
  "sha1_smol",

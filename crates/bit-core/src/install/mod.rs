@@ -3860,7 +3860,7 @@ fn legacy_inputs(ws: &Workspace, nm: &Path, comps: &[WsComponent], status_report
         let missing = st.issues.missing_packages.iter().map(|m| (m.clone(), false)).collect();
         inp.comps.push(Comp { dir: c.root_dir.clone(), package_name: c.package_name.clone(), env: env_key, packages, components, missing });
     }
-    for app in crate::apps::list(ws).map(|l| l.apps).unwrap_or_default() {
+    for app in crate::apps::legacy_apps(ws).unwrap_or_default() {
         let Some(c) = comps.iter().find(|c| c.id == app.id) else { continue };
         inp.apps.push(legacy_manifests::App { package_name: c.package_name.clone(), root_dir: format!("node_modules/.bit_roots/{}", app.id.to_string().replace('/', "_")) });
     }

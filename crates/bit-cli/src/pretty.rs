@@ -355,9 +355,10 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
         })
         .collect();
     for cy in &report.circular {
-        issue_rows.push(format!("   {} {}", st.red("✖"), format!("circular: {}", cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → "))));
+        issue_rows.push(format!("   {} {}", st.red("✖"), format!("circular dependencies: {}", cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → "))));
     }
-    section(&mut out, "ISSUES", issue_rows.len(), "", issue_rows);
+    let issues_hint = if report.circular.is_empty() { "" } else { bit_core::cmds!("{BIT} deps circular shows the cycles") };
+    section(&mut out, "ISSUES", issue_rows.len(), issues_hint, issue_rows);
     let cycle_rows: Vec<String> = report.allowed_cycles.iter().map(|cy| format!("   {} {}", st.dim("↻"), st.dim(&cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → ")))).collect();
     section(&mut out, "CYCLES", cycle_rows.len(), "Python allows them; their units are tagged together", cycle_rows);
     section(
@@ -643,6 +644,10 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "ImportNonMainFiles" => "imports a non-main file",
         "RemovedDependencies" => "uses a deleted component",
         "RemovedEnv" => "its env was deleted",
+        "CircularDependencies" => "circular dependencies with",
+        "MissingDependenciesOnFs" => "imports files that don't exist",
+        "UntrackedDependencies" => "imports untracked files",
+        "MainFileRemoved" => "main file removed",
         _ => "issue",
     }
 }

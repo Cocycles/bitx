@@ -64,6 +64,48 @@ version this file doesn't describe, and the section becomes the GitHub release's
   without a token) - now leaves a package out. Any
   other error that outlasts the retries fails the install, naming the package and the status, and bit.lock is left as
   it was.
+- An env's own code that never returns no longer hangs `install`, `compile` or workspace config writing. While it
+  works on a request, the Node process running the env's code (the env host) now reports that it's alive every few
+  seconds. A host that stays silent for 10 minutes is stopped, because its event loop is stuck (a compiler in an
+  endless loop, say), and the request fails with an error that names the env and the request.
+  `BITX_ENV_HOST_TIMEOUT` sets the limit in seconds. A long request whose host stays responsive is never cut, however
+  long it takes: a big compile, a type-aware lint, a compiler awaiting its own workers.
+- A dependency's install script that never finishes (it waits for input, or starts a server) no longer holds
+  `install` forever. It gets the same limit as the workspace's own lifecycle scripts: `BITX_LIFECYCLE_TIMEOUT`, 10
+  minutes by default. Then it's stopped along with every process it started, and the error names the package and the
+  script. Its stdin is closed, as it already was. A script still running when bitx is stopped (a Ctrl-C, a `kill`)
+  is stopped with it, and so is a workspace lifecycle script; both used to run on after bitx had gone.
+- Installing Bit's runtime no longer waits on a process left behind by its install. Once the install step exits,
+  bitx reads what's left of its output for a moment, then goes on. A daemon started by a dependency's script that
+  still held the output pipe used to keep the step waiting until that daemon exited. Each step is also limited to 30
+  minutes (`BITX_RUNTIME_INSTALL_TIMEOUT`), and a step stopped at that limit is stopped with every process it
+  started.
+- `install` in a workspace set to an external package manager no longer waits forever for an answer when there's no
+  terminal (CI, a script, an agent). A piped answer (`echo y | bitx install`) still counts. With no answer, the
+  install fails and says how to switch: answer yes, or remove `externalPackageManager` from workspace.jsonc.
+- A command run outside a workspace and outside any git repository (in `/tmp`, say) no longer reads the whole tree
+  under it looking for Python projects. A plain `bitx status` in `/tmp` took over two minutes before it said there's
+  no workspace. A repository's independent Python projects come from git's list of files; without git there are none.
+- Stopping `bitx run` no longer leaves the app running. An app whose startup blocks Node's event loop (a large app's
+  synchronous startup work) never ran its SIGTERM handler or its parent watchdog, so a Ctrl-C or `kill` to bitx left
+  it running on its own. The app now runs in a process group of its own, and bitx stops the whole group: SIGTERM
+  first, so the app's exit hooks run, then SIGKILL for whatever is still there 3 seconds later. A package-script app,
+  `bitx start`'s dev servers and the env host are stopped the same way. On a terminal the app keeps its keyboard:
+  its group gets the terminal, as a shell's job does, so stdin, Ctrl-C and Ctrl-Z go to the app (Vite's, Expo's
+  and Next's shortcuts, a CLI's prompts). bitx takes the terminal back when the app exits, and suspends itself along
+  with the app on Ctrl-Z. Without a terminal the app runs detached with its stdin closed. On Windows each of them
+  runs in a job object of its own: killing it stops what it started, and it ends with bitx. Only a process started
+  with `CREATE_BREAKAWAY_FROM_JOB` leaves the job; a browser a dev server opens with `start` or an `open` package
+  doesn't, and closes with bitx.
+- `status` names circular dependencies. A component in a cycle was listed as "issue: <ids>", and the legacy-style
+  view showed a bare "issue". It now reads "circular dependencies with <ids>", and the ISSUES section points to
+  `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a
+  removed main file) also get a description now, legacy's where legacy has one.
+- `bitx deps circular` exists. `status` and a tag blocked by circular dependencies pointed to it, as legacy does, but
+  bitx didn't have it. Its text is legacy's: a header per cycle ("Cycle 1 of 2 - 3 components", the scope and version
+  they share), and the cycle drawn as a loop, or down the page when it doesn't fit. `--json` prints the cycles as
+  legacy does, and `--include-deps` includes cycles through components outside the workspace. The multiple-envs issue
+  no longer points to `bit aspect list`, which bitx doesn't have.
 - `BITX_BIT_CLOUD=off` keeps the everyday commands off bit.cloud. `bitx add` still looked the new components' scope
   up on bit.cloud's API (its check for a remote component with the same id): with the setting off it checks only the
   workspace's own remotes. bit.cloud's GraphQL queries (account, owner listings, impact, scope settings) check the
@@ -83,6 +125,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `@babel/types` function the old copy doesn't have, and compiling the component failed with
   `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
   without a lockfile. A missing peer still takes a version the install already has.
+- `app list`, `run` and the other commands that find apps know an app type registered by an installed aspect: one
+  that's only a package in node_modules, not a workspace component or a workspace.jsonc entry. bitx recognised only
+  core types, types registered by workspace aspects and `*-app` file suffixes, so an imported app such as
+  `<name>.bit-cloud.ts` wasn't an app until its aspect was added to workspace.jsonc. Now a file named
+  `<name>.<type>.ts` whose type is unknown is an app when a package it imports registers that type in its compiled
+  dist (`*.main.runtime.js` or `*app-type*.js`). Only those packages' dist files are read, not all of node_modules.
+  `run` loads that aspect first, at its installed version, so Bit's runtime knows the type too. `snap`, `tag` and
+  `install` still treat such an app as legacy does: its application data and its `.bit_roots` directory come only
+  when legacy would load the aspect registering its type (a core aspect, a workspace.jsonc entry, one of the
+  component's own aspects, or its env's `apps()`, including one inherited from an env it extends). The same now holds
+  for a type known only from a `*-app` file suffix.
 - Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
   advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
   `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain
