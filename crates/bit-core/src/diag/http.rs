@@ -1,5 +1,5 @@
 //! Every HTTP request bitx makes through ureq, timed (to the response's headers): a ureq middleware every agent gets
-//! ([`crate::platform::http_config`], [`config_builder`] for an agent with its own TLS). Each request is a debug line
+//! ([`crate::platform::http_agent`], [`config_builder`] for an agent with its own TLS). Each request is a debug line
 //! (`GET registry.npmjs.org/react 200 120ms`); failures, retries and requests over 5 s are always logged; the
 //! command's end has a summary (count, failures, the slowest 5). The heartbeat lists what's in flight.
 //! Lines carry the method, host and path only - never a query string, credentials or headers.
@@ -133,7 +133,8 @@ pub fn summary() {
 /// A ureq agent config with the request log, for an agent that sets its own TLS (the registry's, with npm's CAs):
 /// `ureq::Agent::config_builder()` otherwise.
 pub fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder().middleware(Logger)
+    // (and `BITX_BIT_CLOUD=off`'s last guard: a request to bit.cloud's registry refused before it's sent)
+    ureq::Agent::config_builder().middleware(Logger).middleware(crate::remote::CloudGate)
 }
 
 /// For an HTTP client bitx doesn't build with ureq (pnpm's engine): one request's outcome, counted and logged as
