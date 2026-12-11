@@ -341,6 +341,22 @@ pub fn diverge_unexported(repo: &Repository, graph: &VersionGraph, model: &Model
     Ok(d)
 }
 
+/// The versions besides `head` that a lane merge moving main from `main_head` to `head` brings into main unexported:
+/// the lane's own snaps (their Version's `origin.lane`, or a squash or unrelated merge made on it). Main's versions
+/// among them came from the remote's main (another workspace's tags or snaps the lane was forked from), exported
+/// already. Legacy marks only the head local and finds the rest by divergence from the remote ref; bitx marks them
+/// all, for its fallback when that ref's ancestry is unknown ([`diverge_unexported`]).
+pub fn merged_into_main(repo: &Repository, id: &ComponentId, head: &str, main_head: Option<&str>) -> Result<Vec<String>> {
+    let brought = diverge(&VersionGraph::load(repo, id)?, Some(head), main_head)?.source_only;
+    Ok(brought
+        .into_iter()
+        .filter(|b| b != head)
+        .filter(|b| {
+            Version::load(repo, b).ok().flatten().is_some_and(|v| !v.value["origin"]["lane"].is_null() || v.value.get("squashed").is_some_and(|x| !x.is_null()) || v.value.get("unrelated").is_some_and(|x| !x.is_null()))
+        })
+        .collect())
+}
+
 /// Whether the model's `state` marks `hash` (by its tag, or its hash for a snap) as made in this scope.
 fn made_here(model: &ModelComponent, hash: &str) -> bool {
     let state = &model.value["state"]["versions"];

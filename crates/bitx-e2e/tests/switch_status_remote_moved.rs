@@ -226,3 +226,80 @@ fn lane_merged_no_squash_with_unknown_ref() {
     let after = staged_versions(&h.status(), "comp1");
     assert_eq!(after, before);
 }
+
+/// main here behind the remote (0.0.1, the remote at 0.0.2); a lane forked from the remote's 0.0.2 merged into main
+/// here: only the lane's snap is marked local, never the exported 0.0.2. (Status still lists 0.0.2 as staged, as
+/// legacy does: main's remote ref here is the stale 0.0.1 - lane merge fetches main only with --fetch-current.)
+#[test]
+fn x_lane_merge_from_behind_main_marks_only_unexported() {
+    let h = exported_main(2);
+    let b = fresh(&h, "ws2");
+    b.bit(&format!("import {R}/comp1 {R}/comp2 -x"));
+    b.bit("tag --unmodified");
+    b.bit("export");
+    b.bit("lane create dev");
+    b.bit("snap comp1 --unmodified -m on-dev");
+    b.bit("export");
+    let lane_snap = head_of_lane(&b, "dev", "comp1");
+    sw(&h, &format!("lane merge {R}/dev -x --no-squash"));
+    let c = cat(&h, &format!("{R}/comp1"));
+    assert!(c["state"]["versions"]["0.0.2"]["local"] != true, "0.0.2 was exported by ws2, yet marked local: {}", c["state"]);
+    assert_eq!(c["state"]["versions"][lane_snap.as_str()]["local"], true, "{}", c["state"]);
+}
+
+/// a remote scope without a VersionHistory object (an older scope) whose main moved two tags: the switch's background
+/// refresh asks for the heads as components, which builds it (as legacy's scope does), so they're traced - behind 2,
+/// nothing staged
+#[test]
+fn x_remote_without_version_history_moved_two() {
+    let h = exported_main(2);
+    h.bit("lane create dev");
+    h.write("comp-on-lane/index.js", "module.exports = 'on lane';");
+    h.bit("add comp-on-lane");
+    h.bit("snap -m on-lane");
+    let b = fresh(&h, "ws2");
+    b.bit(&format!("import {R}/comp1 {R}/comp2 -x"));
+    b.bit("tag --unmodified");
+    b.bit("tag --unmodified");
+    b.bit("export");
+    for n in ["comp1", "comp2"] {
+        let _ = fs::remove_file(obj_path(&h.root.join(R), &sha1(&format!("{R}/{n}:VersionHistory"))));
+    }
+    sw(&h, "switch main -x");
+    h.settle();
+    let st = h.status();
+    assert_eq!(len(&st["stagedComponents"]), 0, "{st}");
+    assert_eq!(len(&st["outdatedComponents"]), 2, "behind 2: {st}");
+    h.bit("checkout head -x");
+    assert_eq!(h.bitmap()["comp1"]["version"], "0.0.3", "{}", h.bitmap());
+}
+
+/// a refresh stopped after the refs, before the Components: the head Versions, history and refs are here, the local
+/// Components still at the old head. Behind, nothing staged or merge-pending; lane create is fine
+#[test]
+fn x_crash_after_refs_before_components() {
+    let h = exported_main(2);
+    let b = fresh(&h, "ws2");
+    b.bit(&format!("import {R}/comp1 {R}/comp2 -x"));
+    b.bit("tag --unmodified");
+    b.bit("export");
+    let remote = h.root.join(R);
+    let local = h.ws.join(".bit");
+    let mut refs = vec![];
+    for n in ["comp1", "comp2"] {
+        let hd = head(&b, &format!("{R}/{n}"));
+        for hash in [hd.clone(), sha1(&format!("{R}/{n}:VersionHistory"))] {
+            let d = obj_path(&local, &hash);
+            fs::create_dir_all(d.parent().unwrap()).unwrap();
+            fs::copy(obj_path(&remote, &hash), d).unwrap();
+        }
+        refs.push(json!({ "id": { "scope": R, "name": n }, "head": hd }));
+    }
+    h.write(&format!(".bit/refs/remotes/{R}/main"), &Value::Array(refs).to_string());
+    let st = h.status();
+    assert_eq!(len(&st["stagedComponents"]), 0, "{st}");
+    assert_eq!(len(&st["mergePendingComponents"]), 0, "{st}");
+    assert_eq!(len(&st["outdatedComponents"]), 2, "{st}");
+    let lc = h.run("lane create dev3");
+    assert!(lc.ok, "{}", lc.out);
+}

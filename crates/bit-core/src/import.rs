@@ -1669,21 +1669,86 @@ fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId,
             }
         }
     }
-    let has = |h: &str| repo.has(h) || objs.iter().any(|f: &RawFetched| f.hash == h);
-    let mut failed = Vec::new();
-    for (id, head) in moved {
-        let vh = crate::hash::sha1_hex(format!("{id}:VersionHistory").as_bytes());
-        let listed = objs.iter().find(|f| f.hash == vh).and_then(|f| f.object.json_value().ok()).is_some_and(|v| v["versions"].as_array().into_iter().flatten().any(|i| i["hash"] == head.as_str()));
-        let version = objs.iter().find(|f| f.hash == *head).and_then(|f| f.object.json_value().ok());
-        let traced = version.is_some_and(|v| listed || v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).all(|p| has(p) || crate::heads::VersionGraph::load(repo, id).is_ok_and(|g| g.knows(p))));
-        if !traced {
-            failed.push((*id).clone());
+    let untraced = |objs: &[RawFetched]| -> Vec<(&ComponentId, String)> { moved.iter().filter(|(id, head)| !head_traced(repo, objs, id, head)).map(|(id, h)| (*id, h.clone())).collect() };
+    // a scope with no VersionHistory stored, or one that doesn't list the head yet (legacy builds it only for a
+    // component fetch with includeVersionHistory - getAndPopulateVersionHistory): asked again as components at their
+    // heads, for the Version and that history (the files that come along aren't kept)
+    let again = untraced(&objs);
+    if !again.is_empty() {
+        let opts = json!({ "type": "component", "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+        let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, head) in &again {
+            by_scope.entry(id.scope.clone()).or_default().push(format!("{id}@{head}"));
         }
+        let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, ids)| ids.chunks(50).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+        let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+        for r in results {
+            match r {
+                Ok(o) => {
+                    for f in o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory)) {
+                        objs.retain(|x| x.hash != f.hash);
+                        objs.push(f);
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    let failed: Vec<ComponentId> = untraced(&objs).into_iter().map(|(id, _)| id.clone()).collect();
+    // (every request here is for these heads: a request that failed while a later one traced them all doesn't count)
+    if failed.is_empty() {
+        first_err = None;
     }
     if first_err.is_none() && !failed.is_empty() {
         first_err = Some(anyhow!("{} didn't return the history of {}", failed[0].scope, failed.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
     }
     (objs, failed, first_err)
+}
+
+/// Whether `head` (a moved main head of `id`) can be traced back to what the local scope knows, through what was
+/// fetched (`objs`: its Version, the scope's VersionHistory) and the local VersionHistory and Versions: every path
+/// from it reaches a version the local scope has, or a root.
+fn head_traced(repo: &Repository, objs: &[RawFetched], id: &ComponentId, head: &str) -> bool {
+    let vh_hash = crate::hash::sha1_hex(format!("{id}:VersionHistory").as_bytes());
+    let fetched_history: HashMap<String, Vec<String>> = objs
+        .iter()
+        .find(|f| f.hash == vh_hash)
+        .and_then(|f| f.object.json_value().ok())
+        .map(|v| {
+            v["versions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| Some((i["hash"].as_str()?.to_string(), i["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Ok(local) = crate::heads::VersionGraph::load(repo, id) else { return false };
+    let fetched_parents = |h: &str| -> Option<Vec<String>> {
+        let v = objs.iter().find(|f| f.hash == h && f.object.kind == ObjectType::Version)?.object.json_value().ok()?;
+        Some(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())
+    };
+    // the head's own Version must have come: it's what the ref will point at
+    if fetched_parents(head).is_none() && !repo.has(head) {
+        return false;
+    }
+    let mut stack = vec![head.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(h) = stack.pop() {
+        if !seen.insert(h.clone()) {
+            continue;
+        }
+        if h != head && (local.knows(&h) || repo.has(&h)) {
+            continue;
+        }
+        match fetched_history.get(&h).cloned().or_else(|| fetched_parents(&h)) {
+            Some(ps) => stack.extend(ps),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// index.json entries and refs/remotes/<scope>/main heads for `entries` (component, its Component object's hash, its

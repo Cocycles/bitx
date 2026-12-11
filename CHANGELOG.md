@@ -55,7 +55,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   their Versions or history, so the exported versions looked local, and `export` and `reset` read the same list. Main's
   new heads now come with their Version and history (no files), written before the refs and the merged components, so
   an interrupted or failed refresh leaves the component as it was. If a head still arrives without them, only versions
-  made in this workspace count as unexported: every version a lane merge brings into main now counts as made here.
+  made in this workspace count as unexported: every lane snap a lane merge brings into main now counts as made here.
 - `BITX_BIT_CLOUD=off` keeps the everyday commands off bit.cloud. `bitx add` still looked the new components' scope
   up on bit.cloud's API (its check for a remote component with the same id): with the setting off it checks only the
   workspace's own remotes. bit.cloud's GraphQL queries (account, owner listings, impact, scope settings) check the
