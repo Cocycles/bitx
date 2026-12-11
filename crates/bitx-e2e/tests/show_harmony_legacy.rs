@@ -11,7 +11,7 @@
 //! - Legacy's remote scope name has no dot (`<random>-remote`); `remote-scope` keeps that shape.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::Path;

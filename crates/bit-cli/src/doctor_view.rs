@@ -110,6 +110,30 @@ pub fn doctor(name: Option<&str>, f: DoctorFlags) -> Result<()> {
     Ok(())
 }
 
+/// `--report [path]`: the bug-report archive ([`bit_core::diag::report`]): its path and what's inside.
+pub fn report(path: &str, json: bool) -> Result<()> {
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let file = bit_core::diag::report::file_name(path, timestamp);
+    let entries = bit_core::diag::report::collect(&std::env::current_dir()?, env!("BITX_BUILD_ID"));
+    bit_core::diag::report::write(&file, &entries)?;
+    let shown = bit_core::platform::canonicalize(&file).unwrap_or(file);
+    if json {
+        let files: Vec<Value> = entries.iter().map(|e| json!({ "name": e.name, "about": e.about })).collect();
+        println!("{}", serde_json::to_string_pretty(&json!({ "reportPath": shown, "files": files }))?);
+        return Ok(());
+    }
+    let st = Style::detect();
+    println!("{} {}", st.green("Report written to"), shown.display());
+    println!("
+It contains:");
+    for e in &entries {
+        println!("  {:<18} {}", e.name, e.about);
+    }
+    println!("
+Secrets are masked and no source files are included. Look it over, then attach it to your issue.");
+    Ok(())
+}
+
 /// `--remote <name>`: a file:// remote's directory is examined here (the scope diagnoses); a scope server runs them
 /// through its GraphQL `scope { doctor(diagnosisName) }`.
 fn run_remote(remote_name: &str, name: Option<&str>, timestamp: u128) -> Result<(Results, Value)> {

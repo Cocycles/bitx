@@ -437,6 +437,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     if tagging.is_some_and(|o| !o.soft) && lane_id.is_some() {
         bail!("unable to tag when checked out to a lane, please switch to main, merge the lane and then tag again");
     }
+    // (the heartbeat's phases: what a long snap was doing)
+    let verb = if tagging.is_some() { "tag" } else { "snap" };
+    crate::progress::mark(format!("{verb}: loading the workspace status"));
     let report = compute_status(ws)?;
     // legacy loads every workspace component for a snap/tag: any whose .bitmap version the local scope lacks
     // (model or Version object) while its remote has it stops it (ComponentsPendingImport), not only the targets
@@ -753,6 +756,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let mut snapped = Vec::new();
     let mut lane_heads: HashMap<ComponentId, String> = lane.as_ref().map(|l| l.components.clone()).unwrap_or_default();
 
+    crate::progress::mark(format!("{verb}: computing the new versions"));
     // 1. every new version's hash up front, so dependents record their dependencies' new snaps and the
     //    versions can be built in parallel
     struct Prep<'a> {
@@ -863,6 +867,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let rel_key = |p: &std::path::Path| -> std::path::PathBuf { p.strip_prefix(&ws.root).unwrap_or(p).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect() };
     let edited: HashMap<std::path::PathBuf, &String> = manifest_edits.files.iter().map(|(p, c)| (rel_key(p), c)).collect();
 
+    crate::progress::mark(format!("{verb}: reading the versions' files and config"));
     // 2. the versions, in parallel: files as Sources (sorted by path like legacy) and every field legacy
     //    recomputes from the filesystem. A new component's first Version starts from the workspace's config
     struct BuiltVersion {
@@ -945,6 +950,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             })
             .collect::<Result<Vec<_>>>()?
     };
+    crate::progress::mark(format!("{verb}: extracting code docs"));
     // code docs (legacy's `docs`): changed non-test files re-extracted by legacy's own parser from the installed
     // Bit runtime, in env hosts working through the snap's files together (a file parsed before is taken from the
     // workspace's docs cache); unchanged files keep the previous version's docs (legacy's docs cache does the same).
@@ -1223,6 +1229,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             }
         }
     }
+    crate::progress::mark(format!("{verb}: asking the envs for their build tasks"));
     // the envs' build tasks (what legacy asks each env at snap time): one batch for every env not asked yet,
     // cached per env version (a workspace env as compiled in node_modules). Asking an env starts it in Bit's
     // runtime (~30s for a big env, every time on a fresh CI machine), so it's asked only when the parent's recorded
@@ -1317,6 +1324,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     let t_versions = t_all.elapsed();
     let file_counts: Vec<usize> = built.iter().map(|b| b.files).collect();
 
+    crate::progress::mark(format!("{verb}: flattening dependencies"));
     // 3. flattened data (get-flattened-dependencies.ts, FlattenedEdgesGetter): the direct dependencies (runtime → prod,
     //    dev → dev, extensions → ext), merged into one graph with the previous versions' flattened edges and, for the
     //    dependencies those don't cover, the dependencies' own stored edges (local scope, or fetched in one request per
@@ -1502,6 +1510,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     };
     let t_graphs = t_all.elapsed() - t_versions;
 
+    crate::progress::mark(format!("{verb}: writing the versions"));
     // 4. the rest of each Version, in order
     let mut unrecorded_pkg_envs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (((p, mut v), src), n_files) in preps.iter().zip(versions).zip(edge_sources).zip(file_counts) {

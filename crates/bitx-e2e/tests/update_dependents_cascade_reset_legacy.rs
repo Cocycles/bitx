@@ -32,7 +32,7 @@
 //! - `catLane('dev', remotePath)` is `cat-lane dev --scope <remote dir>`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

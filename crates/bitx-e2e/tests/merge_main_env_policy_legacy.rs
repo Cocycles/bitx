@@ -15,7 +15,7 @@
 //!   `switch main -x`. Wording (`successfully merged`, `merge-snapped components`, `config changes`): the merge exits
 //!   0, comp1's lane head is a new merge snap with two parents.
 
-mod common;
+use crate::common;
 
 use common::*;
 

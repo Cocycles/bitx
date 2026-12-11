@@ -7,7 +7,7 @@
 //! one case is kept as a record, ignored "by design".
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 /// 'using pnpm' > 'workspace pnpm config is taken into account when running install in the capsule'
 #[test]

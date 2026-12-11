@@ -11,7 +11,7 @@
 //! merge installs nothing either way, the flag only skips the install step).
 
 #![allow(dead_code, unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

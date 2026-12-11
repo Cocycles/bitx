@@ -2,7 +2,7 @@
 //! components fetches the exported versions bit.lock records (what `bitx import` does), so `status` after
 //! `git clone` + `pnpm install` lists the units instead of "objects missing".
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::fs;

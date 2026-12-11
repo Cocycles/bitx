@@ -913,7 +913,8 @@ fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
+    let mut child = crate::diag::proc::spawn(cmd)?;
+    let tracked = crate::diag::proc::track(cmd, child.id());
     // (its own process group, out of the terminal's: bitx's signal handlers stop the group)
     crate::children::register_group(child.id());
     let started = std::time::Instant::now();
@@ -985,6 +986,11 @@ fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::
     };
     crate::children::unregister_group(child.id());
     let out = std::process::Output { status, stdout: out_thread.join().unwrap_or_default(), stderr: err_thread.join().unwrap_or_default() };
+    if stopped.is_some() {
+        tracked.stopped();
+    } else {
+        tracked.finish_output(&out.status, &out.stderr);
+    }
     // stopped from outside: SIGTERM or SIGKILL (a user, a CI step's timeout - and Linux's OOM killer). Any other signal
     // is a crash (SIGSEGV, SIGABRT): the envs it hadn't answered are asked again
     #[cfg(unix)]

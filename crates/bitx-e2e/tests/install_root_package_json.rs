@@ -5,7 +5,7 @@
 //! components' dependency version (legacy's applyWorkspacePolicy). Its peerDependencies are peer policy. A root added
 //! that the graph already has (a transitive dependency) is linked by the install that adds it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

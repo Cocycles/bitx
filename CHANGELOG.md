@@ -6,6 +6,28 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Added
+
+- A diagnostics log a hang, a slow command or a failure can be understood from: `~/.bitx/logs/bitx.log` now records
+  each command's start (bitx's version and build, the OS, the arguments with secrets masked, the cwd and workspace)
+  and end (exit code, duration, peak memory), a failure's whole error chain, and a panic's message, location and
+  backtrace. Ctrl-C and SIGTERM leave a line saying which phase the command was in. HTTP requests and child processes
+  are timed: failures, retries, requests over 5 s and processes running over a minute (a failing one with the last
+  lines of its stderr) are always logged, with a summary per command. Every request and process gets its own line
+  with `--log debug` or `BITX_LOG=debug`. Lock waits name the process holding the lock and repeat every 30 s. Long
+  commands (install, build, snap, tag, export, import, sign, test, compile, ci, start) write a heartbeat every 30 s
+  with their phase, elapsed time and what's in flight. pnpm's engine logs its stages, retries and failed scripts.
+  The log rotates at 10 MB (keeping two older files), concurrent bitx processes never interleave within a line, and
+  each line carries its process' pid. Tokens, `Authorization` headers, npmrc credentials (`_authToken`, `_auth`,
+  `_password`), passwords in URLs and the environment's token variables are masked. A healthy command adds a handful
+  of lines.
+- `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
+  (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
+  the running bitx processes and what they started (and the workspace's Node processes) with their ages, bitx's lock
+  files and their holders, and the disk space left. Of the environment, only bitx's own switches show their values;
+  other variables bitx reads are listed by name. Secrets are masked (a configured registry's path and every URL's
+  query too) and no source file is included. `doctor`'s other flags (`--save`, `--archive`) are unchanged.
+
 ### Changed
 
 - The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
@@ -41,6 +63,40 @@ version this file doesn't describe, and the section becomes the GitHub release's
   for a removed component.
 - A new env component's Version describes the env by its bare id (`envs` data `self.services.env.id`), as legacy does,
   not by the new snap's hash. Every new env's Version, and every component on it, differed from legacy's.
+- `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
+  takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
+  direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own
+  lockfile recorded (yarn.lock, package-lock.json, on a first install), and the ones its dependent's parent and the
+  ancestors above it depend on (pnpm hands those down the tree, never across branches);
+  else the highest version the range allows. An env that pins an old `@babel/core` (7.13.0) got the exact
+  `@babel/types` 7.15.0 that `styled-jsx` pins on another branch, not the newest 7.x its `^7.13.0` allows. A newer
+  Babel plugin that peers on that core (`@babel/helper-create-class-features-plugin` 7.29.18) then called a
+  `@babel/types` function the old copy doesn't have, and compiling the component failed with
+  `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
+  without a lockfile. A missing peer still takes a version the install already has.
+- Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
+  advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
+  `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain
+  suffixes, `*`, and `host:port` entries), `network.ca` / `proxy.ca`, `network.cafile` / `proxy.cafile` (added to
+  the OS's trust store), `network.strict-ssl` / `network.strict_ssl` / `proxy.strict_ssl`, and `network.cert` /
+  `network.key` (`proxy.cert` / `proxy.key`) as a client certificate. They used only the environment's proxy and the
+  OS's trust store, so behind a corporate proxy they couldn't reach a scope where legacy could. Without a proxy in
+  Bit's config, the environment's (`HTTPS_PROXY`, `NO_PROXY`, ...) is still used. Proxy credentials are never printed,
+  and `bitx doctor` lists the settings in effect. Package installs keep npm's precedence.
+- `install` no longer sits for an hour in "loading dependency graphs" when the registry answers slowly or not at
+  all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
+  npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and
+  logged nothing: with ~1,400 packages the registry couldn't serve, the phase took 70 minutes. Peer variants of one
+  version no longer count as two versions, the remaining lookups run in parallel with one try each, and a line in
+  `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting off a registry host,
+  as downloads already did. A host that answered earlier in the install is also cut off after 32 failures in a row:
+  no connection, a timeout, a body that never finishes, or a gateway's 502/503/504. A package fetched only to see
+  whether it's an aspect is tried once per install. When the first pass couldn't fetch everything, install fails
+  instead of planning a second time, and it skips the slower retry of failed downloads when nothing downloaded at
+  all. Each step of the planning phase, the downloads, linking, dependency scripts and bit.lock writes now leave a
+  timed line in the log. Waiting for another bitx installing Bit's runtime is bounded at 15 minutes
+  (`BITX_RUNTIME_LOCK_TIMEOUT`), with the holder's pid logged every 30 seconds. `BITX_REGISTRY_RESPONSE_TIMEOUT` sets
+  how long a registry may take to start answering (60 seconds by default).
 - `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
   env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
   Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with

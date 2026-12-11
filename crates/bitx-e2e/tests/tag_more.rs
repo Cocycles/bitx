@@ -2,7 +2,7 @@
 //! (`native/cli/tests/e2e/commands/{tag/*,snap*,reset.rs}`), which compares against legacy Bit. Here the legacy
 //! behavior those cases pin down is asserted on bitx's state: versions, `.bitmap`, files, exit codes.
 
-mod common;
+use crate::common;
 use common::*;
 
 fn ver(h: &Helper, id: &str) -> String {

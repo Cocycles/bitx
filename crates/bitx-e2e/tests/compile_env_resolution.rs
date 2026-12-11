@@ -6,7 +6,7 @@
 //!
 //! The env is a plain-JS workspace component with a stand-in compiler (its output tells which env compiled).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

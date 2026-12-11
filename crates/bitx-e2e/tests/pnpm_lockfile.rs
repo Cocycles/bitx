@@ -9,7 +9,7 @@
 //! Offline: a tiny in-process registry (plain HTTP on 127.0.0.1) serves the packages, the workspace's `.npmrc` points
 //! at it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::collections::HashMap;
@@ -608,7 +608,15 @@ fn a_packages_own_version_brings_its_own_bin() {
     h.bit("init --manifest");
     h.bit("install");
     let bin_version = |rel: &str| -> Option<String> {
-        let real = std::fs::canonicalize(h.ws.join(rel)).ok()?;
+        let bin = h.ws.join(rel);
+        // (Windows: a shim running its script - `exec node "$(dirname "$0")/<script>"` -, not a link to it)
+        let script = if cfg!(windows) {
+            let text = std::fs::read_to_string(&bin).ok()?;
+            bin.parent()?.join(text.split("$(dirname \"$0\")/").nth(1)?.split('"').next()?)
+        } else {
+            bin
+        };
+        let real = std::fs::canonicalize(script).ok()?;
         let pj = real.parent()?.join("package.json");
         Some(serde_json::from_str::<Value>(&std::fs::read_to_string(pj).ok()?).ok()?["version"].as_str()?.to_string())
     };

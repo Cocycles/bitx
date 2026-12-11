@@ -10,7 +10,7 @@
 //!   legacy's assertions against the lockfile they read.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

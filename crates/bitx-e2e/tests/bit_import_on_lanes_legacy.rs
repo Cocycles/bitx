@@ -24,7 +24,7 @@
 //! same fact.
 
 #![allow(dead_code, unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

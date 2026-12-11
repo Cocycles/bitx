@@ -3,7 +3,7 @@
 //! ported in teambit/bit#10813 (`native/cli/tests/e2e/{commands/remove*,commands/delete*,harmony/rename*,harmony/fork*,
 //! flows/delete_files.rs}`). Assertions are on state: `.bitmap`, `list`/`status` JSON, files, the remote directory.
 
-mod common;
+use crate::common;
 
 use common::*;
 
