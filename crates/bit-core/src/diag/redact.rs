@@ -65,6 +65,7 @@ pub fn text(line: &str) -> String {
         }
     }
     let s = url_passwords(&s);
+    let s = schemeless_userinfo(&s);
     let s = auth_schemes(&s);
     let s = key_values(&s);
     token_shapes(&s)
@@ -129,8 +130,9 @@ pub fn url(u: &str) -> String {
         Some((s, r)) => (Some(s), r),
         None => (None, u),
     };
+    let rest = userinfo_end(rest).map_or(rest, |at| &rest[at + 1..]);
     let end = rest.find('/').unwrap_or(rest.len());
-    let host = rest[..end].rsplit_once('@').map(|(_, h)| h).unwrap_or(&rest[..end]);
+    let host = &rest[..end];
     let path = registry_path(host, &rest[end..]);
     match scheme {
         Some(s) => format!("{s}://{host}{path}"),
@@ -178,6 +180,81 @@ fn secret_key(key: &str) -> bool {
         || k == "private-key"
 }
 
+/// Where a URL's userinfo ends (the `@` before its host), in `rest` (the URL past `scheme://`, or one written without
+/// a scheme: ureq takes a proxy as `user:password@host:port`). A password may hold an unencoded `/` or `@`: the
+/// userinfo runs to the `@` a host follows. An `@` right after a `/` (`/@scope/pkg`) is a path's.
+pub fn userinfo_end(rest: &str) -> Option<usize> {
+    let first_slash = rest.find('/').unwrap_or(rest.len());
+    let is_host = |h: &str| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'));
+    let candidates: Vec<usize> = rest.match_indices('@').map(|(i, _)| i).filter(|&i| i > 0 && rest.as_bytes()[i - 1] != b'/').collect();
+    // the authority's own `@` (before the first `/`): the last one there
+    if let Some(&at) = candidates.iter().rev().find(|&&i| i < first_slash) {
+        return Some(at);
+    }
+    // else a password with a `/` in it: `user:pa/ss@host` - a `user:` before the slash (not `host:port`), a host after
+    let pre = &rest[..first_slash];
+    let user_colon = pre.rsplit_once(':').is_some_and(|(_, after)| !after.is_empty() && !after.chars().all(|c| c.is_ascii_digit()));
+    if !user_colon {
+        return None;
+    }
+    candidates.into_iter().find(|&at| {
+        let after = &rest[at + 1..];
+        is_host(&after[..after.find(['/', '?', '#']).unwrap_or(after.len())])
+    })
+}
+
+/// `url` with any userinfo (`user:password@`, a token alone) masked - with a scheme or without - and the rest as it
+/// is: what a setting's line shows (`http://***@proxy:8080`, `***@proxy:8080`).
+pub fn url_credentials(url: &str) -> String {
+    let (prefix, rest) = match url.find("://") {
+        Some(i) => url.split_at(i + 3),
+        None => ("", url),
+    };
+    match userinfo_end(rest) {
+        Some(at) => format!("{prefix}{MASK}@{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// Scheme-less proxy URLs in free text (`user:password@host:port`, as `HTTPS_PROXY` may hold one): the userinfo
+/// masked. Only with a port after the host, so a package alias (`npm:react@18.2.0`) or an email stays.
+fn schemeless_userinfo(s: &str) -> String {
+    if !s.contains('@') {
+        return s.to_string();
+    }
+    let delim = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | '(' | ')' | '<' | '>' | '[' | ']' | '`' | ',');
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0;
+    for (i, c) in s.char_indices().chain(std::iter::once((s.len(), ' '))) {
+        if i < s.len() && !delim(c) {
+            continue;
+        }
+        let token = &s[start..i];
+        out.push_str(&masked_schemeless(token));
+        if i < s.len() {
+            out.push(c);
+        }
+        start = i + c.len_utf8();
+    }
+    out
+}
+
+fn masked_schemeless(token: &str) -> String {
+    if token.contains("://") || !token.contains('@') || token.starts_with(MASK) {
+        return token.to_string();
+    }
+    let Some(at) = userinfo_end(token) else { return token.to_string() };
+    let user = &token[..at];
+    let host = &token[at + 1..];
+    let authority = &host[..host.find('/').unwrap_or(host.len())];
+    let has_port = authority.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if user.contains(':') && has_port {
+        format!("{MASK}@{host}")
+    } else {
+        token.to_string()
+    }
+}
+
 /// Every URL in free text as [`url`] shows one: `scheme://user:password@host` → `scheme://***@host` (any userinfo: a
 /// token alone is a credential too), its query and fragment dropped (`?key=…`, whatever the parameter's name), and a
 /// configured registry's own path segments masked ([`register_registry`]).
@@ -196,16 +273,16 @@ fn url_passwords(s: &str) -> String {
         // (`(from …)`-style punctuation right after a URL stays)
         let token = token.trim_end_matches([',', ';', ':', '.']);
         let tail_len = rest[..end].len() - token.len();
-        let authority_end = token.find('/').unwrap_or(token.len());
-        let authority = &token[..authority_end];
-        let host = match authority.rfind('@') {
-            Some(at) if at > 0 => {
+        let token = match userinfo_end(token) {
+            Some(at) => {
                 out.push_str(MASK);
                 out.push('@');
-                &authority[at + 1..]
+                &token[at + 1..]
             }
-            _ => authority,
+            None => token,
         };
+        let authority_end = token.find('/').unwrap_or(token.len());
+        let host = &token[..authority_end];
         let host = host.split(['?', '#']).next().unwrap_or(host);
         out.push_str(host);
         let path = token[authority_end..].split(['?', '#']).next().unwrap_or("");
@@ -426,6 +503,25 @@ fn token_shapes(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a proxy's credentials, with a scheme or without, a `/` or `@` unencoded in the password: masked everywhere
+    #[test]
+    fn proxy_credentials_without_a_scheme_are_masked() {
+        assert_eq!(url_credentials("user:s3cret@127.0.0.1:9"), "***@127.0.0.1:9");
+        assert_eq!(url_credentials("http://user:s3cret@127.0.0.1:9/"), "http://***@127.0.0.1:9/");
+        assert_eq!(url_credentials("http://user:pa/ss@proxy.corp:8080"), "http://***@proxy.corp:8080");
+        assert_eq!(url_credentials("user:p@ss@proxy.corp:8080"), "***@proxy.corp:8080");
+        assert_eq!(url_credentials("proxy.corp:8080"), "proxy.corp:8080");
+        assert_eq!(url_credentials("https://registry.example/@acme/pkg"), "https://registry.example/@acme/pkg");
+        assert_eq!(url_credentials("https://u:p@registry.example/@acme/pkg@1.0.0"), "https://***@registry.example/@acme/pkg@1.0.0");
+        assert_eq!(url("user:s3cret@127.0.0.1:9"), "127.0.0.1:9");
+        assert_eq!(url("http://user:pa/ss@proxy.corp:8080/x"), "http://proxy.corp:8080/x");
+        assert_eq!(text("scope requests: https proxy user:s3cret@127.0.0.1:9 (from Bit config proxy)"), "scope requests: https proxy ***@127.0.0.1:9 (from Bit config proxy)");
+        assert_eq!(text("HTTPS_PROXY=user:s3cret@proxy.corp:3128"), "HTTPS_PROXY=***@proxy.corp:3128");
+        assert_eq!(text("via http://user:pa/ss@proxy.corp:8080 now"), "via http://***@proxy.corp:8080 now");
+        // not credentials: a package alias, an email, a component id
+        assert_eq!(text("npm:react@18.2.0 and ran@example.com and acme.scope/comp@1.0.0"), "npm:react@18.2.0 and ran@example.com and acme.scope/comp@1.0.0");
+    }
 
     #[test]
     fn npmrc_credentials_are_masked() {

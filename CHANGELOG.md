@@ -64,6 +64,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   without a token) - now leaves a package out. Any
   other error that outlasts the retries fails the install, naming the package and the status, and bit.lock is left as
   it was.
+- `BITX_BIT_CLOUD=off` keeps the everyday commands off bit.cloud. `bitx add` still looked the new components' scope
+  up on bit.cloud's API (its check for a remote component with the same id): with the setting off it checks only the
+  workspace's own remotes. bit.cloud's GraphQL queries (account, owner listings, impact, scope settings) check the
+  setting too, and every HTTP client refuses a request to bit.cloud's registry - an npmrc route to it included - as a
+  last guard, logged in `~/.bitx/logs/bitx.log`. Only bit.cloud's own registry hosts are refused: Bit's `registry`
+  set to a company's registry (an Artifactory) is never refused, and it stays the default npm registry with the
+  setting off, as legacy has it (bitx used npm's default registry instead). A loopback stand-in still answers, and
+  components a command needs from a scope (an env to import, a remote to export to) are still fetched.
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own
@@ -78,12 +86,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
   advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
   `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain
-  suffixes, `*`, and `host:port` entries), `network.ca` / `proxy.ca`, `network.cafile` / `proxy.cafile` (added to
+  suffixes, prefixes like `10.*`, `*`, and `host:port` entries), `network.ca` / `proxy.ca`, `network.cafile` / `proxy.cafile` (added to
   the OS's trust store), `network.strict-ssl` / `network.strict_ssl` / `proxy.strict_ssl`, and `network.cert` /
   `network.key` (`proxy.cert` / `proxy.key`) as a client certificate. They used only the environment's proxy and the
   OS's trust store, so behind a corporate proxy they couldn't reach a scope where legacy could. Without a proxy in
-  Bit's config, the environment's (`HTTPS_PROXY`, `NO_PROXY`, ...) is still used. Proxy credentials are never printed,
-  and `bitx doctor` lists the settings in effect. Package installs keep npm's precedence.
+  Bit's config, the environment's (`HTTPS_PROXY`, `NO_PROXY`, ...) is still used: the first of its proxies that
+  parses. A long-running command (`bitx start`) picks up a changed Bit config in its next request. Proxy credentials
+  are never printed, logged or put in `bitx doctor --report`, also in a proxy written without a scheme
+  (`user:password@host:port`) or with an unencoded `/` in its password, and `bitx doctor` lists the settings in
+  effect. Package installs keep npm's precedence.
 - `install` no longer sits for an hour in "loading dependency graphs" when the registry answers slowly or not at
   all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
   npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and

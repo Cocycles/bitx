@@ -392,7 +392,7 @@ fn release_lock(version: &str) -> Option<(Vec<u8>, String)> {
         let id = crate::hash::sha1_hex(&lock);
         return Some((lock, id));
     }
-    if version != RELEASE_LOCK.0 || std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+    if version != RELEASE_LOCK.0 || crate::remote::bit_cloud_off() {
         return None;
     }
     let mut out = Vec::new();

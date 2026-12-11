@@ -16,7 +16,8 @@
 //! - a client certificate: `network.cert`, `proxy.cert` and `network.key`, `proxy.key` (PEM, or a PEM file's path).
 //!
 //! Without a proxy in Bit's config, the environment's (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, either case, and
-//! `NO_PROXY`) is used, as bitx's clients always did - legacy (Node) ignores it for scope requests.
+//! `NO_PROXY`) is used, as bitx's clients always did - legacy (Node) ignores it for scope requests. The settings are
+//! read again when Bit's config file changes.
 
 use std::sync::{Arc, OnceLock};
 
@@ -75,11 +76,19 @@ impl BitNetwork {
         n.https_proxy = bit_str(&["https_proxy", "proxy"]);
         if n.http_proxy.is_some() || n.https_proxy.is_some() {
             n.no_proxy = bit_str(&["proxy.no_proxy"]).map(|(v, s)| (list(&v), s));
-        } else if let Some(p) = env_str(&["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) {
-            // the environment's, as ureq reads it: one proxy for every URL
-            n.http_proxy = Some(p.clone());
-            n.https_proxy = Some(p);
-            n.no_proxy = env_str(&["NO_PROXY", "no_proxy"]).map(|(v, s)| (list(&v), s));
+        } else {
+            // the environment's, as ureq reads it: one proxy for every URL, the first that parses
+            for name in ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+                let Some((v, source)) = env_str(&[name]) else { continue };
+                if let Err(e) = ureq::Proxy::new(&v) {
+                    n.warnings.push(format!("the proxy {} ({source}) can't be used: {e}", redact(&v)));
+                    continue;
+                }
+                n.http_proxy = Some((v.clone(), source.clone()));
+                n.https_proxy = Some((v, source));
+                n.no_proxy = env_str(&["NO_PROXY", "no_proxy"]).map(|(v, s)| (list(&v), s));
+                break;
+            }
         }
 
         for k in ["network.strict-ssl", "network.strict_ssl", "proxy.strict_ssl"] {
@@ -199,7 +208,7 @@ fn split_host_port(s: &str) -> (&str, Option<u16>) {
 }
 
 /// Whether `host` (port `port`) bypasses the proxy: legacy's (pnpm's `checkNoProxy`) trailing-label match, plus `*`
-/// for every host, a leading `*.`, and an entry's port.
+/// for every host, a leading `*.`, an entry's port, and a prefix (`10.*`, `192.168.`: ureq's reading of `NO_PROXY`).
 pub fn no_proxy_matches(entries: &[String], host: &str, port: u16) -> bool {
     let host_labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).rev().collect();
     entries.iter().any(|entry| {
@@ -210,6 +219,11 @@ pub fn no_proxy_matches(entries: &[String], host: &str, port: u16) -> bool {
         let (name, entry_port) = split_host_port(&entry);
         if entry_port.is_some_and(|p| p != port) {
             return false;
+        }
+        // a prefix: up to a trailing `*` or `.`
+        if !name.starts_with(['*', '.']) && name.ends_with(['*', '.']) {
+            let prefix = name.trim_end_matches('*');
+            return !prefix.is_empty() && host.starts_with(prefix);
         }
         let name = name.trim_start_matches('*');
         let labels: Vec<&str> = name.split('.').filter(|l| !l.is_empty()).rev().collect();
@@ -290,23 +304,49 @@ fn warn_once(msg: &str) {
         return;
     }
     said.push(msg.to_string());
+    // (a message names a setting's value: never its credentials)
+    let msg = crate::diag::redact::text(msg);
     crate::progress::log(&format!("network: {msg}"));
     eprintln!("warning: {msg}");
 }
 
-/// The settings this process's clients use: Bit's global config and the environment, read once.
+/// The settings this process's clients use: Bit's global config and the environment, read again when the config
+/// file changes (a long-running `bitx start` takes a `bitx config set proxy` in its next client).
 pub fn current() -> Arc<Shared> {
-    static CURRENT: OnceLock<Arc<Shared>> = OnceLock::new();
-    CURRENT
-        .get_or_init(|| {
-            let cfg = crate::remote::GlobalConfig::load();
-            let settings = BitNetwork::resolve(&|k| cfg.get(k), &|k| std::env::var(k).ok(), &crate::platform::home_dir());
-            for w in &settings.warnings {
-                warn_once(w);
-            }
-            Arc::new(Shared { settings, tls: OnceLock::new() })
-        })
-        .clone()
+    static CURRENT: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
+    let mut cur = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    refresh(&mut cur, config_stamp(), || {
+        let cfg = crate::remote::GlobalConfig::load();
+        let settings = BitNetwork::resolve(&|k| cfg.get(k), &|k| std::env::var(k).ok(), &crate::platform::home_dir());
+        for w in &settings.warnings {
+            warn_once(w);
+        }
+        settings
+    })
+}
+
+type Cached = Option<(Option<std::time::SystemTime>, Arc<Shared>)>;
+
+/// The cached settings while the config file's `stamp` is the one they were read at, else `load`ed again - the same
+/// settings keeping their TLS configuration (loading the OS's certificates takes a moment).
+fn refresh(cur: &mut Cached, stamp: Option<std::time::SystemTime>, load: impl FnOnce() -> BitNetwork) -> Arc<Shared> {
+    if let Some((s, shared)) = cur.as_ref() {
+        if *s == stamp {
+            return shared.clone();
+        }
+    }
+    let settings = load();
+    let shared = match cur.as_ref() {
+        Some((_, old)) if old.settings == settings => old.clone(),
+        _ => Arc::new(Shared { settings, tls: OnceLock::new() }),
+    };
+    *cur = Some((stamp, shared.clone()));
+    shared
+}
+
+/// When Bit's global config file last changed (None: there's none).
+fn config_stamp() -> Option<std::time::SystemTime> {
+    std::fs::metadata(crate::remote::GlobalConfig::config_dir().join("config.json")).and_then(|m| m.modified()).ok()
 }
 
 type Builder = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
@@ -498,6 +538,63 @@ mod tests {
         assert_eq!(n.client_cert.as_ref().unwrap().2, "Bit config proxy.cert and network.key");
         let n = resolve(&[("network.cert", "-----BEGIN CERTIFICATE-----")], &[]);
         assert!(n.client_cert.is_none() && n.warnings.len() == 1);
+    }
+
+    /// the settings are read again when the config file's modification time changes, and only then
+    #[test]
+    fn a_changed_config_is_read_again() {
+        use std::time::{Duration, SystemTime};
+        let (t1, t2) = (Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)), Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2)));
+        let mut cur: Cached = None;
+        let a = refresh(&mut cur, t1, || resolve(&[("proxy", "http://p:1")], &[]));
+        let b = refresh(&mut cur, t1, || panic!("read again with the same stamp"));
+        assert!(Arc::ptr_eq(&a, &b));
+        // touched, same settings: the same (its TLS configuration kept)
+        let c = refresh(&mut cur, t2, || resolve(&[("proxy", "http://p:1")], &[]));
+        assert!(Arc::ptr_eq(&a, &c));
+        // changed
+        let d = refresh(&mut cur, t1, || resolve(&[("proxy", "http://q:2")], &[]));
+        assert_eq!(proxy(&d.settings, "https://scope.example/").as_deref(), Some("http://q:2"));
+        // the file removed
+        let e = refresh(&mut cur, None, || resolve(&[], &[]));
+        assert_eq!(proxy(&e.settings, "https://scope.example/"), None);
+    }
+
+    /// the environment's NO_PROXY prefixes (`10.*`, `192.168.`), as ureq read them
+    #[test]
+    fn prefix_entries() {
+        let l = |s: &str| list(s);
+        assert!(no_proxy_matches(&l("10.*"), "10.1.2.3", 80));
+        assert!(no_proxy_matches(&l("192.168."), "192.168.0.7", 443));
+        assert!(!no_proxy_matches(&l("192.168."), "10.192.168.1", 443));
+        assert!(no_proxy_matches(&l("intranet*"), "intranet-git", 443));
+        assert!(no_proxy_matches(&l("10.*:8080"), "10.0.0.1", 8080) && !no_proxy_matches(&l("10.*:8080"), "10.0.0.1", 80));
+        // suffixes as before
+        assert!(no_proxy_matches(&l(".corp"), "a.corp", 443) && no_proxy_matches(&l("*.corp"), "a.corp", 443));
+        let n = resolve(&[], &[("HTTPS_PROXY", "http://env:3"), ("NO_PROXY", "localhost,10.*")]);
+        assert_eq!(proxy(&n, "http://10.20.30.40:3000/x"), None);
+        assert!(proxy(&n, "http://11.0.0.1/x").is_some());
+    }
+
+    /// an environment proxy that doesn't parse: the next one, with a warning (as ureq skipped it)
+    #[test]
+    fn an_unusable_environment_proxy_falls_through() {
+        let n = resolve(&[], &[("ALL_PROXY", "fakeproto://user:s3cret@x:1"), ("HTTPS_PROXY", "http://env:3")]);
+        assert_eq!(proxy(&n, "https://scope.example/x").as_deref(), Some("http://env:3"));
+        assert_eq!(n.warnings.len(), 1, "{:?}", n.warnings);
+        assert!(n.warnings[0].contains("ALL_PROXY") && !n.warnings[0].contains("s3cret"), "{:?}", n.warnings);
+    }
+
+    /// a scheme-less proxy URL's credentials (ureq takes `user:password@host:port`) are masked too
+    #[test]
+    fn schemeless_credentials_are_redacted() {
+        let n = resolve(&[("proxy", "user:s3cret@127.0.0.1:9")], &[]);
+        let d = n.describe().join("\n");
+        assert!(!d.contains("s3cret") && !d.contains("user") && d.contains("***@127.0.0.1:9"), "{d}");
+        // (taken, or refused with a warning: neither shows the password)
+        let n = resolve(&[], &[("HTTPS_PROXY", "http://user:pa/ss@proxy.corp:3128")]);
+        let d = format!("{}\n{}", n.describe().join("\n"), n.warnings.join("\n"));
+        assert!(!d.contains("pa/ss") && d.contains("***@proxy.corp:3128"), "{d}");
     }
 
     /// credentials in a proxy URL are never in what's printed

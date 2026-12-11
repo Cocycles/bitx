@@ -91,15 +91,18 @@ impl Registries {
     /// `installFromBitDevRegistry` (default true) and a default registry that is unset or npm's - Bit's registry as
     /// the default instead (`bit_registry()`: `registry` in Bit's config, else node-registry.bit.cloud), with the
     /// user's bit.cloud token always sent to it: "bit registry will proxy it". A custom default registry (an
-    /// Artifactory) and the .npmrc's scope routes stay as configured. `BITX_BIT_CLOUD=off` keeps npm's (only a
-    /// loopback stand-in for Bit's registry, `BITX_BIT_REGISTRY_URL`, is put in its place then).
+    /// Artifactory) and the .npmrc's scope routes stay as configured. `BITX_BIT_CLOUD=off` keeps npm's in place of
+    /// bit.cloud's own registry (a loopback stand-in for it, `BITX_BIT_REGISTRY_URL`, is still put in its place, and
+    /// so is Bit's `registry` set to another host - a company's registry).
     pub fn load(workspace_root: &Path, bit_token: Option<String>) -> Self {
         let ws_config = crate::workspace::Workspace::find(workspace_root).ok().and_then(|ws| ws.config().ok().flatten());
         let dr = ws_config.as_ref().map(|c| c["teambit.dependencies/dependency-resolver"].clone()).unwrap_or(serde_json::Value::Null);
+        let bit = bit_registry();
         let from_bit = dr["installFromBitDevRegistry"] != false
-            // BITX_BIT_CLOUD=off: never ask bit.cloud's registry (sandboxed runs, tests that must stay off bit.cloud);
-            // a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers
-            && (std::env::var("BITX_BIT_CLOUD").map_or(true, |v| v != "off") || crate::ripple::is_loopback(&bit_registry()));
+            // BITX_BIT_CLOUD=off: never ask bit.cloud's own registry (sandboxed runs, tests that must stay off
+            // bit.cloud); a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers, and Bit's
+            // `registry` set to a company's registry (an Artifactory) stays the default as legacy has it
+            && (crate::remote::cloud_url_allowed(&bit) || !crate::remote::is_cloud_registry_url(&bit));
         let sys = super::npm_config::Inputs::current();
         let npm = super::npm_config::NpmConfig::from_inputs(workspace_root, &sys);
         let globals = crate::remote::GlobalConfig::load();

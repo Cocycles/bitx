@@ -490,7 +490,7 @@ impl Client {
     pub fn new() -> Result<Self> {
         let cfg = crate::remote::GlobalConfig::load();
         let api = cfg.symphony_url().trim_end_matches('/').to_string();
-        if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") && !is_loopback(&api) {
+        if crate::remote::bit_cloud_off() && !is_loopback(&api) {
             bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not sending Ripple CI requests to {api}");
         }
         let agent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));
