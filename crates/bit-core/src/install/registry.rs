@@ -13,6 +13,14 @@ use base64::Engine;
 use sha2::{Digest, Sha512};
 
 pub const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+/// The npm scopes of Bit's own packages on bit.cloud's registry: a company registry proxies node-registry.bit.cloud
+/// for them (npm has only some of their versions, and other tarballs for some of those)
+pub const BIT_CLOUD_SCOPES: &[&str] = &["@teambit", "@bitdev", "@bitdesign"];
+
+/// What a company registry needs for Bit's packages, as said in messages
+pub fn bit_cloud_scopes_hint(registry: &str) -> String {
+    format!("{registry} has to proxy {BIT_REGISTRY} for {} (and npm for the rest)", BIT_CLOUD_SCOPES.join(", "))
+}
 pub const BIT_REGISTRY: &str = "https://node-registry.bit.cloud";
 
 /// npm's registry: `BITX_NPM_REGISTRY_URL` when set (for tests: a local registry standing in for npm, so what bitx
@@ -83,6 +91,9 @@ pub struct Registries {
     /// `name@version`s whose tarball wasn't where it was looked for, and came from the packument's dist.tarball
     /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
     moved: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
+    /// remedies
+    bitx_tool: bool,
 }
 
 /// Whether a default registry is npm's, the one legacy replaces with Bit's: registry.npmjs.org (legacy compares with
@@ -116,7 +127,7 @@ fn default_registry_of(npm: &super::npm_config::NpmConfig, dr: &serde_json::Valu
 }
 
 /// Where `project`'s installs would fetch packages from when that isn't bit.cloud's own registry (None: it is) - its
-/// default registry, or a scope route for `@teambit` or `@bitdev`. Bit's release lockfile records bit.cloud's tarballs
+/// default registry, or a scope route for one of [`BIT_CLOUD_SCOPES`]. Bit's release lockfile records bit.cloud's tarballs
 /// (bit.cloud builds its own `@teambit/*`, `@bitdev/*` and `@pnpm/network.*` - npm's copies have other integrities,
 /// some versions are on bit.cloud only), so it holds only for installs from bit.cloud's registry: a company registry
 /// (an Artifactory proxying npm, even with Bit's scopes routed to bit.cloud) serves other bytes for some of them.
@@ -131,7 +142,7 @@ fn not_bit_cloud_with(project: &Path, sys: &super::npm_config::Inputs) -> Option
     let scoped = npm.scoped_registries();
     let stand_in = url_override("BITX_BIT_REGISTRY_URL");
     let on_bit = |url: &str| crate::remote::is_cloud_registry_url(url) || stand_in.as_deref() == Some(url.trim_end_matches('/'));
-    std::iter::once(default).chain(["@teambit", "@bitdev"].iter().filter_map(|s| scoped.get(*s).map(|(r, _)| r.clone()))).find(|r| !on_bit(r))
+    std::iter::once(default).chain(BIT_CLOUD_SCOPES.iter().filter_map(|s| scoped.get(*s).map(|(r, _)| r.clone()))).find(|r| !on_bit(r))
 }
 
 impl Registries {
@@ -170,6 +181,7 @@ impl Registries {
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
             tarballs: Default::default(),
             moved: Default::default(),
+            bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
 
@@ -811,6 +823,13 @@ impl Downloader {
                 if published == integrity {
                     return Err(e);
                 }
+                if !accept_published && regs.bitx_tool {
+                    return Err(anyhow!(
+                        "{e:#}: the recorded integrity is Bit's release's (bit.cloud's tarball); {registry} serves another ({published}). \
+                         Bit's runtime installs from the registry npm is configured with: {}",
+                        bit_cloud_scopes_hint(&registry)
+                    ));
+                }
                 if !accept_published {
                     return Err(anyhow!(
                         "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
@@ -1312,6 +1331,7 @@ mod retry_tests {
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
             tarballs: Default::default(),
             moved: Default::default(),
+            bitx_tool: false,
         };
         (regs, dir)
     }

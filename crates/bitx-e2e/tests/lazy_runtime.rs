@@ -487,7 +487,10 @@ fn an_outdated_runtime_is_updated_in_place() {
     *broken_env.last_mut().unwrap() = ("BITX_RUNTIME_LOCK", broken_env_value.as_str());
     let r = h.run_with("install", &broken_env);
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("Bit's runtime couldn't be installed or updated - the one on this machine, if any, is as it was"), "{}", r.out);
+    // (one line: what's missing from where - not the nested install's own output)
+    assert!(r.out.contains(&format!("Bit's runtime couldn't be installed from {}: 1 package missing", reg.url)), "{}", r.out);
+    assert!(r.out.contains("(the runtime on this machine, if any, is as it was)"), "{}", r.out);
+    assert!(!r.out.contains("install failed") && !r.out.contains("couldn't be fetched"), "{}", r.out);
     assert_eq!(fs::read(rt.join("bit.lock")).unwrap(), bit_lock, "bit.lock changed");
     for gone in ["bit.lock.pre-update", "node_modules/.bitx-resolved.json.pre-update", "pnpm-lock.yaml", ".bitx-installing", ".bitx-release-lock"] {
         assert!(!rt.join(gone).exists(), "{gone} was left");
@@ -573,4 +576,52 @@ fn no_update_with_bit_cloud_off() {
         assert!(!r.out.contains("updating Bit's runtime"), "bitx {args}: {}", r.out);
     }
     assert_eq!(runtime_snapshot(&project), before);
+}
+
+/// Through a company registry (npm's configuration names one that isn't bit.cloud's) Bit's release lockfile -
+/// bit.cloud's tarballs, other integrities than such a registry's copies - doesn't hold: an outdated runtime isn't
+/// updated from it (an update that failed on every install), and a first install resolves from that registry. A
+/// package of Bit's the registry lacks stops the runtime's install with one line - what's missing, and what the
+/// registry has to proxy - never the nested install's own output; the workspace's install still succeeds.
+#[test]
+fn a_company_registry_never_installs_from_the_release_lockfile() {
+    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_MIN_RELEASE_AGE", "0")];
+
+    // installed before the release lockfile (no marker): left as it is
+    let h = Helper::new();
+    without_runtime(&h);
+    let reg = h.npm_registry(&[]);
+    reg.route_all(&h);
+    framework_workspace(&h);
+    let rt = standin_runtime(&h);
+    let project = rt.parent().unwrap().to_path_buf();
+    fs::write(project.join("bit.lock"), "{}").unwrap();
+    let before = runtime_snapshot(&project);
+    for args in ["install", "link"] {
+        let r = h.run_with(args, &env);
+        assert!(r.ok, "bitx {args}: {}", r.out);
+        assert!(!r.out.contains("updating Bit's runtime") && !r.out.contains("Bit's runtime couldn't"), "bitx {args}: {}", r.out);
+    }
+    assert_eq!(runtime_snapshot(&project), before);
+    assert!(!project.join(".bitx-release-lock").exists());
+
+    // a first install, from the registry, which lacks one of Bit's packages
+    let h = Helper::new();
+    without_runtime(&h);
+    let reg = h.npm_registry(&[]);
+    reg.route_all(&h);
+    reg.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "1.0.0" } })));
+    reg.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+    framework_workspace(&h);
+    let r = h.run_with("install", &env);
+    assert!(r.ok, "{}", r.out);
+    let url = reg.url.trim_end_matches('/');
+    assert!(r.out.contains(&format!("Bit's runtime couldn't be installed from {url}: 1 package missing")), "{}", r.out);
+    assert!(r.out.contains(&format!("{url} has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign (and npm for the rest)")), "{}", r.out);
+    assert!(!r.out.contains("install failed") && !r.out.contains("couldn't be fetched") && !r.out.contains("accept-registry-integrity"), "{}", r.out);
+    assert!(!r.out.contains("couldn't be installed or updated") && r.out.contains("(the runtime on this machine, if any, is as it was)"), "{}", r.out);
+    assert!(!runtime_complete(&h));
+    // (the whole story in the log)
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains("@teambit/component"), "{log}");
 }
