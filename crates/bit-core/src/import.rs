@@ -1518,8 +1518,10 @@ pub fn fetch_lane(repo: &Repository, remote: &Remote, lane: &crate::heads::LaneI
 }
 
 /// The main heads of `ids` (their Component objects, merged into the local ones), fetched from their scopes in parallel
-/// batches, then index.json and refs/remotes/<scope>/main updated once. A component without versions on
-/// main (lane-only) is fine. Scopes that fail are reported after the others are recorded.
+/// batches - and a head that moved to a version the local scope lacks, its Version and VersionHistory - then written
+/// ([`write_heads`]): index.json and refs/remotes/<scope>/main once, the Components after. A component without
+/// versions on main (lane-only) is fine. Scopes that fail are reported after the others are recorded; a component
+/// whose moved head couldn't be traced is left as it was.
 /// Each batch asks its scope directly (the importer's cached pointers can be stale), hedged: a scope slow to answer
 /// has the importer asked too, whose heads are taken only when each is the one the local scope knows or after it
 /// (`verified_importer_heads`). The progress line names the scope waited on longest.
@@ -1581,34 +1583,172 @@ pub fn fetch_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId])
     // each fetched component's head as its remote has it (the merged local model's head may be a local snap: a
     // diverged component keeps its local head, and its remote ref must stay the remote's)
     let mut remote_heads: HashMap<String, String> = HashMap::new();
+    // the Components are written last (below), once what their heads need is here
+    let mut fetched: Vec<RawFetched> = Vec::new();
     for (scope, r) in results {
         match r {
             Ok(objs) => {
                 for f in objs.iter().filter(|f| f.object.kind == ObjectType::Component) {
-                    let fetched = ModelComponent { hash: f.hash.clone(), value: f.object.json_value()? };
-                    if let Some(h) = fetched.head().or_else(|| fetched.latest_tag().map(|(_, h)| h)) {
+                    let model = ModelComponent { hash: f.hash.clone(), value: f.object.json_value()? };
+                    if let Some(h) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
                         remote_heads.insert(f.hash.clone(), h);
                     }
                 }
-                write_objects(repo, &objs)?
+                fetched.extend(objs);
             }
             Err(e) => {
                 first_err.get_or_insert_with(|| e.context(format!("fetching from {scope}")));
             }
         }
     }
-    // index.json and the remote main refs, once
+    // a head that moved to a version the local scope doesn't have: its Version and VersionHistory first (legacy's
+    // fetch always brings them). A ref - or a merged Component's head - at a version of unknown ancestry has the
+    // local history look unexported to status, export and reset. One whose fetch failed is left as it was: neither
+    // its Component nor its ref is written
+    let moved: Vec<(&ComponentId, String)> = ids.iter().filter_map(|id| remote_heads.get(&id.object_hash()).filter(|h| !repo.has(h)).map(|h| (id, h.clone()))).collect();
+    let (moved_objs, failed, moved_err) = fetch_moved_heads(repo, remote, &moved);
+    if let Some(e) = moved_err {
+        first_err.get_or_insert(e);
+    }
+    let skipped: std::collections::HashSet<String> = failed.iter().map(|id| id.object_hash()).collect();
+    fetched.retain(|f| !skipped.contains(&f.hash));
+    fetched.extend(moved_objs);
     let mut entries: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for id in ids {
-        let Some(model) = ModelComponent::load(repo, id)? else { continue };
-        let head = remote_heads.get(&model.hash).cloned();
-        entries.push((id.clone(), model.hash, head));
+        let hash = id.object_hash();
+        if skipped.contains(&hash) || !(repo.has(&hash) || fetched.iter().any(|f| f.hash == hash)) {
+            continue;
+        }
+        let head = remote_heads.get(&hash).cloned();
+        entries.push((id.clone(), hash, head));
     }
-    write_index_and_main_refs(repo, &entries)?;
+    write_heads(repo, &fetched, &entries)?;
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Fetched heads written in an order no interruption can turn into a remote history that looks local: every object
+/// but the Components (Versions, VersionHistory, files), then index.json and the remote main refs (`entries`), then
+/// the Components merged in. Stopped before the refs, nothing points at the new objects; before the Components, the
+/// refs are ahead of the local heads - behind, never staged.
+fn write_heads(repo: &Repository, objs: &[RawFetched], entries: &[(ComponentId, String, Option<String>)]) -> Result<()> {
+    let (components, rest): (Vec<&RawFetched>, Vec<&RawFetched>) = objs.iter().partition(|f| f.object.kind == ObjectType::Component);
+    let clone = |v: Vec<&RawFetched>| -> Vec<RawFetched> { v.into_iter().map(|f| RawFetched { hash: f.hash.clone(), compressed: f.compressed.clone(), object: f.object.clone() }).collect() };
+    write_objects(repo, &clone(rest))?;
+    write_index_and_main_refs(repo, entries)?;
+    write_objects(repo, &clone(components))
+}
+
+/// The head Versions and VersionHistory objects of `moved` (component, its remote head: a version the local scope
+/// doesn't have) - only what divergence needs, by hash, no files (the head's files come when it's checked out) -
+/// straight from their scopes in parallel batches. Returns what came, the components whose head still can't be traced
+/// (its Version didn't come, or neither its VersionHistory nor its parents are here), and the first error.
+fn fetch_moved_heads(repo: &Repository, remote: &Remote, moved: &[(&ComponentId, String)]) -> (Vec<RawFetched>, Vec<ComponentId>, Option<anyhow::Error>) {
+    use rayon::prelude::*;
+    if moved.is_empty() {
+        return (Vec::new(), Vec::new(), None);
+    }
+    let opts = json!({ "type": "object", "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+    let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, head) in moved {
+        let hashes = by_scope.entry(id.scope.clone()).or_default();
+        hashes.push(head.clone());
+        hashes.push(crate::hash::sha1_hex(format!("{id}:VersionHistory").as_bytes()));
+    }
+    let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, hashes)| hashes.chunks(100).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+    let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+    let mut objs = Vec::new();
+    let mut first_err = None;
+    for r in results {
+        match r {
+            Ok(o) => objs.extend(o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory))),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    let untraced = |objs: &[RawFetched]| -> Vec<(&ComponentId, String)> { moved.iter().filter(|(id, head)| !head_traced(repo, objs, id, head)).map(|(id, h)| (*id, h.clone())).collect() };
+    // a scope with no VersionHistory stored, or one that doesn't list the head yet (legacy builds it only for a
+    // component fetch with includeVersionHistory - getAndPopulateVersionHistory): asked again as components at their
+    // heads, for the Version and that history (the files that come along aren't kept)
+    let again = untraced(&objs);
+    if !again.is_empty() {
+        let opts = json!({ "type": "component", "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
+        let mut by_scope: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (id, head) in &again {
+            by_scope.entry(id.scope.clone()).or_default().push(format!("{id}@{head}"));
+        }
+        let jobs: Vec<(String, Vec<String>)> = by_scope.into_iter().flat_map(|(scope, ids)| ids.chunks(50).map(|c| (scope.clone(), c.to_vec())).collect::<Vec<_>>()).collect();
+        let results: Vec<Result<Vec<RawFetched>>> = jobs.par_iter().map(|(scope, chunk)| remote.fetch_direct(scope, chunk, opts.clone()).with_context(|| format!("fetching from {scope}"))).collect();
+        for r in results {
+            match r {
+                Ok(o) => {
+                    for f in o.into_iter().filter(|f| matches!(f.object.kind, ObjectType::Version | ObjectType::VersionHistory)) {
+                        objs.retain(|x| x.hash != f.hash);
+                        objs.push(f);
+                    }
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    }
+    let failed: Vec<ComponentId> = untraced(&objs).into_iter().map(|(id, _)| id.clone()).collect();
+    // (every request here is for these heads: a request that failed while a later one traced them all doesn't count)
+    if failed.is_empty() {
+        first_err = None;
+    }
+    if first_err.is_none() && !failed.is_empty() {
+        first_err = Some(anyhow!("{} didn't return the history of {}", failed[0].scope, failed.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    (objs, failed, first_err)
+}
+
+/// Whether `head` (a moved main head of `id`) can be traced back to what the local scope knows, through what was
+/// fetched (`objs`: its Version, the scope's VersionHistory) and the local VersionHistory and Versions: every path
+/// from it reaches a version the local scope has, or a root.
+fn head_traced(repo: &Repository, objs: &[RawFetched], id: &ComponentId, head: &str) -> bool {
+    let vh_hash = crate::hash::sha1_hex(format!("{id}:VersionHistory").as_bytes());
+    let fetched_history: HashMap<String, Vec<String>> = objs
+        .iter()
+        .find(|f| f.hash == vh_hash)
+        .and_then(|f| f.object.json_value().ok())
+        .map(|v| {
+            v["versions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| Some((i["hash"].as_str()?.to_string(), i["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let Ok(local) = crate::heads::VersionGraph::load(repo, id) else { return false };
+    let fetched_parents = |h: &str| -> Option<Vec<String>> {
+        let v = objs.iter().find(|f| f.hash == h && f.object.kind == ObjectType::Version)?.object.json_value().ok()?;
+        Some(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)).collect())
+    };
+    // the head's own Version must have come: it's what the ref will point at
+    if fetched_parents(head).is_none() && !repo.has(head) {
+        return false;
+    }
+    let mut stack = vec![head.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(h) = stack.pop() {
+        if !seen.insert(h.clone()) {
+            continue;
+        }
+        if h != head && (local.knows(&h) || repo.has(&h)) {
+            continue;
+        }
+        match fetched_history.get(&h).cloned().or_else(|| fetched_parents(&h)) {
+            Some(ps) => stack.extend(ps),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// index.json entries and refs/remotes/<scope>/main heads for `entries` (component, its Component object's hash, its
@@ -1668,8 +1808,8 @@ pub struct HeadsRefresh {
 /// scope's requests (up to 50 ids each) run in parallel, straight to the scopes (not the importer: its pointers can be
 /// stale). Best effort, chunk by chunk: a request refused (one component deleted there) is asked again id by id, a
 /// scope that's denied, unknown or slow is reported and the others go on, and a host that can't be connected to has
-/// its remaining requests dropped (the other hosts' go on). A scope that doesn't take the delta ([`delta_unsupported`]) gets main's heads (Component objects
-/// only, [`fetch_main_heads`]) and then only the components whose head moved, in full.
+/// its remaining requests dropped (the other hosts' go on). A scope that doesn't take the delta ([`delta_unsupported`]) gets main's heads ([`fetch_main_heads`]:
+/// Component objects, then each moved head's Version and history).
 pub fn refresh_main_heads(repo: &Repository, remote: &Remote, ids: &[ComponentId]) -> HeadsRefresh {
     write_main_head_deltas(repo, remote, fetch_main_head_deltas(repo, remote, ids))
 }
@@ -1771,38 +1911,26 @@ pub fn fetch_main_head_deltas(repo: &Repository, remote: &Remote, ids: &[Compone
     HeadDeltas { ids: ids.to_vec(), report, objs, no_delta: no_delta.into_inner().unwrap(), known_refs }
 }
 
-/// What [`fetch_main_head_deltas`] brought, written: the Components merged with their head Versions, files and
-/// histories, index.json and the remote refs (each the fetched Component's head). A scope that didn't take the delta
-/// is refreshed here (main's heads, then the moved components in full).
+/// What [`fetch_main_head_deltas`] brought, written ([`write_heads`]): the head Versions, files and histories, index.json
+/// and the remote refs (each the fetched Component's head), then the Components merged in. A scope that didn't take
+/// the delta is refreshed here ([`fetch_main_heads`]).
 pub fn write_main_head_deltas(repo: &Repository, remote: &Remote, deltas: HeadDeltas) -> HeadsRefresh {
-    let HeadDeltas { ids, mut report, mut objs, no_delta, known_refs } = deltas;
-    let delta_opts = json!({ "type": "component", "returnNothingIfGivenVersionExists": true, "includeVersionHistory": true, "ignoreMissingHead": true, "withoutDependencies": true, "includeArtifacts": false, "allowExternal": false });
-    // a scope that doesn't take the delta: main's heads (Component objects only), then in full only the components
-    // whose head moved
-    {
-        for scope in &no_delta {
-            let scope_ids: Vec<ComponentId> = ids.iter().filter(|i| i.scope == *scope).cloned().collect();
-            let before = known_refs.get(scope).cloned().unwrap_or_default();
-            crate::progress::log(&format!("head refresh: {scope} doesn't take a delta request: its heads first, then the changed components"));
-            report.requests += 1;
-            if let Err(e) = fetch_main_heads(repo, remote, &scope_ids) {
-                report.failed.push((scope.clone(), first_line(&e)));
-                continue;
-            }
-            let after: HashMap<String, String> = repo.remote_lane_heads(scope, "main").unwrap_or_default().into_iter().map(|h| (format!("{}/{}", h.scope, h.name), h.head)).collect();
-            let moved: Vec<String> = scope_ids.iter().map(|i| i.to_string()).filter(|s| after.get(s).is_some_and(|h| before.get(s) != Some(h) && !repo.has(h))).collect();
-            for chunk in moved.chunks(50) {
-                report.requests += 1;
-                let mut full = delta_opts.clone();
-                full["returnNothingIfGivenVersionExists"] = false.into();
-                match remote.fetch_direct(scope, chunk, full) {
-                    Ok(o) => objs.extend(o),
-                    Err(e) => report.failed.push((scope.clone(), first_line(&e))),
-                }
-            }
+    let HeadDeltas { ids, mut report, objs, no_delta, known_refs } = deltas;
+    // a scope that doesn't take the delta: main's heads ([`fetch_main_heads`], which brings each moved head's Version
+    // and history too)
+    for scope in &no_delta {
+        let scope_ids: Vec<ComponentId> = ids.iter().filter(|i| i.scope == *scope).cloned().collect();
+        let before = known_refs.get(scope).cloned().unwrap_or_default();
+        crate::progress::log(&format!("head refresh: {scope} doesn't take a delta request: its heads instead"));
+        report.requests += 1;
+        if let Err(e) = fetch_main_heads(repo, remote, &scope_ids) {
+            report.failed.push((scope.clone(), first_line(&e)));
         }
+        let after: HashMap<String, String> = repo.remote_lane_heads(scope, "main").unwrap_or_default().into_iter().map(|h| (format!("{}/{}", h.scope, h.name), h.head)).collect();
+        report.updated.extend(scope_ids.into_iter().filter(|i| after.get(&i.to_string()).is_some_and(|h| before.get(&i.to_string()) != Some(h))));
     }
     if objs.is_empty() {
+        report.updated.sort();
         return report;
     }
     // each fetched component's head as its remote has it (the merged local model's head may be a local snap: its
@@ -1815,10 +1943,6 @@ pub fn write_main_head_deltas(repo: &Repository, remote: &Remote, deltas: HeadDe
             remote_heads.insert(f.hash.clone(), h);
         }
     }
-    if let Err(e) = write_objects(repo, &objs) {
-        report.failed.push(("the local scope".into(), format!("{e:#}")));
-        return report;
-    }
     let mut entries: Vec<(ComponentId, String, Option<String>)> = Vec::new();
     for id in &ids {
         let hash = id.object_hash();
@@ -1828,7 +1952,7 @@ pub fn write_main_head_deltas(repo: &Repository, remote: &Remote, deltas: HeadDe
         }
     }
     report.updated.sort();
-    if let Err(e) = write_index_and_main_refs(repo, &entries) {
+    if let Err(e) = write_heads(repo, &objs, &entries) {
         report.failed.push(("the local scope".into(), format!("{e:#}")));
     }
     report
