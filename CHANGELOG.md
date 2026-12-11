@@ -58,7 +58,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (the commits of a rebase-merged pull request count as one merge). The other components bump by their API change
   or as a patch, and auto-tagged dependents bump as they always do. A keyword in a pull request that changes the
   workspace's configuration (`workspace.jsonc`, a root manifest) also bumps the changed components that no released
-  merge's files touch, such as a dependency bump.
+  merge's files touch, such as a dependency bump. The version message (and so the Ripple CI job's name and message)
+  now lists only the merges whose changes the run releases, not a README merge that released nothing. The `bit.yml`
+  template's comment describes the new keyword semantics.
 - The pull request's comment:
   - A bump keyword in a pull request with no API change is now shown: the heading says "minor bump by keyword", and
     a **Bump** line lists each changed component with its next version.
@@ -70,7 +72,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
     "deleted on bit.cloud", and a note explains that merging releases nothing of it until `bitx recover <id>` is
     committed. Once it's recovered, the comment says so ("♻️ recovered"). Its bump is now computed from its last
     version, as the release computes it. It used to be computed from the base branch, where its files were missing,
-    so the comment promised a minor bump that the release didn't tag.
+    so the comment promised a minor bump that the release didn't tag. The lane line no longer says "the branch
+    changes no component" for a branch that recovers one: it says merging releases the recovery.
 
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory

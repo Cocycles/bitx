@@ -1863,6 +1863,17 @@ fn pr_mirroring_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
     }
 }
 
+/// Why a pull request's branch got no lane, as what merging it does: a branch recovering a component deleted on the
+/// remote (or with other changes no snap holds) does change what merging releases - only nothing goes on a lane.
+fn no_lane_text(preview: Option<&MergePreview>) -> String {
+    let ids = |s: &std::collections::BTreeSet<String>| s.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+    match preview {
+        Some(p) if !p.recovered.is_empty() => format!("not created: the branch recovers {} (deleted on bit.cloud), which merging releases - a recovery has nothing to snap on a lane", ids(&p.recovered)),
+        Some(p) if !p.changed.is_empty() || !p.deleted.is_empty() => "not created: nothing to snap on a lane - merging releases the branch's changes".into(),
+        _ => "not created: the branch changes no component".into(),
+    }
+}
+
 /// The lane made anew from main with the branch's changes, under `hash` (the remote lane's, so its change request
 /// stays on it; a random one for a lane that never was): the snaps' parents are the versions the branch's `.bitmap`
 /// has - main's - and only what the branch changes is on it. Then, legacy's way to replace a lane on its remote
@@ -1896,7 +1907,7 @@ fn pr_resetting_lane(st: &Style, lane: &LaneId, target: &bit_core::lane_mirror::
         bit_core::lanes::remove(&ws()?, &[lane.to_string()], true)?;
         // the branch changes no component: its mirror is no lane at all
         let previous = sum.lane_sync.as_ref().and_then(|l| l.previous.clone());
-        sum.lane_sync = Some(LaneSync { mode: "none", text: "not created: the branch changes no component".into(), mirrors: Some(target.commit.clone()), previous: previous.clone() });
+        sum.lane_sync = Some(LaneSync { mode: "none", text: no_lane_text(sum.merge_preview.as_ref()), mirrors: Some(target.commit.clone()), previous: previous.clone() });
         if !opts.dry_run && remote_has_lane(lane)? {
             section(st, "🧹 Lane Cleanup");
             if !archive_lane(st, lane)? && remote_has_lane(lane)? {
@@ -2207,9 +2218,19 @@ struct MergeBump {
     config: bool,
 }
 
+/// Whether a merge's changed files (`files`, relative to the workspace; None: unknown) are changes a run releases:
+/// files of a changed component (`changed_dirs`: id and directory), or the workspace's configuration.
+fn releases_changes(files: Option<Vec<String>>, changed_dirs: &[(String, String)]) -> bool {
+    let Some(files) = files else { return true };
+    files.iter().any(|f| {
+        changed_dirs.iter().any(|(_, d)| !d.is_empty() && (d == "." || f == d || f.starts_with(&format!("{d}/")))) || (!f.contains('/') && WORKSPACE_CONFIG_FILES.contains(&f.as_str()))
+    })
+}
+
 /// The files at the workspace's root that configure its components: a change to one changes components without
-/// touching their files.
-const WORKSPACE_CONFIG_FILES: [&str; 6] = ["workspace.jsonc", "package.json", "pnpm-workspace.yaml", "Cargo.toml", "pyproject.toml", "tsconfig.json"];
+/// touching their files (`.bitmap` and bit.lock too: a component's config, such as `bitx env set`, is written there;
+/// a release's commit-back isn't among the merges read).
+const WORKSPACE_CONFIG_FILES: [&str; 8] = ["workspace.jsonc", ".bitmap", "bit.lock", "package.json", "pnpm-workspace.yaml", "Cargo.toml", "pyproject.toml", "tsconfig.json"];
 
 /// The released merges' bump keywords (`commits`: sha and message, newest first), each with what it applies to.
 /// Commits of one pull request (`pulls`: a commit's merged pull request - a rebase lands several) count as one
@@ -2380,11 +2401,14 @@ fn pulled_onto(log: &[(String, String)], merged: &(String, String), changed_file
 }
 
 /// The version message of a run releasing `commits` (newest first; `merged` this run's own, `commit_back` tells a
-/// release's commit-back): the merged commit's message, or - several merges released together - each one's subject.
-fn release_message(commits: &[(String, String)], merged: &(String, String), commit_back: &dyn Fn(&str, &str) -> bool) -> String {
-    let merges: Vec<&(String, String)> = commits.iter().filter(|(sha, m)| *sha == merged.0 || !commit_back(sha, m)).collect();
-    if merges.len() <= 1 {
-        return merged.1.clone();
+/// release's commit-back, `releases` a merge whose changes the run releases): that merge's message, or - several
+/// released together - each one's subject. None of them releasing anything: the merged commit's message.
+fn release_message(commits: &[(String, String)], merged: &(String, String), commit_back: &dyn Fn(&str, &str) -> bool, releases: &dyn Fn(&str) -> bool) -> String {
+    let merges: Vec<&(String, String)> = commits.iter().filter(|(sha, m)| (*sha == merged.0 || !commit_back(sha, m)) && releases(sha)).collect();
+    match merges.as_slice() {
+        [] => return merged.1.clone(),
+        [one] => return one.1.clone(),
+        _ => {}
     }
     merges.iter().map(|(_, m)| m.lines().next().unwrap_or("").trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
 }
@@ -2570,10 +2594,8 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     if released_commits.first().is_some_and(|(sha, m)| *sha != merged.0 && !is_commit_back(sha, m) && !commit_changes_workspace(sha)) {
         released_commits.remove(0);
     }
-    let message = match &opts.message {
-        Some(m) => m.clone(),
-        None => release_message(&released_commits, &merged, &is_commit_back),
-    };
+    // (the version message is said once what's changed is known: only the merges this run releases changes of)
+    let message_commits = released_commits.clone();
     let (bump_commits, pulls) = if opts.release.is_none() { with_pull_titles(released_commits) } else { (released_commits, Default::default()) };
     // git moved the checkout to the default branch's head: that's what a failure from here goes back to
     let guard = guard.insert(Rollback::capture(&ws()?)?);
@@ -2637,8 +2659,17 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     let cfg = ci_config(&w);
     // the merges' bump keywords, read once (it says what it found): each applies to the components its own merge
     // changed - not to the others this run releases with it, nor to a later merge's when its own tagged nothing
+    let dirs: Vec<(String, String)> = w.bitmap().map(|b| b.entries.iter().filter(|e| !e.is_workspace_root()).map(|e| (e.id().to_string(), e.root_dir().trim_end_matches('/').to_string())).collect()).unwrap_or_default();
+    // the version message: the merges whose changes this run releases (not one that changed no component - a README
+    // merge whose own run tagged nothing)
+    let message = match &opts.message {
+        Some(m) => m.clone(),
+        None => {
+            let changed_dirs: Vec<(String, String)> = dirs.iter().filter(|(id, _)| changed.contains(id)).cloned().collect();
+            release_message(&message_commits, &merged, &is_commit_back, &|sha| releases_changes(commit_files_in_workspace(sha), &changed_dirs))
+        }
+    };
     let keyword_bumps = if opts.release.is_none() {
-        let dirs: Vec<(String, String)> = w.bitmap().map(|b| b.entries.iter().filter(|e| !e.is_workspace_root()).map(|e| (e.id().to_string(), e.root_dir().trim_end_matches('/').to_string())).collect()).unwrap_or_default();
         let (bumps, explained) = merge_bumps(&cfg, &bump_commits, &pulls, &commit_files_in_workspace, &dirs);
         let releases = keyword_releases(&bumps, &explained, &changed);
         say_merge_bumps(&st, &bumps, &releases, &bump_commits, &merged.0);
@@ -3221,9 +3252,17 @@ mod tests {
         assert_eq!(got, ["p2", "p1", "m"]);
         assert_eq!(pulled_onto(&log, &c("gone", "x"), &all).len(), 1);
         // the version message: the merged commit's, or each released merge's subject
-        assert_eq!(release_message(&[c("m", "Merge #25")], &merged, &back), "Merge #25");
-        assert_eq!(release_message(&[c("p2", "Merge #27\n\nx"), c("m", "Merge #25\n\nbody")], &merged, &back), "Merge #27\nMerge #25");
-        assert_eq!(release_message(&[c("ccc", "chore [skip ci]"), c("m", "Merge #25")], &merged, &back), "Merge #25");
+        let every = |_: &str| true;
+        assert_eq!(release_message(&[c("m", "Merge #25")], &merged, &back, &every), "Merge #25");
+        assert_eq!(release_message(&[c("p2", "Merge #27\n\nx"), c("m", "Merge #25\n\nbody")], &merged, &back, &every), "Merge #27\nMerge #25");
+        assert_eq!(release_message(&[c("ccc", "chore [skip ci]"), c("m", "Merge #25")], &merged, &back, &every), "Merge #25");
+        // a merge that changed no released component (a README whose own run tagged nothing): not in the message
+        assert_eq!(release_message(&[c("m", "Merge #58\n\nfix"), c("readme", "Merge #57 readme")], &merged, &back, &|s: &str| s != "readme"), "Merge #58\n\nfix");
+        assert_eq!(release_message(&[c("p2", "Merge #59"), c("m", "Merge #57 readme")], &c("m", "Merge #57 readme"), &back, &|s: &str| s == "p2"), "Merge #59");
+        assert_eq!(release_message(&[c("m", "Merge #57")], &merged, &back, &|_: &str| false), "Merge #25");
+        let dirs = vec![("acme/price".to_string(), "utils/price".to_string())];
+        assert!(releases_changes(Some(vec!["utils/price/a.ts".into()]), &dirs) && releases_changes(Some(vec!["workspace.jsonc".into()]), &dirs) && releases_changes(None, &dirs));
+        assert!(!releases_changes(Some(vec!["README.md".into(), "docs/x.md".into()]), &dirs));
         let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(only_commit_back_files(&f(&[".bitmap"])) && only_commit_back_files(&f(&["apps/web/bit.lock", "pnpm-lock.yaml"])));
         assert!(!only_commit_back_files(&f(&["pnpm-lock.yaml"])) && !only_commit_back_files(&f(&[".bitmap", "src/a.ts"])) && !only_commit_back_files(&[]));
@@ -3271,6 +3310,14 @@ mod tests {
 
     /// A keyword bumps the components its own merge changed: not a merge's that changed none (a README, released by
     /// nothing - its keyword doesn't carry over to the next merge), and not the others a batched run releases with it.
+    #[test]
+    fn no_lane_says_what_merging_does() {
+        assert_eq!(no_lane_text(None), "not created: the branch changes no component");
+        let p = MergePreview { changed: ["acme/billing".to_string()].into_iter().collect(), recovered: ["acme/billing".to_string()].into_iter().collect(), ..Default::default() };
+        assert!(no_lane_text(Some(&p)).contains("recovers acme/billing (deleted on bit.cloud), which merging releases"));
+        assert!(!no_lane_text(Some(&p)).contains("changes no component"));
+    }
+
     #[test]
     fn a_keyword_bumps_only_what_its_own_merge_changed() {
         let cfg = Value::Null;

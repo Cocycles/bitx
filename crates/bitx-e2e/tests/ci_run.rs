@@ -770,6 +770,9 @@ fn a_keyword_of_a_merge_that_tags_nothing_doesnt_carry_over() {
     let n: u32 = before.rsplit('.').next().unwrap().parse().unwrap();
     let (major_minor, _) = before.rsplit_once('.').unwrap();
     assert_eq!(version(&h, "comp1"), format!("{major_minor}.{}", n + 1), "a patch:\n{out}");
+    // its version message is #58's: not the README merge's, which released nothing
+    let log = h.bit(&format!("log {R}/comp1"));
+    assert!(log.contains("Merge pull request #58") && !log.contains("#57") && !log.contains("how releases happen"), "{log}");
 }
 
 /// Two pull requests merged together: the first merge's run releases both (the second's run is cancelled, or finds
@@ -2524,6 +2527,7 @@ fn a_component_deleted_on_the_remote_and_re_added_says_so_and_bumps_as_the_relea
     git(&h, &["commit", "-q", "-m", "recover b"]);
     let out = release_mode_pr_run(&h, &cloud, &gh, "Bring b back");
     let body = comment(&gh);
+    assert!(body.contains(&format!("not created: the branch recovers {R}/b (deleted on bit.cloud)")) && !body.contains("changes no component"), "{body}");
     assert!(body.contains("**♻️ Recovered**") && body.contains("♻️ 1 recovered") && !body.contains("Nothing to snap: this pull request changes no component"), "{body}\n{out}");
     let promised = body.split("**♻️ Recovered**").nth(1).and_then(|r| r.split(" → ").nth(1)).map(|v| v.split(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap_or_default().to_string()).unwrap_or_default();
     assert!(!promised.is_empty(), "the version merging tags: {body}");
