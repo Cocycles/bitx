@@ -133,7 +133,8 @@ pub fn summary() {
 /// A ureq agent config with the request log, for an agent that sets its own TLS (the registry's, with npm's CAs):
 /// `ureq::Agent::config_builder()` otherwise.
 pub fn config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
-    ureq::Agent::config_builder().middleware(Logger)
+    // (and `BITX_BIT_CLOUD=off`'s last guard: a request to bit.cloud's registry refused before it's sent)
+    ureq::Agent::config_builder().middleware(Logger).middleware(crate::remote::CloudGate)
 }
 
 /// For an HTTP client bitx doesn't build with ureq (pnpm's engine): one request's outcome, counted and logged as

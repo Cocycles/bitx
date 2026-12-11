@@ -81,7 +81,7 @@ pub fn import_quiet(ids: Vec<String>) -> Result<()> {
 pub fn fetch_pending_objects() {
     // (BITX_BIT_CLOUD=off: only the scopes the workspace has as its own remotes - file:// or http:// in scope.json -
     // never bit.cloud)
-    let cloud_off = std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off");
+    let cloud_off = bit_core::remote::bit_cloud_off();
     let Ok(cwd) = std::env::current_dir() else { return };
     let Ok(ws) = Workspace::find(&cwd) else { return };
     if !ws.is_manifest_mode() {
@@ -177,7 +177,7 @@ fn start_head_refresh() -> HeadRefresh {
         return none;
     }
     let remote = Remote::quick();
-    let cloud_off = std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off");
+    let cloud_off = bit_core::remote::bit_cloud_off();
     // (and with BITX_BIT_CLOUD=off, a loopback scope lookup - a local stand-in for bit.cloud - is the workspace's own)
     let local_lookup = bit_core::ripple::is_loopback(&bit_core::remote::GlobalConfig::load().symphony_url());
     let reachable = |id: &bit_core::models::ComponentId| !cloud_off || local_lookup || id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s));
@@ -276,7 +276,7 @@ fn fetch_bitmap_objects_with(remote: &Remote) {
         return fetch_pending_objects();
     }
     let Ok(missing) = crate::ci_cmds::missing_bitmap_objects() else { return };
-    let wanted: Vec<String> = if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") {
+    let wanted: Vec<String> = if bit_core::remote::bit_cloud_off() {
         missing.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
     } else {
         missing
