@@ -58,6 +58,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx test` says a spec file that couldn't run (a missing import, a syntax error) apart from a failed test, as
   legacy's results do: `✖ <env>  1 component · 1 spec file couldn't run: no tests ran`, or `2 failed tests`. The job
   summary and the pull request's comment say the same.
+- A bundler's "Module build failed" error (an MDX docs file's syntax error in the preview build) is annotated at the
+  docs file's line in the workspace with the loader's message. The comment and the terminal name the loader by its
+  package and the file by its workspace path and line, instead of the loader chain's capsule and `.pnpm` paths. A
+  relative path in a build error (`./node_modules/…`, `../…`) is no longer mangled into `.index.js` or `..ui/…`.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
