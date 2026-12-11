@@ -50,6 +50,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A failing test's pull request comment and check name what failed, for every tester bitx runs: Vitest, Mocha and an
+  env's own tester now report their per-test results, as Jest did, so the comment and check list the failed tests
+  (at most 10), each with its spec file and line and its assertion's first line, instead of "their output is in the
+  log above". In GitHub Actions each failed test gets one annotation (Vitest's own GitHub reporter no longer adds a
+  second). `bitx test --junit` gets Vitest's, Mocha's and an env tester's results too.
+- `bitx test` says a spec file that couldn't run (a missing import, a syntax error) apart from a failed test, as
+  legacy's results do: `✖ <env>  1 component · 1 spec file couldn't run: no tests ran`, or `2 failed tests`. The job
+  summary and the pull request's comment say the same.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a

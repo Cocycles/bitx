@@ -120,7 +120,42 @@ async function main() {
     const components = ((tests && tests.components) || []).map((c) => ({ ...c, componentId: String(c.componentId) }));
     require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components }));
   }
+  if (process.env.BITX_TEST_RESULTS) require('fs').writeFileSync(process.env.BITX_TEST_RESULTS, JSON.stringify(fileResults(tests)));
   process.exit(failed(tests) ? 1 : 0);
+}
+
+/**
+ * The tester's Tests per spec file, what bitx reports a failure with (BITX_TEST_RESULTS: its CI annotations, the pull
+ * request's comment, `--junit`): a file at its spec's absolute path (a tester names it relative to the component's
+ * directory, or by its file name), each test's status, duration and failure, a file that couldn't run.
+ */
+function fileResults(tests) {
+  const text = (e) => {
+    if (e === undefined || e === null) return undefined;
+    if (typeof e !== 'object') return String(e);
+    return String(e.stack || (e.message !== undefined ? `${e.name || 'Error'}: ${e.message}` : JSON.stringify(e)));
+  };
+  const start = new Date().toISOString();
+  const out = [];
+  for (const c of (tests && tests.components) || []) {
+    const mine = job.components.find((j) => j.id === String(c.componentId) || String(c.componentId).startsWith(`${j.id}@`) || j.id.endsWith(`/${String(c.componentId).split('@')[0]}`));
+    const specs = mine ? mine.specs.map(String) : [];
+    const spec = (file) => {
+      if (!file) return undefined;
+      if (path.isAbsolute(file)) return file;
+      const under = mine ? path.resolve(String(mine.componentDir), file) : undefined;
+      return specs.find((s) => s === under) || specs.find((s) => s.endsWith(`${path.sep}${file}`) || s.endsWith(`/${file}`)) || under || file;
+    };
+    for (const f of (c.results && c.results.testFiles) || []) {
+      out.push({
+        path: spec(f.file),
+        start,
+        error: f.error ? text(f.error) || 'the spec file failed' : undefined,
+        tests: (f.tests || []).map((t) => ({ name: t.name, status: t.status, duration: t.duration || 0, failure: t.status === 'failed' ? text(t.failureErrOrStr || t.error) || 'failed' : undefined })),
+      });
+    }
+  }
+  return out;
 }
 
 main().catch((err) => {

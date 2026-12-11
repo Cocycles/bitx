@@ -236,8 +236,9 @@ pub fn run_captured(ws: &Workspace, group: &Group, results: Option<&Path>) -> Re
     Ok((r?, output))
 }
 
-/// Run one group, its output streamed. `Ok(true)` when every test passed. With `results`, a tester that can
-/// report per-file results (Jest) writes them there as JSON (an array of [`FileResult`]).
+/// Run one group, its output streamed. `Ok(true)` when every test passed. With `results`, the tester writes its
+/// per-file results there as JSON (an array of [`FileResult`]): Jest, Vitest, Mocha and an env's own tester (not a
+/// package's script, nor a core env's runner).
 pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool> {
     crate::progress::mark(format!("test: {} ({} components)", group.label, group.components.len()));
     // (only the env's testers need Node: a Python-only workspace may not have it)
@@ -256,6 +257,7 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             // the vitest package: <dir>/<bin>
             let vitest_dir = bin.ancestors().find(|d| d.join("package.json").is_file()).map(|d| d.to_path_buf()).unwrap_or_else(|| bin.clone());
             let mut cmd = crate::env_host::node_command(&node()?);
+            results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
             exec(cmd.arg(&script).arg(&vitest_dir).arg(config).arg(&ws.root).args(specs).current_dir(&ws.root))?
         }
@@ -287,9 +289,7 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             let resolver = snapshot_resolver.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             let mut cmd = crate::env_host::node_command(&node()?);
             cmd.arg(&script).arg(jest).arg(config).arg(&ws.root).arg(resolver).args(specs).env("BITX_JEST_SOURCE_ROOTS", source_roots.join("\n")).current_dir(&ws.root);
-            if let Some(results) = results {
-                cmd.env("BITX_TEST_RESULTS", results);
-            }
+            results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
             exec(&mut cmd)?
         }
@@ -304,6 +304,7 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
                 .collect();
             let opt = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             let mut cmd = crate::env_host::node_command(&node()?);
+            results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
             exec(
                 cmd
@@ -345,6 +346,7 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
             if let Some(nm) = crate::ui::runtime::bit_core_if_installed() {
                 cmd.env("BITX_BIT_RUNTIME_NM", nm);
             }
+            results_env(results, &mut cmd);
             legacy_json_env(ws, group, &mut cmd)?;
             exec(cmd.arg(&script).env("BITX_ENV_TESTER", job.to_string()).current_dir(&ws.root))?
         }
@@ -356,6 +358,13 @@ pub fn run(ws: &Workspace, group: &Group, results: Option<&Path>) -> Result<bool
 thread_local! {
     /// set by `run_legacy_json`: where the tester writes legacy's Tests for `bitx test --json`
     static LEGACY_JSON: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Where the tester writes its per spec file results ([`FileResult`]s), when asked for them.
+fn results_env(results: Option<&Path>, cmd: &mut Command) {
+    if let Some(results) = results {
+        cmd.env("BITX_TEST_RESULTS", results);
+    }
 }
 
 /// The tester's env for `test --json` (see [`run_legacy_json`]): the file to write legacy's Tests to, and the

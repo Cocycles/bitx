@@ -38,6 +38,11 @@ async function main() {
   // `bitx test --json`: legacy's Tests, as Bit's MochaTester builds them (a TestResult per test: its titlePath, title,
   // state, duration and error; per file its counts and the run's duration)
   const legacy = [];
+  // per spec file, what bitx reports a failure with (BITX_TEST_RESULTS: its CI annotations, the pull request's comment,
+  // `--junit`): each test's status, duration and error (its stack: the message, then the frames)
+  const files = [];
+  const started = new Date().toISOString();
+  const errorText = (e) => (e && typeof e === 'object' ? String(e.stack || `${e.name || 'Error'}: ${e.message}`) : String(e));
   const plain = (e) => (e && typeof e === 'object' ? JSON.parse(JSON.stringify(e)) : e);
   for (const { id, specs, componentDir } of components) {
     process.stdout.write(`\n ${id}\n`);
@@ -64,13 +69,19 @@ async function main() {
       });
       const errors = testFiles.flatMap((f) => f.error || f.tests.map((t) => t.failureErrOrStr)).filter(Boolean);
       legacy.push({ componentId: id, results: { testFiles }, errors });
+      for (const f of specs) {
+        const tests = (byFile.get(f) || []).map((r) => ({ name: r.name, status: r.status, duration: r.duration || 0, failure: r.status === 'failed' ? errorText(r.failureErrOrStr || 'failed') : undefined }));
+        files.push({ path: f, start: started, tests });
+      }
     } catch (err) {
       // a spec that doesn't load (syntax, a missing module) fails its component, like legacy
       process.stderr.write(`Mocha found an error while working on component "${id}". ${(err && err.stack) || err}\n`);
       failed += 1;
       legacy.push({ componentId: id, results: { testFiles: [] }, errors: [plain(err)] });
+      for (const f of specs) files.push({ path: f, start: started, error: errorText(err), tests: [] });
     }
   }
+  if (process.env.BITX_TEST_RESULTS) require('fs').writeFileSync(process.env.BITX_TEST_RESULTS, JSON.stringify(files));
   if (process.env.BITX_TEST_LEGACY_JSON) require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components: legacy }));
   process.exit(failed ? 1 : 0);
 }

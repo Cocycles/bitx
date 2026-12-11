@@ -249,6 +249,19 @@ fn failing_test_exits_non_zero_and_shows_the_failure() {
     assert!(out.contains("1 failing"), "{out}");
 }
 
+/// bitx: in CI the failed test is annotated at its spec file with its assertion, and the run's failure names it (what
+/// the pull request's comment and check say); one annotation, not the group's "see the log".
+#[test]
+fn failing_test_in_ci_names_the_test_and_its_assertion() {
+    let h = mocha_component(Some(FAILING));
+    let r = h.run_with("test", &[("GITHUB_ACTIONS", "true")]);
+    assert!(!r.ok, "{}", r.out);
+    let note = r.out.lines().find(|l| l.starts_with("::error file=comp1/comp1.spec.ts")).unwrap_or_else(|| panic!("no annotation at the spec file:\n{}", r.out));
+    assert!(note.contains("title=Test failed · should fail · ") && note.contains("AssertionError: expected true to be false"), "{note}");
+    assert!(!r.out.contains("its output is in the log"), "{}", r.out);
+    assert!(r.out.contains("1 component · 1 failed test"), "{}", r.out);
+}
+
 #[test]
 fn failing_build_shows_the_failure() {
     let h = mocha_component(Some(FAILING));
