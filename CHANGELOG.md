@@ -50,6 +50,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A snap no longer asks a workspace env again only because the env was snapped since. Its answer was kept by the
+  version in the env's installed package.json, which every snap of the env rewrites, so each snap re-asked an env
+  snapped as a dependent (~6.5 s of a 12.5 s snap of 122 components). It's now kept by what the probe loads: the
+  env's exported version and its build. An env whose code changed is still asked again.
 - A component on a new workspace env, such as one extending another workspace env, now records its preview settings
   and build plan when snapped, as legacy does. They came from the env's answer through Bit's runtime, which bitx read
   only for exported envs, so the Version left the preview aspect out. `bitx start` then served the fallbacks
