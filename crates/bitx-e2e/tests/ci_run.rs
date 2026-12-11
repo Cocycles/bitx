@@ -681,11 +681,13 @@ fn racing_merges_release_each_bump_keyword_once() {
     let last = run_git(&other, &["rev-parse", "HEAD"]);
     run_git(&other, &["push", "-q", "origin", "main"]);
 
-    // #25's run: its pull brings #26 and #27, released here - #26's keyword with them
+    // #25's run: its pull brings #26 and #27, released here - #26's keyword with them, for what #26 changed (comp1):
+    // comp2, changed by #25 and #27, bumps as without it
     let out = merge_at(&h, &first);
     assert!(out.contains(&format!("found BIT-BUMP-MINOR keyword in commit message {} (merged since; released by this run)", &minor[..7])), "{out}");
-    assert!(out.contains("auto-detected version bump: minor") && out.contains("pushed to main"), "{out}");
-    assert_eq!((version(&h, "comp1"), version(&h, "comp2")), ("0.1.0".to_string(), "0.1.0".to_string()), "{out}");
+    assert!(out.contains(&format!("auto-detected version bump: minor for {R}/comp1 ")) && out.contains("pushed to main"), "{out}");
+    let c2_next = format!("0.0.{}", c2.trim_start_matches("0.0.").parse::<u32>().unwrap() + 1);
+    assert_eq!((version(&h, "comp1"), version(&h, "comp2")), ("0.1.0".to_string(), c2_next.clone()), "{out}");
     // the version message has each merge it released
     let log = h.bit(&format!("log {R}/comp1"));
     assert!(log.contains("Merge pull request #26") && log.contains("Merge pull request #25"), "{log}");
@@ -694,7 +696,7 @@ fn racing_merges_release_each_bump_keyword_once() {
     let out = merge_at(&h, &last);
     assert!(!out.contains("BIT-BUMP-MINOR"), "{out}");
     assert!(out.contains("no components to tag"), "{out}");
-    assert_eq!(version(&h, "comp2"), "0.1.0");
+    assert_eq!(version(&h, "comp2"), c2_next);
 
     // a merge landing while a run releases: pushed from the commit-back message script (after the run's pull)
     let script = h.root.join("late-merge.sh");
@@ -714,7 +716,7 @@ fn racing_merges_release_each_bump_keyword_once() {
     assert!(marker.exists(), "the script ran: {out}");
     assert!(out.contains("moved while this run released") && out.contains("pushed to main"), "{out}");
     assert!(!out.contains("BIT-BUMP-MINOR"), "#29 isn't released by #28's run: {out}");
-    assert_eq!(version(&h, "comp2"), "0.1.1", "{out}");
+    assert_eq!(version(&h, "comp2"), format!("0.0.{}", c2.trim_start_matches("0.0.").parse::<u32>().unwrap() + 2), "{out}");
     let late = run_git(&other, &["rev-parse", "HEAD"]);
     let back = git(&h, &["log", "-1", "--format=%B", "origin/main"]);
     assert!(back.contains("[skip ci]") && back.contains(&format!("Bitx-Released: {d}")), "{back}");
@@ -726,6 +728,48 @@ fn racing_merges_release_each_bump_keyword_once() {
     let head = git(&h, &["rev-parse", "HEAD"]);
     let out = merge_at(&h, &head);
     assert!(!out.contains("BIT-BUMP-MINOR") && out.contains("no components to tag"), "{out}");
+}
+
+/// A merge that changes no component (a README) tags nothing and writes no commit-back: its bump keyword applies to
+/// nothing - not to the next merge's components, which its run reads with it.
+#[test]
+fn a_keyword_of_a_merge_that_tags_nothing_doesnt_carry_over() {
+    let h = repo(true);
+    let cloud = Cloud::start();
+    let gh = github(json!([]));
+    let merge = |h: &Helper| {
+        let sha = git(h, &["rev-parse", "HEAD"]);
+        let r = ci_run_with(h, &cloud, Some(&gh), Some(("push", push("main"))), "", &[("GITHUB_SHA", sha.as_str())]);
+        assert!(r.ok, "{}", r.out);
+        r.out
+    };
+    let version = |h: &Helper, name: &str| -> String {
+        let bm = h.bitmap();
+        let (_, e) = bm.as_object().unwrap().iter().find(|(k, _)| k.ends_with(&format!("/{name}")) || k.as_str() == name).unwrap_or_else(|| panic!("{bm}"));
+        e["version"].as_str().unwrap_or_default().to_string()
+    };
+    // a first release: its commit-back marks where the next run starts
+    change(&h, "first");
+    git(&h, &["commit", "-q", "-am", "first"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    assert!(merge(&h).contains("pushed to main"));
+    let before = version(&h, "comp1");
+    // a README-only merge asking for a minor: nothing to tag
+    h.write("README.md", "# how releases happen\n");
+    git(&h, &["add", "README.md"]);
+    git(&h, &["commit", "-q", "-m", "Merge pull request #57 from acme/readme\n\nreadme: how releases happen BIT-BUMP-MINOR"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = merge(&h);
+    assert!(out.contains("no components to tag") && out.contains("its merge changes none of the components this run tags"), "{out}");
+    // the next, plain merge: a patch, not the README's minor
+    change(&h, "a comment");
+    git(&h, &["commit", "-q", "-am", "Merge pull request #58 from acme/comment"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = merge(&h);
+    assert!(!out.contains("auto-detected version bump: minor"), "{out}");
+    let n: u32 = before.rsplit('.').next().unwrap().parse().unwrap();
+    let (major_minor, _) = before.rsplit_once('.').unwrap();
+    assert_eq!(version(&h, "comp1"), format!("{major_minor}.{}", n + 1), "a patch:\n{out}");
 }
 
 /// Two pull requests merged together: the first merge's run releases both (the second's run is cancelled, or finds
@@ -1646,7 +1690,7 @@ fn ci_run_build_reports_the_jobs_build_on_the_pull_request() {
     assert!(body.contains("**Build** ran in this CI job (`bitx ci run --build`), not on Ripple CI: success · 1/1 built"), "{body}");
     assert!(body.contains("| `teambit.defender/tester:JestTest` (teambit.harmony/node) | ✅ 1/1 ·"), "{body}");
     assert!(body.contains("| `teambit.pkg/pkg:PackComponents` (teambit.harmony/node) | ✅ 1/1 ·"), "{body}");
-    assert!(body.contains("| Unit | Version | Built in CI |") && body.contains("| ✅ built |"), "{body}");
+    assert!(body.contains("| Component | Version | Built in CI |") && body.contains("| ✅ built |"), "{body}");
     assert!(body.contains("**Ripple CI** not waited for"), "{body}");
     let check = &gh.checks()[0];
     assert_eq!((check["status"].as_str(), check["conclusion"].as_str(), check["output"]["title"].as_str()), (Some("completed"), Some("success"), Some("✅ No public API changes · ✅ built in CI")), "{check}");
@@ -2447,6 +2491,54 @@ fn a_deletion_alone_is_released_through_the_release_pull_request() {
     assert!(out.contains("◆ ci-scope/a") && !out.contains("(deleted)"), "{out}");
 }
 
+/// A component deleted on the remote, re-added by a pull request: its report says it's deleted on bit.cloud and how
+/// to recover it; recovered, the report's bump is what the release pull request then tags (from its last version,
+/// the deletion's - not from the base, where its files are missing and everything reads as added).
+#[test]
+fn a_component_deleted_on_the_remote_and_re_added_says_so_and_bumps_as_the_release_does() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let comment = |gh: &GitHubApi| gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    let before_delete = git(&h, &["rev-parse", "HEAD"]);
+    // b deleted and released
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "the deletion's merge");
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the release pull request's merge");
+    assert!(out.contains("(deleted)"), "{out}");
+    git(&h, &["reset", "-q", "--hard"]);
+    // a pull request bringing b back
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    git(&h, &["checkout", &before_delete, "--", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "revert: b back"]);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "Bring b back");
+    let body = comment(&gh);
+    assert!(body.contains("deleted on bit.cloud") && body.contains(&format!("bitx recover {R}/b")), "the deletion is said, with how to recover:\n{body}\n{out}");
+    assert!(!body.contains("changed since"), "{body}");
+    // recovered: released again, bumped from its last version
+    h.bit(&format!("recover {R}/b"));
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "recover b"]);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "Bring b back");
+    let body = comment(&gh);
+    assert!(body.contains("**♻️ Recovered**") && body.contains("♻️ 1 recovered") && !body.contains("Nothing to snap: this pull request changes no component"), "{body}\n{out}");
+    let promised = body.split("**♻️ Recovered**").nth(1).and_then(|r| r.split(" → ").nth(1)).map(|v| v.split(|c: char| !(c.is_ascii_digit() || c == '.')).next().unwrap_or_default().to_string()).unwrap_or_default();
+    assert!(!promised.is_empty(), "the version merging tags: {body}");
+    assert!(!body.contains("minor ·") && !body.contains("major ·"), "nothing in b's API changed since its last version: {body}");
+    // merged: the release pull request tags what the report said
+    git(&h, &["reset", "-q", "--hard"]);
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #36 from acme/fix/cart"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = release_run(&h, &cloud, &gh, "the recovery's merge");
+    git(&h, &["fetch", "-q", "origin"]);
+    let released = lock_entry(&git(&h, &["show", "origin/bitx/release:bit.lock"]), "packages/b");
+    assert_eq!(released["nextVersion"]["version"].as_str(), Some(promised.as_str()), "{released}\n{out}");
+}
+
 /// The pull request's report says what merging it does: a moved component (nothing to tag) has no bump; a BIT-BUMP
 /// keyword in the branch's commits is every changed component's bump; a deletion is shown as one, a patch.
 #[test]
@@ -2508,6 +2600,26 @@ fn the_pull_requests_bumps_are_what_merging_tags() {
     assert!(!body.contains(&format!("{b} → {b_major}")) && !body.contains("breaking (major)"), "{body}");
     // a deletion alone doesn't fail the check (at most one to review)
     assert!(gh.checks().iter().all(|c| c["conclusion"] != "failure"), "{:?}\n{out}", gh.checks());
+    assert!(body.contains("merging records the deletion as a patch"), "{body}");
+    // releasing through the release pull request: that's what records it
+    let gh = GitHubApi::start();
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Remove b"))), "--no-verify --skip-install --release-mode pr", &[]);
+    assert!(r.ok, "{}", r.out);
+    let body = comment(&h, &gh);
+    assert!(body.contains("the next release pull request records the deletion as a patch") && !body.contains("merging records"), "{body}");
+
+    // a keyword with no API change: the comment still says what it bumps
+    let h = manifest_repo();
+    let (a, _, a_minor, _) = lock_versions(&h, "packages/a");
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\n// tidy\n");
+    git(&h, &["commit", "-q", "-am", "chore: tidy\n\nBIT-BUMP-MINOR"]);
+    let gh = GitHubApi::start();
+    let out = on_merge(&h, &cloud, &gh, "Tidy");
+    let body = comment(&h, &gh);
+    assert!(body.contains("✅ No public API changes · minor bump by keyword"), "{body}\n{out}");
+    assert!(body.contains("**Bump** (commit `") && body.contains(&format!("`ci-scope/a` **minor** · {a} → {a_minor}")), "{body}\n{out}");
+    assert!(!body.contains(" unit"), "the comment says component: {body}");
 }
 
 /// A `.bitmap` pull request that only deletes a component (`bitx delete`): its report shows the deletion, and its
