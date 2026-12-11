@@ -1063,7 +1063,7 @@ pub(crate) fn staged_with(repo: &Repository, bitmap: &crate::workspace::bitmap::
         let heads = Heads::populate(&model, lane, &refs)?;
         let Some(local) = heads.local().map(String::from) else { continue };
         let graph = VersionGraph::load(repo, &id)?;
-        let d = diverge(&graph, Some(&local), heads.target())?;
+        let d = if lane.is_none() { crate::heads::diverge_unexported(repo, &graph, &model, Some(&local), heads.target())? } else { diverge(&graph, Some(&local), heads.target())? };
         let mut versions = d.source_only.clone();
         if lane.is_some() {
             versions.retain(|v| {
@@ -1078,7 +1078,7 @@ pub(crate) fn staged_with(repo: &Repository, bitmap: &crate::workspace::bitmap::
             if let Some(detached) = model.value["detachedHeads"]["current"].as_str().filter(|d| *d != local) {
                 let tag = model.tag_of(detached).unwrap_or_else(|| detached.to_string());
                 if model.value["state"]["versions"][&tag]["local"] == true {
-                    let dd = diverge(&graph, Some(detached), heads.target())?;
+                    let dd = crate::heads::diverge_unexported(repo, &graph, &model, Some(detached), heads.target())?;
                     for v in dd.source_only.iter().rev() {
                         if !versions.contains(v) {
                             versions.insert(0, v.clone());

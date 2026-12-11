@@ -50,6 +50,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `status` no longer lists a component's whole exported history under READY TO EXPORT after `switch main` from a
+  local lane while main moved ahead on the remote. The switch's background check recorded main's new heads without
+  their Versions or history, so the exported versions looked local, and `export` and `reset` read the same list. Main's
+  new heads now come with their Version and history (no files), written before the refs and the merged components, so
+  an interrupted or failed refresh leaves the component as it was. If a head still arrives without them, only versions
+  made in this workspace count as unexported: every lane snap a lane merge brings into main now counts as made here.
 - `install` waits out a registry that rate-limits it (HTTP 429, or a 503 with `Retry-After`) instead of giving up after
   four tries: a rate-limited request keeps being tried until its waits add up to about two minutes, honouring
   `Retry-After` up to 60 seconds, and the host gets half as many requests at once after each 429, recovering
