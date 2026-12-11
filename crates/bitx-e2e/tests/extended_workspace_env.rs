@@ -8,7 +8,7 @@
 //! also lists `teambit.harmony/application` and `teambit.workspace/workspace-root` with empty data - placeholders its
 //! load slot adds for aspects that compute nothing here, which the snap doesn't record (no app, no root component).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::{Command, Stdio};
