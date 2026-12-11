@@ -70,7 +70,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `run` loads that aspect first, at its installed version, so Bit's runtime knows the type too. `snap`, `tag` and
   `install` still treat such an app as legacy does: its application data and its `.bit_roots` directory come only
   when legacy would load the aspect registering its type (a core aspect, a workspace.jsonc entry, one of the
-  component's own aspects, or its env's `apps()`). The same now holds for a type known only from a `*-app` file suffix.
+  component's own aspects, or its env's `apps()`, including one inherited from an env it extends). The same now holds
+  for a type known only from a `*-app` file suffix.
 - Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
   advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
   `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain

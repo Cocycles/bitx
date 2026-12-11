@@ -461,38 +461,70 @@ pub fn legacy_apps(ws: &Workspace) -> Result<Vec<App>> {
     Ok(list(ws)?.apps.into_iter().filter(|a| legacy_registers(ws, a, &a.aspects)).collect())
 }
 
-/// An installed env whose `apps()` provides app type `t`: its compiled env file (`*.bit-env.js`, `*.env.js`) has an
-/// `apps()` naming `t`, or a package the env file requires has an app-type file naming it
-/// (`ReactNativeAppType.from()`, whose type defaults to `'react-native-app'`).
+/// An env whose `apps()` provides app type `t`: its env file (compiled `*.bit-env.js` / `*.env.js`, or the source
+/// `*.bit-env.ts` of a workspace env not compiled yet) has an `apps()` naming `t`, or a package that file imports has an
+/// app-type file naming it (`ReactNativeAppType.from()`, whose type defaults to `'react-native-app'`). An env file
+/// without its own `apps()` inherits the one of the env it extends (`class MyEnv extends ReactNativeEnv`): the envs
+/// it imports are checked the same way, a few levels up.
 fn env_provides_app_type(pkg_dir: &Path, t: &str) -> bool {
-    let Ok(rd) = fs::read_dir(pkg_dir.join("dist")) else { return false };
+    env_provides(pkg_dir, t, ENV_EXTENDS_DEPTH)
+}
+
+/// How many `extends` levels [`env_provides_app_type`] follows from an env without its own `apps()`.
+const ENV_EXTENDS_DEPTH: usize = 3;
+
+fn env_provides(pkg_dir: &Path, t: &str, depth: usize) -> bool {
     let quoted = [format!("'{t}'"), format!("\"{t}\"")];
     let names = |src: &str| quoted.iter().any(|q| src.contains(q.as_str()));
-    for entry in rd.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !(name.ends_with(".bit-env.js") || name.ends_with(".env.js") || name.ends_with(".bit-env.cjs") || name.ends_with(".env.cjs")) {
-            continue;
-        }
-        let Ok(src) = fs::read_to_string(entry.path()) else { continue };
-        if !src.contains("apps()") {
-            continue;
-        }
-        if names(&src) {
+    let base = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+    for src in package_sources(pkg_dir, is_env_file) {
+        // (a comment mentioning apps() isn't one)
+        let src = strip_comments(&src);
+        let own_apps = src.contains("apps()");
+        if own_apps && names(&src) {
             return true;
         }
-        let base = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
         for pkg in imported_packages(&src) {
             let Some(dir) = resolve_package(&base, &pkg) else { continue };
-            let Ok(rd) = fs::read_dir(dir.join("dist")) else { continue };
-            for f in rd.flatten() {
-                let n = f.file_name().to_string_lossy().to_string();
-                if n.contains("app-type") && (n.ends_with(".js") || n.ends_with(".cjs")) && fs::read_to_string(f.path()).is_ok_and(|s| names(&s)) {
+            if own_apps {
+                if package_sources(&dir, |n| n.contains("app-type")).iter().any(|s| names(s)) {
                     return true;
                 }
+            } else if depth > 0 && env_provides(&dir, t, depth - 1) {
+                return true;
             }
         }
     }
     false
+}
+
+/// An env file's name: `*.bit-env.*` or `*.env.*`.
+fn is_env_file(name: &str) -> bool {
+    name.contains(".bit-env.") || name.contains(".env.")
+}
+
+/// The sources of a package's files whose names `matches`: its compiled dist (`.js`, `.cjs`), else - a workspace
+/// component not compiled yet - its own source files (`.ts`, `.tsx`, `.js`), never declarations or maps.
+fn package_sources(pkg_dir: &Path, matches: impl Fn(&str) -> bool) -> Vec<String> {
+    let read = |dir: &Path, exts: &[&str]| -> Vec<String> {
+        let Ok(rd) = fs::read_dir(dir) else { return vec![] };
+        let mut out = Vec::new();
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".d.ts") || !exts.iter().any(|e| name.ends_with(e)) || !matches(&name) {
+                continue;
+            }
+            if let Ok(src) = fs::read_to_string(entry.path()) {
+                out.push(src);
+            }
+        }
+        out
+    };
+    let dist = read(&pkg_dir.join("dist"), &[".js", ".cjs"]);
+    if !dist.is_empty() || pkg_dir.join("dist").is_dir() {
+        return dist;
+    }
+    read(pkg_dir, &[".ts", ".tsx", ".js", ".cjs"])
 }
 
 /// A package as Node resolves it from `from` (a package's real directory): `node_modules/<pkg>` in it or an
@@ -629,6 +661,37 @@ fn leading_string(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An env extending another without its own `apps()` provides the base's types - also a workspace env not compiled
+    /// yet (its `*.bit-env.ts` source, no dist) extending an installed one; an env overriding `apps()` doesn't inherit.
+    #[test]
+    fn env_app_types_follow_extends() {
+        let root = std::env::temp_dir().join(format!("bitx-apps-env-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |p: &str, s: &str| {
+            let p = root.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, s).unwrap();
+        };
+        let pj = |n: &str| format!(r#"{{ "name": "{n}", "version": "1.0.0" }}"#);
+        write("node_modules/@a/app-type/package.json", &pj("@a/app-type"));
+        write("node_modules/@a/app-type/dist/x.app-type.js", "const name = o.name || 'rn-app';\n");
+        write("node_modules/@a/base/package.json", &pj("@a/base"));
+        write("node_modules/@a/base/dist/base.bit-env.js", "const t = require(\"@a/app-type\");\nclass Base {\n  apps() {\n    return [t.from()];\n  }\n}\n");
+        write("node_modules/@a/mid/package.json", &pj("@a/mid"));
+        write("node_modules/@a/mid/dist/mid.bit-env.js", "const b = require(\"@a/base\");\n// apps() comes from Base\nclass Mid extends b.Base {}\n");
+        write("node_modules/@a/own/package.json", &pj("@a/own"));
+        write("node_modules/@a/own/dist/own.bit-env.js", "const b = require(\"@a/base\");\nclass Own extends b.Base {\n  apps() {\n    return [];\n  }\n}\n");
+        // a workspace env, source only
+        write("envs/my-env/package.json", &pj("@ws/my-env"));
+        write("envs/my-env/my-env.bit-env.ts", "import { Mid } from '@a/mid';\n\nexport class MyEnv extends Mid {}\n");
+        assert!(env_provides_app_type(&root.join("node_modules/@a/base"), "rn-app"));
+        assert!(env_provides_app_type(&root.join("node_modules/@a/mid"), "rn-app"));
+        assert!(env_provides_app_type(&root.join("envs/my-env"), "rn-app"));
+        assert!(!env_provides_app_type(&root.join("node_modules/@a/own"), "rn-app"));
+        assert!(!env_provides_app_type(&root.join("node_modules/@a/base"), "other-app"));
+        let _ = fs::remove_dir_all(&root);
+    }
     #[test]
     fn statics() {
         assert_eq!(class_field_string("class A {\n  /** name */\n  readonly name = 'default-gateway'\n}", "name").as_deref(), Some("default-gateway"));
