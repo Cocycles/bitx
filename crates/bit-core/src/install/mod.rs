@@ -329,8 +329,9 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     // (an env installed by this install: its peers, unread when it planned, go to the root with one more planning)
     // (and an aspect fetched by it: whether it's an aspect, one copy per workspace, is read from its files)
     // (not after a pass that couldn't fetch: the envs it didn't get are still missing, and planning everything again
-    // only asks the failing registry for all of it once more - a failed install took twice as long to say so)
-    let failed = first.fetch_failed || !first.failures.is_empty();
+    // only asks the failing registry for all of it once more - a failed install took twice as long to say so. Any
+    // other failure - a core env's install, an allowed dependency script - still gets the second pass)
+    let failed = first.fetch_failed;
     if failed && !frozen && (first.envs_unplanned || first.aspects_unplanned || first.seeded_from.is_some()) {
         crate::progress::log("install: the first pass couldn't fetch everything: no second planning pass");
     }
@@ -1365,7 +1366,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             let unreachable: HashSet<String> = r.unreachable.iter().map(name_of).collect();
             let covered: Vec<String> = unreachable
                 .iter()
-                .filter(|n| wanted.iter().filter(|(w, _)| w == *n).all(|(w, v)| refetch.contains(&format!("{w}@{v}")) && from_install.contains_key(&format!("{w}@{v}"))))
+                // (a wanted root, every one of its asks covered - not a transitive dependency, which no `wanted` entry
+                // names: "all of none" covered it, and its failure was dropped with an incomplete bit.lock written)
+                .filter(|n| {
+                    let asks: Vec<&(String, String)> = wanted.iter().filter(|(w, _)| w == *n).collect();
+                    !asks.is_empty() && asks.iter().all(|(w, v)| refetch.contains(&format!("{w}@{v}")) && from_install.contains_key(&format!("{w}@{v}")))
+                })
                 .cloned()
                 .collect();
             let mut stack: Vec<String> = wanted.iter().filter(|(w, _)| covered.contains(w)).map(|(w, v)| format!("{w}@{v}")).collect();
@@ -2937,14 +2943,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // downloads that failed below HTTP (connections cut, refused, timed out): once more, a few at a time - a
         // proxy or firewall that drops connections under load lets fewer through
         let cut: HashSet<String> = failed.iter().filter(|(_, e)| registry::connection_level(e)).map(|(id, _)| id.clone()).collect();
-        // (not when nothing came at all: a registry that's down for every package isn't up for a slower pass either -
-        // it only waited out the timeouts once more)
-        let any_came = failed.len() < all.len();
-        if !cut.is_empty() && !any_came {
-            crate::progress::log(&format!("install: no download succeeded ({} failed below HTTP): no slower second pass", cut.len()));
-        }
-        if !cut.is_empty() && any_came {
-            regs.reset_cut_off_hosts();
+        // (a host cut off stays cut off: it answered nothing for a while - see Registries::host_cut_off - and a slower
+        // pass would only wait out its timeouts once more; the others' failed downloads are tried again)
+        if !cut.is_empty() {
+            crate::progress::log(&format!("install: {} downloads failed below HTTP: trying them again, 4 at a time", cut.len()));
             let again: Vec<&((String, String), String)> = to_fetch.iter().filter(|((n, v), _)| cut.contains(&format!("{n}@{v}"))).collect();
             let slow = rayon::ThreadPoolBuilder::new().num_threads(4.min(regs.network().tarball_concurrency())).build()?;
             let still = slow.install(|| download(&again, false));
@@ -4261,8 +4263,8 @@ fn manifest_aliases(
 /// Only two different versions count (peer variants of one version - `x@1(react@17)` and `x@1(react@18)` - are never
 /// an alias), and the registry is asked for the packages the store lacks all at once, each name once: asked one at a
 /// time, a registry that answers slowly - or not at all, four timeouts per package - kept an install in "loading
-/// dependency graphs" for over an hour with nothing in the log. One request each: the lookup is a refinement (a
-/// package it can't read is planned without its aliases, as before).
+/// dependency graphs" for over an hour with nothing in the log. Two tries of at most 30 s each: the lookup is a
+/// refinement (a package it can't read is planned without its aliases, as before).
 fn duplicate_name_aliases(
     edges: &BTreeMap<String, BTreeSet<String>>,
     integrity: &BTreeMap<String, String>,
@@ -4307,7 +4309,7 @@ fn duplicate_name_aliases(
     if !names.is_empty() {
         let dl = Downloader::new();
         let fetched: HashMap<String, Value> = match rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build() {
-            Ok(pool) => pool.install(|| names.par_iter().filter_map(|n| dl.metadata_tries(regs, n, false, 1).ok().map(|m| (n.clone(), m))).collect()),
+            Ok(pool) => pool.install(|| names.par_iter().filter_map(|n| dl.metadata_tries(regs, n, false, 2, std::time::Duration::from_secs(30)).ok().map(|m| (n.clone(), m))).collect()),
             Err(_) => HashMap::new(),
         };
         failed = names.len() - fetched.len();

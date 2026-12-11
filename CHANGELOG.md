@@ -56,6 +56,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
   new heads now come with their Version and history (no files), written before the refs and the merged components, so
   an interrupted or failed refresh leaves the component as it was. If a head still arrives without them, only versions
   made in this workspace count as unexported: every lane snap a lane merge brings into main now counts as made here.
+- `install` waits out a registry that rate-limits it (HTTP 429, or a 503 with `Retry-After`) instead of giving up after
+  four tries: a rate-limited request keeps being tried until its waits add up to about two minutes, honouring
+  `Retry-After` up to 60 seconds, and the host gets half as many requests at once after each 429, recovering
+  gradually as it answers again. The progress line and `~/.bitx/logs/bitx.log` say it's rate-limited and waiting.
+  Parallel CI jobs sharing bit.cloud's registry failed their installs on it. A host that never answered is now cut off
+  only after 24 failures in a row *and* 20 seconds of them: a proxy that resets the first connections, then works,
+  no longer fails the install.
+- `install` retries a registry's 408, 409 and 425 answers, as it does 429 and 5xx (honouring a `Retry-After` up to 30
+  seconds). A one-off `409 Conflict` from bit.cloud's registry used to leave the package out as "couldn't resolve":
+  the install still passed, wrote a bit.lock without the package and its dependents, and the next `install --frozen`
+  failed. Only a definitive answer - not found (404, 410) or not allowed (401, 403, and bit.cloud's 400 to a request
+  without a token) - now leaves a package out. Any
+  other error that outlasts the retries fails the install, naming the package and the status, and bit.lock is left as
+  it was.
 - An env's own code that never returns no longer hangs `install`, `compile` or workspace config writing. While it
   works on a request, the Node process running the env's code (the env host) now reports that it's alive every few
   seconds. A host that stays silent for 10 minutes is stopped, because its event loop is stuck (a compiler in an
@@ -144,12 +158,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
   npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and
   logged nothing: with ~1,400 packages the registry couldn't serve, the phase took 70 minutes. Peer variants of one
-  version no longer count as two versions, the remaining lookups run in parallel with one try each, and a line in
-  `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting off a registry host,
-  as downloads already did. A host that answered earlier in the install is also cut off after 32 failures in a row:
-  no connection, a timeout, a body that never finishes, or a gateway's 502/503/504. A package fetched only to see
-  whether it's an aspect is tried once per install. When the first pass couldn't fetch everything, install fails
-  instead of planning a second time, and it skips the slower retry of failed downloads when nothing downloaded at
+  version no longer count as two versions, the remaining lookups run in parallel (two tries of at most 30 seconds
+  each), and a line in `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting
+  off a registry host, as downloads already did. A host that answered earlier in the install is cut off too, once at
+  least 32 requests in a row (twice the requests in flight at once, when that's more) failed below HTTP - no
+  connection, a timeout, a body that never finishes - and it has answered nothing for 90 seconds. Any HTTP answer,
+  a 502/503/429 included, is the registry answering: retried with backoff, never a reason to cut it off, so a registry
+  overloaded for a moment doesn't fail the install. A package fetched only to see whether it's an aspect is tried once
+  per install. When the first pass couldn't fetch everything, install fails instead of planning a second time. The
+  slower retry of downloads that failed below HTTP no longer asks a host that was cut off again.
   all. Each step of the planning phase, the downloads, linking, dependency scripts and bit.lock writes now leave a
   timed line in the log. Waiting for another bitx installing Bit's runtime is bounded at 15 minutes
   (`BITX_RUNTIME_LOCK_TIMEOUT`), with the holder's pid logged every 30 seconds. `BITX_REGISTRY_RESPONSE_TIMEOUT` sets

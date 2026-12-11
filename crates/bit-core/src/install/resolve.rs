@@ -217,7 +217,10 @@ pub fn resolve(
                     Err(_) if whole.contains(&n) && cache.contains_key(&n) => {
                         whole_failed.insert(n.clone());
                     }
-                    Err(e) if format!("{e:#}").contains("HTTP 4") && !super::registry::transient(&format!("{e:#}")) => res.failed.push(format!("{n}: {e:#}")),
+                    // (only a definitive answer - no such package, not allowed - leaves it out; anything else still
+                    // failing after the retries, a 409 included, fails the install: a bit.lock without it and its
+                    // dependents would read as complete)
+                    Err(e) if super::registry::definitive(&format!("{e:#}")) => res.failed.push(format!("{n}: {e:#}")),
                     Err(e) => res.unreachable.push(format!("{n}: {e:#}")),
                 }
             }
@@ -756,11 +759,12 @@ fn integrity_of(entry: &Value) -> Option<String> {
 impl Downloader {
     /// The registry's metadata (all versions) of a package: abbreviated, or `full` (with publish times).
     pub fn metadata(&self, regs: &Registries, name: &str, full: bool) -> Result<Value> {
-        self.metadata_tries(regs, name, full, super::registry::ATTEMPTS)
+        self.metadata_tries(regs, name, full, super::registry::ATTEMPTS, std::time::Duration::from_secs(120))
     }
 
-    /// [`Downloader::metadata`] with at most `tries` requests (a lookup the install can do without asks once).
-    pub fn metadata_tries(&self, regs: &Registries, name: &str, full: bool, tries: u32) -> Result<Value> {
+    /// [`Downloader::metadata`] with at most `tries` requests of at most `limit` each (a lookup the install can do
+    /// without asks fewer times, for less long).
+    pub fn metadata_tries(&self, regs: &Registries, name: &str, full: bool, tries: u32, limit: std::time::Duration) -> Result<Value> {
         // a file remote's component: its scope answers, before any registry
         if let Some(meta) = regs.scope_packages().packument(name)? {
             return Ok((*meta).clone());
@@ -768,25 +772,45 @@ impl Downloader {
         let registry = regs.registry_for(name);
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
         let mut last: Option<anyhow::Error> = None;
-        for attempt in 0..tries.max(1) {
+        let mut waited = std::time::Duration::ZERO;
+        let mut attempt: u32 = 0;
+        loop {
             if let Some(e) = &last {
-                std::thread::sleep(super::registry::backoff(attempt, &format!("{e:#}")));
+                let e = format!("{e:#}");
+                // (up to `tries`; a registry rate-limiting this install is waited out - see registry::try_again)
+                let rate_limited = super::registry::rate_limited(&e);
+                if !(if rate_limited { super::registry::try_again(attempt, &e, waited) } else { attempt < tries.max(1) }) {
+                    break;
+                }
+                let wait = super::registry::backoff(attempt, &e);
+                if rate_limited {
+                    regs.note_rate_limited(&url, wait);
+                }
+                std::thread::sleep(wait);
+                waited += wait;
             }
+            attempt += 1;
             // a registry that stopped answering (every request so far timed out or was cut): not asked again, as for
             // downloads - a stalled host otherwise costs each package four timeouts, level after level
             if let Some(n) = regs.host_cut_off(&url) {
                 let why = last.as_ref().map(|e| format!("{e:#}")).unwrap_or_else(|| "earlier connections failed".into());
                 bail!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why));
             }
-            let r = self.get_packument_deadline(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA });
+            let r = {
+                let _turn = regs.host_turn(&url);
+                self.get_packument_within(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA }, limit)
+            };
+            if r.as_ref().err().is_none_or(|e| { let e = format!("{e:#}"); !super::registry::rate_limited(&e) && !super::registry::connection_level(&e) }) {
+                regs.note_answered(&url);
+            }
             // (an HTTP status is an answer; no connection, a timeout or a cut-off body is not)
-            regs.note_connection(&url, r.as_ref().err().is_some_and(|e| super::registry::host_down(&format!("{e:#}"))));
+            regs.note_connection(&url, r.as_ref().err().is_some_and(|e| super::registry::connection_level(&format!("{e:#}"))));
             match r {
                 Ok(v) => return Ok(v),
                 // (an answer that stays the same - a refused token - isn't asked again)
                 Err(e) if !super::registry::transient(&format!("{e:#}")) => return Err(e),
                 // (a registry that took the request and never finished answering: once more, not for minutes on end)
-                Err(e) if attempt >= 1 && format!("{e:#}").contains("no complete response") => return Err(e),
+                Err(e) if attempt >= 2 && format!("{e:#}").contains("no complete response") => return Err(e),
                 Err(e) => last = Some(e),
             }
         }
