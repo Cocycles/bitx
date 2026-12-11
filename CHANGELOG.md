@@ -70,6 +70,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   passes `envDir: false` to Vite 6.3 and later).
 - The `ci init` GitHub workflow is template v7: a deleted branch's run and an unmerged pull request's `closed` run,
   which only archive a lane, skip restoring the package store and runtime caches (about 20 s each).
+- `ci init` on a CI file whose bitx block already uses the secret (a rerun, an upgrade, `--force`) no longer asks to
+  `gh secret set` it: the one-time steps are done, and only the commit is left. `ci init --check` and `ci init` no
+  longer call a hand-edited block "up to date": it's kept, and not compared with the template.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a

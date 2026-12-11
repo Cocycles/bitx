@@ -528,7 +528,9 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     let edited = upgraded.replace("    - bitx ci run --wait\n", "    - bitx ci run --wait --verbose\n");
     h.write(".gitlab-ci.yml", &edited);
     let out = h.bit("ci init --check");
-    assert!(out.contains("edited by hand") && out.contains("the Bit CI is up to date"), "an edit alone is informational: {out}");
+    // an edit alone is informational - and not called up to date: what it runs isn't compared with the template
+    assert!(out.contains("edited by hand") && out.contains("the Bit CI is set up: its hand-edited block isn't compared with the template"), "{out}");
+    assert!(!out.contains("up to date"), "{out}");
     let out = h.fails("ci init");
     assert!(out.contains("was edited by hand") && out.contains("-    - bitx ci run --wait --verbose") && out.contains("+    - bitx ci run --wait") && out.contains("--force"), "{out}");
     assert_eq!(h.read(".gitlab-ci.yml"), edited);
