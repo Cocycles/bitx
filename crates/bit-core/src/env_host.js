@@ -1051,18 +1051,25 @@ const protocol = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
 console.log = console.info = console.warn = console.debug = (...a) => process.stderr.write(a.join(' ') + '\n');
 
+const HEARTBEAT_MS = Number(process.env.BITX_ENV_HOST_HEARTBEAT_MS) || 5000;
 const rl = readline.createInterface({ input: process.stdin });
 // one job at a time, in order; a job may return a promise (async writer methods)
 let queue = Promise.resolve();
 rl.on('line', (line) => {
   queue = queue.then(async () => {
     let job;
+    // alive while the job runs: bitx stops a host that stays silent (an env's code stuck in a loop), never one
+    // whose event loop is free (the env's code awaiting its own work)
+    let beat;
     try {
       job = JSON.parse(line);
+      beat = setInterval(() => protocol(JSON.stringify({ alive: job.id }) + '\n'), HEARTBEAT_MS);
       const result = await run(job);
       protocol(JSON.stringify({ id: job.id, ...result }) + '\n');
     } catch (e) {
       protocol(JSON.stringify({ id: job && job.id, error: String((e && e.stack) || e) }) + '\n');
+    } finally {
+      clearInterval(beat);
     }
   });
 });

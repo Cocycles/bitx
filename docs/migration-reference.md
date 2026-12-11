@@ -117,7 +117,7 @@ in `check-types`, `test` and `validate`, are accepted.
 | `cloud`, `details`, `local-only`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
 | `completion`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
 | `lane add-readme`, `lane remove-readme`, `lane remove-comp`, `lane eject` | Not yet |
-| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose`, `deps circular` | Not yet |
+| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose` | Not yet |
 | `bit git set-merge-driver` | There's no `.bitmap` merge driver yet |
 | `capsule`, `ui-build`, `preview` | Not needed (bitx says why) |
 
@@ -271,7 +271,7 @@ has no config of its own):
 | `BITX_STATUS_LIVE` | Windows: `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
 | `BITX_BUILD_IDLE_TIMEOUT` | Wait for an idle build: no output, no CPU (default `15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
-| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |
+| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry or ask its API for anything a command can do without (offline or sandboxed runs): installs use npm's registry directly. Components a command needs from a scope (an env to import) are still fetched |
 | `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |
 | `BITX_CODEQUALITY_REPORT` | GitLab Code Quality report path |
 | `BITX_GIT_CONTEXT_PROVIDERS` | Send the git context from non-GitHub CIs |

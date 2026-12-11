@@ -1348,9 +1348,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     };
     // every direct dependency not snapped in this batch, fetched up front in one round (per scope, in parallel)
     // when not local - rather than one round per component
-    // the workspace's apps: component → (app name, the type the app reports - none for a plain bit-app)
-    let apps_of: HashMap<ComponentId, (String, Option<String>)> =
-        crate::apps::list(ws).map(|l| l.apps.into_iter().map(|a| (a.id.clone(), (a.name, a.application_type))).collect()).unwrap_or_default();
+    // the workspace's apps: component → app (recorded below only when legacy knows its type)
+    let apps_of: HashMap<ComponentId, crate::apps::App> = crate::apps::list(ws).map(|l| l.apps.into_iter().map(|a| (a.id.clone(), a)).collect()).unwrap_or_default();
     // the scopes of the components versioned here: they keep a copy of what their components depend on
     let mut dependent_scopes: Vec<String> = preps.iter().map(|p| p.s.id.scope.clone()).filter(|s| !s.is_empty()).collect();
     dependent_scopes.sort();
@@ -1621,9 +1620,19 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // (any component with an env.jsonc file, like legacy - not only an env whose code ran)
         let env_jsonc = crate::env_policy::resolved_env_jsonc(&ws.root.join(p.entry.root_dir()));
         // an app component (an app file, registered in workspace.jsonc): the app it is (legacy calcAppOnLoad)
-        if let Some((app_name, app_type)) = apps_of.get(&p.s.id) {
-            if let Some(exts) = obj.get_mut("extensions").and_then(|e| e.as_array_mut()) {
-                let data = app_data(app_name, app_type.as_deref());
+        if let Some(app) = apps_of.get(&p.s.id) {
+            // (an app type legacy doesn't load - an installed aspect neither the component nor workspace.jsonc
+            // configures - isn't recorded: legacy calculates the data only for apps it registered)
+            let configured: std::collections::BTreeSet<String> = obj["extensions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(ext_id)
+                .map(|id| id.split('@').next().unwrap_or(&id).to_string())
+                .collect();
+            let known = crate::apps::legacy_registers(ws, app, &configured);
+            if let Some(exts) = obj.get_mut("extensions").and_then(|e| e.as_array_mut()).filter(|_| known) {
+                let data = app_data(&app.name, app.application_type.as_deref());
                 match exts.iter_mut().find(|e| ext_id(e).as_deref() == Some("teambit.harmony/application")) {
                     Some(e) => e["data"] = data,
                     None => exts.push(json!({ "name": "teambit.harmony/application", "config": {}, "data": data })),

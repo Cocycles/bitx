@@ -101,9 +101,14 @@ pub fn flock(file: &File, path: &Path, what: &str, timeout: Option<Duration>, on
 /// the file is emptied instead of naming it.
 pub fn flock_with(file: &File, path: &Path, what: &str, timeout: Option<Duration>, record_holder: bool, on_wait: impl FnOnce()) -> std::io::Result<bool> {
     let write_pid = |f: &File| if record_holder { write_pid(f) } else { let _ = f.set_len(0); };
-    if file.try_lock().is_ok() {
-        write_pid(file);
-        return Ok(true);
+    match file.try_lock() {
+        Ok(()) => {
+            write_pid(file);
+            return Ok(true);
+        }
+        // (a filesystem that can't lock at all is an error now, not a wait that times out)
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        Err(std::fs::TryLockError::WouldBlock) => {}
     }
     on_wait();
     let mut w = Waiter::new(what, path);

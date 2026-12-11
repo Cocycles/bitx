@@ -417,7 +417,7 @@ fn bit_package(root: &Path, env: &str, workspace_ids: Option<&std::collections::
         return Some(bit);
     }
     let id = ComponentId::parse_scoped(env.split('@').next().unwrap_or(env)).0;
-    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
+    if crate::remote::bit_cloud_off() || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
         return None;
     }
     let bit = crate::ui::runtime::installed_bit_core()?.join(crate::install::BIT_RUNTIME);
