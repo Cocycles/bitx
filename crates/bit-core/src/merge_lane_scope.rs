@@ -635,6 +635,8 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                     Some(lv) => add_to_lane(lv, &c.id, &c.other_head, from_id.is_none()),
                     None => {
                         let m = ModelComponent::load(&repo, &c.id)?.ok_or_else(|| anyhow!("component \"{}\" was not found", c.id))?;
+                        // the lane's snaps the merge brings into main are unexported there (heads::merged_into_main)
+                        let brought = crate::heads::merged_into_main(&repo, &c.id, &c.other_head, m.head().as_deref())?;
                         let mut v = m.value.clone();
                         // legacy setHead + markVersionAsLocal (key order: ..., state, head)
                         let o = v.as_object_mut().expect("a component");
@@ -642,6 +644,9 @@ pub fn merge_from_scope(scope_dir: &Path, remote: &Remote, opts: &MergeFromScope
                         let state = o.entry("state").or_insert_with(|| json!({}));
                         let versions = state.as_object_mut().expect("state").entry("versions").or_insert_with(|| json!({}));
                         if let Some(vs) = versions.as_object_mut() {
+                            for b in &brought {
+                                vs.entry(m.tag_of(b).unwrap_or_else(|| b.clone())).or_insert_with(|| json!({ "local": true }));
+                            }
                             vs.insert(c.other_head.clone(), json!({ "local": true }));
                         }
                         o.insert("head".into(), c.other_head.clone().into());

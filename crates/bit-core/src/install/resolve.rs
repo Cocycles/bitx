@@ -796,14 +796,12 @@ impl Downloader {
             attempt += 1;
             // a registry that stopped answering (every request so far timed out or was cut): not asked again, as for
             // downloads - a stalled host otherwise costs each package four timeouts, level after level
-            if let Some(n) = regs.host_cut_off(&url) {
+            if let Some(n) = regs.host_cut_off(&url, regs.network().metadata_concurrency()) {
                 let why = last.as_ref().map(|e| format!("{e:#}")).unwrap_or_else(|| "earlier connections failed".into());
                 bail!("{url}: connection not attempted: {n} connections to its host in a row failed ({})", why.rsplit(": ").next().unwrap_or(&why));
             }
-            let r = {
-                let _turn = regs.host_turn(&url);
-                self.get_packument_within(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA }, limit)
-            };
+            // (its host turn is taken by fetch_within, held until the request's thread ends)
+            let r = self.get_packument_within(regs, &registry, &url, if full { "application/json" } else { super::registry::ABBREVIATED_METADATA }, limit);
             if r.as_ref().err().is_none_or(|e| { let e = format!("{e:#}"); !super::registry::rate_limited(&e) && !super::registry::connection_level(&e) }) {
                 regs.note_answered(&url);
             }

@@ -220,9 +220,9 @@ pub fn fetch(dir: &Path, scope: &str, ids: &[String], options: &Value) -> Result
                     Some(h) if version.is_empty() => Some(h.clone()),
                     _ => model.resolve(version),
                 };
-                if let Some(h) = head {
-                    if push(&h, &mut out)? {
-                        if let Some((_, v)) = repo.load_json(&h)? {
+                if let Some(h) = &head {
+                    if push(h, &mut out)? {
+                        if let Some((_, v)) = repo.load_json(h)? {
                             for r in version_refs(&v) {
                                 push(&r, &mut out)?;
                             }
@@ -230,13 +230,42 @@ pub fn fetch(dir: &Path, scope: &str, ids: &[String], options: &Value) -> Result
                     }
                 }
                 if options["includeVersionHistory"] == true {
-                    push(&sha1_hex(format!("{id}:VersionHistory").as_bytes()), &mut out)?;
+                    // (legacy getAndPopulateVersionHistory: a scope without one, or one that doesn't list the head
+                    // yet, answers with it built from the Versions)
+                    match head.as_deref().map(|h| populated_history(&repo, &id, h)).transpose()?.flatten() {
+                        Some(vh) if !out.iter().any(|f| f.hash == vh.hash) => out.push(RawFetched { hash: vh.hash.clone(), compressed: vh.compress()?, object: vh }),
+                        Some(_) => {}
+                        None => {
+                            push(&sha1_hex(format!("{id}:VersionHistory").as_bytes()), &mut out)?;
+                        }
+                    }
                 }
             }
         }
     }
     crate::progress::log(&format!("fetch {scope} (file://{}): {} ids → {} objects", dir.display(), ids.len(), out.len()));
     Ok(out)
+}
+
+/// The component's VersionHistory with `head` and its ancestors added from their Version objects, when the stored one
+/// (or none) doesn't list `head` - None when it does (it's sent as stored). Not saved.
+fn populated_history(repo: &Repository, id: &ComponentId, head: &str) -> Result<Option<RawObject>> {
+    let (hash, mut vh) = crate::export::load_version_history(repo, id)?;
+    let listed = |vh: &Value, h: &str| vh["versions"].as_array().is_some_and(|a| a.iter().any(|i| i["hash"] == h));
+    if listed(&vh, head) {
+        return Ok(None);
+    }
+    let mut stack = vec![head.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(h) = stack.pop() {
+        if !seen.insert(h.clone()) || listed(&vh, &h) {
+            continue;
+        }
+        let Some((_, v)) = repo.load_json(&h)? else { continue };
+        crate::export::add_to_version_history(&mut vh, &h, &v)?;
+        stack.extend(v["parents"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(String::from)));
+    }
+    Ok(Some(RawObject::json(crate::object::ObjectType::VersionHistory, hash, &vh)?))
 }
 
 /// What a Version references: its files' sources and its graph objects (a scope server sends them with it).

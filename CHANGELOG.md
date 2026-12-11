@@ -64,6 +64,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   another port. Such a URL can come from a package's metadata, a bit.lock, or a dependency graph. The token now goes
   only to Bit's registry's exact scheme, host and port, at or under its path. A URL with userinfo or a backslash gets
   no credentials at all, and the npm credentials for a registry's own host go only to its own scheme and port.
+- `status` no longer lists a component's whole exported history under READY TO EXPORT after `switch main` from a
+  local lane while main moved ahead on the remote. The switch's background check recorded main's new heads without
+  their Versions or history, so the exported versions looked local, and `export` and `reset` read the same list. Main's
+  new heads now come with their Version and history (no files), written before the refs and the merged components, so
+  an interrupted or failed refresh leaves the component as it was. If a head still arrives without them, only versions
+  made in this workspace count as unexported: every lane snap a lane merge brings into main now counts as made here.
 - `install` waits out a registry that rate-limits it (HTTP 429, or a 503 with `Retry-After`) instead of giving up after
   four tries: a rate-limited request keeps being tried until its waits add up to about two minutes, honouring
   `Retry-After` up to 60 seconds, and the host gets half as many requests at once after each 429, recovering
@@ -170,7 +176,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   version no longer count as two versions, the remaining lookups run in parallel (two tries of at most 30 seconds
   each), and a line in `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting
   off a registry host, as downloads already did. A host that answered earlier in the install is cut off too, once at
-  least 32 requests in a row (twice the requests in flight at once, when that's more) failed below HTTP - no
+  least 32 requests in a row (two rounds of the requests the asking pool sends at once, when that's more: 32 for
+  downloads, 64 for metadata) failed below HTTP - no
   connection, a timeout, a body that never finishes - and it has answered nothing for 90 seconds. Any HTTP answer,
   a 502/503/429 included, is the registry answering: retried with backoff, never a reason to cut it off, so a registry
   overloaded for a moment doesn't fail the install. A package fetched only to see whether it's an aspect is tried once
