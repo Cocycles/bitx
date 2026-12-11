@@ -520,48 +520,82 @@ fn scope_objects(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// A workspace env as Bit would load it: the version installed in node_modules (its compiled package), and that
-/// build's content, so an edited env is asked again.
+/// build's content, so an edited env is asked again. Kept for the process for each (workspace, env) while none of the
+/// files and directories it was computed from changed (their modification times, a stat each): a command asks for
+/// it several times per component (the env's plan, package.json props, preview, descriptor, whether it's cached),
+/// and a long-running one (`start`) sees the env rebuilt.
 fn installed_env(root: &Path, env: &str) -> Option<(String, String)> {
+    type Installed = std::collections::HashMap<(std::path::PathBuf, String), ((String, String), Stamp)>;
+    static INSTALLED: std::sync::Mutex<Option<Installed>> = std::sync::Mutex::new(None);
     let id = env.split('@').next().unwrap_or(env);
+    let key = (root.to_path_buf(), id.to_string());
+    let known = INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    if let Some((out, stamp)) = known {
+        if stamp.iter().all(|(p, t)| modified(p) == *t) {
+            return Some(out);
+        }
+    }
     let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0);
     let dir = root.join("node_modules").join(&pkg);
     let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
     let ver = pj["componentId"]["version"].as_str().or(pj["version"].as_str())?.to_string();
     // the env's build: changes when its code does - the env class, its preview config, an env it extends - not only
     // the entry file, which typically just re-exports the class (a timestamp would change on every copy)
-    let workspace_pkgs: std::collections::HashSet<String> = crate::workspace::Workspace::find(root)
-        .ok()
-        .and_then(|ws| ws.bitmap().ok())
-        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).collect())
-        .unwrap_or_default();
-    let built = crate::hash::sha1_hex(build_fingerprint(&root.join("node_modules"), &pkg, &workspace_pkgs, &mut Default::default()).as_bytes())[..12].to_string();
+    let nm = root.join("node_modules");
+    let envs = workspace_env_packages(root);
+    let mut stamp: Stamp = vec![(dir.join("package.json"), modified(&dir.join("package.json")))];
+    let built = crate::hash::sha1_hex(build_fingerprint(&nm, &pkg, &envs, &mut Default::default(), &mut stamp).as_bytes())[..12].to_string();
     // asked at a version Bit can load: a local snap that isn't exported yet is unknown outside this workspace,
     // so the env is asked at its exported head (the key keeps the build, which is what the answer depends on)
     let probe = exported_version(root, id, &ver).unwrap_or_else(|| ver.clone());
-    Some((format!("{id}@{probe}"), format!("{id}@{ver}#{built}")))
+    let out = (format!("{id}@{probe}"), format!("{id}@{ver}#{built}"));
+    INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, (out.clone(), stamp));
+    Some(out)
 }
 
-/// What a workspace package's build is, for an env's cache key: its package.json and its compiled files (`dist/`,
-/// source maps left out; a plain-JS package without one: its own files outside node_modules), each as path and
-/// content hash, then the same for the workspace packages it depends on (an env it extends), each once. Hashing the
-/// files is cheap next to the probe it saves: an env's build is small.
-fn build_fingerprint(nm: &Path, pkg: &str, workspace_pkgs: &std::collections::HashSet<String>, seen: &mut std::collections::HashSet<String>) -> String {
+/// The files and directories an env's key was computed from, with their modification times then.
+type Stamp = Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>;
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// The workspace's components that are envs, by package name: those whose installed build has an env file
+/// (`*.bit-env.js`, `*.env.js`). An env's key follows only these among the packages it imports - the envs it extends -
+/// never every workspace component it mentions. (Asked only when an env's key is computed, which [`installed_env`]
+/// keeps.)
+fn workspace_env_packages(root: &Path) -> std::collections::HashSet<String> {
+    let nm = root.join("node_modules");
+    crate::workspace::Workspace::find(root)
+        .ok()
+        .and_then(|ws| ws.bitmap().ok())
+        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::compile::env_main_file(&nm.join(p)).is_some()).collect())
+        .unwrap_or_default()
+}
+
+/// What a workspace env's build is, for its cache key: its compiled files (`dist/`, source maps left out; a plain-JS
+/// env without one: its own files outside node_modules, package.json left out - a snap rewrites its version), each as
+/// path and content hash, then the same for the workspace envs it extends (`envs`: among the packages its package.json
+/// lists or its scripts require), each once. Cheap next to the probe it saves: an env's build is small.
+fn build_fingerprint(nm: &Path, pkg: &str, envs: &std::collections::HashSet<String>, seen: &mut std::collections::HashSet<String>, stamp: &mut Stamp) -> String {
     if !seen.insert(pkg.to_string()) {
         return String::new();
     }
     let dir = nm.join(pkg);
     let Ok(pj_bytes) = std::fs::read(dir.join("package.json")) else { return String::new() };
-    let mut out = format!("{pkg}\n{}\n", crate::hash::sha1_hex(&pj_bytes));
+    let mut out = format!("{pkg}\n");
     let built = if dir.join("dist").is_dir() { dir.join("dist") } else { dir.clone() };
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut stack = vec![built.clone()];
     while let Some(d) = stack.pop() {
+        stamp.push((d.clone(), modified(&d)));
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let p = e.path();
             let name = e.file_name().to_string_lossy().to_string();
             match e.file_type() {
                 Ok(t) if t.is_dir() && name != "node_modules" => stack.push(p),
-                Ok(t) if !t.is_dir() && !name.ends_with(".map") => {
+                Ok(t) if !t.is_dir() && !name.ends_with(".map") && !(d == dir && name == "package.json") => {
+                    stamp.push((p.clone(), modified(&p)));
                     let rel = p.strip_prefix(&built).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                     files.push((rel, p));
                 }
@@ -571,23 +605,26 @@ fn build_fingerprint(nm: &Path, pkg: &str, workspace_pkgs: &std::collections::Ha
     }
     files.sort();
     let pj: Value = serde_json::from_slice(&pj_bytes).unwrap_or(Value::Null);
-    // the workspace packages it depends on: in its package.json, or required by its build (a new component's
+    // the envs it extends: workspace envs its package.json lists, or its scripts require (a new component's
     // package.json doesn't list its component dependencies yet)
+    let others: Vec<&String> = envs.iter().filter(|e| e.as_str() != pkg).collect();
     let mut deps: Vec<String> = ["dependencies", "peerDependencies", "devDependencies"]
         .iter()
         .flat_map(|k| pj[*k].as_object().into_iter().flat_map(|m| m.keys().cloned()))
-        .filter(|d| workspace_pkgs.contains(d))
+        .filter(|d| d != pkg && envs.contains(d))
         .collect();
     for (rel, p) in files {
         let bytes = std::fs::read(&p).unwrap_or_default();
         out.push_str(&format!("{rel} {}\n", crate::hash::sha1_hex(&bytes)));
-        let text = String::from_utf8_lossy(&bytes);
-        deps.extend(workspace_pkgs.iter().filter(|w| w.as_str() != pkg && (text.contains(&format!("\"{w}")) || text.contains(&format!("'{w}")))).cloned());
+        if !others.is_empty() && [".js", ".cjs", ".mjs"].iter().any(|x| rel.ends_with(x)) {
+            let text = String::from_utf8_lossy(&bytes);
+            deps.extend(others.iter().filter(|w| text.contains(&format!("\"{w}")) || text.contains(&format!("'{w}"))).map(|w| (*w).clone()));
+        }
     }
     deps.sort();
     deps.dedup();
     for d in deps {
-        out.push_str(&build_fingerprint(nm, &d, workspace_pkgs, seen));
+        out.push_str(&build_fingerprint(nm, &d, envs, seen, stamp));
     }
     out
 }

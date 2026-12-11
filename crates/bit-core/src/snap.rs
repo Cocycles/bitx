@@ -1587,6 +1587,16 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                         for (k, v) in preview.as_object().into_iter().flatten() {
                             e["data"][k] = v.clone();
                         }
+                        // the keys calcPreviewData always sets, undefined when the env gives none (no strategy): legacy's
+                        // top-level upsert leaves them unset, so a stored value the env no longer gives goes (from a whole
+                        // calcPreviewData answer only)
+                        if let Some(d) = e["data"].as_object_mut().filter(|_| preview.get("doesScaling").is_some()) {
+                            for k in ["doesScaling", "onlyOverview", "useNameParam", "strategyName", "splitComponentBundle"] {
+                                if preview.get(k).is_none() {
+                                    d.shift_remove(k);
+                                }
+                            }
+                        }
                     }
                     None => {
                         let at = preview_slot(exts);

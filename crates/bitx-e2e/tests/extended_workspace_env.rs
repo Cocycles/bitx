@@ -215,6 +215,26 @@ fn a_new_component_gets_the_envs_current_data_not_a_siblings() {
     );
 }
 
+/// A preview setting the env no longer gives (its preview config dropped the strategy) leaves the next snap's preview
+/// data, as legacy's top-level upsert of calcPreviewData (`strategyName: undefined`) leaves it unset. Legacy's value for
+/// `widget` modified and snapped again after that edit.
+#[test]
+fn a_preview_setting_the_env_drops_leaves_the_next_snap() {
+    let h = extended_env_workspace();
+    h.bit("snap -m first --ignore-issues *");
+    assert_eq!(data(&version_of(&h, "widget"), "teambit.preview/preview")["strategyName"], json!("component"));
+    h.write("base-env/base-env.bit-env.ts", &BASE_ENV.replace("strategyName: 'component', ", ""));
+    h.bit("compile");
+    h.write("widget/index.ts", "export const widget = () => 'widget';\nexport const more = 1;\n");
+    h.bit("snap -m second --ignore-issues widget");
+    let widget = version_of(&h, "widget");
+    assert_eq!(
+        data(&widget, "teambit.preview/preview"),
+        &json!({ "doesScaling": true, "onlyOverview": true, "useNameParam": true, "splitComponentBundle": true }),
+        "{widget:#}"
+    );
+}
+
 fn objects_dir(h: &Helper) -> std::path::PathBuf {
     [h.ws.join(".bit"), h.ws.join(".git").join("bit")].into_iter().map(|p| p.join("objects")).find(|p| p.is_dir()).expect("local scope objects")
 }
