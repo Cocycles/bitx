@@ -1230,6 +1230,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
     }
     crate::progress::mark(format!("{verb}: asking the envs for their build tasks"));
+    // whether each component is a workspace env by its files (an env file, env.jsonc, `registerEnv(`): read once per
+    // component, in parallel - asked here and again where its Version is written
+    let ws_env_id: Vec<bool> = {
+        use rayon::prelude::*;
+        preps.par_iter().map(|p| ctx.is_env_id(&p.s.id.to_string())).collect()
+    };
     // the envs' build tasks (what legacy asks each env at snap time): one batch for every env not asked yet,
     // cached per env version (a workspace env as compiled in node_modules). Asking an env starts it in Bit's
     // runtime (~30s for a big env, every time on a fresh CI machine), so it's asked only when the parent's recorded
@@ -1258,10 +1264,13 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // stopped) may fall back to. Anything else (a new component, a changed env, an env component's own
         // descriptor) would record another env's data into the new Version: the snap is refused instead
         let reusable: std::cell::RefCell<HashMap<String, bool>> = Default::default();
+        // (whether an env's answer is cached: once per env, not per component on it)
+        let cached_envs: std::cell::RefCell<HashMap<String, bool>> = Default::default();
         let envs: Vec<(String, bool, String)> = built
             .iter()
             .zip(preps.iter())
-            .flat_map(|(b, p)| {
+            .zip(ws_env_id.iter())
+            .flat_map(|((b, p), &ws_env)| {
                 let mut out = Vec::new();
                 // (the parent as loaded for the build: filling in env aspects never touches the env's entries)
                 let parent_env = p.parent.as_ref().and_then(|_| env_of(&b.base.value));
@@ -1273,7 +1282,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 let older_major = p.parent.is_some() && older_bit_major(&b.base.value);
                 if let Some(env) = env_of(&b.v) {
                     let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
-                    if older_major || !same_code(&env, parent_env.as_deref()) || !crate::env_aspects::is_cached(&ws.root, &env, workspace) {
+                    let is_cached = || *cached_envs.borrow_mut().entry(env.clone()).or_insert_with(|| crate::env_aspects::is_cached(&ws.root, &env, workspace));
+                    if older_major || !same_code(&env, parent_env.as_deref()) || !is_cached() {
                         let exact = !older_major && parent_env.as_deref() == Some(env.as_str());
                         *reusable.borrow_mut().entry(env.clone()).or_insert(true) &= exact;
                         out.push((env, workspace, p.entry.main_file().to_string()));
@@ -1282,7 +1292,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
                 // an env component being snapped with changes of its own, one its parent didn't record as an env (no
                 // `self`), or one an older Bit recorded: it's asked about itself too (its self descriptor); one
                 // snapped only for its dependencies keeps the parent's
-                let env_component = is_env_component(&b.v) || ctx.is_env_id(&p.s.id.to_string());
+                let env_component = is_env_component(&b.v) || ws_env;
                 if env_component && (p.parent.is_none() || p.s.has_own_changes() || !is_env_component(&b.v) || older_major) {
                     reusable.borrow_mut().insert(p.s.id.to_string(), false);
                     out.push((p.s.id.to_string(), true, p.entry.main_file().to_string()));
@@ -1512,7 +1522,11 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     crate::progress::mark(format!("{verb}: writing the versions"));
     // 4. the rest of each Version, in order
     let mut unrecorded_pkg_envs: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (((p, mut v), src), n_files) in preps.iter().zip(versions).zip(edge_sources).zip(file_counts) {
+    // each env's answer as it is now - its planned tasks, package.json changes, descriptor and preview settings - read
+    // once per env, not per component on it (a workspace env's cache key reads its installed package each time)
+    #[allow(clippy::type_complexity)]
+    let mut env_answers: HashMap<String, (Option<Value>, Option<Value>, Option<Value>, Option<Value>)> = HashMap::new();
+    for ((((p, mut v), src), n_files), &ws_env) in preps.iter().zip(versions).zip(edge_sources).zip(file_counts).zip(ws_env_id.iter()) {
         v["flattenedEdgesRef"] = src.hash.clone().into();
         txn.object(src);
         let auto = !explicit.contains(&p.s.id);
@@ -1564,18 +1578,30 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         }
         // builder: what to run, not what ran - the env's build pipeline as it is now (legacy asks the env at snap
         // time, and an env version can add or drop tasks), else the parent's plan
-        let env_now = env_of(&Value::Object(obj.clone())).map(|env| {
-            let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
-            (crate::env_aspects::planned_tasks(&ws.root, &env, workspace), crate::env_aspects::env_pkg_modification(&ws.root, &env, workspace))
+        let so_far = Value::Object(obj.clone());
+        // (the env's descriptor as the env gives it now - legacy calcDescriptor on load: type, id, name, icon - when its
+        // answer is at hand: a core env, or the cached answer)
+        let env_now = env_of(&so_far).map(|env| {
+            env_answers
+                .entry(env.clone())
+                .or_insert_with(|| {
+                    let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
+                    (
+                        crate::env_aspects::planned_tasks(&ws.root, &env, workspace),
+                        crate::env_aspects::env_pkg_modification(&ws.root, &env, workspace),
+                        crate::env_aspects::env_descriptor(&ws.root, &env, workspace),
+                        crate::env_aspects::env_preview(&ws.root, &env, workspace),
+                    )
+                })
+                .clone()
         });
-        let (env_planned, env_pkg) = env_now.unwrap_or_default();
+        let (env_planned, env_pkg, env_descriptor, env_preview) = env_now.unwrap_or_default();
         // the preview settings, which legacy recomputes on every load (calcPreviewData): the env's answer, now at hand -
         // also for a Version whose env data came without them (the env asked natively, before the batch probe answered)
         // (not on a deletion: legacy runs no load slot for a soft-removed component, its Version is the parent's)
         let removed = obj.get("extensions").and_then(|e| e.as_array()).is_some_and(|a| a.iter().any(|e| ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"] == true));
-        if let Some(env) = env_of(&Value::Object(obj.clone())).filter(|_| !removed) {
-            let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
-            if let (Some(preview), Some(exts)) = (crate::env_aspects::env_preview(&ws.root, &env, workspace), obj.get_mut("extensions").and_then(|e| e.as_array_mut())) {
+        if !removed {
+            if let (Some(preview), Some(exts)) = (env_preview, obj.get_mut("extensions").and_then(|e| e.as_array_mut())) {
                 match exts.iter_mut().find(|e| ext_id(e).as_deref() == Some(crate::env_aspects::PREVIEW_ASPECT)) {
                     // the settings as the env gives them now (legacy recomputes them on every load), over what the base
                     // had - a parent's, or a sibling's copied when the env's code changed since; an env component's own
@@ -1608,13 +1634,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         // an env component's own descriptor, as the env is now
         // (an env component: one whose parent recorded it as one, or one the workspace knows as an env - legacy's
         // isEnvRegistered - which an older Bit's parent may not have recorded)
-        let env_component = is_env_component(&Value::Object(obj.clone())) || ctx.is_env_id(&p.s.id.to_string());
-        // the env's descriptor as the env gives it now (legacy calcDescriptor on load: type, id, name, icon), when its
-        // answer is at hand (a core env, or the cached answer)
-        let env_descriptor = env_of(&Value::Object(obj.clone())).and_then(|env| {
-            let workspace = ctx.components.contains_key(&ComponentId::parse_scoped(env.split('@').next().unwrap_or(&env)).0);
-            crate::env_aspects::env_descriptor(&ws.root, &env, workspace)
-        });
+        let env_component = is_env_component(&so_far) || ws_env;
         let env_self = env_component.then(|| crate::env_aspects::env_self(&ws.root, &p.s.id.to_string(), true)).flatten().map(|mut s| {
             // legacy describes the env as it was loaded: at its .bitmap version before this snap - a new env has none,
             // and legacy records its bare id

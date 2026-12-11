@@ -468,6 +468,40 @@ fn an_offline_snap_takes_missing_dependencies_from_the_parent_graph() {
     assert_eq!(flattened(&ws), online);
 }
 
+/// Offline or firewalled, bit.cloud's lookup host refuses the connection: the snap tries it once - not three times
+/// per scope with waits in between, again for the dependents' scopes - and makes the same versions as before.
+#[test]
+fn a_refused_lookup_host_is_tried_once_and_the_snap_goes_on() {
+    let (_h, ws) = with_an_external_dependency();
+    let before = ws.root.join("ws2-before");
+    copy_dir(&ws.ws, &before);
+    ws.bit("snap -m second");
+    let online = flattened(&ws);
+    fs::remove_dir_all(&ws.ws).unwrap();
+    copy_dir(&before, &ws.ws);
+    // the remote known only through bit.cloud's lookup, which a closed port stands for (connection refused)
+    forget_dependency(&ws);
+    let p = ws.path(".bit/scope.json");
+    let mut scope: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    scope["remotes"] = json!({});
+    fs::write(&p, scope.to_string()).unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lookup = format!("127.0.0.1:{}", closed.local_addr().unwrap().port());
+    drop(closed);
+    ws.bit(&format!("config set symphony_url http://{lookup}"));
+    let log = ws.root.join("home/.bitx/logs/bitx.log");
+    let _ = fs::remove_file(&log);
+    let t = std::time::Instant::now();
+    let r = ws.run_with("snap -m second", &[("BITX_BIT_CLOUD", "off")]);
+    let took = t.elapsed();
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(flattened(&ws), online);
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    // (each request's own line, not the command's closing summary of them)
+    let tries = text.lines().filter(|l| l.contains(&format!("http: POST {lookup}/graphql failed"))).count();
+    assert_eq!(tries, 1, "the lookup host was tried {tries} times ({took:?}):\n{text}");
+}
+
 #[test]
 fn a_failed_fetch_takes_missing_dependencies_from_the_parent_graph() {
     let (h, ws) = with_an_external_dependency();
