@@ -80,8 +80,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   its group gets the terminal, as a shell's job does, so stdin, Ctrl-C and Ctrl-Z go to the app (Vite's, Expo's
   and Next's shortcuts, a CLI's prompts). bitx takes the terminal back when the app exits, and suspends itself along
   with the app on Ctrl-Z. Without a terminal the app runs detached with its stdin closed. On Windows each of them
-  runs in a job object of its own: killing it stops what it started, and it ends with bitx. A process started to
-  outlive it (a browser a dev server opens) can break away from the job.
+  runs in a job object of its own: killing it stops what it started, and it ends with bitx. Only a process started
+  with `CREATE_BREAKAWAY_FROM_JOB` leaves the job; a browser a dev server opens with `start` or an `open` package
+  doesn't, and closes with bitx.
 - `status` names circular dependencies. A component in a cycle was listed as "issue: <ids>", and the legacy-style
   view showed a bare "issue". It now reads "circular dependencies with <ids>", and the ISSUES section points to
   `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a

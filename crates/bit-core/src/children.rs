@@ -144,8 +144,10 @@ pub fn kill_tree(child: &mut std::process::Child) {
 /// Runs `cmd` (an app: `bitx run`) as a tree of its own that's stopped with bitx (see [`register_tree`]), and waits
 /// for it. On a terminal it keeps the keyboard: its group becomes the terminal's foreground, as a shell's job does -
 /// stdin, Ctrl-C and Ctrl-Z go to it - and bitx takes the terminal back when it exits, or when it's suspended (bitx
-/// suspends itself along with it, and hands the terminal back on `fg`). Without a terminal it runs detached, its
-/// stdin closed. Windows has no groups: stdin stays, the job does the stopping.
+/// suspends itself along with it, and hands the terminal back on `fg`). The terminal is only ever taken back from the
+/// app's group: a bitx continued in the background (`bg`) leaves it with whoever has it - the shell - or the shell
+/// would be left without its terminal (bash exits then). Without a terminal it runs detached, its stdin closed.
+/// Windows has no groups: stdin stays, the job does the stopping.
 pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
     {
@@ -171,8 +173,14 @@ pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process
         let pid = child.id() as i32;
         register_group(child.id());
         let tracked = crate::diag::proc::track(cmd, child.id());
+        // while the app has the terminal bitx is a background group: SIGTTOU ignored, so a line bitx writes meanwhile
+        // doesn't stop it (a terminal set to `stty tostop`). (After the spawn: the app doesn't inherit it.)
+        let ttou = if fg { Some(unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) }) } else { None };
+        // whether bitx gave the app the terminal and has been in the foreground since (not suspended, not `bg`)
+        let mut handed = false;
         if fg {
             give_terminal(pid);
+            handed = true;
         }
         let status = loop {
             let mut st = 0;
@@ -183,16 +191,23 @@ pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process
                     continue;
                 }
                 unregister_group(child.id());
+                if let Some(prev) = ttou {
+                    unsafe { libc::signal(libc::SIGTTOU, prev) };
+                }
                 return Err(e);
             }
             if libc::WIFSTOPPED(st) {
-                // suspended (Ctrl-Z): bitx too, the terminal back with the shell's job; continued, the app is too -
-                // in the foreground again unless bitx was continued in the background (`bg`)
-                give_terminal(unsafe { libc::getpgrp() });
+                // suspended (Ctrl-Z): bitx too, the terminal back with the shell's job when the app had it; continued,
+                // the app is too - in the foreground again unless bitx was continued in the background (`bg`)
+                if handed && unsafe { libc::tcgetpgrp(0) } == pid {
+                    give_terminal(unsafe { libc::getpgrp() });
+                }
+                handed = false;
                 unsafe {
                     libc::kill(libc::getpid(), libc::SIGSTOP);
                     if libc::tcgetpgrp(0) == libc::getpgrp() {
                         give_terminal(pid);
+                        handed = true;
                     }
                     libc::kill(-pid, libc::SIGCONT);
                 }
@@ -200,8 +215,16 @@ pub fn run_tree(cmd: &mut std::process::Command) -> std::io::Result<std::process
             }
             break std::process::ExitStatus::from_raw(st);
         };
-        if fg {
-            give_terminal(unsafe { libc::getpgrp() });
+        // the terminal back from the app's group - which may be gone, a terminal's foreground then naming no group
+        if handed {
+            let owner = unsafe { libc::tcgetpgrp(0) };
+            let gone = owner > 0 && unsafe { libc::kill(-owner, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if owner == pid || gone {
+                give_terminal(unsafe { libc::getpgrp() });
+            }
+        }
+        if let Some(prev) = ttou {
+            unsafe { libc::signal(libc::SIGTTOU, prev) };
         }
         unregister_group(child.id());
         tracked.finish(&status);
@@ -241,9 +264,10 @@ pub fn wait_for_contained() {
 }
 
 /// A job object per registered tree: `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so the OS ends what's in it when bitx's
-/// process ends, however it ends; `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so a process started to outlive it (a browser a dev
-/// server opens, with `CREATE_BREAKAWAY_FROM_JOB`) can. A child is assigned right after it starts (the standard
-/// library has no suspended start: a process it starts within that moment isn't in the job).
+/// process ends, however it ends; `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so a process started with `CREATE_BREAKAWAY_FROM_JOB`
+/// leaves the job. Few openers ask for that (`cmd /c start` and the `open` packages don't): a browser a dev server
+/// opens that way is in the job, and ends with bitx. A child is assigned right after it starts (the standard library
+/// has no suspended start: a process it starts within that moment isn't in the job).
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;

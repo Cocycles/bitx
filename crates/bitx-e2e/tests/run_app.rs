@@ -221,14 +221,118 @@ exports.loadBit = async (ws) => {
     assert!(left.is_empty(), "still running after kill -TERM of bitx: {left:?} (app, server: {pids:?})");
 }
 
+/// Starts `cmd` on a new pseudo-terminal, as a terminal starts a shell: session leader, the terminal its controlling
+/// one and its stdin, stdout and stderr. Returns it, the terminal's master end, and what's written to the terminal
+/// (read as it comes, so nothing blocks on a full terminal).
+#[cfg(unix)]
+fn on_a_terminal(cmd: &mut Command) -> (std::process::Child, std::fs::File, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let (master, slave) = unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(m >= 0 && libc::grantpt(m) == 0 && libc::unlockpt(m) == 0);
+        (m, std::ffi::CStr::from_ptr(libc::ptsname(m)).to_owned())
+    };
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setsid();
+            let fd = libc::open(slave.as_ptr(), libc::O_RDWR);
+            if fd < 0 || libc::ioctl(fd, libc::TIOCSCTTY as _, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for to in 0..3 {
+                libc::dup2(fd, to);
+            }
+            libc::close(fd);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    let term = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(master) };
+    let mut reader = term.try_clone().unwrap();
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = out.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    (child, term, out)
+}
+
+/// The app suspended with Ctrl-Z, continued in the background (`bg`), then exiting: the shell keeps its terminal. bitx
+/// used to take the terminal back from the background, and leave it to a group that was gone: bash lost its terminal
+/// and exited.
+#[cfg(unix)]
+#[test]
+fn an_app_continued_in_the_background_leaves_the_shell_its_terminal() {
+    use std::io::Write;
+    let bash = ["/bin/bash", "/usr/bin/bash"].into_iter().find(|b| std::path::Path::new(b).exists());
+    let (Some(bash), true) = (bash, Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())) else { return };
+    let h = Helper::new();
+    stand_in_bit(&h);
+    // the app: ready, then running until told to exit (`exit.txt`), never reading the terminal
+    h.write(
+        "node_modules/@teambit/bit/dist/load-bit.js",
+        r#"const fs = require('fs');
+const path = require('path');
+exports.loadBit = async (ws) => {
+  fs.writeFileSync(path.join(ws, 'ready.txt'), String(process.pid));
+  setInterval(() => { if (fs.existsSync(path.join(ws, 'exit.txt'))) process.exit(0); }, 100);
+  return new Promise(() => {});
+};
+"#,
+    );
+    h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
+    h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
+    h.bit("add my-app");
+    let mut cmd = Command::new(bash);
+    cmd.args(["--norc", "--noprofile", "-i"]).current_dir(&h.ws).env("HOME", h.root.join("home")).env("BITX_BIT_CLOUD", "off").env("PS1", "$ ");
+    let (mut shell, mut term, out) = on_a_terminal(&mut cmd);
+    let said = |what: &str| String::from_utf8_lossy(&out.lock().unwrap()).contains(what);
+    let wait_for = |what: &dyn Fn() -> bool, why: &str| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !what() {
+            assert!(Instant::now() < deadline, "{why}:\n{}", String::from_utf8_lossy(&out.lock().unwrap()));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let state = |pid: u32| String::from_utf8_lossy(&Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap().stdout).trim().to_string();
+    let tpgid = || String::from_utf8_lossy(&Command::new("ps").args(["-o", "tpgid=", "-p", &shell.id().to_string()]).output().unwrap().stdout).trim().to_string();
+    writeln!(term, "'{}' run my-app --skip-compile --no-browser", bin().display()).unwrap();
+    wait_for(&|| h.ws.join("ready.txt").exists(), "the app didn't start");
+    let bitx: u32 = loop {
+        let o = Command::new("pgrep").args(["-P", &shell.id().to_string()]).output().unwrap();
+        if let Some(p) = String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|p| p.parse().ok()) {
+            break p;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    term.write_all(b"\x1a").unwrap();
+    wait_for(&|| state(bitx).starts_with('T'), "bitx wasn't suspended with the app");
+    writeln!(term, "bg").unwrap();
+    wait_for(&|| !state(bitx).starts_with('T'), "bitx didn't go on in the background");
+    h.write("exit.txt", "");
+    wait_for(&|| state(bitx).is_empty() || state(bitx).starts_with('Z'), "bitx didn't end with the app");
+    // the shell still has its terminal: in the foreground, and answering
+    writeln!(term, "echo still-$((6*7))-here").unwrap();
+    wait_for(&|| said("still-42-here"), "the shell lost its terminal");
+    assert_eq!(tpgid(), shell.id().to_string(), "the terminal's foreground isn't the shell's");
+    writeln!(term, "exit").unwrap();
+    let _ = shell.wait();
+}
+
 /// On a terminal the app keeps its keyboard: its process group gets the terminal, so what's typed reaches it (an
 /// interactive app's prompt, a dev server's shortcuts). bitx used to close the app's stdin, and its prompt read EOF.
 /// bitx runs here on a pseudo-terminal, as a shell runs it: session leader, the terminal its controlling one.
 #[cfg(unix)]
 #[test]
 fn bitx_run_on_a_terminal_gives_the_app_its_keyboard() {
-    use std::io::{Read, Write};
-    use std::os::unix::process::CommandExt;
+    use std::io::Write;
     if Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         return;
     }
@@ -254,36 +358,9 @@ exports.loadBit = async (ws) => {
     h.write("my-app/my-app.bit-app.js", "module.exports = { name: 'my-app' };\n");
     h.write("my-app/index.js", "module.exports = require('./my-app.bit-app.js');\n");
     h.bit("add my-app");
-    // the terminal: a pty's master here, its slave bitx's stdin, stdout and stderr
-    let (master, slave) = unsafe {
-        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-        assert!(m >= 0 && libc::grantpt(m) == 0 && libc::unlockpt(m) == 0);
-        (m, std::ffi::CStr::from_ptr(libc::ptsname(m)).to_owned())
-    };
     let mut cmd = Command::new(bin());
     cmd.current_dir(&h.ws).args(["run", "my-app", "--skip-compile", "--no-browser"]).env("HOME", h.root.join("home")).env("BITX_BIT_CLOUD", "off");
-    unsafe {
-        cmd.pre_exec(move || {
-            libc::setsid();
-            let fd = libc::open(slave.as_ptr(), libc::O_RDWR);
-            if fd < 0 || libc::ioctl(fd, libc::TIOCSCTTY as _, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            for to in 0..3 {
-                libc::dup2(fd, to);
-            }
-            libc::close(fd);
-            Ok(())
-        });
-    }
-    let mut bitx = cmd.spawn().unwrap();
-    let mut term = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(master) };
-    // (what bitx and the app print, drained so they never block on a full terminal)
-    let mut reader = term.try_clone().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
-    });
+    let (mut bitx, mut term, _) = on_a_terminal(&mut cmd);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !h.ws.join("ready.txt").exists() {
         if Instant::now() > deadline {
