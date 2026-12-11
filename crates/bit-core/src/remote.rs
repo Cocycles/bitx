@@ -723,6 +723,12 @@ impl Remote {
             self.scope_urls.lock().unwrap().insert(scope.to_string(), u.clone());
             return Ok(u);
         }
+        // bit.cloud's lookup host refused a connection earlier in this command (no DNS, no route, refused, not
+        // permitted): every scope's lookup goes there, so it fails now, as that one did, not after three tries of its own
+        let lookup = format!("lookup:{}", url_host(&self.symphony));
+        if let Some(down) = down_lookup(&lookup) {
+            return Err(down.error(scope, &lookup));
+        }
         let body = json!({
             "query": "query GET_SCOPE($id: String!) { getScope(id: $id) { isLegacy apis { url } } }",
             "variables": { "id": scope },
@@ -756,7 +762,9 @@ impl Remote {
                 Err(e) => {
                     // (quick: a network failure isn't retried - offline, three tries only triple the wait)
                     // (but a first connect timeout is tried once more: it may be a single dropped packet)
-                    let give_up = self.quick && network_error(&e) && !(attempt == 0 && matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect)));
+                    // (a connection refused outright isn't retried either: a second later it's refused the same way -
+                    // a timeout or an error answer is)
+                    let give_up = refused_outright(&e) || (self.quick && network_error(&e) && !(attempt == 0 && matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect))));
                     last_err = Some(e);
                     if give_up {
                         break;
@@ -769,13 +777,12 @@ impl Remote {
         // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
         // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
         if network_error(&e) {
-            let host = url_host(&self.symphony);
-            let msg = format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({e})");
-            // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
-            if connect_failure(&e) {
-                return Err(anyhow::Error::new(HostUnreachable { host: format!("lookup:{host}"), msg }));
+            let down = DownLookup { cause: e.to_string(), connect: connect_failure(&e) };
+            // (refused outright: the other scopes' lookups in this command fail at once)
+            if refused_outright(&e) {
+                DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(lookup.clone(), down.clone());
             }
-            return Err(anyhow::Error::new(Unreachable(msg)));
+            return Err(down.error(scope, &lookup));
         }
         Err(anyhow!("resolving scope \"{scope}\": {e}"))
     }
@@ -1553,6 +1560,48 @@ fn connect_failure(e: &ureq::Error) -> bool {
     }
 }
 
+/// A connection the network refused outright - the name doesn't resolve, no route, refused, or not permitted (a
+/// firewall, a sandbox): tried again a second later, it's refused the same way. A timeout (a dropped packet, a slow
+/// host) or an error answer (a 5xx) isn't one: those are retried.
+fn refused_outright(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => matches!(io.kind(), ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown | PermissionDenied),
+        _ => false,
+    }
+}
+
+/// bit.cloud lookup hosts (`lookup:<host>`) that refused a connection in this process, with how: a scope lookup
+/// through one fails at once - an offline or firewalled machine pays one refused connection per command, not three
+/// tries per scope.
+static DOWN_LOOKUPS: Mutex<Option<HashMap<String, DownLookup>>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct DownLookup {
+    /// the refused connection's error
+    cause: String,
+    /// connecting failed (no DNS, no route, refused), as opposed to a refusal by the machine (not permitted)
+    connect: bool,
+}
+
+impl DownLookup {
+    /// The error a lookup of `scope` through the down host fails with: the same as the refused one's.
+    fn error(&self, scope: &str, lookup: &str) -> anyhow::Error {
+        let host = lookup.strip_prefix("lookup:").unwrap_or(lookup);
+        let msg = format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({})", self.cause);
+        // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
+        if self.connect {
+            return anyhow::Error::new(HostUnreachable { host: lookup.to_string(), msg });
+        }
+        anyhow::Error::new(Unreachable(msg))
+    }
+}
+
+fn down_lookup(lookup: &str) -> Option<DownLookup> {
+    DOWN_LOOKUPS.lock().unwrap().as_ref().and_then(|d| d.get(lookup).cloned())
+}
+
 /// The host part of a URL (`https://host:port/path` → `host:port`).
 fn url_host(url: &str) -> String {
     url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or_default().to_string()
@@ -1831,6 +1880,39 @@ mod push_retry_tests {
         assert!(r.scope_urls.lock().unwrap().get("org.dead").is_none());
         // another, uncached scope still goes to the lookup, which isn't down
         assert_eq!(r.endpoint_of("org.other").as_deref(), Some("lookup:127.0.0.1:1"));
+    }
+
+    /// A lookup host that refuses the connection isn't tried three times (with a second and a half of waits), and the
+    /// other scopes' lookups in the same process fail at once, with the same kind of error.
+    #[test]
+    fn a_refused_lookup_host_fails_once_for_every_scope() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let r = remote_at(format!("http://127.0.0.1:{port}"));
+        let t = std::time::Instant::now();
+        let Err(first) = r.scope_url("org.one") else { panic!("a closed port answered") };
+        assert!(t.elapsed() < Duration::from_millis(1000), "retried: {:?}", t.elapsed());
+        let lookup = format!("lookup:127.0.0.1:{port}");
+        assert_eq!(r.unreachable_host("org.one", &first).as_deref(), Some(lookup.as_str()), "{first:#}");
+        // another scope, another Remote of the same command: no connection tried, the same answer
+        let t = std::time::Instant::now();
+        let Err(second) = remote_at(format!("http://127.0.0.1:{port}")).scope_url("org.two") else { panic!("a down lookup answered") };
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        assert!(is_unreachable(&second), "{second:#}");
+        assert_eq!(r.unreachable_host("org.two", &second).as_deref(), Some(lookup.as_str()));
+        assert!(format!("{second:#}").contains("resolving scope \"org.two\": couldn't reach bit.cloud"), "{second:#}");
+    }
+
+    /// A timeout isn't a refusal: it may be one dropped packet, and is retried.
+    #[test]
+    fn only_a_refused_connection_is_not_retried() {
+        let refused = ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+        let denied = ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Operation not permitted"));
+        assert!(refused_outright(&refused) && refused_outright(&denied) && refused_outright(&ureq::Error::HostNotFound));
+        assert!(!refused_outright(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(!refused_outright(&ureq::Error::Timeout(ureq::Timeout::Global)));
+        assert!(!refused_outright(&ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))));
     }
 
     /// reads one request (headers + content-length body) and answers it
