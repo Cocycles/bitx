@@ -264,3 +264,44 @@ fn an_https_scope_with_a_private_ca_is_trusted_from_network_cafile() {
     w4.bit(&format!("import {R}/comp1 -x"));
     assert_eq!(w4.bitmap()["comp1"]["version"], "0.0.1");
 }
+
+/// A proxy written without a scheme (`user:password@host:port`, which ureq takes) - in Bit's config and in
+/// `HTTPS_PROXY` - carries its credentials to the proxy, and never into doctor's output, its report or bitx.log.
+#[test]
+fn a_schemeless_proxy_url_s_password_is_never_shown() {
+    const BIT_PASSWORD: &str = "planted-proxy-pass-1111";
+    const ENV_PASSWORD: &str = "planted-env-proxy-pass-2222";
+    let h = Helper::new_with_scope(R);
+    let server = exported(&h);
+    let proxy = Proxy::start();
+    h.bit(&format!("config set proxy corp-user:{BIT_PASSWORD}@127.0.0.1:{}", proxy.port));
+    let mut outputs = vec![h.bit("export")];
+    assert!(proxy.connects_to(&host_port(&server.url)) > 0, "{:?}", proxy.heads());
+    assert!(proxy.heads().iter().any(|h| h.contains("Proxy-Authorization: Basic")), "{:?}", proxy.heads());
+    let doctor = h.run("doctor");
+    assert!(doctor.out.contains("***@127.0.0.1"), "doctor doesn't list the proxy:\n{}", doctor.out);
+    outputs.push(doctor.out);
+    outputs.push(h.run("doctor --report report-bit.tar.gz").out);
+    // the environment's, with Bit's config setting none
+    h.bit("config del proxy");
+    let env_proxy = format!("env-user:{ENV_PASSWORD}@127.0.0.1:{}", proxy.port);
+    outputs.push(h.run_with("doctor", &[("HTTPS_PROXY", env_proxy.as_str())]).out);
+    outputs.push(h.run_with("doctor --report report-env.tar.gz", &[("HTTPS_PROXY", env_proxy.as_str())]).out);
+
+    let mut all = outputs.join("\n");
+    for (i, report) in ["report-bit.tar.gz", "report-env.tar.gz"].iter().enumerate() {
+        let dir = h.root.join(format!("report-{i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let x = std::process::Command::new("tar").arg("-xzf").arg(h.path(report)).arg("-C").arg(&dir).output().unwrap();
+        assert!(x.status.success(), "{}", String::from_utf8_lossy(&x.stderr));
+        for e in std::fs::read_dir(dir.join("bitx-report")).unwrap().flatten() {
+            all.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+        }
+    }
+    assert!(all.contains("***@127.0.0.1"), "the report doesn't list the proxy:\n{all}");
+    let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    for secret in [BIT_PASSWORD, ENV_PASSWORD] {
+        assert!(!all.contains(secret), "doctor or its report has {secret}:\n{all}");
+        assert!(!log.contains(secret), "bitx.log has {secret}:\n{log}");
+    }
+}
