@@ -2494,6 +2494,54 @@ fn a_deletion_alone_is_released_through_the_release_pull_request() {
     assert!(out.contains("◆ ci-scope/a") && !out.contains("(deleted)"), "{out}");
 }
 
+/// A single-package repository (its package at the root): a keyword bumps that package - the comment's bump and the
+/// merge's tag agree.
+#[test]
+fn a_keyword_in_a_single_package_repository_bumps_its_package() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap() + "\n";
+    h.write("package.json", &pretty(json!({ "name": "solo", "version": "1.0.0", "main": "index.ts" })));
+    h.write("index.ts", "export function add(x: number, y: number): number { return x + y; }\n");
+    h.write(".gitignore", ".bit/\nnode_modules/\n");
+    let origin = h.root.join("origin.git");
+    Command::new("git").args(["init", "-q", "--bare", "-b", "main"]).arg(&origin).output().unwrap();
+    git(&h, &["init", "-q", "-b", "main"]);
+    git(&h, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    h.bit("tag -m initial");
+    h.bit("export");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "initial"]);
+    git(&h, &["push", "-q", "-u", "origin", "main"]);
+    git(&h, &["remote", "set-head", "origin", "main"]);
+    let lock: Value = serde_json::from_str(&h.read("bit.lock")[h.read("bit.lock").find('{').unwrap()..]).unwrap();
+    let (dir, entry) = lock["components"].as_object().unwrap().iter().next().map(|(d, e)| (d.clone(), e.clone())).unwrap_or_else(|| panic!("{lock}"));
+    let v = entry["version"].as_str().unwrap().to_string();
+    let n: Vec<u64> = v.split('.').map(|p| p.parse().unwrap()).collect();
+    let minor = format!("{}.{}.0", n[0], n[1] + 1);
+    // the pull request: a tidy, its title asking for a minor
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("index.ts", "export function add(x: number, y: number): number { return x + y; }\n// tidy\n");
+    git(&h, &["commit", "-q", "-am", "chore: tidy"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Tidy BIT-BUMP-MINOR"))), "--no-verify --skip-install --release-mode on-merge", &[]);
+    assert!(r.ok, "{}", r.out);
+    let body = gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert!(body.contains(&format!("**minor** · {v} → {minor}")), "the comment promises a minor:\n{body}\n{}", r.out);
+    // merged with a merge commit carrying the title: the tag is that minor
+    git(&h, &["reset", "-q", "--hard"]);
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #7 from acme/fix/cart\n\nTidy BIT-BUMP-MINOR"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode on-merge", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains(&format!("@{minor}")), "the merge tags the minor the comment promised:\n{}", r.out);
+    let lock = h.read("bit.lock");
+    assert!(lock_entry(&lock, &dir)["version"].as_str() == Some(minor.as_str()) || lock.contains(&minor), "{lock}");
+}
+
 /// A component deleted on the remote, re-added by a pull request: its report says it's deleted on bit.cloud and how
 /// to recover it; recovered, the report's bump is what the release pull request then tags (from its last version,
 /// the deletion's - not from the base, where its files are missing and everything reads as added).

@@ -55,12 +55,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   pull request titled with `BIT-BUMP-MINOR`, tags nothing and writes no commit-back. Its keyword used to stay pending
   and bump the next unrelated merge, which published the wrong version. It now bumps nothing, and the run says so.
   When one run releases several merges together, each keyword bumps only the components its pull request changed
-  (the commits of a rebase-merged pull request count as one merge). The other components bump by their API change
+  (the commits of a rebase-merged pull request count as one merge: grouped by the git host's pull request, else, when
+  the host doesn't say, by the push that brought them). The other components bump by their API change
   or as a patch, and auto-tagged dependents bump as they always do. A keyword in a pull request that changes the
   workspace's configuration (`workspace.jsonc`, a root manifest) also bumps the changed components that no released
-  merge's files touch, such as a dependency bump. The version message (and so the Ripple CI job's name and message)
-  now lists only the merges whose changes the run releases, not a README merge that released nothing. The `bit.yml`
-  template's comment describes the new keyword semantics.
+  merge's files touch, such as a dependency bump; lockfiles count as configuration. In a single-package repository
+  the root package owns every file but the workspace's own (configuration, lockfiles). A deletion stays a patch,
+  keyword or not, as the comment says. The version message (and so the Ripple CI job's name and message)
+  now lists only the merges whose changes the run releases, not a README merge that released nothing.
 - The pull request's comment:
   - A bump keyword in a pull request with no API change is now shown: the heading says "minor bump by keyword", and
     a **Bump** line lists each changed component with its next version.
