@@ -694,3 +694,42 @@ pub fn skipped_without_typescript(case: &str) {
     eprintln!("\n{message}\n");
 }
 
+
+/// An installed aspect registering app type `edge-host`, as `(path in the package, content)`: `@acme/edge.edge-host`
+/// (component `acme.edge/edge-host@1.0.0`), its compiled dist registering the type (`getReactAppType('edge-host')` in
+/// its main runtime, Babel's `_defineProperty(this, "name", 'edge-host')` in its app type).
+pub fn edge_host_package_files() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "package.json",
+            json!({ "name": "@acme/edge.edge-host", "version": "1.0.0", "main": "dist/index.js", "componentId": { "scope": "acme.edge", "name": "edge-host", "version": "1.0.0" } }).to_string(),
+        ),
+        ("dist/index.js", "exports.EdgeHostAspect = { id: 'acme.edge/edge-host' };\n".to_string()),
+        (
+            "dist/edge-host.main.runtime.js",
+            "\"use strict\";\nclass EdgeHostMain {\n  static async provider([react, app]) {\n    const appType = new (_edgeAppType().EdgeAppType)(react === null || react === void 0 ? void 0 : react.getReactAppType('edge-host'));\n    app.registerAppType(appType);\n  }\n}\nexports.EdgeHostMain = EdgeHostMain;\n".to_string(),
+        ),
+        (
+            "dist/edge.app-type.js",
+            "\"use strict\";\nclass EdgeAppType {\n  constructor(reactAppType) {\n    this.reactAppType = reactAppType;\n    _defineProperty(this, \"name\", 'edge-host');\n  }\n}\nexports.EdgeAppType = EdgeAppType;\n".to_string(),
+        ),
+    ]
+}
+
+/// A workspace component `portal` whose app file `portal.edge-host.ts` imports `@acme/edge.edge-host`
+/// ([`edge_host_package_files`]), plus a `portal.helpers.ts` (the same shape, a suffix nothing registers).
+pub fn edge_host_app_component(h: &Helper) {
+    h.write("portal/portal.edge-host.ts", "import type { EdgeAppOptions } from '@acme/edge.edge-host';\n\nexport const Portal: EdgeAppOptions = {\n  name: 'portal',\n  port: 4100,\n};\n\nexport default Portal;\n");
+    h.write("portal/index.ts", "export { Portal } from './portal.edge-host';\n");
+    h.write("portal/portal.helpers.ts", "export const x = 1;\n");
+    h.bit("add portal");
+}
+
+/// An app type only an installed aspect registers: the edge-host package in node_modules and the `portal` component
+/// using it. Nothing in workspace.jsonc.
+pub fn installed_app_type_fixture(h: &Helper) {
+    for (path, content) in edge_host_package_files() {
+        h.write(&format!("node_modules/@acme/edge.edge-host/{path}"), &content);
+    }
+    edge_host_app_component(h);
+}

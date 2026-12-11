@@ -111,6 +111,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `@babel/types` function the old copy doesn't have, and compiling the component failed with
   `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
   without a lockfile. A missing peer still takes a version the install already has.
+- `app list`, `run` and the other commands that find apps know an app type registered by an installed aspect: one
+  that's only a package in node_modules, not a workspace component or a workspace.jsonc entry. bitx recognised only
+  core types, types registered by workspace aspects and `*-app` file suffixes, so an imported app such as
+  `<name>.bit-cloud.ts` wasn't an app until its aspect was added to workspace.jsonc. Now a file named
+  `<name>.<type>.ts` whose type is unknown is an app when a package it imports registers that type in its compiled
+  dist (`*.main.runtime.js` or `*app-type*.js`). Only those packages' dist files are read, not all of node_modules.
+  `run` loads that aspect first, at its installed version, so Bit's runtime knows the type too. `snap`, `tag` and
+  `install` still treat such an app as legacy does: its application data and its `.bit_roots` directory come only
+  when legacy would load the aspect registering its type (a core aspect, a workspace.jsonc entry, one of the
+  component's own aspects, or its env's `apps()`, including one inherited from an env it extends). The same now holds
+  for a type known only from a `*-app` file suffix.
 - Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
   advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
   `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain
