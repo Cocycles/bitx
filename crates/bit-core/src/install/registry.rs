@@ -70,6 +70,9 @@ pub struct Registries {
     /// how each host's requests went this install ([`HostRecord`]): one that stopped answering is not asked again
     /// (`Registries::host_cut_off`)
     hosts: std::sync::Mutex<HashMap<String, HostRecord>>,
+    /// requests in flight per host, and how many a host that rate-limited this install is given at once ([`Gate`])
+    gates: std::sync::Mutex<HashMap<String, Gate>>,
+    gate_freed: std::sync::Condvar,
     bit_token: Option<String>,
     /// the file remotes' components as packages: asked before any registry
     scopes: super::scope_registry::ScopePackages,
@@ -122,6 +125,8 @@ impl Registries {
             npm,
             network,
             hosts: Default::default(),
+            gates: Default::default(),
+            gate_freed: Default::default(),
             bit_token,
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
         }
@@ -177,7 +182,7 @@ impl Registries {
         let hosts = self.hosts.lock().unwrap();
         let h = hosts.get(&host)?;
         let cut = match h.last_answer {
-            None => h.failed >= HOST_CUT_OFF_AFTER,
+            None => h.failed >= HOST_CUT_OFF_AFTER && h.first_failure.is_some_and(|t| t.elapsed() >= HOST_CUT_OFF_FOR),
             Some(at) => h.failed >= self.stalled_after() && at.elapsed() >= HOST_STALLED_FOR,
         };
         cut.then_some(h.failed)
@@ -199,10 +204,70 @@ impl Registries {
         let mut hosts = self.hosts.lock().unwrap();
         let e = hosts.entry(host).or_default();
         if connection_failed {
+            if e.failed == 0 {
+                e.first_failure = Some(std::time::Instant::now());
+            }
             e.failed += 1;
         } else {
             e.failed = 0;
+            e.first_failure = None;
             e.last_answer = Some(std::time::Instant::now());
+        }
+    }
+
+    /// A turn to send a request to `url`'s host: at once, unless the host rate-limited this install and already has as
+    /// many requests in flight as it's given now ([`Registries::note_rate_limited`]). Given back when dropped.
+    pub(crate) fn host_turn(&self, url: &str) -> HostTurn<'_> {
+        let host = super::npm_config::host_of(url).unwrap_or_default();
+        let mut gates = self.gates.lock().unwrap();
+        loop {
+            let g = gates.entry(host.clone()).or_default();
+            if g.limit.is_none_or(|l| g.in_flight < l) {
+                g.in_flight += 1;
+                break;
+            }
+            gates = self.gate_freed.wait(gates).unwrap();
+        }
+        HostTurn { regs: self, host }
+    }
+
+    /// `url`'s host answered 429 (or 503 with a Retry-After): it's given half the requests it has in flight from now on,
+    /// at least one, so the install stops hammering it. Logged (and shown on the progress line) at most every 10 s.
+    pub(crate) fn note_rate_limited(&self, url: &str, wait: Duration) {
+        let host = super::npm_config::host_of(url).unwrap_or_default();
+        let mut gates = self.gates.lock().unwrap();
+        let g = gates.entry(host.clone()).or_default();
+        let now_limit = (g.in_flight / 2).max(1);
+        g.limit = Some(g.limit.map_or(now_limit, |l| l.min(now_limit)));
+        g.answered_since = 0;
+        let due = g.said.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        if due {
+            g.said = Some(std::time::Instant::now());
+            let line = format!("{host} is rate-limiting this install: waiting {} s, then {} request(s) at a time", wait.as_secs().max(1), g.limit.unwrap_or(1));
+            crate::progress::log(&format!("registry: {line}"));
+            let (phase, ..) = crate::progress::snapshot();
+            if let Some(p) = phase {
+                let base = p.split(" · rate-limited:").next().unwrap_or(&p).to_string();
+                crate::progress::update(format!("{base} · rate-limited: {line}"));
+            }
+        }
+    }
+
+    /// `url`'s host answered (not a rate limit): one that rate-limited this install is given one more request at a
+    /// time after twice as many answers as it's given now, back to no limit at [`RATE_LIMIT_RECOVERED`].
+    pub(crate) fn note_answered(&self, url: &str) {
+        let host = super::npm_config::host_of(url).unwrap_or_default();
+        let mut gates = self.gates.lock().unwrap();
+        let Some(g) = gates.get_mut(&host) else { return };
+        let Some(l) = g.limit else { return };
+        g.answered_since += 1;
+        if g.answered_since >= 2 * l {
+            g.answered_since = 0;
+            g.limit = (l + 1 < RATE_LIMIT_RECOVERED).then_some(l + 1);
+            if g.limit.is_none() {
+                crate::progress::log(&format!("registry: {host} no longer rate-limits this install: requests at full speed again"));
+            }
+            self.gate_freed.notify_all();
         }
     }
 
@@ -256,11 +321,61 @@ impl Registries {
     }
 }
 
+/// A host's requests in flight, and its limit once it rate-limited this install (see `Registries::host_turn`).
+#[derive(Default)]
+struct Gate {
+    in_flight: usize,
+    /// None: no limit (the install's own concurrency is the only one)
+    limit: Option<usize>,
+    /// answers since the limit last moved
+    answered_since: usize,
+    /// when the rate limit was last logged
+    said: Option<std::time::Instant>,
+}
+
+/// A request's turn at its host ([`Registries::host_turn`]): given back when dropped.
+pub(crate) struct HostTurn<'a> {
+    regs: &'a Registries,
+    host: String,
+}
+
+impl Drop for HostTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.regs.gates.lock().unwrap().get_mut(&self.host) {
+            g.in_flight = g.in_flight.saturating_sub(1);
+        }
+        self.regs.gate_freed.notify_all();
+    }
+}
+
+/// The limit at which a host that rate-limited this install is given its requests without one again.
+pub const RATE_LIMIT_RECOVERED: usize = 16;
+
+/// How long a request a registry rate-limits (429, or 503 with a Retry-After) keeps being tried: its waits add up to
+/// about this, past the usual [`ATTEMPTS`] - a registry several CI jobs share at once is waited out, not given up on.
+pub const RATE_LIMIT_BUDGET: Duration = Duration::from_secs(120);
+
+/// Whether a request's failure is the registry rate-limiting: a 429, or a 503 that says when to come back.
+pub fn rate_limited(err: &str) -> bool {
+    err.contains("responded with HTTP 429") || (err.contains("responded with HTTP 503") && err.contains("retry after "))
+}
+
+/// Whether a request that failed with `last` after `attempt` tries and `waited` in backoff is tried again: up to
+/// [`ATTEMPTS`] tries, or, while the registry rate-limits it, until its waits reach [`RATE_LIMIT_BUDGET`].
+pub fn try_again(attempt: u32, last: &str, waited: Duration) -> bool {
+    if rate_limited(last) {
+        return waited < RATE_LIMIT_BUDGET;
+    }
+    attempt < ATTEMPTS
+}
+
 /// How a host's requests went this install (see `Registries::host_cut_off`).
 #[derive(Default)]
 struct HostRecord {
     /// connection-level failures in a row (no answer since)
     failed: u32,
+    /// when the current run of failures started
+    first_failure: Option<std::time::Instant>,
     /// when it last answered (any HTTP status)
     last_answer: Option<std::time::Instant>,
 }
@@ -271,6 +386,10 @@ pub const ATTEMPTS: u32 = 4;
 /// Connection-level failures in a row, from a host that never answered this install, after which it isn't asked
 /// again (see `Registries::host_cut_off`).
 pub const HOST_CUT_OFF_AFTER: u32 = 24;
+
+/// How long a host that never answered must have been failing before it's cut off (with [`HOST_CUT_OFF_AFTER`]): a
+/// proxy that resets the first connections, then works, keeps being asked.
+pub const HOST_CUT_OFF_FOR: Duration = Duration::from_secs(20);
 
 /// The least connection-level failures in a row after which a host that did answer earlier in this install isn't
 /// asked again (with [`HOST_STALLED_FOR`]): a registry or proxy that stopped answering - every request waits out its
@@ -309,19 +428,26 @@ pub fn transient(err: &str) -> bool {
 }
 
 /// Whether a registry's answer says for good that a package isn't there for this install: not found (404, 410), or not
-/// allowed (401, 403, and bit.cloud's 400 for a private package asked without a token). Any other failure is not an
-/// answer about the package.
+/// allowed (401, 403, and bit.cloud's 400 for a private package asked without a token - `status_error` adds its
+/// hint then). Any other failure is not an answer about the package: another registry's 400 is retried, then fails.
 pub fn definitive(err: &str) -> bool {
-    err.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()).is_some_and(|s| matches!(s, 400 | 401 | 403 | 404 | 410))
+    let status = err.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok());
+    match status {
+        Some(400) => err.contains(&not_logged_in_hint()),
+        Some(s) => matches!(s, 401 | 403 | 404 | 410),
+        None => false,
+    }
 }
 
 /// The wait before retry `attempt` (1 = the first retry) of a request that failed with `err`: doubling from half a
 /// second (a rate limit from two seconds), with up to half of it again at random so concurrent requests don't retry in
-/// step, never past 30 s - or the registry's own `Retry-After` when it sent one (also at most 30 s).
+/// step, never past 30 s - or the registry's own `Retry-After` when it sent one (at most 60 s).
 pub fn backoff(attempt: u32, err: &str) -> Duration {
     const MAX_MS: u64 = 30_000;
     if let Some(secs) = err.split("retry after ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<u64>().ok()) {
-        return Duration::from_millis((secs * 1000).min(MAX_MS));
+        // (a little at random on top, so the requests it held back don't all come back in the same instant)
+        let jitter = (uuid::Uuid::new_v4().as_u128() as u64) % 500;
+        return Duration::from_millis((secs * 1000).min(60_000) + jitter);
     }
     let base: u64 = if err.contains("HTTP 429") { 2000 } else { 500 };
     let ms = base.saturating_mul(1u64 << attempt.saturating_sub(1).min(10)).min(MAX_MS);
@@ -601,10 +727,22 @@ impl Downloader {
         let url = url.to_string();
         let registry = registry.to_string();
         let mut last: Option<anyhow::Error> = None;
-        for attempt in 0..ATTEMPTS {
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0;
+        loop {
             if let Some(e) = &last {
-                std::thread::sleep(backoff(attempt, &format!("{e:#}")));
+                let e = format!("{e:#}");
+                if !try_again(attempt, &e, waited) {
+                    break;
+                }
+                let wait = backoff(attempt, &e);
+                if rate_limited(&e) {
+                    regs.note_rate_limited(&url, wait);
+                }
+                std::thread::sleep(wait);
+                waited += wait;
             }
+            attempt += 1;
             // a host that cut every connection so far: not asked again (an install of 1,400 packages would otherwise
             // spend minutes retrying each against a network that blocks it)
             if let Some(n) = regs.host_cut_off(&url) {
@@ -616,6 +754,7 @@ impl Downloader {
             if let Some(h) = &auth {
                 req = req.header("Authorization", h);
             }
+            let _turn = regs.host_turn(&url);
             let call = req.call();
             match call {
                 Ok(mut resp) if resp.status().is_success() => {
@@ -628,11 +767,15 @@ impl Downloader {
                         continue;
                     }
                     regs.note_connection(&url, false);
+                    regs.note_answered(&url);
                     return Ok(bytes);
                 }
                 Ok(resp) => {
                     let e = status_error(&url, &resp, auth.is_some());
                     regs.note_connection(&url, false);
+                    if !rate_limited(&format!("{e:#}")) {
+                        regs.note_answered(&url);
+                    }
                     // (a 404, a refused token: the same answer next time)
                     if !transient(&format!("{e:#}")) {
                         return Err(e);
@@ -941,9 +1084,39 @@ mod retry_tests {
         for e in ["https://r/x responded with HTTP 404 Not Found", "https://r/x responded with HTTP 403 Forbidden", "https://r/x responded with HTTP 401", "https://r/x responded with HTTP 410 Gone"] {
             assert!(definitive(e), "{e}");
         }
-        for e in ["https://r/x responded with HTTP 409 Conflict", "https://r/x responded with HTTP 503", "https://r/x responded with HTTP 429", "https://r/x: timeout: global"] {
+        for e in ["https://r/x responded with HTTP 409 Conflict", "https://r/x responded with HTTP 503", "https://r/x responded with HTTP 429", "https://r/x: timeout: global", "https://r/x responded with HTTP 400 Bad Request"] {
             assert!(!definitive(e), "{e}");
         }
+        // (bit.cloud's 400 to a request without a token: its private package, not for this user)
+        assert!(definitive(&format!("https://node-registry.bit.cloud/x responded with HTTP 400 Bad Request; {}", not_logged_in_hint())));
+    }
+
+    /// A rate limit (429, a 503 that says when to come back) is waited out for up to RATE_LIMIT_BUDGET; anything else
+    /// gets ATTEMPTS tries.
+    #[test]
+    fn rate_limits_are_waited_out() {
+        let limited = "x responded with HTTP 429 Too Many Requests (retry after 1 s)";
+        assert!(rate_limited(limited) && rate_limited("x responded with HTTP 503 (retry after 5 s)"));
+        assert!(!rate_limited("x responded with HTTP 503") && !rate_limited("x responded with HTTP 409"));
+        assert!(try_again(10, limited, Duration::from_secs(60)));
+        assert!(!try_again(10, limited, RATE_LIMIT_BUDGET));
+        assert!(try_again(ATTEMPTS - 1, "x responded with HTTP 503", Duration::ZERO));
+        assert!(!try_again(ATTEMPTS, "x responded with HTTP 503", Duration::ZERO));
+    }
+
+    /// A host that rate-limited the install is given half its requests in flight, then more back as it answers.
+    #[test]
+    fn a_rate_limiting_host_gets_fewer_requests_at_once() {
+        let (regs, _dir) = regs_with("http://reg.example", false, &[]);
+        let url = "http://reg.example/x";
+        let turns: Vec<HostTurn> = (0..8).map(|_| regs.host_turn(url)).collect();
+        regs.note_rate_limited(url, Duration::from_secs(1));
+        assert_eq!(regs.gates.lock().unwrap()["reg.example"].limit, Some(4));
+        drop(turns);
+        for _ in 0..8 {
+            regs.note_answered(url);
+        }
+        assert_eq!(regs.gates.lock().unwrap()["reg.example"].limit, Some(5));
     }
 
     /// Doubling waits with jitter, a rate limit's longer, the registry's Retry-After when it sent one - all capped.
@@ -956,8 +1129,8 @@ mod retry_tests {
         assert!((4000..=6000).contains(&ms(4, e)));
         assert!(ms(20, e) <= 30_000);
         assert!(ms(1, "x responded with HTTP 429") >= 2000);
-        assert_eq!(ms(1, "x responded with HTTP 429 (retry after 7 s)"), 7000);
-        assert_eq!(ms(1, "x responded with HTTP 503 (retry after 600 s)"), 30_000);
+        assert!((7000..7500).contains(&ms(1, "x responded with HTTP 429 (retry after 7 s)")));
+        assert!((60_000..60_500).contains(&ms(1, "x responded with HTTP 503 (retry after 600 s)")));
     }
 
     fn regs_with(default: &str, bit_default: bool, scoped: &[(&str, &str)]) -> (Registries, PathBuf) {
@@ -973,6 +1146,8 @@ mod retry_tests {
             npm: Default::default(),
             network: super::super::network::current(),
             hosts: Default::default(),
+            gates: Default::default(),
+            gate_freed: Default::default(),
             bit_token: Some("test-token".into()),
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
         };

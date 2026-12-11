@@ -80,7 +80,9 @@ fn metadata_from_a_registry_that_never_answers_stops_being_asked() {
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains("couldn't be fetched") && r.out.contains("connections are being cut"), "{}", r.out);
     let asked = reg.asked.load(Ordering::SeqCst);
-    assert!(asked < 200, "{asked} metadata requests to a registry that answered none:\n{}", r.out);
+    // (asked for 20 s - HOST_CUT_OFF_FOR, so a proxy that resets the first connections isn't cut off - then no more:
+    // about 350 requests at one second each, not all 800)
+    assert!(asked < 500, "{asked} metadata requests to a registry that answered none:\n{}", r.out);
     assert!(took < Duration::from_secs(60), "{took:?}:\n{}", r.out);
 }
 
@@ -279,4 +281,80 @@ fn a_registry_conflict_that_persists_fails_the_install_without_a_partial_lock() 
     assert!(!r.ok, "{}", r.out);
     assert!(r.out.contains("conflict-dep") && r.out.contains("409"), "{}", r.out);
     assert_eq!(std::fs::read_to_string(h.path("bit.lock")).ok(), lock_before, "{}", r.out);
+}
+
+/// A front for `upstream` that answers the first `times` requests for each path (a package's metadata, its tarball)
+/// with HTTP 429 and `Retry-After: 1` - a registry several CI jobs rate-limit at once - and forwards the rest.
+struct RateLimiting {
+    url: String,
+    limited: Arc<AtomicUsize>,
+}
+
+impl RateLimiting {
+    fn start(upstream: &str, times: usize) -> Self {
+        let rest = upstream.strip_prefix("http://").unwrap();
+        let (host, path) = rest.split_once('/').map(|(h, p)| (h.to_string(), format!("/{p}"))).unwrap_or((rest.to_string(), String::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        let limited = Arc::new(AtomicUsize::new(0));
+        let seen: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>> = Arc::default();
+        let counter = limited.clone();
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                let (counter, host, seen) = (counter.clone(), host.clone(), seen.clone());
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match client.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                    let target = line.split(' ').nth(1).unwrap_or_default().to_string();
+                    let n = {
+                        let mut seen = seen.lock().unwrap();
+                        let n = seen.entry(target).or_default();
+                        *n += 1;
+                        *n
+                    };
+                    if n <= times {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let _ = client.write_all(b"HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&head[..head.len() - 4]).to_string();
+                    let mut lines: Vec<&str> = text.split("\r\n").filter(|l| !l.to_lowercase().starts_with("connection:")).collect();
+                    lines.push("Connection: close");
+                    let Ok(mut up) = TcpStream::connect(&host) else { return };
+                    if up.write_all(format!("{}\r\n\r\n", lines.join("\r\n")).as_bytes()).is_err() {
+                        return;
+                    }
+                    let mut answer = Vec::new();
+                    let _ = up.read_to_end(&mut answer);
+                    let _ = client.write_all(&answer);
+                });
+            }
+        });
+        RateLimiting { url, limited }
+    }
+}
+
+/// A registry that rate-limits every package's first four requests (429, Retry-After: 1) - more than the usual four
+/// tries - is waited out: the install slows down for it, says it's rate-limited, and succeeds with every package.
+#[test]
+fn a_rate_limiting_registry_is_waited_out() {
+    let h = Helper::new();
+    let npm = published(&h, 20);
+    let front = RateLimiting::start(&npm.url, 4);
+    let r = install_through(&h, &front.url);
+    assert!(r.ok, "{}", r.out);
+    assert!(front.limited.load(Ordering::SeqCst) >= 80, "{} rate-limited answers", front.limited.load(Ordering::SeqCst));
+    for i in 1..=20 {
+        assert!(h.path(&format!("node_modules/burst-{i}/package.json")).exists(), "burst-{i}:\n{}", r.out);
+    }
+    let log = std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains("is rate-limiting this install"), "{log}");
 }
