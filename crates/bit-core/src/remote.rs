@@ -743,6 +743,8 @@ impl Remote {
             };
             match req.send_json(&body) {
                 Ok(mut resp) => {
+                    // (the host answers: not down, whatever an earlier refusal said)
+                    clear_down_lookup(&lookup);
                     let v: Value = resp.body_mut().read_json().context("reading getScope response")?;
                     if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
                         let msg = errs[0]["message"].as_str().unwrap_or("unknown error");
@@ -777,7 +779,7 @@ impl Remote {
         // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
         // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
         if network_error(&e) {
-            let down = DownLookup { cause: e.to_string(), connect: connect_failure(&e) };
+            let down = DownLookup { cause: e.to_string(), connect: connect_failure(&e), since: std::time::Instant::now() };
             // (refused outright: the other scopes' lookups in this command fail at once)
             if refused_outright(&e) {
                 DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(lookup.clone(), down.clone());
@@ -1574,7 +1576,8 @@ fn refused_outright(e: &ureq::Error) -> bool {
 
 /// bit.cloud lookup hosts (`lookup:<host>`) that refused a connection in this process, with how: a scope lookup
 /// through one fails at once - an offline or firewalled machine pays one refused connection per command, not three
-/// tries per scope.
+/// tries per scope. For [`DOWN_LOOKUP_TTL`] only: a long-running process (`start`, an IDE's) tries the host again
+/// after it, as after a laptop's sleep or a VPN reconnect; an answer from the host clears it at once.
 static DOWN_LOOKUPS: Mutex<Option<HashMap<String, DownLookup>>> = Mutex::new(None);
 
 #[derive(Clone)]
@@ -1583,7 +1586,12 @@ struct DownLookup {
     cause: String,
     /// connecting failed (no DNS, no route, refused), as opposed to a refusal by the machine (not permitted)
     connect: bool,
+    /// when the connection was refused
+    since: std::time::Instant,
 }
+
+/// How long a refused lookup host counts as down: a one-shot command's lookups all fall inside it.
+const DOWN_LOOKUP_TTL: Duration = Duration::from_secs(45);
 
 impl DownLookup {
     /// The error a lookup of `scope` through the down host fails with: the same as the refused one's.
@@ -1598,8 +1606,24 @@ impl DownLookup {
     }
 }
 
+/// The lookup host's refusal, while it still counts (an expired one is dropped: the host is tried again).
 fn down_lookup(lookup: &str) -> Option<DownLookup> {
-    DOWN_LOOKUPS.lock().unwrap().as_ref().and_then(|d| d.get(lookup).cloned())
+    let mut g = DOWN_LOOKUPS.lock().unwrap();
+    let d = g.as_mut()?;
+    match d.get(lookup) {
+        Some(down) if down.since.elapsed() < DOWN_LOOKUP_TTL => Some(down.clone()),
+        Some(_) => {
+            d.remove(lookup);
+            None
+        }
+        None => None,
+    }
+}
+
+fn clear_down_lookup(lookup: &str) {
+    if let Some(d) = DOWN_LOOKUPS.lock().unwrap().as_mut() {
+        d.remove(lookup);
+    }
 }
 
 /// The host part of a URL (`https://host:port/path` → `host:port`).
@@ -1902,6 +1926,43 @@ mod push_retry_tests {
         assert!(is_unreachable(&second), "{second:#}");
         assert_eq!(r.unreachable_host("org.two", &second).as_deref(), Some(lookup.as_str()));
         assert!(format!("{second:#}").contains("resolving scope \"org.two\": couldn't reach bit.cloud"), "{second:#}");
+    }
+
+    /// A refused lookup host counts as down for a while only: a long-running process tries it again after that, and
+    /// an answer from it clears the mark at once.
+    #[test]
+    fn a_down_lookup_host_is_tried_again_after_a_while_or_once_it_answers() {
+        let mark = |host: &str, ago: Duration| {
+            let down = DownLookup { cause: "io: Connection refused".into(), connect: true, since: std::time::Instant::now() - ago };
+            DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(host.into(), down);
+        };
+        mark("lookup:recent.test", Duration::from_secs(1));
+        assert!(down_lookup("lookup:recent.test").is_some());
+        mark("lookup:stale.test", DOWN_LOOKUP_TTL + Duration::from_secs(1));
+        assert!(down_lookup("lookup:stale.test").is_none(), "an expired mark still counts");
+        assert!(DOWN_LOOKUPS.lock().unwrap().as_ref().unwrap().get("lookup:stale.test").is_none(), "an expired mark stays");
+        clear_down_lookup("lookup:recent.test");
+        assert!(down_lookup("lookup:recent.test").is_none());
+        // a host answering a lookup clears its mark: an HTTP server standing in for bit.cloud's lookup (its answer an
+        // error, so no scope URL is cached on disk)
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let lookup = format!("lookup:127.0.0.1:{port}");
+        mark(&lookup, Duration::from_secs(1));
+        let e = remote_at(format!("http://127.0.0.1:{port}")).scope_url("org.any").unwrap_err();
+        assert!(format!("{e:#}").contains("couldn't reach bit.cloud"), "a down host was asked: {e:#}");
+        let t = std::thread::spawn(move || {
+            let body = r#"{"errors":[{"message":"no such scope"}]}"#;
+            let (mut s, _) = server.accept().unwrap();
+            answer(&mut s, &format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()));
+        });
+        mark(&lookup, DOWN_LOOKUP_TTL + Duration::from_secs(1));
+        let e = remote_at(format!("http://127.0.0.1:{port}")).scope_url("org.any").unwrap_err();
+        assert!(format!("{e:#}").contains("no such scope"), "the host wasn't asked again: {e:#}");
+        t.join().unwrap();
+        mark(&lookup, Duration::ZERO);
+        clear_down_lookup(&lookup);
+        assert!(down_lookup(&lookup).is_none());
     }
 
     /// A timeout isn't a refusal: it may be one dropped packet, and is retried.
