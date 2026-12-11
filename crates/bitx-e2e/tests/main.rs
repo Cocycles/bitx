@@ -27,6 +27,7 @@ mod bare_scope;
 mod binary_files_checkout_legacy;
 mod binary_files_legacy;
 mod bit_checkout_on_lanes_legacy;
+mod bit_cloud_off;
 mod bit_ignore_legacy;
 mod bit_import_on_lanes_legacy;
 mod bitmap_deleted_legacy;
