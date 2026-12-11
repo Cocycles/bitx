@@ -59,10 +59,6 @@ pub fn init(dir: Option<PathBuf>, mut opts: InitOptions, agent_flags: crate::age
     crate::agents_view::after_init(&ws.root, created, &agents)
 }
 
-pub fn import(ids: Vec<String>, path: Option<String>, objects: bool, include_deprecated: bool, owner: bool, skip_install: bool) -> Result<()> {
-    import_with(ids, path, objects, include_deprecated, owner, skip_install, false)
-}
-
 /// `override_local`: write over local changes (legacy's --override).
 /// The objects of `ids` from their remotes, nothing printed and nothing written to the workspace: a best-effort fetch
 /// (the caller decides what a failure means).
@@ -1628,7 +1624,6 @@ pub fn lane_create(name: &str, scope: Option<&str>, alias: Option<&str>) -> Resu
 /// `bitx test`'s legacy flags beyond the patterns.
 #[derive(Default)]
 pub struct TestOptions {
-    pub json: bool,
     /// only the final headline (with --json: the summary object)
     pub summary: bool,
     /// only the components on this env (legacy --env)
