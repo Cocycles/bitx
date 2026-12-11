@@ -757,7 +757,7 @@ impl Downloader {
         // dist.tarball says where, whatever its host (credentials go only where they're configured for: see
         // `auth_header`). Not when the registry's host is cut off: its packument wouldn't come either
         let first = match first {
-            Err(e) if !integrity_failed(&e) && regs.host_cut_off(&registry).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
+            Err(e) if !integrity_failed(&e) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
                 Some(alt) => {
                     regs.remember_tarball(name, version, &alt);
                     let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
