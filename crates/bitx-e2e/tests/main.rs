@@ -148,6 +148,7 @@ mod install_component_dependency_versions;
 mod install_core_aspects;
 mod install_declared_range;
 mod install_dependency_links;
+mod install_dist_tarball;
 mod install_global_virtual_store;
 mod install_graph_integrity;
 mod install_head_refresh;

@@ -50,6 +50,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
+  instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
+  or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
+  failed request plus a metadata request for every package, and failed when `dist.tarball` was on another host. It
+  now makes one tarball request per package. A version bit.lock or a dependency graph records only by integrity tries
+  the standard path first, then the packument's `dist.tarball` on any failure (not just a 404, and whatever its host).
+  bit.lock (and pnpm-lock.yaml in pnpm mode) records tarball URLs that aren't at the standard path, as pnpm does.
+  Credentials go only to a URL configured for them or on the registry's own scheme, host and port, never to another
+  host. A registry configured with `user:pass@` in its URL sends them as its Basic credential to its own scheme, host
+  and port, also for tarball URLs its packuments give without them. A recorded tarball URL the registry no longer
+  serves is rewritten in bit.lock once the packument's one works.
+- The bit.cloud token could go to another host. It was sent to any URL that merely started with Bit's registry
+  address: `https://node-registry.bit.cloud.example.com/…`, `https://node-registry.bit.cloud@example.com/…`, or
+  another port. Such a URL can come from a package's metadata, a bit.lock, or a dependency graph. The token now goes
+  only to Bit's registry's exact scheme, host and port, at or under its path. A URL with userinfo or a backslash gets
+  no credentials at all, and the npm credentials for a registry's own host go only to its own scheme and port.
 - A snap no longer asks a workspace env again only because the env was snapped since. Its answer was kept by the
   version in the env's installed package.json, which every snap of the env rewrites, so each snap re-asked an env
   snapped as a dependent (~6.5 s of a 12.5 s snap of 122 components). It's now kept by what the probe loads: the
@@ -139,6 +155,7 @@ version this file doesn't describe, and the section becomes the GitHub release's
   set to a company's registry (an Artifactory) is never refused, and it stays the default npm registry with the
   setting off, as legacy has it (bitx used npm's default registry instead). A loopback stand-in still answers, and
   components a command needs from a scope (an env to import, a remote to export to) are still fetched.
+
 - `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
   takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
   direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own

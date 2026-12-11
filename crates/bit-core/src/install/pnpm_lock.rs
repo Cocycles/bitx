@@ -132,6 +132,10 @@ fn graph(plan: &Plan) -> Graph {
     let meta = |id: &str, integrity: Option<&str>, entry: Option<&Value>, has_bin: bool| -> Value {
         // (in pnpm's key order)
         let mut m = json!({ "resolution": remote_resolution(id, integrity) });
+        // (a registry tarball not at the standard path: where it is, as pnpm records it)
+        if let Some(t) = entry.and_then(|e| e["tarball"].as_str()).filter(|_| m["resolution"]["tarball"].is_null()) {
+            m["resolution"]["tarball"] = t.into();
+        }
         // (a key that isn't `name@version` says its version: a tarball's, a repository's)
         if let Some(v) = entry.and_then(|e| e["version"].as_str()) {
             m["version"] = v.into();
@@ -842,6 +846,9 @@ pub fn read_packages(root: &Path) -> Option<Value> {
             None => snapshot_deps(&snap),
         };
         let mut e = json!({ "integrity": meta["resolution"]["integrity"], "deps": deps, "hasBin": meta["hasBin"].as_bool().unwrap_or(false) });
+        if let Some(t) = meta["resolution"]["tarball"].as_str().filter(|_| parse_node_id(&id).is_some_and(|(_, v)| !super::remote::is_remote_version(&v))) {
+            e["tarball"] = t.into();
+        }
         if !unknown_peers.contains(id.as_str()) {
             e["peers"] = meta["peerDependencies"].as_object().map(|m| Value::Object(m.clone())).unwrap_or_else(|| json!({}));
             let optional: Vec<&String> = meta["peerDependenciesMeta"].as_object().into_iter().flatten().filter(|(_, m)| m["optional"].as_bool() == Some(true)).map(|(n, _)| n).collect();

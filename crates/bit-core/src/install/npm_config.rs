@@ -218,13 +218,32 @@ impl NpmConfig {
     /// The credentials npm sends with a request to `url`: those of the longest `//host/path` prefix of it that has
     /// any (npm-registry-fetch's `regKeyFromURI`), else - a request to the host of `registry`, a tarball an
     /// Artifactory serves somewhere else on its host - the registry's.
+    /// A URL that could name another host than it seems to (userinfo, a backslash: `https://registry@evil.com/`,
+    /// `https://evil.com\@registry/`) gets none, unless its authority is exactly the registry's own (a registry
+    /// configured with `user:pass@` in its URL); the registry's own credentials go only to the same scheme, host and
+    /// port.
     pub fn credential_for(&self, url: &str, registry: Option<&str>) -> Option<Credential> {
+        let own_authority = registry.is_some_and(|r| authority(r).is_some() && authority(r) == authority(url));
+        if !own_authority && credential_origin(url).is_none() {
+            return None;
+        }
         if let Some(c) = self.credential_by_prefix(url) {
             return Some(c);
         }
         let registry = registry?;
-        if registry != url && host_of(registry).is_some() && host_of(registry) == host_of(url) {
-            return self.credential_by_prefix(&format!("{}/", registry.trim_end_matches('/')));
+        // (a registry configured as `https://user:pass@host/`: compared, and its credentials looked up, without them)
+        let bare = without_userinfo(registry);
+        // (a URL that passed the check above: plain, or with exactly the registry's userinfo)
+        let own_origin = same_origin(&bare, &without_userinfo(url));
+        if registry != url && own_origin {
+            if let Some(c) = self.credential_by_prefix(&format!("{}/", bare.trim_end_matches('/'))) {
+                return Some(c);
+            }
+        }
+        // its `user:pass@` is the registry's Basic credential, for its own scheme, host and port (pnpm's auth header
+        // reads it off the URL; a tarball the registry's packument names on its host carries none)
+        if own_origin {
+            return userinfo_basic(registry).map(Credential::Basic);
         }
         None
     }
@@ -327,6 +346,86 @@ pub fn split_url(url: &str) -> Option<(&str, String, String)> {
     let path = after.split(['?', '#']).next().unwrap_or("");
     let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
     (!host.is_empty()).then_some((scheme, host, path))
+}
+
+/// `url` without the `user:pass@` of its authority.
+pub fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{}", &rest[end..]),
+        None => url.to_string(),
+    }
+}
+
+/// The base64 `user:password` of a URL's userinfo (percent-decoded, as a URL parser gives them), when it has one.
+fn userinfo_basic(url: &str) -> Option<String> {
+    let a = authority(url)?;
+    let (info, _) = a.rsplit_once('@')?;
+    let (user, pass) = info.split_once(':').unwrap_or((info, ""));
+    let decode = |v: &str| -> String {
+        let b = v.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(x) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                    out.push(x);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    (!user.is_empty() || !pass.is_empty()).then(|| base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", decode(user), decode(pass))))
+}
+
+/// A URL's raw authority (`user:pass@host:port` as written), when it has one.
+fn authority(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&rest[..end]).filter(|a| !a.is_empty())
+}
+
+/// A URL's scheme (lowercase) and `host[:port]` (as [`split_url`]), for deciding where credentials may go: None for
+/// anything but plain `http(s)://host[:port]` - userinfo (`https://registry@evil.com/` is evil.com's), a backslash
+/// (`https://evil.com\@registry/`: a URL parser that reads it as `/` asks evil.com), whitespace or control
+/// characters anywhere, or an empty host.
+pub fn credential_origin(url: &str) -> Option<(String, String)> {
+    if url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, _) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let a = authority(url)?;
+    if a.contains('@') || a.starts_with(':') || a.ends_with(':') {
+        return None;
+    }
+    let (_, host, _) = split_url(url)?;
+    Some((scheme, host))
+}
+
+/// Same scheme, host and port (default ports as their scheme's), each a plain URL ([`credential_origin`]).
+pub fn same_origin(a: &str, b: &str) -> bool {
+    matches!((credential_origin(a), credential_origin(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// `url` is at or under `base` (a registry, a server's URL): the same origin ([`same_origin`]), and its path `base`'s
+/// path or below it at a `/` boundary (`/npm` holds `/npm` and `/npm/x`, not `/npm-evil`).
+pub fn under(url: &str, base: &str) -> bool {
+    if !same_origin(url, base) {
+        return false;
+    }
+    let path = |u: &str| split_url(u).map(|(_, _, p)| p).unwrap_or_default();
+    let (p, b) = (path(url), path(base));
+    let b = b.trim_end_matches('/');
+    b.is_empty() || p == b || p.starts_with(&format!("{b}/"))
 }
 
 /// A URL's `host[:port]` (as [`split_url`]).

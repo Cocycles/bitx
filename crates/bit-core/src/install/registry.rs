@@ -77,6 +77,12 @@ pub struct Registries {
     bit_token: Option<String>,
     /// the file remotes' components as packages: asked before any registry
     scopes: super::scope_registry::ScopePackages,
+    /// `name@version` → where its tarball is: the packument's `dist.tarball` (read while resolving, or recorded in a
+    /// dependency graph's or bit.lock's `resolution`), downloaded from as pnpm does (see `Registries::tarball_for`)
+    tarballs: std::sync::Mutex<HashMap<String, String>>,
+    /// `name@version`s whose tarball wasn't where it was looked for, and came from the packument's dist.tarball
+    /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
+    moved: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// Whether a default registry is npm's, the one legacy replaces with Bit's: registry.npmjs.org (legacy compares with
@@ -133,6 +139,8 @@ impl Registries {
             gate_freed: Default::default(),
             bit_token,
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
+            tarballs: Default::default(),
+            moved: Default::default(),
         }
     }
 
@@ -305,8 +313,10 @@ impl Registries {
         if let Some(c) = self.npm.credential_for(url, Some(registry)) {
             return Some(c.header());
         }
+        // (the same scheme, host and port as Bit's registry, at or under its path, for the registry and the URL
+        // alike: never `node-registry.bit.cloud.evil.com`, `node-registry.bit.cloud@evil.com` or another port)
         let bit = [bit_registry(), BIT_REGISTRY.to_string()];
-        if bit.iter().any(|b| registry.starts_with(b.as_str()) && url.starts_with(b.as_str())) {
+        if bit.iter().any(|b| super::npm_config::under(registry, b) && super::npm_config::under(url, b)) {
             return self.bit_token.as_ref().map(|t| format!("Bearer {t}"));
         }
         None
@@ -317,6 +327,66 @@ impl Registries {
         let unscoped = name.rsplit('/').next().unwrap_or(name);
         format!("{}/{name}/-/{unscoped}-{version}.tgz", self.registry_for(name))
     }
+
+    /// Remember where `name@version`'s tarball is: a packument's `dist.tarball`, or a `resolution.tarball` a graph or
+    /// bit.lock recorded - relative to the package's registry when it's relative (pnpm's `new URL(tarball, registry)`).
+    pub fn remember_tarball(&self, name: &str, version: &str, tarball: &str) {
+        let Some(url) = resolve_url(tarball, &self.registry_for(name)) else { return };
+        self.tarballs.lock().unwrap().insert(format!("{name}@{version}"), url);
+    }
+
+    /// Where `name@version`'s tarball is downloaded from: the `dist.tarball` known for it (`remember_tarball`),
+    /// whatever its host, else the registry's standard path (`tarball_url`) - pnpm's choice, a resolution from the
+    /// packument downloading exactly its `dist.tarball`, a lockfile entry without one the standard path.
+    pub fn tarball_for(&self, name: &str, version: &str) -> (String, bool) {
+        match self.tarballs.lock().unwrap().get(&format!("{name}@{version}")) {
+            Some(u) => (u.clone(), true),
+            None => (self.tarball_url(name, version), false),
+        }
+    }
+
+    /// Whether `name@version`'s tarball came from somewhere else than first tried this install (a recorded URL, or
+    /// the standard path, that didn't serve it): its lockfile entry says where it is now.
+    pub fn tarball_moved(&self, name: &str, version: &str) -> bool {
+        self.moved.lock().unwrap().contains(&format!("{name}@{version}"))
+    }
+
+    /// The tarball URL known for `name@version` to record in a lockfile entry: only one the registry's standard path
+    /// isn't (pnpm's `toLockfileResolution`: compared without the protocol, `%2f` as `/`), so bit.lock stays as it
+    /// was for every registry that serves the standard path.
+    pub fn tarball_to_record(&self, name: &str, version: &str) -> Option<String> {
+        let (url, known) = self.tarball_for(name, version);
+        // (without the protocol, and without a registry's `user:pass@`: the packument's URLs carry none)
+        let bare = |u: &str| super::npm_config::without_userinfo(u).replace("%2f", "/").replace("%2F", "/").split_once("://").map(|(_, r)| r.to_string()).unwrap_or_default();
+        (known && bare(&url) != bare(&self.tarball_url(name, version))).then_some(url)
+    }
+}
+
+/// `url` resolved against `base` (a registry, no trailing slash), as `new URL(url, base + "/")` does for the forms a
+/// registry or lockfile gives: absolute, scheme-relative (`//host/…`), root-relative (`/…`), or relative to `base`.
+fn resolve_url(url: &str, base: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = base.split_once("://")?;
+    if let Some((their, after)) = url.split_once("://") {
+        // the registry's own host under the other scheme (a registry behind a TLS-terminating proxy that describes
+        // itself as `http://`): the registry's scheme - its credentials never go out over plain HTTP, and the
+        // port the registry listens on answers the registry's protocol
+        if !their.eq_ignore_ascii_case(scheme) && super::npm_config::host_of(url).is_some() && super::npm_config::host_of(url) == super::npm_config::host_of(base) {
+            return Some(format!("{scheme}://{after}"));
+        }
+        return Some(url.to_string());
+    }
+    if let Some(r) = url.strip_prefix("//") {
+        return Some(format!("{scheme}://{r}"));
+    }
+    let origin = &rest[..rest.find('/').unwrap_or(rest.len())];
+    Some(match url.strip_prefix('/') {
+        Some(path) => format!("{scheme}://{origin}/{path}"),
+        None => format!("{}/{url}", base.trim_end_matches('/')),
+    })
 }
 
 /// A host's requests in flight, and its limit once it rate-limited this install (see `Registries::host_turn`).
@@ -656,7 +726,9 @@ impl Downloader {
         }
         let registry = regs.registry_for(name);
         let integrity_failed = |e: &anyhow::Error| format!("{e:#}").contains("integrity check failed");
-        let first = match self.fetch_from(regs, store, &registry, &regs.tarball_url(name, version), integrity) {
+        // the packument's dist.tarball when known (pnpm downloads exactly that), else the registry's standard path
+        let (url, _) = regs.tarball_for(name, version);
+        let first = match self.fetch_from(regs, store, &registry, &url, integrity) {
             // the same version can be a different tarball on a scoped registry than on npm (bit.cloud
             // repacks @teambit packages published to npm too); the recorded integrity says which one: npm's - through
             // the default registry configured (an Artifactory proxying npm), never npm itself past it
@@ -679,13 +751,24 @@ impl Downloader {
             }
             r => r,
         };
-        // a tarball not at the conventional name: the registry keeps a version's key normalized but its file as
-        // published (esprima-fb's `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) -
-        // the packument's dist.tarball says where, on the same registry
-        let not_found = |e: &anyhow::Error| format!("{e:#}").contains("HTTP 404");
+        // a tarball not where it was looked for (the standard path, for a version only an integrity was recorded
+        // for): a registry that lays tarballs out its own way (an Artifactory's `-/@scope/name-1.0.0.tgz`, another
+        // path prefix or host), or keeps a version's key normalized but its file as published (esprima-fb's
+        // `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) - the packument's
+        // dist.tarball says where, whatever its host (credentials go only where they're configured for: see
+        // `auth_header`). Not when the registry's host is cut off, or didn't answer: its packument wouldn't come either
         let first = match first {
-            Err(e) if not_found(&e) => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != regs.tarball_url(name, version)) {
-                Some(url) => self.fetch_from(regs, store, &registry, &url, integrity).map_err(|t| anyhow!("{e:#}; {url}: {t:#}")),
+            // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
+            // it again only adds to what a resetting registry is sent)
+            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
+                Some(alt) => {
+                    regs.remember_tarball(name, version, &alt);
+                    let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
+                    if r.is_ok() {
+                        regs.moved.lock().unwrap().insert(format!("{name}@{version}"));
+                    }
+                    r
+                }
                 None => Err(e),
             },
             r => r,
@@ -706,7 +789,7 @@ impl Downloader {
                     ));
                 }
                 let n = self
-                    .fetch_from(regs, store, &registry, &regs.tarball_url(name, version), &published)
+                    .fetch_from(regs, store, &registry, &regs.tarball_for(name, version).0, &published)
                     .map_err(|r| anyhow!("{e:#}; against the registry's integrity: {r:#}"))?;
                 Ok((n, Some(published)))
             }
@@ -714,16 +797,21 @@ impl Downloader {
         }
     }
 
-/// A version's `dist.tarball` from its packument, when it's on `registry` itself (never another host: the token
-    /// sent is that registry's)
+    /// A version's `dist.tarball` from its packument (resolved against the registry when relative), on any host
     fn dist_tarball(&self, regs: &Registries, registry: &str, name: &str, version: &str) -> Option<String> {
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
-        let v = self.get_json(regs, registry, &url).ok()?;
-        v["versions"][version]["dist"]["tarball"].as_str().filter(|t| t.starts_with(registry)).map(String::from)
+        let v = self.get_json_deadline(regs, registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8").ok()?;
+        resolve_url(v["versions"][version]["dist"]["tarball"].as_str()?, registry)
     }
 
     fn fetch_from(&self, regs: &Registries, store: &Store, registry: &str, url: &str, integrity: &str) -> Result<usize> {
         let bytes = self.get_bytes(regs, registry, url)?;
+        // a login page, a proxy's error page served with 200: not a tarball (every registry's is gzipped), so not an
+        // integrity mismatch either - the packument's dist.tarball is asked for instead
+        if !bytes.starts_with(&[0x1f, 0x8b]) {
+            let head: String = String::from_utf8_lossy(&bytes[..bytes.len().min(40)]).chars().filter(|c| !c.is_control()).collect();
+            bail!("{url}: the response isn't a tarball ({} bytes, starting {head:?})", bytes.len());
+        }
         // the caller names the package
         verify(&bytes, integrity)?;
         extract(&bytes, &store.path_for(integrity)?)?;
@@ -908,6 +996,9 @@ impl Downloader {
         let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
         let v = self.get_json(regs, &registry, &url).with_context(|| format!("fetching metadata of {name}"))?;
         let dist = &v["versions"][version]["dist"];
+        if let Some(t) = dist["tarball"].as_str() {
+            regs.remember_tarball(name, version, t);
+        }
         dist["integrity"]
             .as_str()
             .map(String::from)
@@ -1190,8 +1281,114 @@ mod retry_tests {
             gate_freed: Default::default(),
             bit_token: Some("test-token".into()),
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
+            tarballs: Default::default(),
+            moved: Default::default(),
         };
         (regs, dir)
+    }
+
+    /// pnpm's `new URL(tarball, registry)` for recorded tarballs
+    #[test]
+    fn tarball_urls_resolve_against_the_registry() {
+        let base = "https://art.example.com/api/npm/npm";
+        assert_eq!(resolve_url("https://cdn.example.com/a.tgz", base).as_deref(), Some("https://cdn.example.com/a.tgz"));
+        assert_eq!(resolve_url("//cdn.example.com/a.tgz", base).as_deref(), Some("https://cdn.example.com/a.tgz"));
+        assert_eq!(resolve_url("/files/a.tgz", base).as_deref(), Some("https://art.example.com/files/a.tgz"));
+        assert_eq!(resolve_url("a/-/a-1.0.0.tgz", base).as_deref(), Some("https://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz"));
+        assert_eq!(resolve_url(" ", base), None);
+        // (the registry's host as http: the registry's https; another host keeps its own scheme)
+        assert_eq!(resolve_url("http://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz", base).as_deref(), Some("https://art.example.com/api/npm/npm/a/-/a-1.0.0.tgz"));
+        assert_eq!(resolve_url("http://cdn.example.com/a.tgz", base).as_deref(), Some("http://cdn.example.com/a.tgz"));
+    }
+
+    /// The packument's dist.tarball is where a download goes; only a non-standard one is recorded (pnpm's rule:
+    /// compared without the protocol, `%2f` as `/`)
+    #[test]
+    fn known_tarballs_win_and_only_non_standard_ones_are_recorded() {
+        let (regs, dir) = regs_with("https://art.example.com/npm", false, &[]);
+        assert_eq!(regs.tarball_for("@s/p", "1.0.0"), ("https://art.example.com/npm/@s/p/-/p-1.0.0.tgz".to_string(), false));
+        regs.remember_tarball("@s/p", "1.0.0", "http://art.example.com/npm/@s%2fp/-/p-1.0.0.tgz");
+        assert_eq!(regs.tarball_for("@s/p", "1.0.0").0, "https://art.example.com/npm/@s%2fp/-/p-1.0.0.tgz");
+        assert_eq!(regs.tarball_to_record("@s/p", "1.0.0"), None);
+        regs.remember_tarball("@s/p", "1.0.0", "https://art.example.com/npm/-/@s/p-1.0.0.tgz");
+        assert_eq!(regs.tarball_to_record("@s/p", "1.0.0").as_deref(), Some("https://art.example.com/npm/-/@s/p-1.0.0.tgz"));
+        assert_eq!(regs.tarball_to_record("q", "1.0.0"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Credentials only where configured for, or on the registry's own host: never to a tarball's other host
+    #[test]
+    fn a_registry_token_never_goes_to_another_host() {
+        let (mut regs, dir) = regs_with("https://art.example.com/npm", false, &[]);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join(".npmrc"), "//art.example.com/npm/:_authToken=secret\n").unwrap();
+        let sys = super::super::npm_config::Inputs { env: vec![], home: dir.join("home"), cwd: ws.clone(), node: None, npm: None, windows: false, macos: false };
+        regs.npm = super::super::npm_config::NpmConfig::from_inputs(&ws, &sys);
+        let reg = "https://art.example.com/npm";
+        assert_eq!(regs.auth_header("https://art.example.com/npm/-/@s/p-1.0.0.tgz", reg).as_deref(), Some("Bearer secret"));
+        assert_eq!(regs.auth_header("https://art.example.com/files/p-1.0.0.tgz", reg).as_deref(), Some("Bearer secret"));
+        assert_eq!(regs.auth_header("https://cdn.example.com/npm/p-1.0.0.tgz", reg), None);
+        assert_eq!(regs.auth_header("https://art.example.com:8443/npm/p-1.0.0.tgz", reg), None);
+        // hostile shapes: a suffix host, userinfo, a backslash, the other scheme on the registry's host
+        for url in [
+            "https://art.example.com.evil.com/npm/p-1.0.0.tgz",
+            "https://art.example.com@evil.com/npm/p-1.0.0.tgz",
+            "https://art.example.com:443@evil.com/npm/p-1.0.0.tgz",
+            "https://evil.com\\@art.example.com/npm/p-1.0.0.tgz",
+            "http://art.example.com/files/p-1.0.0.tgz",
+        ] {
+            assert_eq!(regs.auth_header(url, reg), None, "{url}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A registry configured with `user:pass@` in its URL: that's its Basic credential, sent to its own scheme, host
+    /// and port also where the packument's URLs carry none; never elsewhere, and a URL with other userinfo gets none.
+    /// The standard path it compares tarballs against has no userinfo either, so nothing is recorded.
+    #[test]
+    fn a_registry_url_with_userinfo_is_its_basic_credential() {
+        let (regs, dir) = regs_with("http://user:p%40ss@reg.test/npm", false, &[]);
+        let reg = "http://user:p%40ss@reg.test/npm";
+        let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("user:p@ss"));
+        assert_eq!(regs.auth_header("http://reg.test/npm/sa/-/sa-1.0.0.tgz", reg), Some(basic.clone()));
+        assert_eq!(regs.auth_header("http://reg.test/files/sa-1.0.0.tgz", reg), Some(basic.clone()));
+        assert_eq!(regs.auth_header(&format!("{reg}/sa"), reg), Some(basic));
+        for url in ["http://cdn.test/sa-1.0.0.tgz", "http://reg.test:8080/npm/sa-1.0.0.tgz", "https://reg.test/npm/sa-1.0.0.tgz", "http://other:x@reg.test/npm/sa-1.0.0.tgz", "http://reg.test@evil.test/npm/sa-1.0.0.tgz"] {
+            assert_eq!(regs.auth_header(url, reg), None, "{url}");
+        }
+        regs.remember_tarball("sa", "1.0.0", "http://reg.test/npm/sa/-/sa-1.0.0.tgz");
+        assert_eq!(regs.tarball_to_record("sa", "1.0.0"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The bit.cloud token: Bit's registry's scheme, host, port and path only - never a lookalike
+    #[test]
+    fn the_bit_token_never_goes_to_a_lookalike() {
+        let (regs, dir) = regs_with("http://127.0.0.1:4731", true, &[]);
+        let bit = bit_registry();
+        assert!(regs.auth_header(&format!("{bit}/react/-/react-1.0.0.tgz"), &bit).is_some());
+        let (scheme, host) = bit.split_once("://").map(|(s, h)| (s.to_string(), h.to_string())).unwrap();
+        let other_scheme = if scheme == "https" { "http" } else { "https" };
+        for url in [
+            format!("{bit}.evil.com/x.tgz"),
+            format!("{bit}@evil.com/x.tgz"),
+            format!("{bit}0/x.tgz"),
+            format!("{bit}:8443/x.tgz"),
+            format!("{bit}-evil/x.tgz"),
+            format!("{other_scheme}://{host}/x.tgz"),
+            format!("{scheme}://evil.com\\@{host}/x.tgz"),
+        ] {
+            assert_eq!(regs.auth_header(&url, &bit), None, "{url}");
+            // (as its own registry, a URL's own `user:pass@` is all it may get - what it carries anyway - never the token)
+            assert!(regs.auth_header(&url, &url).is_none_or(|h| !h.contains("test-token")), "{url} as its own registry");
+        }
+        // a stand-in on a port: one port is not another that starts with it
+        assert!(!super::super::npm_config::under("http://127.0.0.1:47310/x", "http://127.0.0.1:4731"));
+        assert!(super::super::npm_config::under("http://127.0.0.1:4731/x", "http://127.0.0.1:4731"));
+        assert!(!super::super::npm_config::under("http://127.0.0.1:4731/npm-evil/x", "http://127.0.0.1:4731/npm"));
+        assert!(super::super::npm_config::under("http://127.0.0.1:4731/npm/x", "http://127.0.0.1:4731/npm/"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Bit's registry as the default (proxying npm): every package's metadata and tarball from it, a Bit

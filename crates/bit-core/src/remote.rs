@@ -695,7 +695,10 @@ impl Remote {
     /// (`url`: the POST's, for the request signature that binds the token to this machine - device.rs)
     fn with_common_headers<T>(&self, mut req: ureq::RequestBuilder<T>, url: &str, verb: &str) -> ureq::RequestBuilder<T> {
         // the bit.cloud token goes to bit.cloud, never to a scope server the workspace names
-        let to_scope_server = self.http_remotes.values().any(|r| url.starts_with(r.as_str()));
+        // (a URL at or under one, compared by scheme, host, port and path - and anything that isn't a plain URL, with
+        // userinfo or a backslash, counts as one: it gets no token either)
+        let to_scope_server = crate::install::npm_config::credential_origin(url).is_none()
+            || self.http_remotes.values().any(|r| crate::install::npm_config::under(url, r) || url.starts_with(r.as_str()));
         if let Some(t) = self.token.as_ref().filter(|_| !to_scope_server) {
             req = crate::device::authorize(req, "POST", url, t);
         }
