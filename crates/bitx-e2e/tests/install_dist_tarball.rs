@@ -6,7 +6,7 @@
 //!
 //! Offline: the registries are small servers on 127.0.0.1 written here, each recording the requests it gets.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::collections::HashMap;
