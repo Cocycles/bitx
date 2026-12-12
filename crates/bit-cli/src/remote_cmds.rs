@@ -2150,7 +2150,7 @@ pub(crate) fn build_new_versions(ws: &Workspace, st: &Style, snapped: &[bit_core
             Ok(_) => "the new versions were reset: nothing was created".to_string(),
             Err(e) => format!("resetting the new versions failed ({e:#}): {BIT} reset them"),
         };
-        anyhow::bail!("{}\n\n{undone}\n\nthe tasks' full output: {}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::output_log().display());
+        anyhow::bail!("{}\n\n{undone}\n\n{}", bit_core::local_build::condense_for_terminal(&msg), bit_core::build_pipeline::show_output_log());
     }
     Ok(!r.built.is_empty())
 }
@@ -2967,7 +2967,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             if let Some((task, env)) = &threw.task {
                 println!("   {} {task}  {}", st.red("✗"), st.dim(&format!("{}threw: the pipeline stopped", env.as_deref().map(|e| format!("{e} · ")).unwrap_or_default())));
             }
-            println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
+            println!(" {}", st.dim(&bit_core::build_pipeline::show_output_log()));
         }
         let report = report?;
         let compact = !bit_core::build_pipeline::full_build_output();
@@ -3002,11 +3002,11 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             let msg = bit_core::ci_format::workspace_paths(&ws, &report.tasks, &msg);
             if compact {
                 println!("\n {}", st.dim("details:"));
-                println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
+                println!(" {}", st.dim(&bit_core::build_pipeline::show_output_log()));
                 anyhow::bail!("{}", bit_core::local_build::condense_for_terminal(&msg));
             }
             println!(" {} {}", st.red("✖"), summary);
-            println!(" {}", st.dim(&format!("the tasks' full output: {}", bit_core::build_pipeline::output_log().display())));
+            println!(" {}", st.dim(&bit_core::build_pipeline::show_output_log()));
             anyhow::bail!("{}", bit_core::local_build::condense_for_terminal(&msg));
         }
         // (no core env components, no package built by its own script: the pipeline's summary is the build's)

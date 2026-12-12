@@ -130,6 +130,8 @@ struct Cloud {
     ripple: Arc<Mutex<Option<Ripple>>>,
     /// the remote scope directory change requests bind their lanes in (by hash), when set
     lanes: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// how many Ripple CI reads fail in transit from now on (every other one a dropped connection, else a 502)
+    fail_reads: Arc<Mutex<usize>>,
 }
 
 /// Ripple CI on the bit.cloud mock: the lane's one job, whose `getJob` answers walk through `phases` (the last one
@@ -138,6 +140,8 @@ struct Ripple {
     phases: Vec<&'static str>,
     polls: usize,
     log: Vec<&'static str>,
+    /// a remote scope directory whose lane `fix-cart` is archived when the job finishes (a merge run racing it)
+    archive: Option<std::path::PathBuf>,
 }
 
 const JOB_SLUG: &str = "job-1-slug";
@@ -169,6 +173,14 @@ fn ripple_answer(ripple: &Mutex<Option<Ripple>>, op: &str, vars: &Value) -> Opti
         "getJob" => {
             let p = phase(r, r.polls);
             r.polls += 1;
+            if let Some(dir) = r.archive.as_ref().filter(|_| p != "RUNNING") {
+                let file = dir.join("index.json");
+                let mut v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+                if let Some(lanes) = v["lanes"].as_array_mut() {
+                    lanes.retain(|l| l["id"]["name"] != "fix-cart");
+                }
+                fs::write(&file, v.to_string()).unwrap();
+            }
             json!({ "data": { "getJob": ripple_job(vars["jobId"].as_str().unwrap_or("job-1"), p, true) } })
         }
         "simulateLane" => json!({ "data": { op: ripple_job("sim-1", "RUNNING", false) } }),
@@ -242,7 +254,8 @@ impl Cloud {
         let crs = Arc::new(Mutex::new(Vec::new()));
         let ripple: Arc<Mutex<Option<Ripple>>> = Arc::new(Mutex::new(None));
         let lanes: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
-        let (rec, state, ripple_state, lanes_state) = (ops.clone(), crs.clone(), ripple.clone(), lanes.clone());
+        let fail_reads = Arc::new(Mutex::new(0usize));
+        let (rec, state, ripple_state, lanes_state, failing) = (ops.clone(), crs.clone(), ripple.clone(), lanes.clone(), fail_reads.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -279,12 +292,24 @@ impl Cloud {
                 let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let name = op_name(&body);
                 rec.lock().unwrap().push(Op { name: name.clone(), vars: body["variables"].clone(), auth });
+                if matches!(name.as_str(), "listJobs" | "getJob" | "getJobBySlug") {
+                    let mut left = failing.lock().unwrap();
+                    if *left > 0 {
+                        *left -= 1;
+                        if *left % 2 == 1 {
+                            drop(out);
+                        } else {
+                            let _ = write!(out, "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 11\r\nconnection: close\r\n\r\nbad gateway");
+                        }
+                        continue;
+                    }
+                }
                 let index = lanes_state.lock().unwrap().clone();
                 let resp = ripple_answer(&ripple_state, &name, &body["variables"]).unwrap_or_else(|| cloud_answer(&state, &name, &body["variables"], index.as_deref())).to_string();
                 let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
             }
         });
-        Cloud { url, ops, crs, ripple, lanes }
+        Cloud { url, ops, crs, ripple, lanes, fail_reads }
     }
 
     /// New change requests are bound to their lane's hash in the scope directory `dir`, as bit.cloud binds them.
@@ -294,7 +319,19 @@ impl Cloud {
 
     /// The lane's Ripple CI job from now on: its phases, poll by poll, and its build log.
     fn ripple(&self, phases: Vec<&'static str>, log: Vec<&'static str>) {
-        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log });
+        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log, archive: None });
+    }
+
+    /// The lane `fix-cart` is archived from the remote scope directory `dir` as the job finishes.
+    fn archive_on_finish(&self, dir: std::path::PathBuf) {
+        if let Some(r) = self.ripple.lock().unwrap().as_mut() {
+            r.archive = Some(dir);
+        }
+    }
+
+    /// The next `n` Ripple CI reads fail in transit.
+    fn fail_reads(&self, n: usize) {
+        *self.fail_reads.lock().unwrap() = n;
     }
 
     fn ops(&self) -> Vec<Op> {
@@ -2749,3 +2786,109 @@ fn the_release_pull_request_refuses_a_bitmap_workspace_and_the_default_branch() 
     let r = ci_run_with(&m, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr", &[("GITHUB_SHA", sha.as_str())]);
     assert!(!r.ok && r.out.contains("is a default branch"), "{}", r.out);
 }
+
+// ---------------------------------------------------------------- the release gate's Ripple CI waits
+
+/// A pull request that only deletes a component, waiting for Ripple CI: Ripple CI starts no job for a removed version,
+/// so none is waited for (nor an older one of the lane reported) - said, and the run passes at once.
+#[test]
+fn a_delete_only_pull_request_waits_for_no_ripple_job() {
+    let h = repo(true);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.bit("delete comp1 --silent");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "chore: comp1 deleted"]);
+    let cloud = Cloud::start();
+    // (the lane's latest job, were it asked for: running for ever)
+    cloud.ripple(vec!["RUNNING"], vec![]);
+    let gh = GitHubApi::start();
+    let started = std::time::Instant::now();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait --wait-timeout 20s");
+    assert!(r.ok, "{}", r.out);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited: {:?}\n{}", started.elapsed(), r.out);
+    assert!(r.out.contains("nothing for Ripple CI to build: the export only deletes components"), "{}", r.out);
+    assert!(!r.out.contains("waiting for Ripple CI"), "{}", r.out);
+    assert_eq!(cloud.count("listJobs") + cloud.count("getJob"), 0, "Ripple CI isn't asked:\n{}", r.out);
+    let body = gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert!(body.contains("🗑️ 1 deleted") && body.contains("➖ nothing for Ripple CI to build"), "{body}");
+    let check = gh.checks().last().cloned().unwrap();
+    assert_eq!((check["status"].as_str(), check["conclusion"].as_str()), (Some("completed"), Some("neutral")), "{check}");
+}
+
+/// Ripple CI reads failing in transit (a dropped connection, a 502) are asked again, waiting longer each time, and
+/// the wait goes on; failing for longer than the tries, the build is reported unchecked and the run still passes.
+#[test]
+fn a_ripple_ci_read_failing_in_transit_is_asked_again() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "RUNNING", "SUCCESS"], vec![]);
+    cloud.fail_reads(2);
+    let gh = GitHubApi::start();
+    let env = [("BITX_RIPPLE_RETRY_MS", "20")];
+    let args = "--no-verify --wait-interval 50ms --wait";
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), args, &env);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("Ripple CI success"), "{}", r.out);
+    assert_eq!(cloud.count("listJobs"), 3, "the lane's job asked for again:\n{}", r.out);
+    assert_eq!(gh.checks().last().unwrap()["conclusion"], "success");
+    // failing for good: unchecked (neutral), with why
+    change(&h, "more");
+    git(&h, &["commit", "-q", "-am", "fix: more"]);
+    cloud.ripple(vec!["RUNNING"], vec![]);
+    cloud.fail_reads(1000);
+    let before = cloud.count("listJobs");
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "synchronize", false, "Cart fix"))), args, &env);
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(cloud.count("listJobs") - before, 5, "tried 5 times:\n{}", r.out);
+    assert!(r.out.contains("couldn't find the Ripple CI job"), "{}", r.out);
+    assert_eq!(gh.checks().last().unwrap()["conclusion"], "neutral");
+}
+
+/// A pull request merged while Ripple CI builds its lane: the merge run archives the lane, so the build's sign fails
+/// on a lane that's gone. The build is superseded, not failed: the check is neutral, no component is blamed, and the
+/// run passes.
+#[test]
+fn a_build_whose_lane_the_merge_archived_is_superseded_not_failed() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    let gone = vec!["- running command \"sign\"...", "  import objects", "lane \"fix-cart\" was not found in scope \"ci-scope\"", "LaneNotFound: lane \"fix-cart\" was not found in scope \"ci-scope\""];
+    let gh = GitHubApi::start();
+    // "not found" while the lane is still on its scope (a passing glitch): the failure stands
+    cloud.ripple(vec!["RUNNING", "FAILURE"], gone.clone());
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok && r.out.contains("the Ripple CI build failed") && !r.out.contains("superseded"), "{}", r.out);
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+    assert_eq!(gh.checks().last().unwrap()["conclusion"], "failure");
+    // the merge run archives the lane while Ripple CI builds it: superseded
+    change(&h, "again");
+    git(&h, &["commit", "-q", "-am", "fix: again"]);
+    cloud.ripple(vec!["RUNNING", "FAILURE"], gone);
+    cloud.archive_on_finish(h.root.join(R));
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--wait");
+    assert!(r.ok, "a superseded build doesn't fail the run:\n{}", r.out);
+    assert!(r.out.contains("the lane's build was superseded") && !r.out.contains("the Ripple CI build failed"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "the lane wasn't archived:\n{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("⏹️ Ripple CI build superseded: the pull request was merged") && body.contains("| ⏹️ superseded |"), "{body}");
+    assert!(!body.contains("❌") && !body.contains("LaneNotFound"), "{body}");
+    let check = gh.checks().last().cloned().unwrap();
+    assert_eq!((check["status"].as_str(), check["conclusion"].as_str()), (Some("completed"), Some("neutral")), "{check}");
+    // a real failure next to it still fails
+    change(&h, "more");
+    git(&h, &["commit", "-q", "-am", "fix: more"]);
+    cloud.ripple(vec!["FAILURE"], vec!["lane \"other-lane\" was not found in scope \"ci-scope\""]);
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--wait");
+    assert!(!r.ok && r.out.contains("the Ripple CI build failed"), "{}", r.out);
+}
+
+/// A build that fails in CI: its output's last lines go to the job's log, not a pointer to a file on the runner
+/// that disappears with it.
+#[test]
+fn a_failed_build_in_ci_shows_its_output_not_a_runner_path() {
+    let h = built_branch(FAILING_SPEC);
+    let r = h.run("ci pr --build");
+    assert!(!r.ok, "a failing test fails the run:\n{}", r.out);
+    assert!(!r.out.contains("build-output.log"), "{}", r.out);
+    assert!(r.out.contains("the tasks' output") && r.out.contains("in the job's log above"), "{}", r.out);
+}
+
