@@ -51,15 +51,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 ### Fixed
 
 - An export that bit.cloud queues behind another export of the same scope ("busy with export …") no longer fails a
-  CI run at once and rolls it back:
+  CI run at once:
   - `bitx ci` sends it again, waiting longer each time, for up to 5 minutes (`BITX_CI_EXPORT_BUSY_WAIT`, in seconds).
     It passes as soon as bit.cloud takes the export, or shows (by the scope's heads) that it completed the queued one.
   - Still queued after that, the run fails and says which export holds the scope and since when. Its advice is for
-    CI: re-run the job in a few minutes. If that export has held the scope for over 15 minutes, bit.cloud's queue looks
-    stuck, and the advice is to ask bit.cloud support to release that export id, then re-run the job.
-  - The snaps or tags are kept, not rolled back, since bit.cloud completes the queued export with those versions.
-  - The pull request's comment no longer says "Lane … created" for a lane that isn't on bit.cloud: it says the
-    lane's export is queued (or, after another failure, that the run failed before its export).
+    CI: re-run the job once bit.cloud shows the queued versions (named) or the lane, since a re-run before that makes
+    new versions that conflict with the queued ones. If the blocking export has held the scope for over 15 minutes,
+    bit.cloud's queue looks stuck, and the advice adds to ask bit.cloud support to release that export id.
+  - A merge run keeps its tags rather than rolling them back, since bit.cloud completes the queued export with those
+    versions. A pull request's run is rolled back as after any other failure.
+  - Once bit.cloud has completed it, the merge job's re-run (or the next merge) takes bit.cloud's versions instead of
+    tagging them again, and commits them back. A run with nothing to tag used to skip the commit-back, so the
+    repository's `.bitmap` stayed behind the released versions.
+  - The pull request's comment no longer says "Lane … created" or "updated" when the run failed before its export:
+    a new lane is "not on bit.cloud", an existing one "not updated on bit.cloud" (with the commit it still mirrors).
   - A terminal's `bitx export` still reports the queue at once, now with how long the blocking export has held the
     scope, and the stuck-queue advice when it's over 15 minutes.
 - A bundler's module error in an env's preview bundle (an MDX docs file's syntax error) is listed under the component

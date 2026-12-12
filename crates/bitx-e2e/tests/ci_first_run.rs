@@ -438,10 +438,10 @@ fn a_ci_export_queued_for_a_moment_is_sent_again_and_passes() {
 }
 
 /// Queued for longer than the run waits: the run fails saying bit.cloud is busy with which export, since when, and
-/// what to do in CI (re-run the job; a stuck queue: ask support to release that export) - its snaps kept for the
-/// export bit.cloud completes, and the report doesn't call the lane created.
+/// what to do in CI (re-run the job once bit.cloud shows the lane; a stuck queue: ask support to release that
+/// export) - the workspace put back as after any failure, and the report doesn't call the lane created.
 #[test]
-fn a_ci_export_still_queued_fails_with_ci_advice_and_keeps_its_snaps() {
+fn a_ci_export_still_queued_fails_with_ci_advice() {
     for (ago, stuck) in [(std::time::Duration::from_secs(40), false), (std::time::Duration::from_secs(73 * 60), true)] {
         let h = repo();
         let id = export_id(ago);
@@ -454,16 +454,17 @@ fn a_ci_export_still_queued_fails_with_ci_advice_and_keeps_its_snaps() {
         assert!(r.out.contains(&format!("bit.cloud is busy with another export of {SCOPE} (export {id}, started ")), "{}", r.out);
         assert!(r.out.contains("bitx waited ") && r.out.contains("sending the export "), "{}", r.out);
         if stuck {
-            assert!(r.out.contains("started 73m ago") && r.out.contains("looks stuck") && r.out.contains(&format!("Ask bit.cloud support to release export {id}, then re-run this job")), "{}", r.out);
+            assert!(r.out.contains("started 73m ago") && r.out.contains("looks stuck") && r.out.contains(&format!("Ask bit.cloud support to release export {id}.")), "{}", r.out);
         } else {
-            assert!(r.out.contains("re-run this job in a few minutes") && !r.out.contains("looks stuck"), "{}", r.out);
+            assert!(r.out.contains("usually within minutes") && !r.out.contains("looks stuck"), "{}", r.out);
         }
-        // no terminal advice in CI, and nothing rolled back
+        assert!(r.out.contains(&format!("Re-run this job once bit.cloud shows lane {SCOPE}/feature-cart: a run before that makes new versions that conflict with the queued ones")), "{}", r.out);
+        // no terminal advice in CI; the pull request's workspace put back (its lane comes from bit.cloud)
         assert!(!r.out.contains("lane fetch") && !r.out.contains("Don't export again"), "{}", r.out);
-        assert!(!r.out.contains("Rolling Back") && r.out.contains("bit.cloud queued the export: its versions are kept"), "{}", r.out);
+        assert!(r.out.contains("Rolling Back") && r.out.contains("(bit.cloud completes the queued export of the lane)"), "{}", r.out);
         let md = fs::read_to_string(&summary).unwrap_or_default();
         // (the report's lane line; the run summary's table below it says what the run did locally)
-        assert!(md.contains("**Lane** `acme.shop/feature-cart` not on bit.cloud: its export is queued on bit.cloud behind another export of the scope") && !md.contains("**Lane** `acme.shop/feature-cart` created"), "{md}\n{}", r.out);
+        assert!(md.contains("**Lane** `acme.shop/feature-cart` not on bit.cloud: this run's export is queued on bit.cloud behind another export of the scope") && !md.contains("**Lane** `acme.shop/feature-cart` created"), "{md}\n{}", r.out);
         assert!(md.contains(&format!("The run failed: bit.cloud is busy with another export of {SCOPE} (export {id}, started ")), "{md}");
     }
 }

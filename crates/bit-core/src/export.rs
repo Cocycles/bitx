@@ -150,7 +150,12 @@ fn wait_out_queue(remote: &crate::remote::Remote, scope: &str, lane: Option<&Lan
     loop {
         let Some(q) = last.downcast_ref::<crate::remote::ExportQueued>().cloned() else { return Err(last) };
         if started.elapsed() + wait > budget {
-            return Err(anyhow::Error::new(crate::remote::ExportQueued { waited: Some((started.elapsed(), sent)), ci: true, ..q }));
+            // what bit.cloud shows once it completed it: the lane, or each component's version
+            let pending = match lane {
+                Some(l) => vec![format!("lane {l}")],
+                None => comps.iter().map(|p| format!("{}@{}", p.id, p.model.display_version(&p.head))).collect(),
+            };
+            return Err(anyhow::Error::new(crate::remote::ExportQueued { waited: Some((started.elapsed(), sent)), ci: true, pending, ..q }));
         }
         let age = q.holding_for().map(|d| format!(" (holding it {}s)", d.as_secs())).unwrap_or_default();
         crate::progress::log(&format!("export: {scope} is busy with export {}{age}; sending again in {}s", q.current, wait.as_secs()));

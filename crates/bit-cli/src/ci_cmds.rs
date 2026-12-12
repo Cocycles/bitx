@@ -1404,12 +1404,14 @@ fn finish_run(st: &Style, r: Result<()>, sum: &mut Summary, guard: Option<&Rollb
         bit_core::ci_format::end_group();
         println!(" {} {e:#}", st.red("✖"));
         match guard {
-            // (queued: bit.cloud completes the export with these very versions - undoing them here would leave this
-            // workspace without what bit.cloud ends up with)
-            Some(_) if is_export_queued(e) => sum.rollback = Some("no - bit.cloud queued the export: its versions are kept, bit.cloud completes it".into()),
+            // (a merge's tags queued: bit.cloud completes the export with these very versions - undoing them would leave
+            // this workspace without what bit.cloud ends up with. A pull request's lane is rolled back as after any
+            // failure - the workspace back where it was; its lane comes from bit.cloud once it completed the export)
+            Some(_) if is_export_queued(e) && sum.lane.as_deref() == Some("main") => sum.rollback = Some("no - bit.cloud queued the export: its versions are kept, bit.cloud completes it".into()),
             Some(g) => {
                 sum.phase("rollback");
-                sum.rollback = Some(g.roll_back(st));
+                let done = g.roll_back(st);
+                sum.rollback = Some(if is_export_queued(e) { format!("{done} (bit.cloud completes the queued export of the lane)") } else { done });
             }
             None => {}
         }
@@ -1609,6 +1611,11 @@ fn busy_wait() -> std::time::Duration {
 /// and bit.cloud completes it once the scope is free.
 pub(super) fn is_export_queued(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<bit_core::remote::ExportQueued>().is_some())
+}
+
+/// Whether the checkout changed the workspace's version records (`.bitmap`, `bit.lock`) from what git has.
+fn workspace_versions_moved() -> bool {
+    git(&["status", "--porcelain", "--", ".bitmap", "bit.lock"]).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// Whether the remote has the lane (asked by name, not every lane).
@@ -2881,6 +2888,13 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     } else if current_lane.is_some() && !opts.no_bitmap_commit {
         sum.phase("git push");
         note(st, "no components were tagged; committing main's .bitmap");
+        commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
+    } else if !opts.no_bitmap_commit && !release_pr && workspace_versions_moved() {
+        // nothing to tag, yet the checkout moved the workspace's versions to bit.cloud's newer ones: a release whose
+        // commit-back never landed (bit.cloud completed a queued export after its run failed) - committed back now,
+        // so the repository records what was released
+        sum.phase("git push");
+        note(st, "no components were tagged, but bit.cloud has newer versions this repository doesn't record (a release whose commit-back didn't land): committing them back");
         commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
     } else {
         note(&st, "no components were tagged, skipping export and git operations");
