@@ -114,7 +114,7 @@ fn own_default_preview() -> Result<PathBuf> {
     let mut pkgs = vec![format!("{}@{}", DEFAULT_PREVIEW.0, DEFAULT_PREVIEW.1)];
     pkgs.extend(DEFAULT_PREVIEW_HOST.iter().map(|s| s.to_string()));
     let announce = || console.line(&format!(" {} the default preview (once, into ~/.bitx)", console.dim("installing")));
-    ensure_project(&project, "the default preview", &default_preview_ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
+    ensure_project(&project, "the default preview", &default_preview_ready, &announce, &|tmp| install_project(tmp, "the default preview", &pkgs), &|_| Ok(()))
 }
 
 /// The project with the core templates and starters (`bitx templates`, `create`, `new`), installed once
@@ -123,7 +123,7 @@ pub fn generators() -> Result<PathBuf> {
     let project = runtime_dir().join(generators_project());
     let pkgs: Vec<String> = GENERATORS.iter().map(|s| s.to_string()).collect();
     let announce = || crate::progress::phase("installing the core templates (once, into ~/.bitx)", 0);
-    ensure_project(&project, "the core templates", &generators_ready, &announce, &|tmp| install_project(tmp, &pkgs), &|_| Ok(()))
+    ensure_project(&project, "the core templates", &generators_ready, &announce, &|tmp| install_project(tmp, "the core templates", &pkgs), &|_| Ok(()))
 }
 
 /// An env that isn't in a workspace, for its starters (`bitx new <starter> --env <env-id>`, which legacy imports into
@@ -145,7 +145,7 @@ pub fn generator_env(id: &str, version: &str) -> Result<PathBuf> {
     let what = format!("the env {id}");
     let ready = |p: &Path| p.join("node_modules").join(&pkg).join("package.json").exists();
     let announce = || crate::progress::phase(format!("installing {what}"), 0);
-    ensure_project(&project, &what, &ready, &announce, &|tmp| install_project(tmp, std::slice::from_ref(&spec)), &|_| Ok(()))
+    ensure_project(&project, &what, &ready, &announce, &|tmp| install_project(tmp, &what, std::slice::from_ref(&spec)), &|_| Ok(()))
 }
 
 /// Every package the core templates' project installs (one missing - an interrupted install - would fail every
@@ -358,7 +358,7 @@ fn install_bit_runtime(dir: &Path, ver: &str, title: &str) -> Result<()> {
     }
     let t = std::time::Instant::now();
     crate::progress::log(&format!("Bit's runtime: installing Bit {ver} into {}", dir.display()));
-    let made = install_project_with(dir, &[format!("{}@{ver}", crate::install::BIT_RUNTIME)], &on_line, &|dir| {
+    let made = install_project_with(dir, "Bit's runtime", &[format!("{}@{ver}", crate::install::BIT_RUNTIME)], &on_line, &|dir| {
         if let Some((lock, _)) = &seeded {
             std::fs::write(dir.join(crate::install::pnpm_lock::PNPM_LOCK), lock)?;
         }
@@ -892,7 +892,12 @@ fn ensure_project(
             Err(e) => {
                 let text = format!("{e:#}");
                 // (a step stopped at its limit isn't tried again: it would wait as long again)
-                if attempt < INSTALL_ATTEMPTS && crate::install::registry::transient(&text) && e.downcast_ref::<StepStopped>().is_none() {
+                // (a fetch summary is tried again for its transient failures only - its text names no HTTP status)
+                let transient = match e.chain().find_map(|c| c.downcast_ref::<RuntimeFetchFailed>()) {
+                    Some(f) => f.transient > 0,
+                    None => crate::install::registry::transient(&text),
+                };
+                if attempt < INSTALL_ATTEMPTS && transient && e.downcast_ref::<StepStopped>().is_none() {
                     let wait = std::time::Duration::from_secs(2u64 << (attempt - 1));
                     crate::progress::log(&format!("installing {what} failed (attempt {attempt} of {INSTALL_ATTEMPTS}), trying again in {} s: {text}", wait.as_secs()));
                     std::thread::sleep(wait);
@@ -953,13 +958,13 @@ fn mark_used(project: &Path) {
 }
 
 /// a bitx workspace with only `pkgs`, installed by this binary
-fn install_project(project: &Path, pkgs: &[String]) -> Result<()> {
-    install_project_with(project, pkgs, &|_| {}, &|_| Ok(()))
+fn install_project(project: &Path, what: &str, pkgs: &[String]) -> Result<()> {
+    install_project_with(project, what, pkgs, &|_| {}, &|_| Ok(()))
 }
 
 /// [`install_project`], each line the install prints to stderr (its phases among them) given to `on_line` as it comes,
 /// and `setup` run on the project once it's a workspace, before the install
-fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str) + Sync), setup: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
+fn install_project_with(project: &Path, what: &str, pkgs: &[String], on_line: &(dyn Fn(&str) + Sync), setup: &dyn Fn(&Path) -> Result<()>) -> Result<()> {
     std::fs::create_dir_all(project)?;
     let exe = std::env::current_exe()?;
     let log = super::console::get().log_path().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
@@ -982,8 +987,8 @@ fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str)
         }
         // its whole output in the log; packages its registry didn't serve: one summary (the nested command's own
         // lines - its header, its "error: install failed" - are never shown inside the outer command's)
-        crate::progress::log(&format!("Bit's runtime: {BIT} {} failed:\n{text}", args.join(" ")));
-        if let Some(f) = RuntimeFetchFailed::from_output(&text, project) {
+        crate::progress::log(&format!("{what}: {BIT} {} failed:\n{text}", args.join(" ")));
+        if let Some(f) = RuntimeFetchFailed::from_output(&text, project, what) {
             return Err(anyhow::Error::new(f));
         }
         // why it failed (a registry that didn't answer…): its last lines, not only that it did
@@ -1000,35 +1005,44 @@ fn install_project_with(project: &Path, pkgs: &[String], on_line: &(dyn Fn(&str)
     run(&args)
 }
 
-/// Bit's runtime's install stopped on packages its registry didn't serve: how many, why, and from where - one line
-/// for the user ([`RuntimeFetchFailed::from_output`]), the install's own output in the log.
-#[derive(Debug, PartialEq)]
+/// An install bitx runs for itself (Bit's runtime, the core templates, the default preview, a generator env) stopped
+/// on packages it couldn't fetch: how many, of which kind, from where - one line for the user
+/// ([`RuntimeFetchFailed::from_output`]), the install's own output in the log. Transient ones (the registry didn't
+/// answer, or answered 5xx) are tried again ([`ensure_project`]); the rest are the registry's answer.
+#[derive(Debug, PartialEq, Default)]
 pub struct RuntimeFetchFailed {
-    /// the registry the runtime installs from (a company registry, or bit.cloud's)
+    /// what was being installed ("Bit's runtime", "the core templates"…)
+    pub what: String,
+    /// the registry it installs from (a company registry, npm's, or bit.cloud's)
     pub registry: String,
     /// whether that is bit.cloud's own registry
     pub bit_cloud: bool,
-    pub missing: usize,
-    /// not on the registry (404)
+    /// packages that couldn't be fetched, all kinds
+    pub failed: usize,
+    /// not on the registry, or not allowed there (404, 410, 401, 403, no version satisfying the range)
     pub not_found: usize,
-    /// a tarball other than Bit's release's (another integrity)
+    /// a tarball other than the one recorded (another integrity: Bit's release's are bit.cloud's)
     pub other_contents: usize,
+    /// only versions too new for the minimum release age
+    pub too_new: usize,
+    /// the registry didn't answer, or answered with an error (timeouts, 5xx, 429): worth trying again
+    pub transient: usize,
 }
 
 impl RuntimeFetchFailed {
-    /// The summary of a failed runtime install's output (its "install failed: N packages couldn't be fetched", each
-    /// package's line under it), None when it didn't stop on fetches. `project`: the runtime's, for its registry.
-    pub fn from_output(text: &str, project: &Path) -> Option<Self> {
+    /// The summary of a failed install's output (its "install failed: N packages couldn't be fetched", or its "✖ N
+    /// failures", each package's line under it), None when it didn't stop on fetches. `project`: the install's, for
+    /// its registry; `what`: what it installs.
+    pub fn from_output(text: &str, project: &Path, what: &str) -> Option<Self> {
         let (registry, bit_cloud) = match crate::install::registry::not_bit_cloud(project) {
             Some(r) => (r, false),
             None => (crate::install::registry::bit_registry(), true),
         };
-        Self::parse(text, registry, bit_cloud)
+        Self::parse(text, what, registry, bit_cloud)
     }
 
-    fn parse(text: &str, registry: String, bit_cloud: bool) -> Option<Self> {
+    fn parse(text: &str, what: &str, registry: String, bit_cloud: bool) -> Option<Self> {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        // "✖ install failed: N packages couldn't be fetched", else the install's "✖ N failures" section
         let fetched = lines.iter().position(|l| l.contains("install failed: ") && l.contains(" couldn't be fetched"));
         let (at, count) = match fetched {
             Some(at) => (at, lines[at].split("install failed: ").nth(1)?),
@@ -1037,11 +1051,26 @@ impl RuntimeFetchFailed {
                 (at, lines[at].strip_prefix("✖ ")?)
             }
         };
-        let missing = count.split_whitespace().next()?.replace(',', "").parse().ok()?;
-        let packages = || lines[at + 1..].iter().take_while(|l| !l.is_empty() && !l.starts_with("==> ") && !l.starts_with("error: "));
-        let not_found = packages().filter(|l| l.contains("responded with HTTP 404") || l.contains("no published version satisfies")).count();
-        let other_contents = packages().filter(|l| l.contains("integrity check failed")).count();
-        Some(Self { registry, bit_cloud, missing, not_found, other_contents })
+        let failed = count.split_whitespace().next()?.replace(',', "").parse().ok()?;
+        let mut f = Self { what: what.to_string(), registry, bit_cloud, failed, ..Default::default() };
+        for l in lines[at + 1..].iter().take_while(|l| !l.is_empty() && !l.starts_with("==> ") && !l.starts_with("error: ")) {
+            if l.contains("integrity check failed") {
+                f.other_contents += 1;
+            } else if l.contains("only versions published in the last") {
+                f.too_new += 1;
+            } else if crate::install::registry::definitive(l) || l.contains("no published version satisfies") {
+                f.not_found += 1;
+            } else if crate::install::registry::transient(l) {
+                f.transient += 1;
+            }
+        }
+        // (the network's alone: every one of them - downloads cut off at a host come as one summary, "couldn't reach
+        // …", not a line each)
+        let answered = f.not_found + f.other_contents + f.too_new;
+        if answered == 0 && (f.transient > 0 || crate::install::registry::transient(&lines[at..].join("\n"))) {
+            f.transient = f.failed;
+        }
+        Some(f)
     }
 }
 
@@ -1052,15 +1081,29 @@ impl std::fmt::Display for RuntimeFetchFailed {
             why.push(format!("{} not found there", self.not_found));
         }
         if self.other_contents > 0 {
-            why.push(format!("{} with other contents than Bit's release", self.other_contents));
+            why.push(format!("{} with other contents than the recorded ones", self.other_contents));
+        }
+        if self.too_new > 0 {
+            why.push(format!("{} newer than the minimum release age allows", self.too_new));
+        }
+        if self.transient > 0 {
+            why.push(format!("{} not answered, or answered with an error", self.transient));
+        }
+        let classified = self.not_found + self.other_contents + self.too_new + self.transient;
+        if classified > 0 && classified < self.failed {
+            why.push(format!("{} other", self.failed - classified));
         }
         let why = if why.is_empty() { String::new() } else { format!(" ({})", why.join(", ")) };
-        let plural = if self.missing == 1 { "package" } else { "packages" };
-        write!(f, "Bit's runtime couldn't be installed from {}: {} {plural} missing{why}", self.registry, self.missing)?;
-        if !self.bit_cloud {
+        let plural = if self.failed == 1 { "package" } else { "packages" };
+        write!(f, "{} couldn't be installed from {}: {} {plural} couldn't be fetched{why}", self.what, self.registry, self.failed)?;
+        // what helps, by kind: packages the registry doesn't have (or has other bytes of) - what it has to proxy; a
+        // registry that's unreachable or erroring - later
+        if (self.not_found > 0 || self.other_contents > 0) && !self.bit_cloud {
             write!(f, " - {}", crate::install::registry::bit_cloud_scopes_hint(&self.registry))?;
+        } else if self.transient > 0 && self.transient == classified {
+            write!(f, " - the registry is unreachable or erroring: try again later")?;
         }
-        write!(f, "; see {} (the next install, build, test or lint tries again)", crate::progress::log_path().display())
+        write!(f, "; see {} (the next command that needs it tries again)", crate::progress::log_path().display())
     }
 }
 
@@ -1232,16 +1275,32 @@ mod tests {
     fn a_failed_runtime_fetch_is_summed_up() {
         use super::RuntimeFetchFailed;
         let out = "==> bit install\n ✖ install failed: 3 packages couldn't be fetched - node_modules and bit.lock are unchanged\n   @teambit/a@1.0.0: http://127.0.0.1:4987/@teambit/a/-/a-1.0.0.tgz responded with HTTP 404 Not Found\n   @teambit/b@1.0.0: http://127.0.0.1:4987/@teambit%2Fb responded with HTTP 404 Not Found\n   @pnpm/network.agent@0.1.0: integrity check failed (expected sha512 b664…, got 46ea…, 15867 bytes)\n==> bit install · 2.0s\nerror: install failed: 3 packages couldn't be fetched\n";
-        let f = RuntimeFetchFailed::parse(out, "http://127.0.0.1:4987".into(), false).unwrap();
-        assert_eq!(f, RuntimeFetchFailed { registry: "http://127.0.0.1:4987".into(), bit_cloud: false, missing: 3, not_found: 2, other_contents: 1 });
+        let f = RuntimeFetchFailed::parse(out, "Bit's runtime", "http://127.0.0.1:4987".into(), false).unwrap();
+        assert_eq!((f.failed, f.not_found, f.other_contents, f.transient), (3, 2, 1, 0));
         let line = f.to_string();
-        assert!(line.starts_with("Bit's runtime couldn't be installed from http://127.0.0.1:4987: 3 packages missing (2 not found there, 1 with other contents than Bit's release) - http://127.0.0.1:4987 has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign (and npm for the rest); see "), "{line}");
+        assert!(line.starts_with("Bit's runtime couldn't be installed from http://127.0.0.1:4987: 3 packages couldn't be fetched (2 not found there, 1 with other contents than the recorded ones) - http://127.0.0.1:4987 has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign (and npm for the rest); see "), "{line}");
         assert!(!line.contains('\n'));
-        let on_bit = RuntimeFetchFailed::parse(out, crate::install::registry::BIT_REGISTRY.into(), true).unwrap().to_string();
+        let on_bit = RuntimeFetchFailed::parse(out, "Bit's runtime", crate::install::registry::BIT_REGISTRY.into(), true).unwrap().to_string();
         assert!(!on_bit.contains("has to proxy"), "{on_bit}");
-        assert_eq!(RuntimeFetchFailed::parse("error: the registry didn't answer\n", "x".into(), false), None);
+        assert_eq!(RuntimeFetchFailed::parse("error: the registry didn't answer\n", "x", "x".into(), false), None);
         let section = "\n ✖ 2 failures\n   @teambit/x: http://r/@teambit%2Fx responded with HTTP 404 Not Found\n   @teambit/y@^1.0.0: no published version satisfies it\n";
-        assert_eq!(RuntimeFetchFailed::parse(section, "http://r".into(), false).map(|f| (f.missing, f.not_found)), Some((2, 2)));
+        assert_eq!(RuntimeFetchFailed::parse(section, "x", "http://r".into(), false).map(|f| (f.failed, f.not_found)), Some((2, 2)));
+    }
+
+    /// A registry that didn't answer, or answered 5xx: counted as transient (so the install is tried again), named
+    /// as such, and never "not found" or "has to proxy bit.cloud"; the project it was installing named
+    #[test]
+    fn a_transient_fetch_failure_is_tried_again_and_said_so() {
+        use super::RuntimeFetchFailed;
+        let out = " ✖ install failed: 2 packages couldn't be fetched - node_modules and bit.lock are unchanged\n   @teambit/a@1.0.0: http://r/@teambit/a/-/a-1.0.0.tgz responded with HTTP 503 Service Unavailable\n   @teambit/b@1.0.0: http://r/@teambit%2Fb: timed out reading the response\n";
+        let f = RuntimeFetchFailed::parse(out, "the core templates", "http://r".into(), false).unwrap();
+        assert_eq!((f.failed, f.not_found, f.transient), (2, 0, 2));
+        let line = f.to_string();
+        assert!(line.starts_with("the core templates couldn't be installed from http://r: 2 packages couldn't be fetched (2 not answered, or answered with an error) - the registry is unreachable or erroring: try again later; see "), "{line}");
+        assert!(!line.contains("has to proxy") && !line.contains("not found"), "{line}");
+        // (one summary line for downloads cut off at a host: the network's)
+        let cut = " ✖ install failed: 40 packages couldn't be fetched - node_modules and bit.lock are unchanged\n   every download from r was cut off: connection refused\n";
+        assert_eq!(RuntimeFetchFailed::parse(cut, "x", "http://r".into(), false).map(|f| f.transient), Some(40));
     }
     /// A child that exits leaving a process behind holding its pipes is done when it exits, not when that process
     /// closes them; one that never exits is stopped at the limit.

@@ -50,7 +50,7 @@ running copy was installed and how to upgrade it.
 | `BITX_RUNTIME=lazy` | The first `build`, `test`, `lint`, `format`, `check-types`, `env get` or `run` downloads it instead |
 | The download fails | The install still succeeds. The next install, build, test or lint retries. |
 | An older runtime exists | Updated in place to Bit's release tree, only when nothing is using it, a registry is reachable and the runtime installs from bit.cloud's registry |
-| A company registry is the default | The runtime resolves from it rather than from Bit's release lockfile (whose tarballs are bit.cloud's), and an existing runtime isn't updated. See [Company registries](#company-registries). |
+| A company registry is the default, or `@teambit`, `@bitdev` or `@bitdesign` is routed to a registry other than bit.cloud's (`@teambit:registry=…`) | The runtime resolves from that registry rather than from Bit's release lockfile (whose tarballs are bit.cloud's), and an existing runtime isn't updated. See [Company registries](#company-registries). |
 
 ### Company registries
 
@@ -70,7 +70,7 @@ Without the bit.cloud scopes, an install still succeeds, and what the registry c
   private packages.
 - `N components' envs aren't installed (<env ids>): their packages weren't found in <registry>`: envs published on
   bit.cloud (the `bitdev.*` envs). Their components aren't compiled, and can't be built or tested.
-- `Bit's runtime couldn't be installed from <registry>: N packages missing … <registry> has to proxy …`: on a fresh
+- `Bit's runtime couldn't be installed from <registry>: N packages couldn't be fetched (N not found there) - <registry> has to proxy …`: on a fresh
   machine, builds, tests and lint then have no runtime. The full list is in `~/.bitx/logs/bitx.log`.
 
 ## Files bitx adds or changes
@@ -378,7 +378,7 @@ is included. It prints the archive's path and what's in it.
 | --- | --- |
 | `Node.js is needed … (none found on PATH)` | Install Node.js 22, and put it on `PATH` in that shell or CI step |
 | `Bit's runtime couldn't be installed or updated` | Run `bitx install` again. Allow npm's registry and `node-registry.bit.cloud` through any proxy. |
-| `Bit's runtime couldn't be installed from <registry>: N packages missing` | The company registry has to proxy bit.cloud for Bit's scopes: see [Company registries](#company-registries) |
+| `… couldn't be installed from <registry>: N packages couldn't be fetched (… not found there)` | The company registry has to proxy bit.cloud for Bit's scopes: see [Company registries](#company-registries). "Not answered, or answered with an error": the registry is unreachable or erroring; it's tried again, and the next command that needs it tries again. |
 | `N components' envs aren't installed` | The envs' packages weren't found: on a company registry, see [Company registries](#company-registries) |
 | "runtime … not updated while it's in use" | Stop `bitx start`, `bitx run` and running builds, then install again |
 | A package only on bit.cloud doesn't resolve | `bitx whoami`, or `bitx login --refresh-token`. Check `installFromBitDevRegistry` and `BITX_BIT_CLOUD`. |

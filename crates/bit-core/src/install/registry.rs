@@ -141,7 +141,15 @@ fn default_registry_of(npm: &super::npm_config::NpmConfig, dr: &serde_json::Valu
 /// (an Artifactory proxying npm, even with Bit's scopes routed to bit.cloud) serves other bytes for some of them.
 /// Read without [`Registries::load`]'s side effects (the network settings it installs).
 pub fn not_bit_cloud(project: &Path) -> Option<String> {
-    not_bit_cloud_with(project, &super::npm_config::Inputs::current())
+    // (read once per project and process: `outdated()` asks on every command that may need the runtime)
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(r) = seen.lock().unwrap().get(project) {
+        return r.clone();
+    }
+    let r = not_bit_cloud_with(project, &super::npm_config::Inputs::current());
+    seen.lock().unwrap().insert(project.to_path_buf(), r.clone());
+    r
 }
 
 fn not_bit_cloud_with(project: &Path, sys: &super::npm_config::Inputs) -> Option<String> {
