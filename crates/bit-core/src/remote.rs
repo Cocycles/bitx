@@ -733,10 +733,10 @@ impl Remote {
             "query": "query GET_SCOPE($id: String!) { getScope(id: $id) { isLegacy apis { url } } }",
             "variables": { "id": scope },
         });
-        // tries: a connection failure 3 times, as before; an answer that isn't one (a 5xx, an empty or garbled body, no
-        // scope in a 200 - bit.cloud under load answers so for a moment) up to LOOKUP_TRIES times, waiting 0.5s, 1s,
-        // 2s, 4s. "Not found" only when bit.cloud says so - in an error, or with no scope on every try - else the
-        // lookup says bit.cloud couldn't be reached.
+        // tries: a connection failure 3 times, as before; an answer that isn't one (a 5xx, an empty or garbled body)
+        // up to LOOKUP_TRIES times, waiting 0.5s, 1s, 2s, 4s - then the host counts as down, as a refused one does; no
+        // scope in a 200 (bit.cloud under load answers so for a moment) twice. "Not found" only when bit.cloud says
+        // so - in an error, or with no scope on both tries - else the lookup says bit.cloud couldn't be reached.
         let mut last_err: Option<ureq::Error>;
         // (the last answer that wasn't one, and how many tries said "no such scope")
         let mut bad_answer: Option<String> = None;
@@ -802,9 +802,13 @@ impl Remote {
             attempt += 1;
         }
         let Some(e) = last_err else {
-            // bit.cloud answered every try, never with the scope or an error: it couldn't be asked, not "not found"
+            // bit.cloud answered every try, never with the scope or an error: it couldn't be asked, not "not found" -
+            // and the other scopes' lookups in this command fail at once (for DOWN_LOOKUP_TTL), not after as many tries
             let why = bad_answer.unwrap_or_default();
-            return Err(anyhow::Error::new(Unreachable(format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({}) after {} tries - {why}; try again", url_host(&self.symphony), attempt + 1))));
+            let msg = format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({}) after {} tries - {why}; try again", url_host(&self.symphony), attempt + 1);
+            let down = DownLookup { cause: format!("{NO_ANSWER}{why}"), connect: false, since: std::time::Instant::now() };
+            DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(lookup.clone(), down);
+            return Err(anyhow::Error::new(Unreachable(msg)));
         };
         // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
         // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
@@ -1620,6 +1624,9 @@ struct DownLookup {
     since: std::time::Instant,
 }
 
+/// A down lookup host's cause when it answered, never usably (5xx, garbled), rather than refused the connection.
+const NO_ANSWER: &str = "no usable answer: ";
+
 /// How long a refused lookup host counts as down: a one-shot command's lookups all fall inside it.
 const DOWN_LOOKUP_TTL: Duration = Duration::from_secs(45);
 
@@ -1627,7 +1634,11 @@ impl DownLookup {
     /// The error a lookup of `scope` through the down host fails with: the same as the refused one's.
     fn error(&self, scope: &str, lookup: &str) -> anyhow::Error {
         let host = lookup.strip_prefix("lookup:").unwrap_or(lookup);
-        let msg = format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({})", self.cause);
+        let msg = match self.cause.strip_prefix(NO_ANSWER) {
+            // (it answered, never usably: not the network)
+            Some(why) => format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({host}) - {why}; try again"),
+            None => format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({})", self.cause),
+        };
         // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
         if self.connect {
             return anyhow::Error::new(HostUnreachable { host: lookup.to_string(), msg });
@@ -1658,8 +1669,9 @@ fn clear_down_lookup(lookup: &str) {
 
 /// How many times a scope lookup is asked when bit.cloud's answer isn't one (a 5xx, a garbled body, no scope).
 const LOOKUP_TRIES: u32 = 5;
-/// How many answers without the scope make it "not found" (bit.cloud under load answers so for a moment).
-const LOOKUP_NO_SCOPE_TRIES: u32 = 3;
+/// How many answers without the scope make it "not found" (bit.cloud under load answers so for a moment): asked once
+/// more, half a second later - a scope that really isn't there costs that much.
+const LOOKUP_NO_SCOPE_TRIES: u32 = 2;
 
 /// The first wait before a lookup is asked again (doubled after each): 0.5s, else `BITX_LOOKUP_RETRY_MS` (tests).
 fn lookup_retry_wait() -> Duration {
@@ -2214,12 +2226,18 @@ mod push_retry_tests {
         assert_eq!(*count.lock().unwrap(), 1);
         let (url, count) = lookup_server(vec![http("503 Service Unavailable", "busy")]);
         let e = lookup_remote(url.clone()).scope_url(&scope).unwrap_err();
-        // (a host that answers isn't marked down, as one that refused the connection is: the next lookup asks it)
-        assert!(down_lookup(&format!("lookup:{}", url_host(&url))).is_none());
         let msg = format!("{e:#}");
         assert!(msg.contains("couldn't get an answer from bit.cloud") && msg.contains("HTTP 503") && !msg.contains("not found"), "{msg}");
         assert!(is_unreachable(&e), "{msg}");
         assert_eq!(*count.lock().unwrap(), LOOKUP_TRIES as usize);
+        // (exhausted: the host counts as down, as a refused one does - the next scope's lookup fails at once)
+        assert!(down_lookup(&format!("lookup:{}", url_host(&url))).is_some());
+        let t = std::time::Instant::now();
+        let e = lookup_remote(url.clone()).scope_url(&format!("{scope}-other")).unwrap_err();
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        let msg = format!("{e:#}");
+        assert!(msg.contains("couldn't get an answer from bit.cloud") && msg.contains("HTTP 503") && !msg.contains("network") && is_unreachable(&e), "{msg}");
+        assert_eq!(*count.lock().unwrap(), LOOKUP_TRIES as usize, "the down host was asked again");
     }
 
     #[test]

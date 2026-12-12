@@ -407,7 +407,8 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     sum.phase("ripple ci");
     section(st, "🌊 Ripple CI");
     let started = Instant::now();
-    let client = ripple::Client::new().map_err(|e| format!("{e:#}")).and_then(|c| if c.logged_in() { Ok(c) } else { Err("not logged in to bit.cloud".into()) });
+    // (its reads aren't asked again past --wait-timeout)
+    let client = ripple::Client::new().map(|c| c.with_deadline(started + opts.timeout)).map_err(|e| format!("{e:#}")).and_then(|c| if c.logged_in() { Ok(c) } else { Err("not logged in to bit.cloud".into()) });
     let build = match &client {
         Ok(c) => find_build(st, c, sum, opts, started),
         Err(why) => {
@@ -514,8 +515,9 @@ fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportO
 /// Why Ripple CI has nothing to build in the run's export (None: it has): every version exported deletes its
 /// component - Ripple CI starts no job for a removed version - or bit.cloud answered the export, listing no job
 /// (it started none: a deprecation, ...). Waiting for a job then would wait for nothing until `--wait-timeout`.
+/// A job bit.cloud says it started is always looked for, whatever the export holds.
 fn nothing_to_build(sum: &Summary) -> Option<&'static str> {
-    if sum.exported.is_empty() {
+    if sum.exported.is_empty() || !sum.ripple_jobs.is_empty() {
         return None;
     }
     if !sum.components.is_empty() && sum.components.iter().chain(&sum.dependents).all(|r| r.removed) {
@@ -531,8 +533,9 @@ fn nothing_to_build(sum: &Summary) -> Option<&'static str> {
 const SUPERSEDED: &str = "the pull request was merged (or closed) and its lane archived while Ripple CI built it: the lane's build was superseded";
 
 /// A failed build whose every failed container failed only because the lane isn't on its scope any more (`lane "…"
-/// was not found`): the lane was archived while Ripple CI built it - the pull request merged, the merge run archiving
-/// it - so the build is superseded, not failed, and nothing in the change is to blame.
+/// was not found`), and the scope confirms it's gone: the lane was archived while Ripple CI built it - the pull
+/// request merged, the merge run archiving it - so the build is superseded, not failed, and nothing in the change is
+/// to blame. A lane still there, or a scope that can't say, keeps the failure: a passing "not found" hides nothing.
 fn supersede(j: &mut Job, lane: &str) {
     if j.state != BuildState::Failed {
         return;
@@ -540,7 +543,7 @@ fn supersede(j: &mut Job, lane: &str) {
     let name = lane.split_once('/').map_or(lane, |(_, n)| n);
     let gone = format!("lane \"{name}\" was not found");
     let Some(r) = &j.report else { return };
-    if !r.failed.is_empty() && r.failed.iter().all(|f| f.log.as_ref().is_some_and(|l| l.iter().any(|m| m.contains(&gone)))) {
+    if !r.failed.is_empty() && r.failed.iter().all(|f| f.log.as_ref().is_some_and(|l| l.iter().any(|m| m.contains(&gone)))) && LaneId::parse(lane).is_some_and(|l| matches!(super::remote_has_lane(&l), Ok(false))) {
         j.state = BuildState::Superseded;
         j.note = Some(SUPERSEDED.into());
     }
@@ -1554,6 +1557,30 @@ mod tests {
         s.components.push(Released { id: "acme.shop/cart".into(), version: "a1b2c3d".into(), hash: "a1b2c3d4".into(), removed: false });
         s.change_request = Some(CrOutcome { number: Some(3), url: Some("https://bit.cloud/acme/shop/~change-requests/3".into()), ..CrOutcome::new("updated") });
         s
+    }
+
+    /// Nothing for Ripple CI to build: an export of deletions only, or one bit.cloud answered listing no job - but a
+    /// job bit.cloud listed is always looked for, deletions or not.
+    #[test]
+    fn nothing_to_build_never_skips_a_job_bit_cloud_listed() {
+        let mut s = summary();
+        assert_eq!(nothing_to_build(&s), None, "nothing exported");
+        s.exported.push(("acme.shop".into(), "bit.cloud".into()));
+        assert_eq!(nothing_to_build(&s), None, "a change, no answer known: looked for");
+        // bit.cloud answered the export: with no job (no `metadata.jobs`, or an empty one) and with one
+        s.ripple_answered = true;
+        assert!(nothing_to_build(&s).is_some_and(|w| w.contains("bit.cloud started no Ripple CI job")));
+        s.ripple_jobs = vec!["job-1".into()];
+        assert_eq!(nothing_to_build(&s), None, "a listed job is looked for");
+        // deletions only: skipped, unless bit.cloud listed a job
+        s.components[0].removed = true;
+        assert_eq!(nothing_to_build(&s), None, "a listed job is looked for, deletions or not");
+        s.ripple_jobs.clear();
+        s.ripple_answered = false;
+        assert!(nothing_to_build(&s).is_some_and(|w| w.contains("only deletes components")));
+        // a dependent snapped with the deletion is built
+        s.dependents.push(Released { id: "acme.shop/total".into(), version: "b2c3d4e".into(), hash: "b2c3d4e5".into(), removed: false });
+        assert_eq!(nothing_to_build(&s), None);
     }
 
     fn job(phase: &str, graph_phase: &str) -> RippleJob {

@@ -130,21 +130,52 @@ const SIMULATE_LANE: &str = r#"
     }
   "#;
 
-/// How many times a simulation's persisted job is looked up, and the first backoff (doubled each time)
 /// How many times a Ripple CI read is tried when it fails in transit (`Client::gql`).
 const READ_TRIES: u32 = 5;
+
+/// How long a read's retries may take in all, from its first try: past it, the last failure stands.
+const READ_RETRY_BUDGET: Duration = Duration::from_secs(20);
 
 /// The first wait before a failed read is tried again (doubled after each): 1s, else `BITX_RIPPLE_RETRY_MS` (tests).
 fn read_retry_wait() -> Duration {
     Duration::from_millis(std::env::var("BITX_RIPPLE_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
 }
 
-/// Whether a failed Ripple CI read (`graphql`'s error) failed in transit, so asking again may answer: no connection
-/// or a broken one, a timeout, a 5xx or 408/429, an answer that isn't JSON. Not an answer from the API (its errors,
-/// a 4xx: access denied, not found), which says the same when asked again.
-fn transient_read_error(e: &str) -> bool {
-    let l = e.to_ascii_lowercase();
-    if l.contains("api request failed") || l.contains("returned invalid json") {
+/// A request to bit.cloud's API that got no answer (`graphql`): its message, and whether asking again may get one.
+#[derive(Debug)]
+struct RequestFailed {
+    msg: String,
+    retry: bool,
+}
+impl std::fmt::Display for RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for RequestFailed {}
+
+/// Whether a request that got no answer may get one asked again: a connection broken on the way (reset, closed
+/// early, a garbled response). Not a timeout - the client's is two minutes, asked again it would only multiply - nor
+/// a connection refused outright (no DNS, no route, refused, not permitted: as for a scope lookup, a second later it's
+/// refused the same way, and an offline command must fail at once).
+fn retryable_transport(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => false,
+        ureq::Error::Io(io) => !matches!(io.kind(), TimedOut | ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown | PermissionDenied),
+        _ => true,
+    }
+}
+
+/// Whether a failed Ripple CI read (`graphql`'s error) may answer when asked again: a connection broken on the way
+/// (`retryable_transport`), a 5xx or 408/429, an answer that isn't JSON. Not an answer from the API (its errors, a
+/// 4xx: access denied, not found), which says the same when asked again.
+fn transient_read_error(e: &anyhow::Error) -> bool {
+    if let Some(f) = e.downcast_ref::<RequestFailed>() {
+        return f.retry;
+    }
+    let l = format!("{e:#}").to_ascii_lowercase();
+    if l.contains("returned invalid json") {
         return true;
     }
     match l.find("returned http ") {
@@ -156,6 +187,7 @@ fn transient_read_error(e: &str) -> bool {
     }
 }
 
+/// How many times a simulation's persisted job is looked up, and the first backoff (doubled each time)
 const JOB_LOOKUP_ATTEMPTS: u32 = 3;
 const JOB_LOOKUP_DELAY_MS: u64 = 200;
 /// A build log stream ends after this long without data (SSE connections may stay open), or at the hard cap
@@ -508,6 +540,8 @@ pub struct Client {
     api: String,
     token: Option<String>,
     cloud_domain: String,
+    /// when the caller stops waiting (`ci --wait-timeout`): a read isn't asked again past it
+    deadline: Option<Instant>,
 }
 
 impl Client {
@@ -519,7 +553,13 @@ impl Client {
             bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not sending Ripple CI requests to {api}");
         }
         let agent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));
-        Ok(Self { agent, api, token: cfg.token(), cloud_domain: cfg.cloud_domain() })
+        Ok(Self { agent, api, token: cfg.token(), cloud_domain: cfg.cloud_domain(), deadline: None })
+    }
+
+    /// Reads aren't asked again past `at` (a caller waiting until then, as `ci --wait-timeout`).
+    pub fn with_deadline(mut self, at: Instant) -> Self {
+        self.deadline = Some(at);
+        self
     }
 
     fn ensure_authenticated(&self) -> Result<&str> {
@@ -527,18 +567,21 @@ impl Client {
     }
 
     /// A Ripple CI GraphQL request: its `data` (null when absent), or the API's errors. A read (a `query`, not a
-    /// `mutation`) that failed in transit - a connection reset, a timeout, a 5xx, a garbled answer - is asked again,
-    /// waiting 1s, 2s, 4s, 8s (`READ_TRIES` in all, about 15s of waiting at most): a CI job waiting for a build
-    /// mustn't lose track of it over one dropped connection. An answer (an error, a denial) isn't asked again.
+    /// `mutation`) whose connection broke on the way, or that got a 5xx or a garbled answer, is asked again, waiting
+    /// 1s, 2s, 4s, 8s (`READ_TRIES` in all): a CI job waiting for a build mustn't lose track of it over one dropped
+    /// connection. Bounded: no retry past `READ_RETRY_BUDGET` from the first try, nor past the caller's deadline. An
+    /// answer (an error, a denial), a timeout and a refused connection aren't asked again.
     fn gql(&self, query: &str, variables: Value) -> Result<Value> {
         if !query.trim_start().starts_with("query") {
             return self.graphql("Ripple CI", query, variables);
         }
+        let started = Instant::now();
         let mut wait = read_retry_wait();
         let mut tried = 1;
         loop {
+            let in_time = |wait: Duration| started.elapsed() + wait <= READ_RETRY_BUDGET && self.deadline.is_none_or(|d| Instant::now() + wait < d);
             match self.graphql("Ripple CI", query, variables.clone()) {
-                Err(e) if tried < READ_TRIES && transient_read_error(&format!("{e:#}")) => {
+                Err(e) if tried < READ_TRIES && transient_read_error(&e) && in_time(wait) => {
                     crate::progress::log(&format!("ripple: a read failed (try {tried}/{READ_TRIES}), asking again in {}ms: {e:#}", wait.as_millis()));
                     std::thread::sleep(wait);
                     wait *= 2;
@@ -568,7 +611,7 @@ impl Client {
         let req = self.agent.post(&url).header("Content-Type", "application/json");
         let mut resp = crate::device::authorize(req, "POST", &url, &token)
             .send(serde_json::to_string(&body)?)
-            .map_err(|e| anyhow!("{label} API request failed: {e}"))?;
+            .map_err(|e| anyhow::Error::new(RequestFailed { retry: retryable_transport(&e), msg: format!("{label} API request failed: {e}") }))?;
         let status = resp.status().as_u16();
         let text = resp.body_mut().with_config().limit(u64::MAX).read_to_string().unwrap_or_default();
         if !(200..300).contains(&status) {
@@ -1292,7 +1335,7 @@ mod tests {
     }
 
     fn client(m: &Mock, token: Option<&str>) -> Client {
-        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into() }
+        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into(), deadline: None }
     }
 
     fn reqs(m: &Mock) -> Vec<(String, String, Value)> {
@@ -1592,7 +1635,7 @@ mod tests {
     }
 
     fn raw_client(url: &str) -> Client {
-        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: url.into(), token: Some("t".into()), cloud_domain: "bit.test".into() }
+        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: url.into(), token: Some("t".into()), cloud_domain: "bit.test".into(), deadline: None }
     }
 
     /// A read that fails in transit - a dropped connection, a 502, a garbled answer - is asked again until it answers;
@@ -1624,11 +1667,35 @@ mod tests {
 
     #[test]
     fn transient_read_errors() {
-        assert!(transient_read_error("Ripple CI API request failed: io: Connection reset by peer (os error 104)"));
-        assert!(transient_read_error("Ripple CI API returned HTTP 503: unavailable"));
-        assert!(transient_read_error("Ripple CI API returned HTTP 429: slow down"));
-        assert!(transient_read_error("Ripple CI API returned invalid JSON: expected value at line 1 column 1"));
-        assert!(!transient_read_error("Ripple CI API returned HTTP 401: unauthorized"));
-        assert!(!transient_read_error("Ripple CI API error: access denied"));
+        let t = |m: &str| transient_read_error(&anyhow!("{m}"));
+        assert!(t("Ripple CI API returned HTTP 503: unavailable"));
+        assert!(t("Ripple CI API returned HTTP 429: slow down"));
+        assert!(t("Ripple CI API returned invalid JSON: expected value at line 1 column 1"));
+        assert!(!t("Ripple CI API returned HTTP 401: unauthorized"));
+        assert!(!t("Ripple CI API error: access denied"));
+        use std::io::{Error as IoError, ErrorKind};
+        assert!(retryable_transport(&ureq::Error::Io(IoError::new(ErrorKind::ConnectionReset, "reset"))));
+        assert!(retryable_transport(&ureq::Error::Io(IoError::new(ErrorKind::UnexpectedEof, "closed"))));
+        assert!(!retryable_transport(&ureq::Error::Timeout(ureq::Timeout::Global)));
+        assert!(!retryable_transport(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(!retryable_transport(&ureq::Error::HostNotFound));
+        assert!(!retryable_transport(&ureq::Error::Io(IoError::new(ErrorKind::ConnectionRefused, "refused"))));
+    }
+
+    /// A refused connection isn't asked again (an offline command fails at once), and no read is asked again past
+    /// the caller's deadline.
+    #[test]
+    fn a_refused_read_or_one_past_the_deadline_is_not_asked_again() {
+        std::env::set_var("BITX_RIPPLE_RETRY_MS", "1");
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let t = Instant::now();
+        assert!(raw_client(&url).get_job("job-1").is_err());
+        assert!(t.elapsed() < Duration::from_millis(500), "retried: {:?}", t.elapsed());
+        let (url, count) = raw_server(vec![None; 10]);
+        let c = raw_client(&url).with_deadline(Instant::now());
+        assert!(c.get_job("job-1").is_err());
+        assert_eq!(*count.lock().unwrap(), 1);
     }
 }

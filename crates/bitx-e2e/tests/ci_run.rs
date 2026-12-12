@@ -140,6 +140,8 @@ struct Ripple {
     phases: Vec<&'static str>,
     polls: usize,
     log: Vec<&'static str>,
+    /// a remote scope directory whose lane `fix-cart` is archived when the job finishes (a merge run racing it)
+    archive: Option<std::path::PathBuf>,
 }
 
 const JOB_SLUG: &str = "job-1-slug";
@@ -171,6 +173,14 @@ fn ripple_answer(ripple: &Mutex<Option<Ripple>>, op: &str, vars: &Value) -> Opti
         "getJob" => {
             let p = phase(r, r.polls);
             r.polls += 1;
+            if let Some(dir) = r.archive.as_ref().filter(|_| p != "RUNNING") {
+                let file = dir.join("index.json");
+                let mut v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+                if let Some(lanes) = v["lanes"].as_array_mut() {
+                    lanes.retain(|l| l["id"]["name"] != "fix-cart");
+                }
+                fs::write(&file, v.to_string()).unwrap();
+            }
             json!({ "data": { "getJob": ripple_job(vars["jobId"].as_str().unwrap_or("job-1"), p, true) } })
         }
         "simulateLane" => json!({ "data": { op: ripple_job("sim-1", "RUNNING", false) } }),
@@ -309,7 +319,14 @@ impl Cloud {
 
     /// The lane's Ripple CI job from now on: its phases, poll by poll, and its build log.
     fn ripple(&self, phases: Vec<&'static str>, log: Vec<&'static str>) {
-        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log });
+        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log, archive: None });
+    }
+
+    /// The lane `fix-cart` is archived from the remote scope directory `dir` as the job finishes.
+    fn archive_on_finish(&self, dir: std::path::PathBuf) {
+        if let Some(r) = self.ripple.lock().unwrap().as_mut() {
+            r.archive = Some(dir);
+        }
     }
 
     /// The next `n` Ripple CI reads fail in transit.
@@ -2669,15 +2686,27 @@ fn a_ripple_ci_read_failing_in_transit_is_asked_again() {
 fn a_build_whose_lane_the_merge_archived_is_superseded_not_failed() {
     let h = on_branch();
     let cloud = Cloud::start();
-    cloud.ripple(vec!["RUNNING", "FAILURE"], vec!["- running command \"sign\"...", "  import objects", "lane \"fix-cart\" was not found in scope \"ci-scope\"", "LaneNotFound: lane \"fix-cart\" was not found in scope \"ci-scope\""]);
+    let gone = vec!["- running command \"sign\"...", "  import objects", "lane \"fix-cart\" was not found in scope \"ci-scope\"", "LaneNotFound: lane \"fix-cart\" was not found in scope \"ci-scope\""];
     let gh = GitHubApi::start();
+    // "not found" while the lane is still on its scope (a passing glitch): the failure stands
+    cloud.ripple(vec!["RUNNING", "FAILURE"], gone.clone());
     let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok && r.out.contains("the Ripple CI build failed") && !r.out.contains("superseded"), "{}", r.out);
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"]);
+    assert_eq!(gh.checks().last().unwrap()["conclusion"], "failure");
+    // the merge run archives the lane while Ripple CI builds it: superseded
+    change(&h, "again");
+    git(&h, &["commit", "-q", "-am", "fix: again"]);
+    cloud.ripple(vec!["RUNNING", "FAILURE"], gone);
+    cloud.archive_on_finish(h.root.join(R));
+    let r = pr_run(&h, &cloud, &gh, "synchronize", "--wait");
     assert!(r.ok, "a superseded build doesn't fail the run:\n{}", r.out);
     assert!(r.out.contains("the lane's build was superseded") && !r.out.contains("the Ripple CI build failed"), "{}", r.out);
+    assert!(remote_lanes(&h).is_empty(), "the lane wasn't archived:\n{}", r.out);
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("⏹️ Ripple CI build superseded: the pull request was merged") && body.contains("| ⏹️ superseded |"), "{body}");
     assert!(!body.contains("❌") && !body.contains("LaneNotFound"), "{body}");
-    let check = &gh.checks()[0];
+    let check = gh.checks().last().cloned().unwrap();
     assert_eq!((check["status"].as_str(), check["conclusion"].as_str()), (Some("completed"), Some("neutral")), "{check}");
     // a real failure next to it still fails
     change(&h, "more");
