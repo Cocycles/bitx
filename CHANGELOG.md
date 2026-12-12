@@ -50,6 +50,24 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Release-PR mode: a component first released through the release pull request is now settled. bit.lock records it
+  as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
+  skip or refuse it. Now the settle records its released version and its scope, as for the other released
+  components. Deleting it afterwards is detected and released through the next release pull request like any other
+  exported component's deletion. A new package is settled only when the released version has its files (now, or
+  in one of its last commits), never at another component's version with the same id.
+- In a fresh clone after a release pull request's release, `bitx status` and `bitx install` showed the released soft
+  tags as modified, even as breaking, until `bitx import` ran. This also showed in every CI run's status before its
+  import. Both now fetch the released versions and settle bit.lock as the import does. The lookup is bounded (a
+  short connect timeout, so an unreachable network costs seconds), an unreleased soft tag isn't looked up again
+  until bit.lock's soft tags change, and a lookup that got no answer isn't repeated for 10 minutes. The IDE's
+  status runs read-only (`BITX_READ_ONLY=1`) and writes nothing.
+- Release-PR mode: after a release that deleted a component, main's bit.lock kept the entry (with its version and
+  soft tag) for a directory that no longer exists. The release pull request's commit now drops it and lists the
+  deletion in its message and in the pull request's description. A release squash-merged with only its title is
+  recognised by what its commit takes out of bit.lock. The run on the default branch releases the deletions of
+  recent release commits, so a release whose own run was cancelled is released by the next merge's run. A pull
+  request that drops an entry itself releases nothing.
 - `bitx ci run --wait` no longer waits for a Ripple CI build that never starts. When an export has nothing for Ripple
   CI to build (it only deletes components, or bit.cloud's answer to the export lists no Ripple CI job), the run says
   "nothing for Ripple CI to build" and passes at once with a neutral check. It used to wait until `--wait-timeout`

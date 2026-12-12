@@ -72,6 +72,12 @@ pub fn import_quiet(ids: Vec<String>) -> Result<()> {
     do_import(&ws, &Remote::new(), &ids, &opts).map(|_| ())
 }
 
+/// How long status's lookups on the side wait to connect: twice that (a connect timeout is tried once more) is what
+/// a blackholed remote costs.
+const SIDE_LOOKUP_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a lookup that got no answer isn't asked again (status's, on the side).
+const UNANSWERED_TTL_SECS: u64 = 600;
+
 /// A manifest-mode workspace fresh from git (a clone, a pull of CI's versions): the versions bit.lock records whose
 /// objects the local scope doesn't have yet are fetched - what `bitx import` does - before a command that reads them,
 /// so the first `status` after `git clone` + `pnpm install` isn't a list of "objects missing". Best effort: with
@@ -105,18 +111,85 @@ pub fn fetch_pending_objects() {
         })
         .map(|(id, v)| format!("{id}@{v}"))
         .collect();
+    // and its soft tags (a release pull request's, new packages' too) whose exact version the scope doesn't have:
+    // released since, they're the current versions - settled as the CI import settles them, so status shows them, not
+    // changes since the previous ones. An unreleased one isn't asked again until bit.lock's soft tags change (a pull,
+    // a new soft tag): status runs often
+    let soft: Vec<String> = lock
+        .values()
+        .filter_map(|c| Some((c["id"].as_str()?, c["nextVersion"]["version"].as_str().filter(|v| bit_core::semver::Semver::parse(v).is_some())?)))
+        .filter(|(id, v)| {
+            let cid = bit_core::models::ComponentId::parse_scoped(id).0;
+            !cid.scope.is_empty() && !have(&cid, v)
+        })
+        .map(|(id, v)| format!("{id}@{v}"))
+        .collect();
+    let asked = ws.scope_path.join("cache").join("nbit").join("soft-tags-asked");
+    let key = soft.join("\n");
+    let ask_soft = !soft.is_empty() && !bit_core::read_only::on() && (!wanted.is_empty() || std::fs::read_to_string(&asked).ok().as_deref() != Some(key.as_str()));
     let wanted: Vec<String> = if cloud_off {
         let remote = Remote::new();
         wanted.into_iter().filter(|w| bit_core::models::ComponentId::parse_scoped(w).0.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s))).collect()
     } else {
         wanted
     };
-    if wanted.is_empty() {
+    // a lookup that got no answer (offline, a scope the remote doesn't have, refused) isn't asked again for a while:
+    // status runs often, and each would pay the lookup again
+    let unanswered = ws.scope_path.join("cache").join("nbit").join("lookups-unanswered");
+    let all_key = format!("{}\n--\n{key}", wanted.join("\n"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let recently_unanswered = std::fs::read_to_string(&unanswered).ok().and_then(|t| {
+        let (at, k) = t.split_once('\n')?;
+        (k == all_key).then(|| at.trim().parse::<u64>().ok()).flatten()
+    }).is_some_and(|at| now.saturating_sub(at) < UNANSWERED_TTL_SECS);
+    if recently_unanswered && (!wanted.is_empty() || ask_soft) {
+        bit_core::progress::log("bit.lock's versions and soft tags: no answer a few minutes ago - not asked again yet");
         return;
     }
+    let remember_unanswered = || {
+        if bit_core::read_only::on() {
+            return;
+        }
+        if let Some(dir) = unanswered.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&unanswered, format!("{now}\n{all_key}"));
+    };
     let st = Style::detect();
-    eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
-    let _ = import_quiet(wanted);
+    if !wanted.is_empty() {
+        eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
+        // (bounded, as status runs it: an unreachable remote costs the connect timeout once)
+        let opts = ImportOptions { objects_only: true, ..Default::default() };
+        if do_import(&ws, &Remote::quick_with(SIDE_LOOKUP_CONNECT), &wanted, &opts).is_err() {
+            // (no answer: its soft tags aren't asked about too - a later command tries both again)
+            remember_unanswered();
+            return;
+        }
+    }
+    if ask_soft {
+        bit_core::progress::log(&format!("looking up whether bit.lock's soft tags are released: {}", soft.join(", ")));
+        // (bounded: a remote that can't be reached costs the connect timeout once, not a status stalled for minutes)
+        let answered = match bit_core::snap::settle_soft_tags_checked(&ws, Some(&Remote::quick_with(SIDE_LOOKUP_CONNECT))) {
+            Ok((settled, answered)) => {
+                // (a log line: the command's own output - `status --json` - stays as it was)
+                if !settled.is_empty() {
+                    bit_core::progress::log(&format!("{} soft tag(s) already released: bit.lock settled at {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+                }
+                answered
+            }
+            Err(_) => false,
+        };
+        // (an answer is remembered until the soft tags change; no answer, for a few minutes)
+        if answered {
+            if let Some(dir) = asked.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&asked, &key);
+            let _ = std::fs::remove_file(&unanswered);
+        } else {
+            remember_unanswered();
+        }
+    }
 }
 
 /// Legacy's install imports first: its importer's pre-install hook runs `importCurrentObjects` - `bit import` with no
@@ -322,6 +395,16 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     } else {
         ids
     };
+    // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first release)
+    // settled first, as CI's import settles them - the components are at those versions, exported, before the import
+    // reads the workspace (a new package's would otherwise be skipped, and asked for by id, refused as never exported)
+    // (not an import of objects only - CI's, which settles and says so itself; `bitx import` with no ids settles first)
+    if ws.is_manifest_mode() && !objects {
+        let settled = bit_core::snap::settle_soft_tags(&ws, Some(&remote))?;
+        if !settled.is_empty() {
+            bit_core::progress::log(&format!("import: {} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+        }
+    }
     let prog = crate::progress_view::Progress::start("import");
     let opts = ImportOptions { path, objects_only: objects, include_deprecated, override_local, write_to_empty_dir, track_only, save_in_lane, merge, missing: Some(Default::default()), ..Default::default() };
     let imported = do_import(&ws, &remote, &ids, &opts);

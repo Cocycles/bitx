@@ -3091,6 +3091,8 @@ impl Cli {
                 Ok(())
             }
             Cmd::Status { json, verbose, expand, warnings, classic, updates, strict, fail_on_error, quick, .. } => {
+                // BITX_READ_ONLY=1 (an IDE's status): nothing written - bit.lock isn't settled, .bitmap isn't synced
+                let _read_only = std::env::var("BITX_READ_ONLY").is_ok_and(|v| v == "1").then(bit_core::read_only::enable);
                 crate::remote_cmds::fetch_pending_objects();
                 crate::workspace_cmds::status(json, verbose, expand, warnings, classic, updates, strict, fail_on_error, quick)
             }
@@ -3252,6 +3254,14 @@ impl Cli {
             // no ids (legacy's importAllComponents): every exported workspace component's latest objects, nothing written
             Cmd::Import { ids, path: None, owner: false, fetch_deps, merge, override_local, all_history, .. } if ids.is_empty() => {
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+                // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first
+                // release) settled first, as CI's import settles them - at those versions, exported, before the import
+                if ws.is_manifest_mode() {
+                    let settled = bit_core::snap::settle_soft_tags(&ws, Some(&bit_core::remote::Remote::new()))?;
+                    if !settled.is_empty() {
+                        bit_core::progress::log(&format!("import: {} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+                    }
+                }
                 // (exported ones only: a snap never exported has no remote to come from - legacy's hasScope)
                 let all: Vec<String> = ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty()).map(|e| e.id().to_string()).collect();
                 // writing every component as its remote has it is checkout's job (legacy importAccordingToBitMap)

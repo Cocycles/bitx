@@ -283,7 +283,7 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
     }
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path)?;
-    let (settled, dropped) = settle_in(&mut bitmap, &repo);
+    let (settled, dropped) = settle_in(&ws.root, &mut bitmap, &repo);
     if !settled.is_empty() || !dropped.is_empty() {
         ws.write_bitmap(&bitmap)?;
     }
@@ -296,19 +296,32 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
 /// bit.lock has nothing more to track). What a release pull request's merge leaves behind, the lock not committed
 /// back: status, snap, tag and the CI runs then see the released versions, not changes since the previous ones.
 /// Returns the settled (component, version) and the deletions left out.
-pub(crate) fn settle_in(bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>) {
+pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>) {
     let mut settled = Vec::new();
-    for e in bitmap.entries.iter_mut().filter(|e| !e.is_new()) {
+    // (a new package's too: its first release came through the release pull request - it's exported now, in its
+    // default scope)
+    for e in bitmap.entries.iter_mut() {
         let Some(next) = e.next_version().and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from) else { continue };
         let id = e.id();
+        if id.scope.is_empty() {
+            continue;
+        }
         // (the Version too: a version the workspace is on must be loadable - else it'd read as pending import)
-        let released = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.tags().into_iter().find(|(t, _)| *t == next).map(|(_, h)| h)).is_some_and(|h| repo.has(&h));
-        if !released {
+        let Some(hash) = ModelComponent::load(repo, &id).ok().flatten().and_then(|m| m.tags().into_iter().find(|(t, _)| *t == next).map(|(_, h)| h)).filter(|h| repo.has(h)) else { continue };
+        let new = e.is_new();
+        // a new package: only when the released version is its own (its files, now or in a recent commit) - not
+        // another component's with the same id and that version (a name used before, a package moved from elsewhere)
+        if new && !released_files_match(root, e.root_dir(), repo, &hash) {
+            crate::progress::log(&format!("{id}@{next}: the scope's version isn't this package's files: its soft tag is left as it is"));
             continue;
         }
         e.value["version"] = next.clone().into();
         if let Some(o) = e.value.as_object_mut() {
             o.shift_remove("nextVersion");
+            if new {
+                o.insert("scope".into(), id.scope.clone().into());
+                o.shift_remove("defaultScope");
+            }
         }
         settled.push((id, next));
     }
@@ -324,6 +337,26 @@ pub(crate) fn settle_in(bitmap: &mut crate::workspace::BitMap, repo: &Repository
         bitmap.entries.retain(|e| !dropped.contains(&e.id()));
     }
     (settled, dropped)
+}
+
+/// Whether the Version `hash` has the files of the package at `root_dir`: as they are now, or as one of the last
+/// commits touching it had them (changed since its release). Each of the Version's files, by its Source hash.
+pub(crate) fn released_files_match(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
+    let Some(files) = Version::load(repo, hash).ok().flatten().map(|v| v.files()) else { return false };
+    if files.is_empty() {
+        return false;
+    }
+    let source = |raw: Vec<u8>, rel: &str| RawObject::source(crate::workspace::files::contents_for_versioning(root_dir, rel, normalize_eol(raw))).hash;
+    let dir = |rel: &str| if root_dir.is_empty() || root_dir == "." { rel.to_string() } else { format!("{root_dir}/{rel}") };
+    if files.iter().all(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash)) {
+        return true;
+    }
+    let git = |args: &[&str]| -> Option<Vec<u8>> {
+        let out = std::process::Command::new("git").arg("-C").arg(root).args(args).stderr(std::process::Stdio::null()).output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let Some(log) = git(&["log", "-n", "10", "--format=%H", "--", root_dir]) else { return false };
+    String::from_utf8_lossy(&log).lines().any(|c| files.iter().all(|f| git(&["show", &format!("{c}:./{}", dir(&f.relative_path))]).is_some_and(|raw| source(raw, &f.relative_path) == f.hash)))
 }
 
 pub fn snap(ws: &Workspace, message: &str, only: &[String]) -> Result<SnapReport> {
@@ -392,11 +425,28 @@ pub fn tag(ws: &Workspace, message: &str, only: &[String], opts: &TagOpts) -> Re
 /// [`settle_released_soft_tags`], after fetching the objects of each component whose soft tag's exact version
 /// the local scope doesn't have (with a remote; the fetch failing settles what's local).
 pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) -> Result<Vec<(ComponentId, String)>> {
+    Ok(settle_soft_tags_checked(ws, remote)?.0)
+}
+
+/// [`settle_soft_tags`], and whether every lookup the remote was asked for answered (a component it doesn't have is
+/// an answer; unreachable, refused or timed out isn't).
+pub fn settle_soft_tags_checked(ws: &Workspace, remote: Option<&crate::remote::Remote>) -> Result<(Vec<(ComponentId, String)>, bool)> {
     if !ws.is_manifest_mode() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), true));
     }
+    let mut answered = true;
+    // (new packages' too - a first release through the release pull request - and bit.lock's soft tags of new
+    // packages deleted since, which the workspace leaves out until their scope says they were released)
     let soft = |ws: &Workspace| -> Result<Vec<(ComponentId, String)>> {
-        Ok(ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty()).filter_map(|e| Some((e.id(), e.next_version()?["version"].as_str().filter(|v| Semver::parse(v).is_some())?.to_string()))).collect())
+        let exact = |n: Option<&serde_json::Value>| n.and_then(|n| n["version"].as_str()).filter(|v| Semver::parse(v).is_some()).map(String::from);
+        let mut out: Vec<(ComponentId, String)> = ws.bitmap()?.entries.iter().filter(|e| !e.id().scope.is_empty()).filter_map(|e| Some((e.id(), exact(e.next_version())?))).collect();
+        for l in crate::workspace::manifest::read_lock(&ws.root)?.values() {
+            let Some((id, v)) = l["id"].as_str().map(|i| ComponentId::parse_scoped(i).0).filter(|i| !i.scope.is_empty()).zip(exact(l.get("nextVersion"))) else { continue };
+            if !out.iter().any(|(i, _)| *i == id) {
+                out.push((id, v));
+            }
+        }
+        Ok(out)
     };
     // what the local scope has of the soft tag's version: (the model has the tag, its Version object is local)
     let local = |repo: &Repository, id: &ComponentId, v: &str| -> (bool, bool) {
@@ -412,6 +462,7 @@ pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) 
         let models: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| !local(&repo, id, v).0).map(|(id, _)| id.to_string()).collect();
         if !models.is_empty() {
             if let Err(e) = crate::import::import(ws, remote, &models, &opts()) {
+                answered = false;
                 crate::progress::log(&format!("tag: looking up whether the soft tags of {} are released: {e:#}", models.join(", ")));
             }
         }
@@ -419,11 +470,12 @@ pub fn settle_soft_tags(ws: &Workspace, remote: Option<&crate::remote::Remote>) 
         let versions: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| local(&repo, id, v) == (true, false)).map(|(id, v)| format!("{id}@{v}")).collect();
         if !versions.is_empty() {
             if let Err(e) = crate::import::import(ws, remote, &versions, &opts()) {
+                answered = false;
                 crate::progress::log(&format!("tag: fetching the released versions {}: {e:#}", versions.join(", ")));
             }
         }
     }
-    settle_released_soft_tags(ws)
+    Ok((settle_released_soft_tags(ws)?, answered))
 }
 
 /// Legacy's NewerVersionFound: each (component, the version the workspace has, the local head as a tag or hash).
