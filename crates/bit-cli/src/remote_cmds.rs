@@ -1089,6 +1089,11 @@ pub fn runtime_for_workspace(st: &Style, ws: &Workspace) {
         Ok(RuntimeStep::Installed) => println!("   {} {}", st.dim("·"), st.dim("Bit's runtime ready · core aspects linked")),
         Ok(RuntimeStep::Updated) => println!("   {} {}", st.dim("·"), st.dim(&format!("Bit's runtime updated to Bit {ver}'s release"))),
         Ok(RuntimeStep::Deferred(why)) => println!("   {} {}", st.dim("·"), st.dim(&format!("Bit's runtime will update to Bit {ver}'s release on the next install (in use now by {why})"))),
+        // packages its registry didn't serve: one line - what's missing and what helps (each in the log)
+        Err(e) if e.chain().any(|c| c.is::<bit_core::ui::runtime::RuntimeFetchFailed>()) => {
+            let f = e.chain().find_map(|c| c.downcast_ref::<bit_core::ui::runtime::RuntimeFetchFailed>()).map(ToString::to_string).unwrap_or_default();
+            println!(" {} {f}  {}", st.yellow("⚠"), st.dim("(the runtime on this machine, if any, is as it was)"));
+        }
         Err(e) => println!(" {} Bit's runtime couldn't be installed or updated - the one on this machine, if any, is as it was (the next install, build, test or lint tries again)  {}", st.yellow("⚠"), st.dim(&format!("{e:#}"))),
     }
 }
@@ -1189,7 +1194,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
         if prefetch {
             runtime_for_workspace(&st, &ws);
         }
-        after_install_steps(&ws, &st, skip_compile, false)?;
+        after_install_steps(&ws, &st, skip_compile, false, &r.unresolved)?;
         prune_after_install(&st, &ws);
         return Ok(());
     }
@@ -1209,11 +1214,13 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
                 println!("   {}", st.dim(&l));
             }
         } else {
-            for f in r.failures.iter().take(10) {
+            // (Bit's runtime's install, run by bitx: every one - its output is read for a summary, not shown)
+            let shown = if bit_core::install::is_bitx_tool_install(&ws.root) { usize::MAX } else { 10 };
+            for f in r.failures.iter().take(shown) {
                 println!("   {}", st.red(f));
             }
-            if n > 10 {
-                println!("   {}", st.dim(&format!("+ {} more", n - 10)));
+            if n > shown {
+                println!("   {}", st.dim(&format!("+ {} more", n - shown)));
             }
         }
         anyhow::bail!("install failed: {n} {} couldn't be fetched", plural(n, "package", "packages"));
@@ -1352,7 +1359,7 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if prefetch {
         runtime_for_workspace(&st, &ws);
     }
-    after_install_steps(&ws, &st, skip_compile, true)?;
+    after_install_steps(&ws, &st, skip_compile, true, &r.unresolved)?;
 
     // things to look at: one section each
     // the same peer conflicts as last time: one line (they're shown in full when they change, or --verbose)
@@ -1522,7 +1529,7 @@ fn repaired_components_line(n: usize) -> String {
 /// The steps after installing, as rows of the install summary (legacy's install writes the workspace
 /// config files and compiles): shown only when they did something. `in_block`: the summary already
 /// printed its rows (else a blank line comes first).
-fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block: bool) -> Result<()> {
+fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block: bool, unresolved: &[String]) -> Result<()> {
     let label = |l: &str| st.dim(&format!("{l:<10}"));
     let mut rows: Vec<String> = Vec::new();
     // compile first: the workspace's own envs are loaded from their build to write their config files
@@ -1534,8 +1541,13 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
         if r.compiled > 0 || !r.errors.is_empty() || !r.unsupported.is_empty() {
             let comps = if r.compiled == 1 { "component" } else { "components" };
             rows.push(format!("   {} {} {comps} · {} up to date  {}", label("compiled"), thousands(r.compiled), thousands(r.up_to_date), st.dim(&duration(r.ms))));
-            if !r.unsupported.is_empty() {
-                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{} need a compiler bitx doesn't have natively yet ({BIT} compile)", r.unsupported.len()))));
+            let missing = r.env_not_installed.len();
+            if missing > 0 {
+                rows.push(format!("   {} {}", label(""), st.yellow(&envs_not_installed_line(ws, &r.env_not_installed, unresolved))));
+            }
+            let other = r.unsupported.len().saturating_sub(missing);
+            if other > 0 {
+                rows.push(format!("   {} {}", label(""), st.yellow(&format!("{other} need a compiler bitx doesn't have natively yet ({BIT} compile)"))));
             }
             if !r.errors.is_empty() {
                 rows.push(format!("   {} {}", label(""), st.red(&format!("{} failed to compile ({BIT} compile)", r.errors.len()))));
@@ -1567,6 +1579,30 @@ fn after_install_steps(ws: &Workspace, st: &Style, skip_compile: bool, in_block:
         println!("{r}");
     }
     Ok(())
+}
+
+/// "134 components' envs aren't installed (bitdev.node/node-env, …): their packages weren't found in <registry>" -
+/// the components the compile left without a compiler because their env (or their workspace env's env) isn't
+/// installed. Said to be not found only when this install's registry couldn't resolve them (`unresolved`: its
+/// "name@version: why" lines); else where they come from, and to install.
+fn envs_not_installed_line(ws: &Workspace, comps: &[(bit_core::models::ComponentId, String)], unresolved: &[String]) -> String {
+    let n = comps.len();
+    let mut ids: Vec<&str> = comps.iter().map(|(_, e)| e.as_str()).collect();
+    ids.sort();
+    ids.dedup();
+    let shown = if ids.len() > 3 { format!("{}, +{} more", ids[..3].join(", "), ids.len() - 3) } else { ids.join(", ") };
+    let pkgs: Vec<String> = ids.iter().map(|e| bit_core::deps::detect::component_package_name(&bit_core::models::ComponentId::parse_scoped(e).0)).collect();
+    let regs = bit_core::install::registry::Registries::load(&ws.root, bit_core::remote::GlobalConfig::load().token());
+    let mut registries: Vec<String> = pkgs.iter().map(|p| regs.registry_for(p)).collect();
+    registries.sort();
+    registries.dedup();
+    let comps = if n == 1 { "component's env isn't" } else { "components' envs aren't" };
+    let not_found = pkgs.iter().all(|p| unresolved.iter().any(|u| u.starts_with(&format!("{p}@"))));
+    if not_found {
+        format!("{n} {comps} installed ({shown}): their packages weren't found in {}", registries.join(", "))
+    } else {
+        format!("{n} {comps} installed ({shown}): their packages come from {} ({BIT} install)", registries.join(", "))
+    }
 }
 
 /// "env-a wants ^2.0.0 · env-b wants ^1.6" - envs without their versions, each (env, range) once.
@@ -2582,9 +2618,13 @@ pub fn compile(ids: &[String], force: bool, verbose: bool) -> Result<()> {
         }
     }
     let limit = if verbose { usize::MAX } else { 5 };
-    if !r.unsupported.is_empty() {
-        println!("\n {} {} components need a compiler bitx doesn't have natively yet", st.yellow("◌"), r.unsupported.len());
-        for (id, why) in r.unsupported.iter().take(limit) {
+    if !r.env_not_installed.is_empty() {
+        println!("\n {} {}", st.yellow("◌"), envs_not_installed_line(&ws, &r.env_not_installed, &[]));
+    }
+    let other: Vec<&(bit_core::models::ComponentId, String)> = r.unsupported.iter().filter(|(id, _)| !r.env_not_installed.iter().any(|(m, _)| m == id)).collect();
+    if !other.is_empty() {
+        println!("\n {} {} components need a compiler bitx doesn't have natively yet", st.yellow("◌"), other.len());
+        for (id, why) in other.into_iter().take(limit) {
             println!("   {} {}", id, st.dim(why));
         }
     }
