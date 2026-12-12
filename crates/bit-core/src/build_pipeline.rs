@@ -426,12 +426,17 @@ pub fn output_log() -> PathBuf {
 const OUTPUT_TAIL: usize = 80;
 
 /// Where the last build's full output is, for a failed build's message: its log file on a developer's machine. On a
-/// CI runner the file goes with the runner, so its last lines are printed to the job's log first (a collapsible group:
-/// the compilers' and test runners' lines the build's own output leaves out are there) and the message says so.
+/// CI runner the file goes with the runner: when the build's output went to the job's log as it ran
+/// (`full_build_output`, CI's default), the message says it's there - printing its tail again would show each error
+/// twice, and the logger's lines bitx leaves out (its "✔ … Succeeded in" steps of a failed build) - else its last
+/// lines are printed first (a collapsible group) and the message says so.
 pub fn show_output_log() -> String {
     let path = output_log();
     if !on_ci_runner() {
         return format!("the tasks' full output: {}", path.display());
+    }
+    if full_build_output() {
+        return "the tasks' output is in the job's log above".into();
     }
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
