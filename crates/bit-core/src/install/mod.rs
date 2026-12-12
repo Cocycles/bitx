@@ -5311,6 +5311,11 @@ pub const GRAPH_FILE: &str = ".bitx-graph.json";
 /// `minimumReleaseAgeExclude` from the dependency-resolver config; `BITX_MIN_RELEASE_AGE` overrides.
 /// The workspace's own scope owners are exempt (Bit components are your snaps).
 pub(crate) fn age_policy(ws: &Workspace) -> Result<resolve::AgePolicy> {
+    // bitx's own installs in ~/.bitx (Bit's runtime, the default preview): a Bit release's dependencies as it pins
+    // them, freshly published ones too - they must be complete, and a range they'd hold back is a package missing
+    if is_bitx_own_install(&ws.root) {
+        return Ok(resolve::AgePolicy { minutes: 0, exempt_scopes: Vec::new(), exclude: Vec::new() });
+    }
     let cfg = ws.config()?.unwrap_or(Value::Null);
     let dr = &cfg["teambit.dependencies/dependency-resolver"];
     let minutes = std::env::var("BITX_MIN_RELEASE_AGE").ok().and_then(|v| v.parse().ok()).or_else(|| dr["minimumReleaseAge"].as_u64()).unwrap_or(1440);

@@ -625,3 +625,40 @@ fn a_company_registry_never_installs_from_the_release_lockfile() {
     let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
     assert!(log.contains("@teambit/component"), "{log}");
 }
+
+/// bitx's own installs (Bit's runtime) take a Bit release's dependencies as published, fresh ones too: the 24-hour
+/// minimum release age is the workspace's policy, not theirs - a range it held back would leave the runtime a package
+/// short, which fails its install. A workspace's install still holds such a version back. (The policy applies to
+/// npm's packages: the local registry stands in for npm's, `BITX_NPM_REGISTRY_URL`.)
+#[test]
+fn the_runtime_takes_fresh_versions_a_workspace_holds_back() {
+    let h = Helper::new();
+    without_runtime(&h);
+    let reg = h.npm_registry(&[]);
+    reg.route_all(&h);
+    let npm_url = reg.url.clone();
+    // (all published now)
+    reg.publish(&h, &Package::new("@teambit/bit", BIT).manifest(json!({ "dependencies": { "@teambit/react": "1.0.0", "@teambit/component": "^1.0.0" } })));
+    reg.publish(&h, &Package::new("@teambit/react", "1.0.0"));
+    reg.publish(&h, &Package::new("@teambit/component", "1.0.0"));
+    framework_workspace(&h);
+    // (no BITX_MIN_RELEASE_AGE: the default policy)
+    let env = [("BITX_RUNTIME", ""), ("CI", "1"), ("BITX_BIT_CLOUD", "off"), ("BITX_NPM_REGISTRY_URL", npm_url.as_str())];
+    let r = h.run_with("install", &env);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("Bit's runtime ready"), "{}", r.out);
+    assert!(runtime_complete(&h));
+    assert!(runtime_project(&h).join("node_modules/@teambit/component/package.json").exists());
+
+    // a workspace's first install: a component's dependency on a range only a version published now satisfies
+    let w = Helper::new();
+    let wreg = w.npm_registry(&[]);
+    wreg.route_all(&w);
+    wreg.publish(&w, &Package::new("fresh-dep", "1.0.0"));
+    w.write("comp1/index.ts", "import fresh from 'fresh-dep';\nexport const comp1 = fresh;\n");
+    w.bit("add comp1");
+    w.bit("deps set comp1 fresh-dep@^1.0.0");
+    let r = w.run_with("install", &[("BITX_BIT_CLOUD", "off"), ("BITX_NPM_REGISTRY_URL", wreg.url.as_str())]);
+    assert!(r.out.contains("only versions published in the last 24 hours satisfy it"), "{}", r.out);
+    assert!(!w.path("node_modules/fresh-dep/package.json").exists(), "{}", r.out);
+}
