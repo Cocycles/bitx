@@ -3582,7 +3582,7 @@ impl Cli {
                     .into()
                 });
                 let pre_id = prerelease_id.or(pre_release.filter(|p| !p.is_empty()));
-                let opts = bit_core::snap::TagOpts { release, exact: ver, pre_id, auto_release: auto_tag_increment, increment_by, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist: persist.is_some(), ignore_newest: ignore_newest_version, detach_head, versions, releases: None };
+                let opts = bit_core::snap::TagOpts { release, exact: ver, pre_id, auto_release: auto_tag_increment, increment_by, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist: persist.is_some(), ignore_newest: ignore_newest_version, detach_head, versions, releases: None, exact_releases: None };
                 // (`--persist=skip-build`: tagged without the build)
                 let skip_build = skip_build || persist.as_deref() == Some("skip-build");
                 // no release type asked for: each component's API change picks its own (unless `api_bump` is off)

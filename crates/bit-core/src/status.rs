@@ -59,6 +59,9 @@ pub struct ComponentStatus {
     pub unavailable_on_main: bool,
     pub locally_removed: bool,
     pub remotely_removed: bool,
+    /// deleted on the remote (its version records the deletion) and recovered here (`bitx recover`): its next version
+    /// releases it again
+    pub recovered: bool,
     pub during_merge: bool,
     /// bitmap mainFile isn't among the component's files
     pub main_file_missing: bool,
@@ -1159,12 +1162,14 @@ fn component_status(
         st.warnings.push("PinnedDependencies");
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
-    st.remotely_removed = !st.during_merge
+    let stored_removed = !st.during_merge
         && version.value["extensions"].as_array().into_iter().flatten().any(|e| {
             crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"].as_bool() == Some(true)
-        })
-        // (recovered here: `removed: false`, or the aspect unset with "-")
-        && entry.config().and_then(|c| c.get("teambit.component/remove")).map_or(true, |v| v.as_str() != Some("-") && v["removed"] != false);
+        });
+    // (recovered here: `removed: false`, or the aspect unset with "-")
+    let recovered_here = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|v| v.as_str() == Some("-") || v["removed"] == false);
+    st.remotely_removed = stored_removed && !recovered_here;
+    st.recovered = stored_removed && recovered_here;
     // snapped on main (tag pending): main head is a snap
     if on_main && !st.during_merge && !st.local_only {
         if let Some(head) = model.head() {

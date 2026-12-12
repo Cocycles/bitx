@@ -73,11 +73,15 @@ pub struct TagOpts {
     /// the release type of particular explicitly tagged components (id without version → release type), over
     /// `release`: `bitx tag --from-api` bumps each by its API change
     pub releases: Option<HashMap<String, String>>,
+    /// the release type of particular explicitly tagged components, applied as given (no 0.x reading), over
+    /// `releases`: a merge's bump keyword, for the components its pull request changed. Not an auto-tagged
+    /// dependent's: those take `auto_release_of`'s
+    pub exact_releases: Option<HashMap<String, String>>,
 }
 
 impl Default for TagOpts {
     fn default() -> Self {
-        TagOpts { release: "patch".into(), exact: None, pre_id: None, auto_release: None, increment_by: 1, unmodified: false, snapped: false, skip_auto_tag: false, ignore_issues: None, soft: false, persist: false, ignore_newest: false, detach_head: false, versions: None, releases: None }
+        TagOpts { release: "patch".into(), exact: None, pre_id: None, auto_release: None, increment_by: 1, unmodified: false, snapped: false, skip_auto_tag: false, ignore_issues: None, soft: false, persist: false, ignore_newest: false, detach_head: false, versions: None, releases: None, exact_releases: None }
     }
 }
 
@@ -86,6 +90,9 @@ impl TagOpts {
     /// 1.0 follows npm's and Cargo's reading of 0.x - the minor is the major: a breaking change bumps the minor, a
     /// feature the patch (1.0.0 is a decision, not a side effect; `--major` makes it).
     fn release_of(&self, id: &ComponentId, model: Option<&ModelComponent>, base: Option<&Semver>) -> String {
+        if let Some(exact) = self.exact_releases.as_ref().and_then(|m| m.get(&id.to_string())) {
+            return exact.clone();
+        }
         let Some(own) = self.releases.as_ref().and_then(|m| m.get(&id.to_string())) else { return self.release.clone() };
         effective_release(own, start_version(model, base).as_ref()).into()
     }
@@ -228,7 +235,7 @@ pub(crate) fn version_to_add(model: Option<&ModelComponent>, id: &ComponentId, r
 
 /// Check tag options up front, like legacy validateOptions / validateVersion.
 pub fn validate_tag_opts(o: &TagOpts) -> Result<()> {
-    for r in std::iter::once(&o.release).chain(o.auto_release.as_ref()).chain(o.releases.iter().flat_map(|m| m.values())) {
+    for r in std::iter::once(&o.release).chain(o.auto_release.as_ref()).chain(o.releases.iter().flat_map(|m| m.values())).chain(o.exact_releases.iter().flat_map(|m| m.values())) {
         if !RELEASE_TYPES.contains(&r.as_str()) {
             bail!("invalid increment-level \"{r}\".\nsemver allows the following options only: {}", RELEASE_TYPES.join(", "));
         }
