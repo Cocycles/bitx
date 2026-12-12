@@ -2567,6 +2567,23 @@ fn a_fresh_clone_after_a_release_installs_and_shows_the_released_versions() {
     let human = strip_ansi(&h.bit("status"));
     assert!(!human.contains("modified") && !human.contains("breaking"), "{human}");
     git(&h, &["reset", "-q", "--hard"]);
+    // read-only (an IDE's status): nothing written, bit.lock keeps its soft tags
+    fresh_scope(&h);
+    let out = h.command("status --json").env("BITX_READ_ONLY", "1").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(h.read("bit.lock"), lock, "a read-only status writes nothing");
+    // offline: nothing settled, and the lookup isn't skipped next time - back online, a status settles them
+    fresh_scope(&h);
+    let scope_json = h.read(".bit/scope.json");
+    let mut offline: Value = serde_json::from_str(&scope_json).unwrap();
+    offline["remotes"][R] = json!("http://127.0.0.1:1");
+    h.write(".bit/scope.json", &serde_json::to_string_pretty(&offline).unwrap());
+    h.run("status --json");
+    assert!(lock_entry(&h.read("bit.lock"), "packages/a")["nextVersion"].is_object(), "offline: nothing settled\n{}", h.read("bit.lock"));
+    h.write(".bit/scope.json", &scope_json);
+    assert!(h.run("status --json").ok);
+    assert_eq!(lock_entry(&h.read("bit.lock"), "packages/a")["version"], next_a.as_str(), "online again: settled\n{}", h.read("bit.lock"));
+    git(&h, &["reset", "-q", "--hard"]);
     // install settles them
     fresh_scope(&h);
     h.bit("install");
@@ -2577,6 +2594,86 @@ fn a_fresh_clone_after_a_release_installs_and_shows_the_released_versions() {
     assert_eq!((&st["modifiedComponents"], &st["softTaggedComponents"]), (&json!([]), &json!([])), "{st}");
     let human = strip_ansi(&h.bit("status"));
     assert!(!human.contains("modified") && !human.contains("breaking") && !human.contains("soft-tagged"), "{human}");
+}
+
+/// A release pull request's merge whose run didn't finish (cancelled by the next merge's): the next merge's run still
+/// releases the deletion the release commit took out of bit.lock.
+#[test]
+fn a_deletion_whose_release_run_was_cancelled_is_released_by_the_next_merge() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let (_, b_patch, _, _) = lock_versions(&h, "packages/b");
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "the deletion's merge");
+    // the release pull request merged; its run is cancelled before it starts
+    merge_release_pull_request(&h);
+    assert!(lock_entry(&git(&h, &["show", "HEAD:bit.lock"]), "packages/b").is_null());
+    // another merge right after it
+    h.write("packages/a/README.md", "# a\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "docs: a readme"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    fresh_scope(&h);
+    let out = release_run(&h, &cloud, &gh, "the next merge's run");
+    assert!(out.contains(&format!("{R}/b@{b_patch}")) && out.contains("(deleted)"), "the deletion is released:\n{out}");
+    let remote: Vec<String> = h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert!(!remote.contains(&format!("{R}/b")), "{remote:?}");
+    // and the run after it doesn't release it again, nor mention it
+    fresh_scope(&h);
+    let out = release_run(&h, &cloud, &gh, "a rerun");
+    assert!(!out.contains("tagged") && !out.contains("soft tag(s) already released"), "{out}");
+}
+
+/// A pull request that drops a package's bit.lock entry along with its directory (not a release commit) releases
+/// nothing when merged: no deletion is tagged, none bypasses the release pull request.
+#[test]
+fn a_pull_request_dropping_a_lock_entry_releases_nothing() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    git(&h, &["rm", "-rq", "packages/b"]);
+    let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
+    lock["components"].as_object_mut().unwrap().shift_remove("packages/b");
+    h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed, its entry too"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let out = release_run(&h, &cloud, &gh, "the merge");
+    assert!(!out.contains("tagged") && !out.contains("(deleted)"), "{out}");
+    assert!(gh.pulls().iter().all(|p| !p["title"].as_str().unwrap_or_default().contains("(deleted)")), "{:?}", gh.pulls());
+    let remote: Vec<String> = h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert!(remote.contains(&format!("{R}/b")), "nothing released: {remote:?}");
+}
+
+/// A new package whose id another component already has, at the version of its soft tag (a name used before, a
+/// package moved from elsewhere): that version isn't its own, so the settle leaves it new with its soft tag.
+#[test]
+fn a_new_package_is_not_settled_at_another_components_version() {
+    let h = manifest_repo();
+    // the remote has ci-scope/d@0.0.1 - another workspace's component, other files
+    let other = h.another_workspace("other", R);
+    other.write("d/index.js", "module.exports = () => 'not this one';\n");
+    other.bit("add d");
+    other.bit("tag -m other");
+    other.bit("export");
+    // here, a new package d, soft-tagged 0.0.1 as a release pull request writes it
+    let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap() + "\n";
+    h.write("packages/d/package.json", &pretty(json!({ "name": "d", "version": "0.0.0", "main": "index.ts" })));
+    h.write("packages/d/index.ts", "export const d = (): number => 4;\n");
+    let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
+    lock["components"]["packages/d"] = json!({ "id": format!("{R}/d"), "version": "", "nextVersion": { "version": "0.0.1", "message": "release" } });
+    h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "feat: d"]);
+    fresh_scope(&h);
+    h.bit("import");
+    h.json("status");
+    let d = lock_entry(&h.read("bit.lock"), "packages/d");
+    assert_eq!((d["version"].as_str(), d["exported"].as_bool()), (Some(""), None), "not settled at another component's version: {d}");
+    assert_eq!(d["nextVersion"]["version"], "0.0.1", "{d}");
 }
 
 /// The pull request's report says what merging it does: a moved component (nothing to tag) has no bump; a BIT-BUMP

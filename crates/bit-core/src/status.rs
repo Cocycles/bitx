@@ -320,7 +320,7 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
     // back after the release): the released versions are the current ones - else every later change would read the
     // released ones as changes and snap them again
     let released = if ws.is_manifest_mode() {
-        let (settled, dropped) = crate::snap::settle_in(bitmap, r);
+        let (settled, dropped) = crate::snap::settle_in(&ws.root, bitmap, r);
         !settled.is_empty() || !dropped.is_empty()
     } else {
         false
@@ -333,7 +333,9 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
     }
     {
         let mut synced = released;
-        for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()) {
+        // (manifest mode: a new package with a soft tag is the settle's - adopted only when the version is its own)
+        let manifest = ws.is_manifest_mode();
+        for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()).filter(|e| !(manifest && e.is_new() && e.next_version().is_some())) {
             let id = e.id();
             let model = match ModelComponent::load(r, &id) {
                 Ok(Some(m)) => m,

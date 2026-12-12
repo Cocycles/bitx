@@ -393,7 +393,13 @@ impl Remote {
     /// reached failing at once - no retried scope lookup, no second try at a cached scope URL (it's forgotten, so the
     /// next command looks it up again). A blackholed remote costs the connect timeout, once.
     pub fn quick() -> Self {
-        let connect = std::env::var("BITX_REMOTE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).map_or(Duration::from_secs(4), Duration::from_secs_f64);
+        Self::quick_with(Duration::from_secs(4))
+    }
+
+    /// [`Remote::quick`] connecting within `connect` (`BITX_REMOTE_CONNECT_TIMEOUT` still wins): a lookup a command
+    /// that runs often makes on the side (status's soft tags), where a blackholed remote must cost a few seconds.
+    pub fn quick_with(connect: Duration) -> Self {
+        let connect = std::env::var("BITX_REMOTE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).map_or(connect, Duration::from_secs_f64);
         let mut r = Self::new();
         r.agent = crate::platform::http_agent("scope", |c| c
             .timeout_resolve(Some(connect))

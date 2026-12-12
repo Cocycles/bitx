@@ -72,6 +72,10 @@ pub fn import_quiet(ids: Vec<String>) -> Result<()> {
     do_import(&ws, &Remote::new(), &ids, &opts).map(|_| ())
 }
 
+/// How long status's lookups on the side wait to connect: twice that (a connect timeout is tried once more) is what
+/// a blackholed remote costs.
+const SIDE_LOOKUP_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A manifest-mode workspace fresh from git (a clone, a pull of CI's versions): the versions bit.lock records whose
 /// objects the local scope doesn't have yet are fetched - what `bitx import` does - before a command that reads them,
 /// so the first `status` after `git clone` + `pnpm install` isn't a list of "objects missing". Best effort: with
@@ -130,19 +134,33 @@ pub fn fetch_pending_objects() {
     let st = Style::detect();
     if !wanted.is_empty() {
         eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
-        let _ = import_quiet(wanted);
+        // (bounded, as status runs it: an unreachable remote costs the connect timeout once)
+        let opts = ImportOptions { objects_only: true, ..Default::default() };
+        if do_import(&ws, &Remote::quick_with(SIDE_LOOKUP_CONNECT), &wanted, &opts).is_err() {
+            // (unreachable: its soft tags aren't asked about too - the next command tries both again)
+            return;
+        }
     }
     if ask_soft {
         bit_core::progress::log(&format!("looking up whether bit.lock's soft tags are released: {}", soft.join(", ")));
-        if let Ok(settled) = bit_core::snap::settle_soft_tags(&ws, Some(&Remote::new())) {
-            if !settled.is_empty() {
-                eprintln!(" {} {}", st.dim("·"), st.dim(&format!("{} soft tag(s) already released: bit.lock settled at {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", "))));
+        // (bounded: a remote that can't be reached costs the connect timeout once, not a status stalled for minutes)
+        let answered = match bit_core::snap::settle_soft_tags_checked(&ws, Some(&Remote::quick_with(SIDE_LOOKUP_CONNECT))) {
+            Ok((settled, answered)) => {
+                // (a log line: the command's own output - `status --json` - stays as it was)
+                if !settled.is_empty() {
+                    bit_core::progress::log(&format!("{} soft tag(s) already released: bit.lock settled at {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+                }
+                answered
             }
+            Err(_) => false,
+        };
+        // (only an answer is remembered: offline, the next command asks again)
+        if answered {
+            if let Some(dir) = asked.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&asked, &key);
         }
-        if let Some(dir) = asked.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&asked, &key);
     }
 }
 
@@ -352,10 +370,11 @@ pub fn import_ext(ids: Vec<String>, path: Option<String>, objects: bool, include
     // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first release)
     // settled first, as CI's import settles them - the components are at those versions, exported, before the import
     // reads the workspace (a new package's would otherwise be skipped, and asked for by id, refused as never exported)
-    if ws.is_manifest_mode() {
+    // (not an import of objects only - CI's, which settles and says so itself; `bitx import` with no ids settles first)
+    if ws.is_manifest_mode() && !objects {
         let settled = bit_core::snap::settle_soft_tags(&ws, Some(&remote))?;
         if !settled.is_empty() {
-            println!(" {} {}", st.green("✓"), st.bold(&format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", "))));
+            bit_core::progress::log(&format!("import: {} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
         }
     }
     let prog = crate::progress_view::Progress::start("import");

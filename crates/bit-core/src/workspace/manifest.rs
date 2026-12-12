@@ -1065,13 +1065,14 @@ pub fn drop_lock_entries(root: &Path, ids: &HashSet<String>) -> Result<Vec<Strin
     Ok(dropped)
 }
 
-/// Release-PR mode, on the default branch: the deletions the head's commit released by taking them out of bit.lock
-/// ([`drop_lock_entries`]) - entries of `parent_lock` (bit.lock as the first parent has it) that bit.lock no longer
-/// has, whose directory is gone - put back in bit.lock (the working copy, not committed) with the soft tag the release
-/// pull request planned: a deletion is a patch of the version it was on. The release's tag then records the deletions
-/// and takes them out again; one already released is settled and left out (`snap::settle_in`). Returns their ids.
-pub fn restore_released_deletions(root: &Path, parent_lock: &str) -> Result<Vec<String>> {
-    let parent = parse_lock_text(parent_lock)?;
+/// Release-PR mode, on the default branch: the deletions a release commit released by taking them out of bit.lock
+/// ([`drop_lock_entries`]) - `planned`, the (id, version) its message lists - put back in bit.lock (the working copy,
+/// not committed) from `before_lock` (bit.lock as the commit before the release had it), each with the soft tag the
+/// release pull request planned. Only an entry bit.lock no longer has, whose directory is gone. The release's tag then
+/// records the deletions and takes them out again; one already released is settled and left out (`snap::settle_in`).
+/// Returns their ids.
+pub fn restore_released_deletions(root: &Path, before_lock: &str, planned: &[(String, String)]) -> Result<Vec<String>> {
+    let parent = parse_lock_text(before_lock)?;
     let Some(before) = parent["components"].as_object() else { return Ok(Vec::new()) };
     let v = read_lock_value(root)?;
     let mut components = v["components"].as_object().cloned().unwrap_or_default();
@@ -1079,17 +1080,17 @@ pub fn restore_released_deletions(root: &Path, parent_lock: &str) -> Result<Vec<
     let mut restored: Vec<(String, Value)> = Vec::new();
     for (path, l) in before {
         let Some(id) = l["id"].as_str() else { continue };
+        let Some((_, next)) = planned.iter().find(|(p, v)| p == id && crate::semver::Semver::parse(v).is_some()) else { continue };
         if components.contains_key(path) || ids.contains(id) || path == crate::workspace::files::WORKSPACE_ROOT_DIR || l["packageRoot"] == true || root.join(path).exists() {
             continue;
         }
-        // (the version it's on: bit.lock's, or a first release's soft tag - main's bit.lock isn't committed back)
-        let base = l["version"].as_str().filter(|v| !v.is_empty()).or_else(|| l["nextVersion"]["version"].as_str());
-        let Some(next) = base.and_then(crate::semver::Semver::parse).and_then(|s| s.inc("patch", None)) else { continue };
+        // (the version it was on: bit.lock's, or a first release's soft tag - main's bit.lock isn't committed back)
+        let Some(base) = l["version"].as_str().filter(|v| !v.is_empty()).or_else(|| l["nextVersion"]["version"].as_str()) else { continue };
         let mut e = l.clone();
         let Some(o) = e.as_object_mut() else { continue };
         o.insert("version".into(), json!(base));
         o.insert("exported".into(), json!(true));
-        o.insert("nextVersion".into(), json!({ "version": next.to_string(), "message": "release" }));
+        o.insert("nextVersion".into(), json!({ "version": next, "message": "release" }));
         restored.push((path.clone(), e));
     }
     if restored.is_empty() {
@@ -1311,7 +1312,7 @@ fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
 /// in the local scope - as the exported entry at that version: what it is since that release, though bit.lock (not
 /// committed back) still says new. Deleted after it, it's then a deletion of a released component, not a new
 /// package removed.
-fn first_released(scope_path: &Path, l: &Value) -> Option<Value> {
+fn first_released(root: &Path, scope_path: &Path, path: &str, l: &Value) -> Option<Value> {
     if l["version"].as_str().is_some_and(|v| !v.is_empty()) || l["exported"].as_bool() == Some(true) {
         return None;
     }
@@ -1322,7 +1323,11 @@ fn first_released(scope_path: &Path, l: &Value) -> Option<Value> {
     }
     let repo = crate::repo::Repository::open(scope_path).ok()?;
     let model = crate::models::ModelComponent::load(&repo, &id).ok().flatten()?;
-    model.tags().into_iter().find(|(t, _)| t == next).filter(|(_, h)| repo.has(h))?;
+    let (_, hash) = model.tags().into_iter().find(|(t, _)| t == next).filter(|(_, h)| repo.has(h))?;
+    // (its own release: the files of one of the last commits that had the package - not another component's)
+    if !crate::snap::released_files_match(root, path, &repo, &hash) {
+        return None;
+    }
     let mut out = l.clone();
     let o = out.as_object_mut()?;
     o.insert("version".into(), json!(next));
@@ -1410,7 +1415,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     for (path, l) in &lock {
         if absent.contains(path) {
             if gone.get(path) == Some(&super::gone::Gone::Deleted) {
-                let first_release = first_released(scope_path, l);
+                let first_release = first_released(root, scope_path, path, l);
                 if let Some(e) = deleted_entry(path, first_release.as_ref().unwrap_or(l), on_lane) {
                     entries.insert(path.clone(), e);
                 }

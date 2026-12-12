@@ -54,14 +54,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
   as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
   skip or refuse it. Now the settle records its released version and its scope, as for the other released
   components. Deleting it afterwards is detected and released through the next release pull request like any other
-  exported component's deletion.
+  exported component's deletion. A new package is settled only when the released version has its files (now, or
+  in one of its last commits), never at another component's version with the same id.
 - In a fresh clone after a release pull request's release, `bitx status` and `bitx install` showed the released soft
   tags as modified, even as breaking, until `bitx import` ran. This also showed in every CI run's status before its
-  import. Both now fetch the released versions and settle bit.lock as the import does. An unreleased soft tag isn't
-  looked up again until bit.lock's soft tags change.
+  import. Both now fetch the released versions and settle bit.lock as the import does. The lookup is bounded (a
+  short connect timeout, so an unreachable network costs seconds), an unreleased soft tag isn't looked up again
+  until bit.lock's soft tags change, and a failed lookup is retried by the next command. The IDE's status runs
+  read-only (`BITX_READ_ONLY=1`) and writes nothing.
 - Release-PR mode: after a release that deleted a component, main's bit.lock kept the entry (with its version and
-  soft tag) for a directory that no longer exists. The release pull request's commit now drops it, and the run on
-  the default branch finds the deletion in the parent commit's bit.lock to release it.
+  soft tag) for a directory that no longer exists. The release pull request's commit now drops it and lists the
+  deletion in its message. The run on the default branch releases the deletions listed by recent release commits,
+  so a release whose own run was cancelled is released by the next merge's run. A pull request that drops an
+  entry itself releases nothing.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
