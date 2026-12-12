@@ -67,6 +67,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
     // installs them before its first status (an up-to-date install takes under a second)
     IMPORT_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
     INSTALL_FIRST.store(!opts.skip_install, std::sync::atomic::Ordering::Relaxed);
+    DRY_RUN.store(opts.dry_run, std::sync::atomic::Ordering::Relaxed);
     let mut sum = Summary::new("run");
     sum.fail_on = opts.fail_on;
     sum.impact_repos = opts.impact_repos.clone();

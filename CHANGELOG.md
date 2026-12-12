@@ -50,6 +50,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Release-PR mode: the run on the default branch no longer re-releases a deletion released long ago. It found an
+  older release pull request's commit on the release branch (merged with a merge commit), read it as a squashed
+  release, and tagged the deletion again; the export failed, and so did every later merge. It now reads only the
+  default branch's own history and only its newest release. A squashed release must carry the release pull
+  request's title, naming its deletions. A deletion that its scope already records is never planned again.
+- `bitx ci run`'s status blocks no longer show a release pull request's released versions as changed, behind and
+  soft-tagged before the import: released soft tags are settled before the status.
+- A recovered component whose recovery was released through the release pull request no longer shows as
+  "restored" in status: bit.lock's recovery marker is dropped once the version it's on isn't a deletion.
 - Release-PR mode: a component first released through the release pull request is now settled. bit.lock records it
   as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
   skip or refuse it. Now the settle records its released version and its scope, as for the other released

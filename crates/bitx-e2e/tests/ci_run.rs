@@ -2479,7 +2479,12 @@ fn after_a_release_an_unrelated_pull_request_snaps_nothing_released() {
     git(&h, &["checkout", "-q", "-b", "fix/cart"]);
     h.write("packages/b/index.ts", "import { add } from 'a';\nexport const b = (): number => add(1, 2);\n// tidy\n");
     git(&h, &["commit", "-q", "-am", "fix: tidy b"]);
+    // (a CI job's fresh checkout: its status block already shows the released versions, not changes since the
+    // previous ones)
+    fresh_scope(&h);
     let out = release_mode_pr_run(&h, &cloud, &gh, "Tidy b");
+    let status_block = out.split("Workspace Status").nth(1).and_then(|s| s.split("::endgroup::").next()).unwrap_or_default();
+    assert!(!status_block.contains("soft-tagged") && !status_block.contains("behind") && !status_block.contains("● a"), "the status block before the import:\n{status_block}\n{out}");
     assert!(out.contains("snapped 1 component") && out.contains("◆ ci-scope/b"), "{out}");
     assert!(!out.contains("◆ ci-scope/a"), "a was released: not snapped again\n{out}");
     let body = gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
@@ -2719,6 +2724,61 @@ fn a_deletion_whose_release_run_was_cancelled_is_released_by_the_next_merge() {
     assert!(!out.contains("tagged") && !out.contains("soft tag(s) already released"), "{out}");
 }
 
+/// A repository with an older release history (a released deletion whose entry an older bitx kept in bit.lock, then
+/// dropped by a later release pull request's commit, merged with a merge commit): later merges never release that
+/// deletion again - the old release commit on the release branch isn't main's own history, and a deletion its scope
+/// already records is never planned - and the runs stay green.
+#[test]
+fn an_old_release_commit_never_re_releases_a_released_deletion() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let entry_b = lock_entry(&h.read("bit.lock"), "packages/b");
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "the deletion's merge");
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the deletion's release");
+    assert!(out.contains("tagged 1 component") && out.contains("(deleted)"), "{out}");
+    // an older bitx kept the released deletion's entry in main's bit.lock
+    let set_b = |h: &Helper, e: Option<&Value>| {
+        let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
+        let c = lock["components"].as_object_mut().unwrap();
+        match e {
+            Some(e) => { c.insert("packages/b".into(), e.clone()); }
+            None => { c.shift_remove("packages/b"); }
+        }
+        h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+    };
+    let mut kept = entry_b.clone();
+    kept["nextVersion"] = json!({ "version": "1.0.1", "message": "release" });
+    set_b(&h, Some(&kept));
+    git(&h, &["commit", "-q", "-am", "chore: bit.lock as an older bitx left it"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    // a release pull request's commit (the release branch's, by Bit CI) dropped it; merged with a merge commit
+    git(&h, &["checkout", "-q", "-b", "old-release"]);
+    set_b(&h, None);
+    let out = Command::new("git").args(["commit", "-q", "-am", "release: 2 components"]).current_dir(&h.ws)
+        .env("GIT_AUTHOR_NAME", "Bit CI").env("GIT_AUTHOR_EMAIL", "bit-ci[bot]@bit.cloud").env("GIT_COMMITTER_NAME", "Bit CI").env("GIT_COMMITTER_EMAIL", "bit-ci[bot]@bit.cloud").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "-m", "Merge pull request #35 from acme/bitx/release", "old-release"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    // later merges: nothing re-released, every run green
+    for (i, what) in ["the old release's merge", "a later merge", "another merge"].iter().enumerate() {
+        if i > 0 {
+            h.write("packages/a/README.md", &format!("# a {i}\n"));
+            git(&h, &["add", "-A"]);
+            git(&h, &["commit", "-q", "-m", &format!("docs: a {i}")]);
+            git(&h, &["push", "-q", "origin", "main"]);
+        }
+        fresh_scope(&h);
+        let out = release_run(&h, &cloud, &gh, what);
+        assert!(!out.contains(&format!("{R}/b@")) && !out.contains("(deleted)") && !out.contains("tagged"), "{what}: b's deletion isn't released again:\n{out}");
+    }
+}
+
 /// A release pull request squash-merged with only its title as the message (the commit lists no deletion): its
 /// deletion is still released - once - from what the commit took out of bit.lock.
 #[test]
@@ -2898,6 +2958,14 @@ fn a_component_deleted_on_the_remote_and_re_added_says_so_and_bumps_as_the_relea
     git(&h, &["fetch", "-q", "origin"]);
     let released = lock_entry(&git(&h, &["show", "origin/bitx/release:bit.lock"]), "packages/b");
     assert_eq!(released["nextVersion"]["version"].as_str(), Some(promised.as_str()), "{released}\n{out}");
+    // the recovery released: status no longer says b is restored, and bit.lock drops the marker
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the recovery's release");
+    assert!(out.contains(&format!("{R}/b@{promised}")), "{out}");
+    let st = strip_ansi(&h.bit("status"));
+    assert!(!st.contains("restored"), "{st}");
+    let b = lock_entry(&h.read("bit.lock"), "packages/b");
+    assert!(b["config"]["teambit.component/remove"].is_null(), "{b}");
 }
 
 /// The pull request's report says what merging it does: a moved component (nothing to tag) has no bump; a BIT-BUMP
