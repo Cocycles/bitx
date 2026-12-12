@@ -353,7 +353,8 @@ pub fn init(opts: InitOptions) -> Result<()> {
     }
     let changed = existing.as_deref() != Some(composed.text.as_str());
     let edited = composed.blocks.iter().any(|b| b.edited);
-    // a block bitx wrote before, with the same secret: the one-time steps (the secret, the required check) are done
+    // a block bitx wrote before, with the same secret: the one-time steps (the secret, the required check) were asked
+    // for then - a reminder of the secret instead of its steps (whether it's set isn't something bitx can read)
     let set_up = existing.as_deref().is_some_and(|t| t.lines().any(managed::is_start) && t.contains(ctx.token.secret.as_str()));
     let release_switched = existing.as_deref().is_some_and(|t| asks_release_pr(t) != ctx.release_pr);
     if !changed && edits.iter().all(|(r, _)| r == rel) {
@@ -748,7 +749,9 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
                 println!("   {}. {s}", i + 1);
             }
         }
-        println!("   {}", st.dim(&format!("(the secret {secret} and the other one-time settings were set up with the block bitx wrote before: unchanged)")));
+        // (not checked: bitx can't read the repository's secrets without a host tool of its own - a reminder, not a
+        // claim it's set)
+        println!("   {}", st.dim(&format!("(the block bitx wrote before already uses the secret {secret}: make sure it's set in the repository; the other one-time settings are unchanged)")));
         return;
     }
     let mut steps = steps;

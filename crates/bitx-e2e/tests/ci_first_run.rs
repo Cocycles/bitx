@@ -282,9 +282,9 @@ fn an_older_block_is_outdated_not_hand_edited_and_keeps_its_secret_on_upgrade() 
     // the existing secret keeps working: same variable, same secret
     assert!(text.contains("BIT_CONFIG_USER_TOKEN: ${{ secrets.BIT_CONFIG_USER_TOKEN }}") && !text.contains("secrets.BIT_CLOUD_TOKEN"), "{text}");
     assert!(text.contains("path: ~/.bitx/runtime"), "{text}");
-    // the block had its secret: the one-time steps are done, only the commit is left
+    // the block had its secret: a reminder that it must be set instead of its steps, and the commit
     assert!(!out.contains("gh secret set"), "{out}");
-    assert!(out.contains("1. Commit and push it") && out.contains("the secret BIT_CONFIG_USER_TOKEN and the other one-time settings were set up with the block bitx wrote before"), "{out}");
+    assert!(out.contains("1. Commit and push it") && out.contains("the block bitx wrote before already uses the secret BIT_CONFIG_USER_TOKEN: make sure it's set in the repository"), "{out}");
     // and it's current now
     let out = h.bit("ci init --check");
     assert!(!out.contains("outdated"), "{out}");

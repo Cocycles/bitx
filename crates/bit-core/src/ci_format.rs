@@ -1076,13 +1076,11 @@ fn frame(t: &str) -> Option<(String, u64, Option<u64>)> {
 
 /// Every problem in a task's error text: TypeScript's diagnostics, ESLint's, failed tests (whichever it has).
 pub fn parse_any(text: &str) -> Vec<Found> {
-    let bundled = parse_module_build_errors(text);
-    if !bundled.is_empty() {
-        return bundled;
-    }
-    let tsc = parse_tsc(text);
-    if !tsc.is_empty() {
-        return tsc;
+    // (a bundler's module errors and TypeScript's diagnostics can share a task's text: both)
+    let mut found = parse_module_build_errors(text);
+    found.extend(parse_tsc(text));
+    if !found.is_empty() {
+        return found;
     }
     let tests = parse_test_failures(text);
     if !tests.is_empty() {
@@ -1472,6 +1470,15 @@ mod tests {
         assert!(text.contains("\nfile: shop/utils/format-price/format-price.docs.mdx:12:2\n"), "{text}");
         assert!(text.contains("╰─▶   × format-price.docs.mdx:12:2: Unexpected character"), "{text}");
         assert!(!text.contains("moduleIdentifier") && !text.contains("moduleName") && !text.contains(".pnpm") && !text.contains("capsules"), "{text}");
+    }
+
+    #[test]
+    fn a_bundler_error_and_a_type_error_are_both_found() {
+        let text = format!("{MDX_ERROR}\n/ws/comp1/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.");
+        let f = parse_any(&text);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert_eq!((f[0].line, f[0].col), (Some(12), Some(2)));
+        assert_eq!((f[1].file.as_deref(), f[1].line, f[1].code.as_deref()), (Some("/ws/comp1/index.ts"), Some(1), Some("TS2322")));
     }
 
     #[test]

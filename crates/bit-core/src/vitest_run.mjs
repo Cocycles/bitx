@@ -42,6 +42,11 @@ const base = {
   },
 };
 const fromEnv = configPath ? (await loadConfigFromFile({ command: 'build', mode: 'development' }, configPath))?.config || {} : {};
+// the env's own say on .env files wins: its `envDir` (or `envFile`) as it set it, not bitx's `false` merged over it
+if (fromEnv.envDir !== undefined || fromEnv.envFile !== undefined) {
+  delete base.envDir;
+  delete base.envFile;
+}
 // the env's own inline list wins: merged with `true`, vite's mergeConfig makes `[true, /re/]`, which vite-node can't
 // read ("ex.test is not a function")
 if (fromEnv.test?.server?.deps?.inline !== undefined || fromEnv.test?.deps?.inline !== undefined) delete base.test.server.deps.inline;
@@ -160,7 +165,14 @@ if (process.env.BITX_TEST_RESULTS && process.env.GITHUB_ACTIONS === 'true' && !c
 const started = new Date().toISOString();
 const vitest = await startVitest('test', undefined, undefined, config);
 await vitest?.close();
-if (process.env.BITX_TEST_RESULTS && vitest) writeResults(process.env.BITX_TEST_RESULTS, vitest.state.getFiles(), started);
+// (the results are a report: writing them never changes the run's outcome)
+if (process.env.BITX_TEST_RESULTS && vitest) {
+  try {
+    writeResults(process.env.BITX_TEST_RESULTS, vitest.state.getFiles(), started);
+  } catch (e) {
+    process.stderr.write(`bitx test: couldn't write the test results: ${e?.message || e}\n`);
+  }
+}
 if (process.env.BITX_TEST_LEGACY_JSON && vitest) writeLegacy(process.env.BITX_TEST_LEGACY_JSON, vitest.state.getFiles(), Array.from(vitest.state.errorsSet || []));
 
 // per spec file, what bitx reports a failure with (its CI annotations, the pull request's comment, `--junit`): a file

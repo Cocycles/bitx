@@ -553,8 +553,9 @@ pub fn sync_config_from_main(ws: &Workspace, remote: &crate::remote::Remote) -> 
     config_from_main(ws, remote, true)
 }
 
-/// `sync_config_from_main`, applied (`write`: the unmerged.json entries recorded) or only worked out - what it would
-/// sync.
+/// `sync_config_from_main`, applied (`write`: main's heads and histories fetched, the unmerged.json entries recorded)
+/// or only worked out from what the local scope has (`!write`: nothing fetched, nothing written - what it would sync;
+/// `ci pr`'s import has fetched main's heads by then).
 pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: bool) -> Result<Vec<ConfigSync>> {
     let repo = Repository::open(&ws.scope_path)?;
     let bitmap = ws.bitmap()?;
@@ -566,8 +567,10 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
     }
     let ids: Vec<ComponentId> = tracked.iter().map(|(id, _)| id.clone()).collect();
     // main's heads as the remote has them (the lane switch fetched the lane's side only)
-    if let Err(e) = crate::import::fetch_main_heads(&repo, remote, &ids) {
-        crate::progress::log(&format!("ci pr: fetching main heads for the config sync: {e:#}"));
+    if write {
+        if let Err(e) = crate::import::fetch_main_heads(&repo, remote, &ids) {
+            crate::progress::log(&format!("ci pr: fetching main heads for the config sync: {e:#}"));
+        }
     }
     // main's head Versions, the histories down to the fork points and the common snaps (a fresh runner never fetched
     // them), in bulk
@@ -578,7 +581,9 @@ pub fn config_from_main(ws: &Workspace, remote: &crate::remote::Remote, write: b
             Some((id.clone(), lane_head.clone(), main_head))
         })
         .collect();
-    crate::lane_merge::prefetch_for_compare(&repo, remote, &pairs, Some(&lane_id), None);
+    if write {
+        crate::lane_merge::prefetch_for_compare(&repo, remote, &pairs, Some(&lane_id), None);
+    }
     let ctx = MergeContext::new(&bitmap, &[]);
     let mut unmerged = Unmerged::load(&repo)?;
     let mut out = Vec::new();

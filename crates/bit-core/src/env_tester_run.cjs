@@ -120,7 +120,14 @@ async function main() {
     const components = ((tests && tests.components) || []).map((c) => ({ ...c, componentId: String(c.componentId) }));
     require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components }));
   }
-  if (process.env.BITX_TEST_RESULTS) require('fs').writeFileSync(process.env.BITX_TEST_RESULTS, JSON.stringify(fileResults(tests)));
+  // (the results are a report: writing them never changes the run's outcome)
+  if (process.env.BITX_TEST_RESULTS) {
+    try {
+      require('fs').writeFileSync(process.env.BITX_TEST_RESULTS, JSON.stringify(fileResults(tests)));
+    } catch (e) {
+      process.stderr.write(`bitx test: couldn't write the test results: ${(e && e.message) || e}\n`);
+    }
+  }
   process.exit(failed(tests) ? 1 : 0);
 }
 
