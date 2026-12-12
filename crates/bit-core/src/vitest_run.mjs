@@ -19,12 +19,15 @@ const viteExports = JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'
 const viteEntry = typeof viteExports === 'string' ? viteExports : viteExports.import?.default || viteExports.import || viteExports.default;
 const { mergeConfig, loadConfigFromFile } = await importFrom(viteDir, viteEntry);
 
-const viteMajor = Number(JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'), 'utf8')).version.split('.')[0]);
+const [viteMajor, viteMinor] = JSON.parse(fs.readFileSync(path.join(viteDir, 'package.json'), 'utf8')).version.split('.').map(Number);
+// no .env files loaded, as legacy's tester asks with `envFile: false` - which Vite 8 deprecates ("The `envFile` option is
+// deprecated, please use `envDir: false` instead", every run): `envDir: false` where Vite reads it (6.3 on)
+const noEnvFiles = viteMajor > 6 || (viteMajor === 6 && viteMinor >= 3) ? { envDir: false } : { envFile: false };
 
 const base = {
   root: wsRoot,
   configFile: false,
-  envFile: false,
+  ...noEnvFiles,
   plugins: [],
   server: { fs: { strict: false } },
   cacheDir: path.resolve(wsRoot, 'node_modules', '.vitest'),
@@ -39,6 +42,11 @@ const base = {
   },
 };
 const fromEnv = configPath ? (await loadConfigFromFile({ command: 'build', mode: 'development' }, configPath))?.config || {} : {};
+// the env's own say on .env files wins: its `envDir` (or `envFile`) as it set it, not bitx's `false` merged over it
+if (fromEnv.envDir !== undefined || fromEnv.envFile !== undefined) {
+  delete base.envDir;
+  delete base.envFile;
+}
 // the env's own inline list wins: merged with `true`, vite's mergeConfig makes `[true, /re/]`, which vite-node can't
 // read ("ex.test is not a function")
 if (fromEnv.test?.server?.deps?.inline !== undefined || fromEnv.test?.deps?.inline !== undefined) delete base.test.server.deps.inline;
@@ -150,9 +158,53 @@ config.test.include = specs;
 config.test.passWithNoTests = true;
 if (!config.test.pool) config.test.pool = 'threads';
 
+// bitx annotates the failed tests itself (BITX_TEST_RESULTS, in CI): Vitest's own GitHub Actions reporter, which it
+// adds when no reporter is set, would annotate each of them a second time
+if (process.env.BITX_TEST_RESULTS && process.env.GITHUB_ACTIONS === 'true' && !config.test.reporters) config.test.reporters = ['default'];
+
+const started = new Date().toISOString();
 const vitest = await startVitest('test', undefined, undefined, config);
 await vitest?.close();
+// (the results are a report: writing them never changes the run's outcome)
+if (process.env.BITX_TEST_RESULTS && vitest) {
+  try {
+    writeResults(process.env.BITX_TEST_RESULTS, vitest.state.getFiles(), started);
+  } catch (e) {
+    process.stderr.write(`bitx test: couldn't write the test results: ${e?.message || e}\n`);
+  }
+}
 if (process.env.BITX_TEST_LEGACY_JSON && vitest) writeLegacy(process.env.BITX_TEST_LEGACY_JSON, vitest.state.getFiles(), Array.from(vitest.state.errorsSet || []));
+
+// per spec file, what bitx reports a failure with (its CI annotations, the pull request's comment, `--junit`): a file
+// that couldn't run (its suites' errors), each test's status, duration and failure - the error's name and message,
+// then its stack's frames (Vitest's parsed ones, at the source files' lines)
+function writeResults(file, files, start) {
+  const errorText = (e) => {
+    if (!e || typeof e !== 'object') return String(e ?? '');
+    const head = e.message !== undefined ? `${e.name && e.name !== 'Error' ? `${e.name}: ` : ''}${e.message}` : String(e.stack || '').split('\n')[0];
+    const frames = Array.isArray(e.stacks) && e.stacks.length
+      ? e.stacks.map((s) => `    at ${s.method ? `${s.method} (${s.file}:${s.line}:${s.column})` : `${s.file}:${s.line}:${s.column}`}`)
+      : String(e.stack || '').split('\n').filter((l) => /^\s*(at |❯ )/.test(l));
+    return [head, ...frames].join('\n');
+  };
+  const status = (s) => ({ pass: 'passed', fail: 'failed', skip: 'skipped', todo: 'todo' })[s] || 'pending';
+  const out = files.map((f) => {
+    const tests = [];
+    const errors = [...(f.result?.errors || [])];
+    const walk = (task) => {
+      if (task.type === 'test') {
+        const s = status(task.result?.state || task.mode);
+        tests.push({ name: task.name, status: s, duration: task.result?.duration || 0, failure: s === 'failed' ? (task.result?.errors || []).map(errorText).join('\n') || 'failed' : undefined });
+        return;
+      }
+      if (task !== f) errors.push(...(task.result?.errors || []));
+      for (const sub of task.tasks || []) walk(sub);
+    };
+    walk(f);
+    return { path: f.filepath, start, error: errors.length ? errors.map(errorText).join('\n') : undefined, tests };
+  });
+  fs.writeFileSync(file, JSON.stringify(out));
+}
 
 // `bitx test --json`: legacy's Tests as Bit's VitestTester builds them (report-utils getResultFromFiles: per test its
 // state, duration and first error's message - its ancestors left empty, as the tester does -, per file the counts and

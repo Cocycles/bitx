@@ -1179,7 +1179,8 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if r.repaired_components > 0 {
         println!(" {} {}", st.green("✓"), repaired_components_line(r.repaired_components));
     }
-    if r.pnpm_lock_unsynced {
+    // (not in CI: the developer keeps the file or drops it; a CI run's checkout can do neither, and said it every run)
+    if r.pnpm_lock_unsynced && !ci_service() {
         println!(" {} pnpm-lock.yaml isn't updated by bitx: set \"lockfile\": \"pnpm\" in workspace.jsonc to keep it in sync, or delete it", st.yellow("⚠"));
     }
     lifecycle_lines(&st, &r.lifecycle);
@@ -1312,10 +1313,11 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     } else if r.migrated_lock {
         lock.push("resolved again once to record npm aliases (locked versions kept where ranges allow)".into());
     }
-    // (in CI the checkout is thrown away: the committed lockfile is what's out of date - `bitx ci merge` commits it)
-    let ci = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
+    // (in CI the checkout is thrown away: the committed lockfile is what's out of date - a release commits it: the
+    // merge's commit-back, or the release pull request)
+    let ci = ci_env();
     if r.lock_written && ci {
-        lock.push(bit_core::cmds!("updated: the committed one doesn't match the workspace - run {BIT} install and commit it").into());
+        lock.push(bit_core::cmds!("updated in this checkout: the committed one is behind the workspace (the next release commits it; or run {BIT} install and commit it)").into());
     } else if r.lock_written {
         lock.push("updated: commit it so every machine and CI install these versions".into());
     }
@@ -1369,9 +1371,12 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     };
     let seen_before = std::fs::read(&notes_path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v["peerConflicts"] == conflicts_key.as_str());
     let _ = std::fs::write(&notes_path, serde_json::to_vec(&serde_json::json!({ "peerConflicts": conflicts_key }))?);
-    if !r.peer_conflicts.is_empty() && seen_before && !verbose {
+    // (CI: one line - a fresh checkout every run has never seen them, and would list them in full every time)
+    let fresh_each_run = ci_service();
+    if !r.peer_conflicts.is_empty() && (seen_before || fresh_each_run) && !verbose {
         let n = r.peer_conflicts.len();
-        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(bit_core::cmds!("unchanged · {BIT} install --verbose")));
+        let why = if seen_before { bit_core::cmds!("unchanged · {BIT} install --verbose") } else { bit_core::cmds!("{BIT} install --verbose lists them") };
+        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(why));
     } else if !r.peer_conflicts.is_empty() {
         let n = r.peer_conflicts.len();
         println!(
@@ -1832,7 +1837,7 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
         prog.finish();
         r?;
     }
-    // in CI: each runner's output in a group, its failed tests annotated (Jest's from its results)
+    // in CI: each runner's output in a group, its failed tests annotated (from the tester's results)
     let ci = bit_core::ci_format::format().is_some();
     let mut failures: Vec<bit_core::ci_format::Annotation> = Vec::new();
     for g in &groups {
@@ -1869,17 +1874,16 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
             }
         } }
         let _ = std::fs::remove_file(&results_file);
-        let results_at = (junit.is_some() || ci).then_some(results_file.as_path());
-        let ok = if opts.summary { bit_core::test_runner::run_captured(&ws, g, results_at)?.0 } else { bit_core::test_runner::run(&ws, g, results_at)? };
-        if junit.is_some() || ci {
-            let read = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default();
-            if ci {
-                failures.extend(test_annotations(&ws, g, &read, ok));
-            }
-            file_results.extend(read);
-            let _ = std::fs::remove_file(&results_file);
+        // (every run's results: what a failure says - its failed tests, or spec files that couldn't run)
+        let ok = if opts.summary { bit_core::test_runner::run_captured(&ws, g, Some(&results_file))?.0 } else { bit_core::test_runner::run(&ws, g, Some(&results_file))? };
+        let read = std::fs::read(&results_file).ok().and_then(|b| serde_json::from_slice::<Vec<bit_core::test_runner::FileResult>>(&b).ok()).unwrap_or_default();
+        let _ = std::fs::remove_file(&results_file);
+        if ci {
+            failures.extend(test_annotations(&ws, g, &read, ok));
         }
-        results.push((g.label.clone(), n, Some(ok), String::new()));
+        let detail = if ok { String::new() } else { failure_detail(&read) };
+        file_results.extend(read);
+        results.push((g.label.clone(), n, Some(ok), detail));
     }
     bit_core::ci_format::end_group();
     if let Some(path) = junit {
@@ -1892,7 +1896,8 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
             Some(true) => println!(" {} {label}  {}", st.green("✓"), st.dim(&format!("{n} component{}", if *n == 1 { "" } else { "s" }))),
             Some(false) => {
                 failed = true;
-                println!(" {} {label}  {}", st.red("✖"), st.dim(&format!("{n} component{}", if *n == 1 { "" } else { "s" })))
+                let detail = if why.is_empty() { String::new() } else { format!(" · {why}") };
+                println!(" {} {label}  {}", st.red("✖"), st.dim(&format!("{n} component{}{detail}", if *n == 1 { "" } else { "s" })))
             }
             None => println!(" {} {label}  {}", st.yellow("◌"), st.dim(&format!("not run: {why}"))),
         }
@@ -1914,6 +1919,17 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
     Ok(!failed)
 }
 
+/// A CI job (the `CI` variable every CI provider sets): its checkout is thrown away after the run.
+fn ci_env() -> bool {
+    std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0")
+}
+
+/// A CI service's job (GitHub Actions, GitLab, Azure, …: its own variable, not only `CI`): a fresh checkout every run,
+/// where a note for the developer's machine would repeat on every run.
+fn ci_service() -> bool {
+    bit_core::ci_format::ci().is_some_and(|c| c.provider != bit_core::ci_format::Provider::Generic)
+}
+
 /// The last `run_tests`' failure, said: what failed, for a report that doesn't show the tests' output.
 static LAST_TEST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -1927,8 +1943,28 @@ pub fn last_test_failure() -> Option<String> {
 const FAILED_TESTS_SHOWN: usize = 10;
 const FAILED_TEST_LINES: usize = 6;
 
-/// Tests failed: the first failed tests, each at its file and line with its error's first lines, and how many more;
-/// without them (outside CI, a runner without results) the runners that failed.
+/// A failed group's results, said (legacy's test results tell a failed test from a spec file that didn't run - "no
+/// test counts reported (tester reported errors)"): `2 failed tests`, `1 spec file couldn't run: no tests ran`; empty
+/// without results (a package's script, a core env's runner).
+fn failure_detail(results: &[bit_core::test_runner::FileResult]) -> String {
+    let failed = results.iter().flat_map(|f| &f.tests).filter(|t| t.status == "failed").count();
+    let ran = results.iter().flat_map(|f| &f.tests).filter(|t| t.status == "passed" || t.status == "failed").count();
+    let broken = results.iter().filter(|f| f.error.is_some()).count();
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("{failed} failed test{}", if failed == 1 { "" } else { "s" }));
+    }
+    if broken > 0 {
+        parts.push(format!("{broken} spec file{} couldn't run{}", if broken == 1 { "" } else { "s" }, if ran == 0 { ": no tests ran" } else { "" }));
+    }
+    parts.join(", ")
+}
+
+/// The title `test_annotations` gives a spec file that couldn't run.
+const SPEC_COULDNT_RUN: &str = "the spec file couldn't run";
+
+/// Tests failed: the first failed tests (and spec files that couldn't run), each at its file and line with its error's
+/// first lines, and how many more; without them (outside CI, a runner without results) the runners that failed.
 fn tests_failed_message(labels: &[&str], failures: &[bit_core::ci_format::Annotation]) -> String {
     let runners = labels.join(", ");
     // (a runner's failure without its tests' results is no failed test to show)
@@ -1936,8 +1972,15 @@ fn tests_failed_message(labels: &[&str], failures: &[bit_core::ci_format::Annota
     if failures.is_empty() {
         return format!("tests failed in {runners}: their output is in the log above");
     }
-    let n = failures.len();
-    let mut out = format!("tests failed: {n} failed test{} in {runners}", if n == 1 { "" } else { "s" });
+    let broken = failures.iter().filter(|a| a.title.starts_with(&format!("Test failed · {SPEC_COULDNT_RUN}"))).count();
+    let n = failures.len() - broken;
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let what = match (n, broken) {
+        (_, 0) => plural(n, "failed test", "failed tests"),
+        (0, _) => plural(broken, "spec file couldn't run", "spec files couldn't run"),
+        _ => format!("{}, {}", plural(n, "failed test", "failed tests"), plural(broken, "spec file couldn't run", "spec files couldn't run")),
+    };
+    let mut out = format!("tests failed: {what} in {runners}");
     for a in failures.iter().take(FAILED_TESTS_SHOWN) {
         let name = a.title.strip_prefix("Test failed · ").unwrap_or(&a.title);
         let at = a.file.as_ref().map(|f| format!("{f}{} · ", a.line.map(|l| format!(":{l}")).unwrap_or_default())).unwrap_or_default();
@@ -1946,15 +1989,15 @@ fn tests_failed_message(labels: &[&str], failures: &[bit_core::ci_format::Annota
             out.push_str(&format!("\n    {l}"));
         }
     }
-    if n > FAILED_TESTS_SHOWN {
-        out.push_str(&format!("\n… {} more failed tests in the log", n - FAILED_TESTS_SHOWN));
+    if failures.len() > FAILED_TESTS_SHOWN {
+        out.push_str(&format!("\n… {} more in the log", failures.len() - FAILED_TESTS_SHOWN));
     }
     out
 }
 
 /// A test group's failed tests as annotations: each failed test of the runner's results at its stack's frame in the
-/// workspace (its spec file else), a spec file that couldn't run; a failed run without results (Mocha, Vitest, a
-/// script) as one annotation of the group.
+/// workspace (its spec file else), a spec file that couldn't run; a failed run without results (a package's script, a
+/// core env's runner) as one annotation of the group.
 fn test_annotations(ws: &Workspace, g: &bit_core::test_runner::Group, results: &[bit_core::test_runner::FileResult], ok: bool) -> Vec<bit_core::ci_format::Annotation> {
     use bit_core::ci_format::{annotations, test_failure, Annotation, Level, PathMap};
     let paths = PathMap::new(&ws.root);
@@ -1966,7 +2009,8 @@ fn test_annotations(ws: &Workspace, g: &bit_core::test_runner::Group, results: &
             let spec = paths.to_workspace(&f.path, None).unwrap_or_default();
             let mut found: Vec<bit_core::ci_format::Found> = f.tests.iter().filter(|t| t.status == "failed").map(|t| test_failure(&t.name, t.failure.as_deref().unwrap_or(""), &spec)).collect();
             if let Some(e) = &f.error {
-                found.push(bit_core::ci_format::Found { level: Level::Error, file: Some(spec.clone()), line: None, col: None, code: None, test: Some("the spec file couldn't run".into()), message: e.clone() });
+                // (at its error's frame in the workspace, else the spec file; its first line that isn't a frame)
+                found.push(test_failure(SPEC_COULDNT_RUN, e, &spec));
             }
             out.extend(annotations(&found, &paths, &c.id.to_string(), Some(&c.root_dir), "test", None));
         }
@@ -1984,7 +2028,8 @@ fn test_summary(results: &[(String, usize, Option<bool>, String)], failures: &[b
     for (label, n, ok, why) in results {
         let result = match ok {
             Some(true) => "✅ passed".to_string(),
-            Some(false) => "❌ failed".to_string(),
+            Some(false) if why.is_empty() => "❌ failed".to_string(),
+            Some(false) => format!("❌ failed: {why}"),
             None => format!("➖ not run: {why}"),
         };
         md.push_str(&format!("| `{label}` | {n} | {} |\n", result.replace('|', "\\|")));
@@ -3574,5 +3619,61 @@ fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRu
     }
     if runs.iter().any(|r| !r.ok) {
         println!("   {}", st.dim(bit_core::cmds!("the install itself is done; the scripts run again on the next {BIT} install (--ignore-scripts skips them)")));
+    }
+}
+
+#[cfg(test)]
+mod test_failure_tests {
+    use super::*;
+    use bit_core::ci_format::{Annotation, Level};
+    use bit_core::test_runner::{CaseResult, FileResult};
+
+    fn note(title: &str, file: Option<&str>, line: Option<u64>, message: &str) -> Annotation {
+        Annotation { level: Level::Error, file: file.map(str::to_string), line, col: None, code: None, title: title.into(), message: message.into() }
+    }
+
+    #[test]
+    fn a_failed_vitest_test_is_named_at_its_file_with_its_assertion() {
+        let failures = [note("Test failed · counts a re-added item twice · acme/hooks/use-cart", Some("shop/hooks/use-cart/use-cart.spec.tsx"), Some(31), "AssertionError: expected 2 to be 3 // Object.is equality")];
+        let msg = tests_failed_message(&["bitdev.react/react-env@6.0.36"], &failures);
+        assert_eq!(
+            msg,
+            "tests failed: 1 failed test in bitdev.react/react-env@6.0.36\n✗ shop/hooks/use-cart/use-cart.spec.tsx:31 · counts a re-added item twice · acme/hooks/use-cart\n    AssertionError: expected 2 to be 3 // Object.is equality"
+        );
+    }
+
+    #[test]
+    fn a_spec_file_that_could_not_run_is_said_apart_from_failed_tests() {
+        let broken = note(&format!("Test failed · {SPEC_COULDNT_RUN} · acme/ribbon"), Some("shop/ui/ribbon/ribbon.spec.tsx"), Some(2), "Cannot find module './ribbon.js'");
+        let msg = tests_failed_message(&["teambit.harmony/node"], std::slice::from_ref(&broken));
+        assert!(msg.starts_with("tests failed: 1 spec file couldn't run in teambit.harmony/node\n✗ shop/ui/ribbon/ribbon.spec.tsx:2 · "), "{msg}");
+        let failed = note("Test failed · adds · acme/x", Some("x/x.spec.ts"), None, "boom");
+        let msg = tests_failed_message(&["a", "b"], &[failed, broken]);
+        assert!(msg.starts_with("tests failed: 1 failed test, 1 spec file couldn't run in a, b\n"), "{msg}");
+    }
+
+    #[test]
+    fn the_list_is_capped() {
+        let failures: Vec<Annotation> = (0..13).map(|i| note(&format!("Test failed · t{i} · acme/x"), Some("x/x.spec.ts"), Some(i), "Error: no\nsecond\nthird\nfourth\nfifth\nsixth\nseventh")).collect();
+        let msg = tests_failed_message(&["env"], &failures);
+        assert_eq!(msg.matches("\n✗ ").count(), FAILED_TESTS_SHOWN, "{msg}");
+        assert!(msg.ends_with("\n… 3 more in the log"), "{msg}");
+        assert!(!msg.contains("seventh"), "each error's first {FAILED_TEST_LINES} lines: {msg}");
+    }
+
+    #[test]
+    fn without_results_the_runners_are_named() {
+        let group = note("Tests failed · env", None, None, "env failed: its output is in the log");
+        assert_eq!(tests_failed_message(&["env"], &[group]), "tests failed in env: their output is in the log above");
+    }
+
+    #[test]
+    fn a_failed_group_says_what_failed() {
+        let case = |status: &str| CaseResult { name: "t".into(), status: status.into(), duration: 0.0, failure: None };
+        let file = |error: Option<&str>, tests: Vec<CaseResult>| FileResult { path: "/ws/a.spec.ts".into(), start: None, error: error.map(str::to_string), tests };
+        assert_eq!(failure_detail(&[file(None, vec![case("passed"), case("failed"), case("failed")])]), "2 failed tests");
+        assert_eq!(failure_detail(&[file(Some("Cannot find module"), vec![])]), "1 spec file couldn't run: no tests ran");
+        assert_eq!(failure_detail(&[file(None, vec![case("failed")]), file(Some("x"), vec![])]), "1 failed test, 1 spec file couldn't run");
+        assert_eq!(failure_detail(&[]), "");
     }
 }
