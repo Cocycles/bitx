@@ -59,6 +59,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   soft-tagged before the import: released soft tags are settled before the status.
 - A recovered component whose recovery was released through the release pull request no longer shows as
   "restored" in status: bit.lock's recovery marker is dropped once the version it's on isn't a deletion.
+- A bundler's module error in an env's preview bundle (an MDX docs file's syntax error) is listed under the component
+  whose file it names, not under every component the bundle shares ("Found 5 errors in 5 components" for one error).
+  An error on a file no component of the bundle owns stays under all of them.
 - Release-PR mode: a component first released through the release pull request is now settled. bit.lock records it
   as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
   skip or refuse it. Now the settle records its released version and its scope, as for the other released

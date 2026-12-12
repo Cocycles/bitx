@@ -1016,7 +1016,61 @@ impl std::error::Error for PipelineThrew {}
 fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
     let mut tasks = read_tasks_as_reported(msg, capsules);
     reattribute_errors(&mut tasks, capsules);
+    bundle_errors_to_their_owner(&mut tasks, capsules);
     tasks
+}
+
+/// The capsule a path is in: its component (the longest capsule dir it's under, as given or canonical).
+fn capsule_owner(capsules: &[Capsule]) -> impl Fn(&str) -> Option<ComponentId> + '_ {
+    let dirs: Vec<(String, &ComponentId)> = capsules
+        .iter()
+        .flat_map(|c| {
+            let raw = c.dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+            let canonical = c.dir.canonicalize().ok().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_string());
+            std::iter::once((raw, &c.id)).chain(canonical.map(|d| (d, &c.id)))
+        })
+        .collect();
+    move |path: &str| {
+        let t = path.trim_start();
+        dirs.iter().filter(|(d, _)| !d.is_empty() && t.starts_with(d.as_str()) && t[d.len()..].starts_with(['/', '\\'])).max_by_key(|(d, _)| d.len()).map(|(_, id)| (*id).clone())
+    }
+}
+
+/// A bundler's module error (`Module build failed …`, `moduleIdentifier: <loaders>!<file>`) a bundling task files
+/// under every component of its bundle (an env's preview: one MDX error "found in 5 components") goes to the one
+/// component whose file it names - when that component has a row in the task. An error whose file no component of
+/// the task owns (a shared file, the env's own) stays under every component of the bundle, as reported.
+fn bundle_errors_to_their_owner(tasks: &mut [TaskRun], capsules: &[Capsule]) {
+    let owner_of = capsule_owner(capsules);
+    let owner = |error: &str| -> Option<ComponentId> {
+        if !error.contains("moduleIdentifier:") {
+            return None;
+        }
+        let owners: Vec<ComponentId> = crate::ci_format::parse_module_build_errors(error).iter().map(|f| f.file.as_deref().and_then(&owner_of)).collect::<Option<Vec<_>>>()?;
+        // (one owner for every module error the text has: else it's the bundle's)
+        let first = owners.first()?.clone();
+        owners.iter().all(|o| *o == first).then_some(first)
+    };
+    for t in tasks.iter_mut() {
+        let rows: Vec<ComponentId> = t.components.iter().map(|(id, _)| id.clone()).collect();
+        let mut owned: Vec<(ComponentId, String)> = Vec::new();
+        for (id, errors) in t.components.iter_mut() {
+            errors.retain(|e| match owner(e).filter(|o| rows.contains(o)) {
+                Some(o) if o != *id => {
+                    owned.push((o, e.clone()));
+                    false
+                }
+                _ => true,
+            });
+        }
+        for (o, e) in owned {
+            if let Some((_, errs)) = t.components.iter_mut().find(|(id, _)| *id == o) {
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
 }
 
 /// An error on a file of another component's capsule, filed under a component the task ran on: an env's compiler
@@ -1027,18 +1081,7 @@ fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
 /// where the compile reported it - the owner's env may not check types at all, and a failed task always shows its
 /// error.
 fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
-    let dirs: Vec<(String, &ComponentId)> = capsules
-        .iter()
-        .flat_map(|c| {
-            let raw = c.dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
-            let canonical = c.dir.canonicalize().ok().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_string());
-            std::iter::once((raw, &c.id)).chain(canonical.map(|d| (d, &c.id)))
-        })
-        .collect();
-    let owner = |error: &str| -> Option<ComponentId> {
-        let t = error.trim_start();
-        dirs.iter().filter(|(d, _)| !d.is_empty() && t.starts_with(d.as_str()) && t[d.len()..].starts_with(['/', '\\'])).max_by_key(|(d, _)| d.len()).map(|(_, id)| (*id).clone())
-    };
+    let owner = capsule_owner(capsules);
     // what each task reports, as the host gave it: the "already reported by the owner's env" check reads these
     let reported: Vec<Vec<(ComponentId, Vec<String>)>> = tasks.iter().map(|t| t.components.clone()).collect();
     for (i, t) in tasks.iter_mut().enumerate() {
@@ -1175,6 +1218,31 @@ mod tests {
         reattribute_errors(&mut tasks, &capsules);
         assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![err, own])]);
         assert!(tasks[1].failed().next().is_none());
+    }
+
+    /// One MDX error in an env's preview bundle, which the task files under every component of the bundle: it's the
+    /// docs file's component's; an error on a file no component of the task owns stays under every one.
+    #[test]
+    fn a_bundle_error_goes_to_the_component_whose_file_it_names() {
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let cap = |s: &str, dir: &str| Capsule { id: id(s), dir: PathBuf::from(dir), package: String::new() };
+        let capsules = vec![cap("acme.shop/ui/card", "/caps/ui.card"), cap("acme.shop/ui/tag", "/caps/ui.tag"), cap("acme.shop/hooks/cart", "/caps/hooks.cart")];
+        let mdx = |file: &str| format!("message:   × Module build failed (from ./node_modules/.pnpm/@teambit+mdx.modules.mdx-pre-loader@0.0.1/node_modules/@teambit/mdx.modules.mdx-pre-loader/dist/index.js):\n  ╰─▶   × card.docs.mdx:21:2: Unexpected character `!`\nmoduleName: ../caps/ui.card/dist/card.docs.mdx\nmoduleIdentifier: /ws/node_modules/babel-loader/lib/index.js??ruleSet[1].rules[3].use[0]!{file}");
+        let err = mdx("/caps/ui.card/dist/card.docs.mdx");
+        let other = "Cannot find module 'x'".to_string();
+        let task = |components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: String::new(), env: Some("react".into()), start: 0, end: 0, components, skipped: None, native: false };
+        let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![err.clone(), other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![err.clone()])])];
+        bundle_errors_to_their_owner(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/ui/tag"), vec![other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![])]);
+        // the owner isn't in this bundle (its row is another task's): left under the bundle's components
+        let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![err.clone()])])];
+        bundle_errors_to_their_owner(&mut tasks, &capsules);
+        assert_eq!(tasks[0].failed().count(), 2);
+        // a file no component owns (the env's own template): under every component, as reported
+        let shared = mdx("/env/preview/template.mdx");
+        let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![shared.clone()]), (id("acme.shop/ui/card"), vec![shared.clone()])])];
+        bundle_errors_to_their_owner(&mut tasks, &capsules);
+        assert_eq!(tasks[0].failed().count(), 2);
     }
 
     /// The source of a top-level `function <name>` of the build host (up to its closing brace at column 0).
