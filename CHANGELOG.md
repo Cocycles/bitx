@@ -63,13 +63,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   refuses the connection is still not retried, and still counts as down for 45 seconds.
 - Ripple CI reads (finding the export's job, polling it while waiting) are asked again when they fail on the way: a
   dropped or reset connection, a 5xx, or an answer that isn't JSON. The waits are 1, 2, 4 and 8 seconds, with at most
-  20 seconds of retrying per read and none past `--wait-timeout`. One dropped connection no longer ends a `--wait`.
+  20 seconds of retrying per read and none past `--wait-timeout`. A read that hangs is cut off after 20 seconds, or
+  at `--wait-timeout` if that comes first (it used to wait two minutes). One dropped connection no longer ends a
+  `--wait`.
   Timeouts, refused connections (so an offline command still fails at once), answers such as access denied, and
   mutations aren't retried.
 - A pull request merged while Ripple CI builds its lane no longer gets a red check that blames a component. The merge
   run archives the lane, so the build's sign fails with `lane "…" was not found`. When the lane is confirmed gone from
-  its scope, bitx now reports this as "Ripple CI build superseded: the pull request was merged". The check is neutral, the components show as superseded, and the
-  run passes. A failure for any other reason still fails.
+  its scope, bitx now reports this as "Ripple CI build superseded: the pull request was merged". The check is neutral,
+  the components show as superseded, and the run passes. A failure for any other reason still fails.
 - A build that fails in CI no longer ends with `the tasks' full output: ~/.bitx/logs/build-output.log`, a file that
   disappears with the runner. The output's last 80 lines are printed to the job's log in a collapsible group, and the
   error points there. On a developer's machine, the error still gives the file's path.

@@ -136,6 +136,17 @@ const READ_TRIES: u32 = 5;
 /// How long a read's retries may take in all, from its first try: past it, the last failure stands.
 const READ_RETRY_BUDGET: Duration = Duration::from_secs(20);
 
+/// How long one Ripple CI read may take, answer included (the client's own timeout, two minutes, is for mutations):
+/// a hung server costs this much, not more.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One read's timeout: `READ_TIMEOUT`, or the time left to the caller's deadline when that's sooner (a second at
+/// least: a read past it still gets its answer or fails quickly).
+fn read_timeout(deadline: Option<Instant>) -> Duration {
+    let left = deadline.map_or(READ_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
+    left.min(READ_TIMEOUT).max(Duration::from_secs(1))
+}
+
 /// The first wait before a failed read is tried again (doubled after each): 1s, else `BITX_RIPPLE_RETRY_MS` (tests).
 fn read_retry_wait() -> Duration {
     Duration::from_millis(std::env::var("BITX_RIPPLE_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
@@ -573,14 +584,16 @@ impl Client {
     /// answer (an error, a denial), a timeout and a refused connection aren't asked again.
     fn gql(&self, query: &str, variables: Value) -> Result<Value> {
         if !query.trim_start().starts_with("query") {
-            return self.graphql("Ripple CI", query, variables);
+            // (a mutation keeps the client's timeout, cut at the caller's deadline)
+            let timeout = self.deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)));
+            return self.graphql_within("Ripple CI", query, variables, timeout);
         }
         let started = Instant::now();
         let mut wait = read_retry_wait();
         let mut tried = 1;
         loop {
             let in_time = |wait: Duration| started.elapsed() + wait <= READ_RETRY_BUDGET && self.deadline.is_none_or(|d| Instant::now() + wait < d);
-            match self.graphql("Ripple CI", query, variables.clone()) {
+            match self.graphql_within("Ripple CI", query, variables.clone(), Some(read_timeout(self.deadline))) {
                 Err(e) if tried < READ_TRIES && transient_read_error(&e) && in_time(wait) => {
                     crate::progress::log(&format!("ripple: a read failed (try {tried}/{READ_TRIES}), asking again in {}ms: {e:#}", wait.as_millis()));
                     std::thread::sleep(wait);
@@ -605,10 +618,19 @@ impl Client {
     /// A GraphQL request to bit.cloud's API: its `data` (null when absent), or the API's errors - worded as `label`'s
     /// (Ripple CI, change requests).
     pub(crate) fn graphql(&self, label: &str, query: &str, variables: Value) -> Result<Value> {
+        self.graphql_within(label, query, variables, None)
+    }
+
+    /// `graphql`, the whole request (connecting, sending, the answer) cut off after `timeout` when given, instead of
+    /// the client's own timeout.
+    fn graphql_within(&self, label: &str, query: &str, variables: Value, timeout: Option<Duration>) -> Result<Value> {
         let token = self.ensure_authenticated()?;
         let body = json!({ "query": query, "variables": variables });
         let url = format!("{}/graphql", self.api);
-        let req = self.agent.post(&url).header("Content-Type", "application/json");
+        let mut req = self.agent.post(&url).header("Content-Type", "application/json");
+        if let Some(t) = timeout {
+            req = req.config().timeout_global(Some(t)).build();
+        }
         let mut resp = crate::device::authorize(req, "POST", &url, &token)
             .send(serde_json::to_string(&body)?)
             .map_err(|e| anyhow::Error::new(RequestFailed { retry: retryable_transport(&e), msg: format!("{label} API request failed: {e}") }))?;
@@ -1610,8 +1632,21 @@ mod tests {
             for mut stream in listener.incoming().flatten() {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
-                // the request's head and body (small: one read past the head is enough here)
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                // the whole request, head and body, before replying or dropping: a request still being sent when
+                // the connection drops races the drop (a reset instead of the reply), which makes the count flaky
+                let (head_end, len) = loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break (buf.len(), 0);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        break (p + 4, len);
+                    }
+                };
+                while buf.len() < head_end + len {
                     let n = stream.read(&mut chunk).unwrap_or(0);
                     if n == 0 {
                         break;
@@ -1687,15 +1722,48 @@ mod tests {
     #[test]
     fn a_refused_read_or_one_past_the_deadline_is_not_asked_again() {
         std::env::set_var("BITX_RIPPLE_RETRY_MS", "1");
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
-        drop(closed);
+        // (port 1: never an ephemeral port another test's server could bind meanwhile, and nothing listens there -
+        // a port freed by dropping a listener could be taken by a parallel test's server)
+        let url = "http://127.0.0.1:1";
         let t = Instant::now();
-        assert!(raw_client(&url).get_job("job-1").is_err());
+        assert!(raw_client(url).get_job("job-1").is_err());
         assert!(t.elapsed() < Duration::from_millis(500), "retried: {:?}", t.elapsed());
         let (url, count) = raw_server(vec![None; 10]);
         let c = raw_client(&url).with_deadline(Instant::now());
         assert!(c.get_job("job-1").is_err());
         assert_eq!(*count.lock().unwrap(), 1);
+    }
+
+    /// A server that takes the connection and never answers: the read is cut off at the caller's deadline (else at
+    /// READ_TIMEOUT), in flight, and not asked again.
+    #[test]
+    fn a_hung_read_ends_by_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let count = Arc::new(Mutex::new(0usize));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                *seen.lock().unwrap() += 1;
+                // (kept open, never answered)
+                held.push(stream);
+            }
+        });
+        let t = Instant::now();
+        let e = raw_client(&url).with_deadline(Instant::now() + Duration::from_millis(1500)).get_job("job-1").unwrap_err();
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{took:?}: {e:#}");
+        assert!(format!("{e:#}").contains("Ripple CI API request failed") && format!("{e:#}").to_lowercase().contains("timeout"), "{e:#}");
+        assert_eq!(*count.lock().unwrap(), 1, "a timed-out read was asked again");
+    }
+
+    #[test]
+    fn a_reads_timeout_is_capped_and_cut_at_the_deadline() {
+        assert_eq!(read_timeout(None), READ_TIMEOUT);
+        assert_eq!(read_timeout(Some(Instant::now() + Duration::from_secs(600))), READ_TIMEOUT);
+        let soon = read_timeout(Some(Instant::now() + Duration::from_secs(5)));
+        assert!(soon <= Duration::from_secs(5) && soon > Duration::from_secs(4), "{soon:?}");
+        assert_eq!(read_timeout(Some(Instant::now())), Duration::from_secs(1));
     }
 }
