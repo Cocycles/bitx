@@ -93,6 +93,12 @@ struct Cloud {
 
 impl Cloud {
     fn start(export_end: Value) -> Self {
+        Self::start_seq(vec![export_end])
+    }
+
+    /// The exporter answering each `put` with the next of `export_ends` (the last one again after them).
+    fn start_seq(export_ends: Vec<Value>) -> Self {
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(export_ends)));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let reqs = Arc::new(Mutex::new(Vec::new()));
@@ -124,7 +130,9 @@ impl Cloud {
                 rec.lock().unwrap().push(Req { path: path.clone(), auth });
                 let text = String::from_utf8_lossy(&body).to_string();
                 let resp = if path.starts_with("/exporter/api/put") {
-                    format!("{export_end}\n")
+                    let mut a = answers.lock().unwrap();
+                    let end = if a.len() > 1 { a.pop_front().unwrap() } else { a.front().cloned().unwrap() };
+                    format!("{end}\n")
                 } else if path == "/graphql" && text.contains("getScope") {
                     json!({ "data": { "getScope": { "isLegacy": false, "apis": { "url": base } } } }).to_string()
                 } else if path == "/graphql" && text.contains("getJob") {
@@ -381,5 +389,104 @@ fn a_pull_requests_wait_follows_bit_clouds_answer_to_the_export() {
             assert!(!r.out.contains("◆ Ripple CI job"), "{end}:\n{}", r.out);
         }
     }
+}
+
+// ---------------------------------------------------------------- an export bit.cloud queues behind another
+
+/// bit.cloud's exporter answering that the scope is busy with export `current` (legacy's ServerIsBusy, after its
+/// minute of waiting for the scope).
+fn busy(current: &str) -> Value {
+    let msg = format!("fatal: the server is busy by other exports. total exports (including yours) in the queue: 2,\nthe current export-id in queue is \"{current}\".\nin a few minutes, bit.cloud will try to complete the export for you.\nif the remote scopes are not updated, please contact support.\n");
+    json!({ "end": true, "message": "", "data": { "isError": true, "successIds": [], "failedScopes": [SCOPE], "errors": [{ "message": msg }] } })
+}
+
+fn stored() -> Value {
+    json!({ "end": true, "data": { "successIds": [format!("{SCOPE}/comp1"), format!("{SCOPE}/comp2")], "metadata": { "jobs": [] } } })
+}
+
+/// An export id begun `ago` ago (bit.cloud's ids start with their start time, in ms).
+fn export_id(ago: std::time::Duration) -> String {
+    let ms = (std::time::SystemTime::now() - ago).duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+    format!("{ms}-4242")
+}
+
+fn pr_env(h: &Helper, cloud: &Cloud, summary: &Path, wait_secs: &str) -> Vec<(String, String)> {
+    let mut env = github_pull_request(h);
+    env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
+    env.push(("BIT_CONFIG_SYMPHONY_URL".into(), cloud.url.clone()));
+    env.push(("GITHUB_STEP_SUMMARY".into(), summary.to_string_lossy().to_string()));
+    env.push(("BITX_CI_EXPORT_BUSY_WAIT".into(), wait_secs.into()));
+    env.push(("BITX_EXPORT_BUSY_RETRY_MS".into(), "200".into()));
+    env
+}
+
+fn puts(cloud: &Cloud) -> usize {
+    cloud.reqs().iter().filter(|q| q.path.starts_with("/exporter/api/put")).count()
+}
+
+/// A CI export queued behind another export of the scope is sent again until bit.cloud takes it: the run passes.
+#[test]
+fn a_ci_export_queued_for_a_moment_is_sent_again_and_passes() {
+    let h = repo();
+    let cloud = Cloud::start_seq(vec![busy(&export_id(std::time::Duration::from_secs(30))), stored()]);
+    let summary = h.root.join("summary.md");
+    let r = ci(&h, &["ci", "run", "--skip-install", "--no-verify"], &refs(&pr_env(&h, &cloud, &summary, "60")));
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(puts(&cloud), 2, "{}", r.out);
+    assert!(!r.out.contains("Rolling Back"), "{}", r.out);
+    assert!(r.out.contains("exported 2 components"), "{}", r.out);
+}
+
+/// Queued for longer than the run waits: the run fails saying bit.cloud is busy with which export, since when, and
+/// what to do in CI (re-run the job once bit.cloud shows the lane; a stuck queue: ask support to release that
+/// export) - the workspace put back as after any failure, and the report doesn't call the lane created.
+#[test]
+fn a_ci_export_still_queued_fails_with_ci_advice() {
+    for (ago, stuck) in [(std::time::Duration::from_secs(40), false), (std::time::Duration::from_secs(73 * 60), true)] {
+        let h = repo();
+        let id = export_id(ago);
+        let cloud = Cloud::start(busy(&id));
+        let summary = h.root.join("summary.md");
+        let r = ci(&h, &["ci", "run", "--skip-install", "--no-verify"], &refs(&pr_env(&h, &cloud, &summary, "1")));
+        assert!(!r.ok, "{}", r.out);
+        // sent again while the wait lasted
+        assert!(puts(&cloud) >= 2, "{}", r.out);
+        assert!(r.out.contains(&format!("bit.cloud is busy with another export of {SCOPE} (export {id}, started ")), "{}", r.out);
+        assert!(r.out.contains("bitx waited ") && r.out.contains("sending the export "), "{}", r.out);
+        if stuck {
+            assert!(r.out.contains("started 73m ago") && r.out.contains("looks stuck") && r.out.contains(&format!("Ask bit.cloud support to release export {id}.")), "{}", r.out);
+        } else {
+            assert!(r.out.contains("usually within minutes") && !r.out.contains("looks stuck"), "{}", r.out);
+        }
+        assert!(r.out.contains(&format!("Re-run this job once bit.cloud shows lane {SCOPE}/feature-cart: a run before that makes new versions that conflict with the queued ones")), "{}", r.out);
+        // no terminal advice in CI; the pull request's workspace put back (its lane comes from bit.cloud)
+        assert!(!r.out.contains("lane fetch") && !r.out.contains("Don't export again"), "{}", r.out);
+        assert!(r.out.contains("Rolling Back") && r.out.contains("(bit.cloud completes the queued export of the lane)"), "{}", r.out);
+        let md = fs::read_to_string(&summary).unwrap_or_default();
+        // (the report's lane line; the run summary's table below it says what the run did locally)
+        assert!(md.contains("**Lane** `acme.shop/feature-cart` not on bit.cloud: this run's export is queued on bit.cloud behind another export of the scope") && !md.contains("**Lane** `acme.shop/feature-cart` created"), "{md}\n{}", r.out);
+        assert!(md.contains(&format!("The run failed: bit.cloud is busy with another export of {SCOPE} (export {id}, started ")), "{md}");
+    }
+}
+
+/// A terminal's `bitx export` queued: said at once (no waiting), with the terminal's advice - and when the export
+/// holding the scope has held it for long, that bit.cloud's queue looks stuck and which export to ask support about.
+#[test]
+fn a_terminal_export_queued_is_said_at_once_with_the_queue_age() {
+    let h = Helper::new_with_scope(SCOPE);
+    h.populate_in(SCOPE, 1);
+    h.bit("tag -m first");
+    let id = export_id(std::time::Duration::from_secs(2 * 3600));
+    let cloud = Cloud::start(busy(&id));
+    let r = ci(&h, &["export"], &[("BIT_CONFIG_SYMPHONY_URL", &cloud.url), ("BIT_CONFIG_USER_TOKEN", "tok")]);
+    assert!(!r.ok, "{}", r.out);
+    assert_eq!(puts(&cloud), 1, "{}", r.out);
+    assert!(r.out.contains(&format!("bit.cloud queued this export: {SCOPE} is busy with export {id}, started 2h 00m ago")), "{}", r.out);
+    assert!(r.out.contains("looks stuck") && r.out.contains(&format!("Ask bit.cloud support to release export {id}")), "{}", r.out);
+    // a recent one: wait, don't export again
+    let id = export_id(std::time::Duration::from_secs(20));
+    let cloud = Cloud::start(busy(&id));
+    let r = ci(&h, &["export"], &[("BIT_CONFIG_SYMPHONY_URL", &cloud.url), ("BIT_CONFIG_USER_TOKEN", "tok")]);
+    assert!(!r.ok && r.out.contains("Don't export again") && !r.out.contains("looks stuck"), "{}", r.out);
 }
 

@@ -1413,9 +1413,17 @@ fn finish_run(st: &Style, r: Result<()>, sum: &mut Summary, guard: Option<&Rollb
         // (outside any collapsed CI group)
         bit_core::ci_format::end_group();
         println!(" {} {e:#}", st.red("✖"));
-        if let Some(g) = guard {
-            sum.phase("rollback");
-            sum.rollback = Some(g.roll_back(st));
+        match guard {
+            // (a merge's tags queued: bit.cloud completes the export with these very versions - undoing them would leave
+            // this workspace without what bit.cloud ends up with. A pull request's lane is rolled back as after any
+            // failure - the workspace back where it was; its lane comes from bit.cloud once it completed the export)
+            Some(_) if is_export_queued(e) && sum.lane.as_deref() == Some("main") => sum.rollback = Some("no - bit.cloud queued the export: its versions are kept, bit.cloud completes it".into()),
+            Some(g) => {
+                sum.phase("rollback");
+                let done = g.roll_back(st);
+                sum.rollback = Some(if is_export_queued(e) { format!("{done} (bit.cloud completes the queued export of the lane)") } else { done });
+            }
+            None => {}
         }
     }
     sum.finish(&r);
@@ -1586,7 +1594,7 @@ fn export_once(st: &Style, git: Option<&GitContext>, sum: &mut Summary, guard: &
     let ws = ws()?;
     let t = Instant::now();
     let prog = crate::progress_view::Progress::start("export");
-    let r = bit_core::export::export_with(&ws, &Remote::new(), &bit_core::export::ExportOptions { git: git.cloned(), ..Default::default() });
+    let r = bit_core::export::export_with(&ws, &Remote::new(), &bit_core::export::ExportOptions { git: git.cloned(), busy_wait: Some(busy_wait()), ..Default::default() });
     prog.finish();
     match r {
         Ok(r) => {
@@ -1604,6 +1612,23 @@ fn export_once(st: &Style, git: Option<&GitContext>, sum: &mut Summary, guard: &
             Err(e)
         }
     }
+}
+
+/// How long a CI export queued behind another export of its scope is waited out (sent again): 5 minutes, else
+/// `BITX_CI_EXPORT_BUSY_WAIT` (seconds).
+fn busy_wait() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("BITX_CI_EXPORT_BUSY_WAIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
+}
+
+/// Whether a run's error is an export bit.cloud queued behind another of the scope: its objects are pending there,
+/// and bit.cloud completes it once the scope is free.
+pub(super) fn is_export_queued(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<bit_core::remote::ExportQueued>().is_some())
+}
+
+/// Whether the checkout changed the workspace's version records (`.bitmap`, `bit.lock`) from what git has.
+fn workspace_versions_moved() -> bool {
+    git(&["status", "--porcelain", "--", ".bitmap", "bit.lock"]).is_ok_and(|s| !s.trim().is_empty())
 }
 
 /// Whether the remote has the lane (asked by name, not every lane).
@@ -2876,6 +2901,13 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     } else if current_lane.is_some() && !opts.no_bitmap_commit {
         sum.phase("git push");
         note(st, "no components were tagged; committing main's .bitmap");
+        commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
+    } else if !opts.no_bitmap_commit && !release_pr && workspace_versions_moved() {
+        // nothing to tag, yet the checkout moved the workspace's versions to bit.cloud's newer ones: a release whose
+        // commit-back never landed (bit.cloud completed a queued export after its run failed) - committed back now,
+        // so the repository records what was released
+        sum.phase("git push");
+        note(st, "no components were tagged, but bit.cloud has newer versions this repository doesn't record (a release whose commit-back didn't land): committing them back");
         commit_and_push(st, &cfg, &default, opts.verbose, opts.skip_push)?;
     } else {
         note(&st, "no components were tagged, skipping export and git operations");
