@@ -944,6 +944,102 @@ pub fn test_failure(name: &str, failure: &str, spec: &str) -> Found {
     Found { level: Level::Error, file, line, col, code: None, test: Some(name.to_string()), message }
 }
 
+/// A bundler's "Module build failed" errors (Rspack's / webpack's, as legacy's preview task reports them: `message:` with
+/// the loader's error, `moduleName:`, `moduleIdentifier: <loaders>!<file>`): each at the module's file - its source in
+/// the capsule, not the copy in dist/ the bundler read - and the line the loader reports, with the loader's own message
+/// (`format-price.docs.mdx:12:2: Unexpected character …` → line 12, col 2, `Unexpected character …`).
+pub fn parse_module_build_errors(text: &str) -> Vec<Found> {
+    let text = crate::ripple::strip_ansi(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(id) = l.trim().strip_prefix("moduleIdentifier:") else { continue };
+        let Some(file) = id.trim().rsplit('!').next().map(str::trim).filter(|f| !f.is_empty()) else { continue };
+        // the block's error: from its `message:` line up to this one
+        let start = lines[..i].iter().rposition(|l| l.trim_start().starts_with("message:")).unwrap_or(i);
+        let header = module_error_line(lines[start]);
+        let error = lines[start..i].iter().map(|l| module_error_line(l)).find(|l| !l.is_empty() && !l.starts_with("Module build failed") && !l.starts_with("moduleName:"));
+        let name = Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // `<file>:<line>:<col>: <message>`, of the module's file (by its name)
+        let at = error.as_deref().and_then(|e| {
+            let (loc, msg) = e.split_once(": ")?;
+            let mut parts = loc.rsplitn(3, ':');
+            let col: u64 = parts.next()?.parse().ok()?;
+            let line: u64 = parts.next()?.parse().ok()?;
+            let named = parts.next()?;
+            (Path::new(named).file_name().is_some_and(|n| n.to_string_lossy() == name)).then(|| (line, col, msg.trim().to_string()))
+        });
+        // a loader reports the source's line: the copy in dist/ is the source's (an MDX file the compiler copies as is)
+        let file = match (&at, file.rfind("/dist/")) {
+            (Some(_), Some(d)) if file[d + "/dist/".len()..] == name => format!("{}/{name}", &file[..d]),
+            _ => file.to_string(),
+        };
+        let (line, col, message) = match at {
+            Some((l, c, m)) => (Some(l), Some(c), m),
+            None => (None, None, error.unwrap_or(header)),
+        };
+        out.push(Found { level: Level::Error, file: Some(file), line, col, code: None, test: None, message });
+    }
+    out
+}
+
+/// A line of a bundler's error without its decoration (`message:`, miette's `×` and `╰─▶`).
+fn module_error_line(l: &str) -> String {
+    let t = l.trim();
+    let t = t.strip_prefix("message:").unwrap_or(t).trim();
+    t.trim_start_matches(|c: char| c == '×' || c == '╰' || c == '─' || c == '▶' || c == '│' || c.is_whitespace()).trim().to_string()
+}
+
+/// A bundler's error text for a reader (the pull request's comment, the terminal; the full text is in the build's
+/// log): the loader of `Module build failed (from <path>)` named by its package, and `moduleName:` with the loader
+/// chain of `moduleIdentifier:` as one `file:` line - the module's file in the workspace, at the loader's line.
+fn readable_module_errors(text: &str, paths: &PathMap) -> String {
+    if !text.contains("moduleIdentifier:") {
+        return text.to_string();
+    }
+    let found = parse_module_build_errors(text);
+    let mut at = found.iter();
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let t = l.trim_start();
+        if t.starts_with("moduleName:") {
+            continue;
+        }
+        if t.starts_with("moduleIdentifier:") {
+            if let Some(f) = at.next() {
+                let path = f.file.as_deref().unwrap_or_default();
+                let file = paths.to_workspace(path, None).unwrap_or_else(|| Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                let pos = match (f.line, f.col) {
+                    (Some(l), Some(c)) => format!(":{l}:{c}"),
+                    (Some(l), None) => format!(":{l}"),
+                    _ => String::new(),
+                };
+                out.push(format!("file: {file}{pos}"));
+            }
+            continue;
+        }
+        const FROM: &str = "Module build failed (from ";
+        out.push(match l.find(FROM).map(|i| i + FROM.len()).and_then(|from| l[from..].rfind(')').map(|end| (from, from + end))) {
+            Some((from, end)) => format!("{}{}{}", &l[..from], package_of(&l[from..end]), &l[end..]),
+            None => l.to_string(),
+        });
+    }
+    out.join("\n")
+}
+
+/// The package a file in node_modules is of (`./node_modules/.pnpm/@a+b@1/node_modules/@a/b/dist/index.js` → `@a/b`);
+/// another path as it is.
+fn package_of(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let Some(i) = p.rfind("node_modules/") else { return path.to_string() };
+    let mut parts = p[i + "node_modules/".len()..].split('/');
+    match (parts.next(), parts.next()) {
+        (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+        (Some(name), _) if !name.is_empty() => name.to_string(),
+        _ => path.to_string(),
+    }
+}
+
 /// Mocha's failure header: `1) suite` followed by the test's line ending in `:` (or `1) suite test:` alone).
 fn mocha_failure(t: &str, next: Option<&str>) -> Option<String> {
     let (n, rest) = t.split_once(") ")?;
@@ -980,9 +1076,11 @@ fn frame(t: &str) -> Option<(String, u64, Option<u64>)> {
 
 /// Every problem in a task's error text: TypeScript's diagnostics, ESLint's, failed tests (whichever it has).
 pub fn parse_any(text: &str) -> Vec<Found> {
-    let tsc = parse_tsc(text);
-    if !tsc.is_empty() {
-        return tsc;
+    // (a bundler's module errors and TypeScript's diagnostics can share a task's text: both)
+    let mut found = parse_module_build_errors(text);
+    found.extend(parse_tsc(text));
+    if !found.is_empty() {
+        return found;
     }
     let tests = parse_test_failures(text);
     if !tests.is_empty() {
@@ -1073,7 +1171,8 @@ pub fn build_annotations(ws: &crate::workspace::Workspace, tasks: &[crate::local
 /// → `ui/button/button.tsx(3,1)`): a reader, and a problem matcher reading the log, find the file. A path outside
 /// the workspace and its capsules is left as it is.
 pub fn workspace_paths(ws: &crate::workspace::Workspace, tasks: &[crate::local_build::TaskRun], text: &str) -> String {
-    map_text(text, &build_paths(ws, tasks))
+    let paths = build_paths(ws, tasks);
+    map_text(&readable_module_errors(text, &paths), &paths)
 }
 
 /// `text`'s absolute paths workspace-relative, line by line (each line's indent kept); others left as they are.
@@ -1101,6 +1200,12 @@ fn map_word(w: &str, paths: &PathMap, root: Option<&str>) -> Option<String> {
     if !p.starts_with('/') {
         return None;
     }
+    // a relative path (`./x`, `../../x`) isn't an absolute one: only one into a capsule is the workspace's (its dots
+    // dropped)
+    let (lead, relative) = split_dots(lead);
+    if relative && !p.contains("/capsules/") {
+        return None;
+    }
     paths.to_workspace(p, root).map(|mapped| format!("{lead}{mapped}{tail}"))
 }
 
@@ -1114,11 +1219,22 @@ fn map_paths(text: &str, paths: &PathMap, root: Option<&str>) -> String {
             }
             let end = rest.find(['(', ':', '\'', '"', ',']).unwrap_or(rest.len());
             let (p, tail) = rest.split_at(end);
+            // (a relative path, `./x` or `../x`, isn't an absolute one: as it is, unless it's into a capsule)
+            let (lead, relative) = split_dots(lead);
+            if relative && !p.contains("/capsules/") {
+                return w.to_string();
+            }
             let mapped = paths.to_workspace(p, root).unwrap_or_else(|| Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
             format!("{lead}{mapped}{tail}")
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A word's lead before its first `/` without the dots of a relative path (`(..` → `(`), and whether it had them.
+fn split_dots(lead: &str) -> (&str, bool) {
+    let kept = lead.trim_end_matches('.');
+    (kept, kept.len() != lead.len())
 }
 
 /// Legacy's closing count: `✔ Total 44 tasks. 44 succeeded. 0 failed. 0 skipped.` (`✖` when a task failed).
@@ -1333,6 +1449,45 @@ mod tests {
             map_text(text, &m),
             "Failed task 1: \"compiler:TypescriptCompile\"\ncomponent: acme/ui/price-tag\nshop/ui/price-tag/price-tag.tsx(16,39): error TS2322: Type 'number'\n  at (shop/ui/price-tag/x.ts:3:1)\nsee /etc/passwd and a/b/c"
         );
+    }
+
+    /// An MDX docs file's syntax error in the preview's bundle, as legacy's preview task reports it (rspack's error
+    /// fields: the loader's message, moduleName relative to the workspace, the loader chain ending at the capsule's file).
+    const MDX_ERROR: &str = "Failed task 1: \"teambit.preview/preview:GeneratePreview\" of env \"bitdev.node/node-env@6.0.29\"\ncomponent: acme/utils/format-price\nmessage:   × Module build failed (from ./node_modules/.pnpm/@teambit+mdx.modules.mdx-pre-loader@0.0.1/node_modules/@teambit/mdx.modules.mdx-pre-loader/dist/index.js):\n  ╰─▶   × format-price.docs.mdx:12:2: Unexpected character `!` (U+0021) before name, expected a character that can start a name, such as a letter, `$`, or `_` (note: to create a comment in MDX, use `{/* text */}`)\n      \nmoduleName: ../../../Library/Caches/bitx/capsules/de41/utils.format-price/dist/format-price.docs.mdx\nmoduleIdentifier: /ws/node_modules/.pnpm/babel-loader@9.1.3/node_modules/babel-loader/lib/index.js??ruleSet[1].rules[3].use[0]!/ws/node_modules/.pnpm/@mdx-js+loader@3.1.1/node_modules/@mdx-js/loader/index.cjs??ruleSet[1].rules[3].use[1]!/home/u/Library/Caches/bitx/capsules/de41/utils.format-price/dist/format-price.docs.mdx\n\nFound 1 errors in 1 components";
+
+    #[test]
+    fn an_mdx_build_error_is_at_the_docs_file_s_line() {
+        let f = parse_any(MDX_ERROR);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!((f[0].file.as_deref(), f[0].line, f[0].col), (Some("/home/u/Library/Caches/bitx/capsules/de41/utils.format-price/format-price.docs.mdx"), Some(12), Some(2)));
+        assert!(f[0].message.starts_with("Unexpected character `!` (U+0021) before name"), "{}", f[0].message);
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/home/u/Library/Caches/bitx/capsules/de41/utils.format-price"), "shop/utils/format-price");
+        let a = annotations(&f, &m, "acme/utils/format-price", Some("shop/utils/format-price"), "[Preview: GeneratePreview]", None);
+        assert_eq!((a[0].file.as_deref(), a[0].line, a[0].col), (Some("shop/utils/format-price/format-price.docs.mdx"), Some(12), Some(2)));
+        // for a reader: the loader by its package, the module's file in the workspace at the line; no loader chain
+        let text = map_text(&readable_module_errors(MDX_ERROR, &m), &m);
+        assert!(text.contains("message:   × Module build failed (from @teambit/mdx.modules.mdx-pre-loader):\n"), "{text}");
+        assert!(text.contains("\nfile: shop/utils/format-price/format-price.docs.mdx:12:2\n"), "{text}");
+        assert!(text.contains("╰─▶   × format-price.docs.mdx:12:2: Unexpected character"), "{text}");
+        assert!(!text.contains("moduleIdentifier") && !text.contains("moduleName") && !text.contains(".pnpm") && !text.contains("capsules"), "{text}");
+    }
+
+    #[test]
+    fn a_bundler_error_and_a_type_error_are_both_found() {
+        let text = format!("{MDX_ERROR}\n/ws/comp1/index.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.");
+        let f = parse_any(&text);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert_eq!((f[0].line, f[0].col), (Some(12), Some(2)));
+        assert_eq!((f[1].file.as_deref(), f[1].line, f[1].code.as_deref()), (Some("/ws/comp1/index.ts"), Some(1), Some("TS2322")));
+    }
+
+    #[test]
+    fn a_relative_path_is_not_read_as_an_absolute_one() {
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/ui.button"), "components/button");
+        // (it was `.index.js` and `..components/…`)
+        assert_eq!(map_paths("failed (from ./node_modules/x/index.js):", &m, None), "failed (from ./node_modules/x/index.js):");
+        assert_eq!(map_text("moduleName: ../../cache/capsules/abc/ui.button/a.mdx", &m), "moduleName: components/button/a.mdx");
+        assert_eq!(map_text("see ./src/a.ts", &m), "see ./src/a.ts");
     }
 
     #[test]
