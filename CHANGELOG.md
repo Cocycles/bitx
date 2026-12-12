@@ -73,8 +73,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   its scope, bitx now reports this as "Ripple CI build superseded: the pull request was merged". The check is neutral,
   the components show as superseded, and the run passes. A failure for any other reason still fails.
 - A build that fails in CI no longer ends with `the tasks' full output: ~/.bitx/logs/build-output.log`, a file that
-  disappears with the runner. The output's last 80 lines are printed to the job's log in a collapsible group, and the
-  error points there. On a developer's machine, the error still gives the file's path.
+  disappears with the runner. The build's output already goes to the job's log as it runs, so the error now says
+  it's there, without printing it a second time. With `BITX_BUILD_OUTPUT=compact`, the output's last 80 lines are
+  printed to the job's log in a collapsible group, and the error points there. On a developer's machine, the error
+  still gives the file's path.
 - A failing test's pull request comment and check name what failed, for every tester bitx runs: Vitest, Mocha and an
   env's own tester now report their per-test results, as Jest did, so the comment and check list the failed tests
   (at most 10), each with its spec file and line and its assertion's first line, instead of "their output is in the

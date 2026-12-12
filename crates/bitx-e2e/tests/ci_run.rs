@@ -2881,14 +2881,19 @@ fn a_build_whose_lane_the_merge_archived_is_superseded_not_failed() {
     assert!(!r.ok && r.out.contains("the Ripple CI build failed"), "{}", r.out);
 }
 
-/// A build that fails in CI: its output's last lines go to the job's log, not a pointer to a file on the runner
-/// that disappears with it.
+/// A build that fails in CI points at its output in the job's log, not at a file on the runner that disappears with
+/// it: the output went there as the build ran (CI's default), so it isn't printed again - each error once; with the
+/// compact output, its last lines are printed at the failure.
 #[test]
 fn a_failed_build_in_ci_shows_its_output_not_a_runner_path() {
     let h = built_branch(FAILING_SPEC);
     let r = h.run("ci pr --build");
     assert!(!r.ok, "a failing test fails the run:\n{}", r.out);
     assert!(!r.out.contains("build-output.log"), "{}", r.out);
-    assert!(r.out.contains("the tasks' output") && r.out.contains("in the job's log above"), "{}", r.out);
+    assert!(r.out.contains("the tasks' output is in the job's log above") && !r.out.contains("==> the tasks' output"), "{}", r.out);
+    let r = h.run_with("ci pr --build", &[("BITX_BUILD_OUTPUT", "compact")]);
+    assert!(!r.ok, "a failing test fails the run:\n{}", r.out);
+    assert!(!r.out.contains("build-output.log"), "{}", r.out);
+    assert!(r.out.contains("==> the tasks' output") && r.out.contains(": in the job's log above"), "{}", r.out);
 }
 
