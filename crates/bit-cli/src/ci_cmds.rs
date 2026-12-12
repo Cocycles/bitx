@@ -1443,6 +1443,9 @@ impl std::error::Error for AlreadyPrinted {}
 
 fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
     DRY_RUN.store(opts.dry_run, std::sync::atomic::Ordering::Relaxed);
+    // a dry run writes nothing in the workspace or its scope - status's sync of bit.lock included (read-only mode,
+    // for the whole run)
+    let _read_only = opts.dry_run.then(bit_core::read_only::enable);
     let started = Instant::now();
     let ws0 = ws()?;
     let lane_str = match &opts.lane {

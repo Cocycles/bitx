@@ -350,8 +350,15 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         if !e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false) || e.is_new() || e.next_version().is_some() {
             continue;
         }
-        let released = ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).is_some_and(|h| repo.has(&h) && !crate::import::head_is_deleted(repo, &h));
-        if !released {
+        // (and its head isn't a deletion past it: a recovery of a version behind a deleted head - bit.lock behind
+        // the scope - is still pending)
+        let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { continue };
+        let Some(at) = model.resolve(e.version()).filter(|h| repo.has(h)) else { continue };
+        if crate::import::deleted_state(repo, &at) != Some(false) {
+            continue;
+        }
+        let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
+        if !head.as_ref().is_some_and(|h| *h == at || crate::import::deleted_state(repo, h) == Some(false)) {
             continue;
         }
         if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -579,17 +586,29 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // (--unmodified: every component; --snapped: only the snapped ones)
     // a deletion its scope already records (its head is a deletion, at any version) is never recorded again: an old
     // entry found again isn't a second deletion to release
-    let already_deleted = |id: &ComponentId| -> bool {
-        ModelComponent::load(&repo, id).ok().flatten().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h))).is_some_and(|h| crate::import::head_is_deleted(&repo, &h))
+    // (Some(true): deleted; Some(false): its head isn't a deletion; None: the local scope can't say - its head's
+    // Version isn't here - and an unknown never lets a deletion through)
+    let already_deleted = |id: &ComponentId| -> Option<bool> {
+        let Some(model) = ModelComponent::load(&repo, id).ok().flatten() else { return if id.scope.is_empty() { Some(false) } else { None } };
+        match model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
+            Some(h) => crate::import::deleted_state(&repo, &h),
+            None => Some(false),
+        }
     };
     let pending = |s: &ComponentStatus| -> bool {
-        // a deletion to record (bitx delete), whatever else - unless it's recorded already
+        // a deletion to record (bitx delete), whatever else - unless it's recorded already, or that's unknown
         if s.pending_delete {
-            if already_deleted(&s.id) {
-                crate::progress::log(&format!("{verb}: {} is already deleted on its scope: not deleted again", s.id));
-                return false;
-            }
-            return true;
+            return match already_deleted(&s.id) {
+                Some(false) => true,
+                Some(true) => {
+                    crate::progress::log(&format!("{verb}: {} is already deleted on its scope: not deleted again", s.id));
+                    false
+                }
+                None => {
+                    eprintln!(" ⚠ {}: whether it's already deleted on its scope is unknown (its head isn't in the local scope): its deletion isn't recorded - run \"{BIT} import\" and {verb} again", s.id);
+                    false
+                }
+            };
         }
         match tagging {
             None => snap_unmodified || s.is_new || s.is_modified(),

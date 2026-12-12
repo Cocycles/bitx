@@ -54,11 +54,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
   git history for release commits, found an older release pull request's commit on the release branch, and tagged
   that deletion again; the export failed, and so did every later merge. It no longer reads the history: a pending
   deletion stays in bit.lock until it's released, and a deletion whose component is already deleted on its scope,
-  at any version, is never planned, tagged or exported again (its entry is dropped quietly).
+  at any version, is never planned, tagged or exported again (its entry is dropped quietly). When the local scope
+  can't tell (the head's Version isn't here), the deletion isn't recorded either, and the command says why.
+- `bitx ci run --dry-run` no longer writes bit.lock: the run is read-only, so status no longer settles the lock.
 - `bitx ci run`'s status blocks no longer show a release pull request's released versions as changed, behind and
   soft-tagged before the import: released soft tags are settled before the status.
 - A recovered component whose recovery was released through the release pull request no longer shows as
-  "restored" in status: bit.lock's recovery marker is dropped once the version it's on isn't a deletion.
+  "restored" in status: bit.lock's recovery marker is dropped once the version it's on isn't a deletion and is the
+  head (or the head isn't a deletion), so a recovery behind a deleted head stays pending.
 - A bundler's module error in an env's preview bundle (an MDX docs file's syntax error) is listed under the component
   whose file it names, not under every component the bundle shares ("Found 5 errors in 5 components" for one error).
   An error on a file no component of the bundle owns stays under all of them.

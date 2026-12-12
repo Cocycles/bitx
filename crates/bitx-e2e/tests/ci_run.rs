@@ -917,6 +917,8 @@ fn dry_run_exports_nothing_and_opens_no_change_request() {
     let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "opened", false, "Cart fix"), "--no-verify --dry-run");
     assert!(out.contains("dry-run"), "{out}");
     assert!(remote_lanes(&h).is_empty() && cloud.ops().is_empty(), "{out}");
+    // (tracked files: the run's install writes the bit.lock this fixture never committed - its packages, as any install)
+    assert_eq!(git(&h, &["status", "--porcelain", "--untracked-files=no"]), "", "a dry run writes nothing:\n{out}");
 }
 
 #[test]
@@ -1581,6 +1583,8 @@ fn dry_run_posts_nothing() {
     let r = pr_run(&h, &cloud, &gh, "opened", "--wait --dry-run");
     assert!(r.ok, "{}", r.out);
     assert!(gh.reqs().is_empty() && cloud.ops().is_empty(), "{:?}", gh.reqs());
+    // (tracked files: the run's install writes the bit.lock this fixture never committed - its packages, as any install)
+    assert_eq!(git(&h, &["status", "--porcelain", "--untracked-files=no"]), "", "a dry run writes nothing:\n{}", r.out);
 }
 
 #[test]
@@ -2788,6 +2792,44 @@ fn an_old_release_commit_never_re_releases_a_released_deletion() {
     }
 }
 
+/// A recovery whose bit.lock entry is behind its scope (its version older than the head, which records the
+/// deletion): the pending recovery (`removed: false`) is kept - it's released only once the version it's on is the
+/// head, or the head isn't a deletion.
+#[test]
+fn a_recovery_behind_a_deleted_head_stays_pending() {
+    let h = manifest_repo();
+    let entry_b = lock_entry(&h.read("bit.lock"), "packages/b");
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    let out = h.bit("tag -m deleted");
+    assert!(out.contains("(deleted)") || out.contains("deleted"), "{out}");
+    h.bit("export");
+    // b back, its bit.lock entry still at its version before the deletion, marked for recovery
+    git(&h, &["checkout", "HEAD~1", "--", "packages/b"]);
+    let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
+    let mut e = entry_b.clone();
+    e["config"] = json!({ "teambit.component/remove": { "removed": false } });
+    lock["components"]["packages/b"] = e;
+    h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+    h.json("status");
+    let b = lock_entry(&h.read("bit.lock"), "packages/b");
+    assert_eq!(b["config"]["teambit.component/remove"]["removed"], false, "the recovery is still pending: {b}");
+}
+
+/// The guard against deleting twice doesn't fail open: when the local scope can't say whether a component's head is
+/// a deletion (its head's Version isn't here), its deletion isn't recorded - it says why.
+#[test]
+fn a_deletion_whose_head_state_is_unknown_is_not_recorded() {
+    let h = manifest_repo();
+    let head = main_head(&h, "b");
+    fs::remove_file(h.ws.join(".bit").join("objects").join(&head[..2]).join(&head[2..])).unwrap();
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    let r = h.run("tag -m deleted");
+    assert!(!r.out.contains("(deleted)"), "no deletion recorded on an unknown head:\n{}", r.out);
+    assert!(r.out.contains("whether it's already deleted on its scope is unknown"), "says why:\n{}", r.out);
+}
+
 /// How a release pull request is merged.
 #[derive(Clone, Copy)]
 enum MergeStyle {
@@ -2851,6 +2893,13 @@ fn a_deletion_is_released_once(style: MergeStyle, pnpm: bool) {
     let out = release_run(&h, &cloud, &gh, "a rerun");
     // (bit.lock still carries the released deletion until the next release pull request: settled, not tagged)
     assert!(!out.contains("tagged") && !out.contains("◆"), "{out}");
+    // a dry run on main once the release happened writes nothing (bit.lock's settle included)
+    git(&h, &["reset", "-q", "--hard"]);
+    fresh_scope(&h);
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr --dry-run", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(git(&h, &["status", "--porcelain"]), "", "a dry run writes nothing:\n{}", r.out);
     if pnpm {
         // pnpm-lock.yaml stays consistent: a frozen install passes after the release
         git(&h, &["reset", "-q", "--hard"]);
