@@ -67,6 +67,57 @@ version this file doesn't describe, and the section becomes the GitHub release's
   deletion in its message. The run on the default branch releases the deletions listed by recent release commits,
   so a release whose own run was cancelled is released by the next merge's run. A pull request that drops an
   entry itself releases nothing.
+- `bitx ci run --wait` no longer waits for a Ripple CI build that never starts. When an export has nothing for Ripple
+  CI to build (it only deletes components, or bit.cloud's answer to the export lists no Ripple CI job), the run says
+  "nothing for Ripple CI to build" and passes at once with a neutral check. It used to wait until `--wait-timeout`
+  (30 minutes by default) and then fail the pull request's check. A job that bit.cloud's answer lists is always
+  looked for.
+- A bit.cloud scope lookup that glitches is asked again, with a growing wait: a 5xx, an empty or garbled answer, or a
+  200 without the scope (bit.cloud answers like that for a moment under load). "Scope … was not found on bit.cloud"
+  now appears only when bit.cloud says so, in an error or with no scope on two answers half a second apart. When
+  bit.cloud never gives a usable answer, the error says it couldn't get one from bit.cloud, and the lookup host counts
+  as down for 45 seconds, so the other scopes' lookups fail at once instead of retrying each. A lookup host that
+  refuses the connection is still not retried, and still counts as down for 45 seconds.
+- Ripple CI reads (finding the export's job, polling it while waiting) are asked again when they fail on the way: a
+  dropped or reset connection, a 5xx, or an answer that isn't JSON. The waits are 1, 2, 4 and 8 seconds, with at most
+  20 seconds of retrying per read and none past `--wait-timeout`. A read that hangs is cut off after 20 seconds, or
+  at `--wait-timeout` if that comes first (it used to wait two minutes). One dropped connection no longer ends a
+  `--wait`.
+  Timeouts, refused connections (so an offline command still fails at once), answers such as access denied, and
+  mutations aren't retried.
+- A pull request merged while Ripple CI builds its lane no longer gets a red check that blames a component. The merge
+  run archives the lane, so the build's sign fails with `lane "…" was not found`. When the lane is confirmed gone from
+  its scope, bitx now reports this as "Ripple CI build superseded: the pull request was merged". The check is neutral,
+  the components show as superseded, and the run passes. A failure for any other reason still fails.
+- A build that fails in CI no longer ends with `the tasks' full output: ~/.bitx/logs/build-output.log`, a file that
+  disappears with the runner. The build's output already goes to the job's log as it runs, so the error now says
+  it's there, without printing it a second time. With `BITX_BUILD_OUTPUT=compact`, the output's last 80 lines are
+  printed to the job's log in a collapsible group, and the error points there. On a developer's machine, the error
+  still gives the file's path.
+- A failing test's pull request comment and check name what failed, for every tester bitx runs: Vitest, Mocha and an
+  env's own tester now report their per-test results, as Jest did, so the comment and check list the failed tests
+  (at most 10), each with its spec file and line and its assertion's first line, instead of "their output is in the
+  log above". In GitHub Actions each failed test gets one annotation (Vitest's own GitHub reporter no longer adds a
+  second). `bitx test --junit` gets Vitest's, Mocha's and an env tester's results too.
+- `bitx test` says a spec file that couldn't run (a missing import, a syntax error) apart from a failed test, as
+  legacy's results do: `✖ <env>  1 component · 1 spec file couldn't run: no tests ran`, or `2 failed tests`. The job
+  summary and the pull request's comment say the same.
+- A bundler's "Module build failed" error (an MDX docs file's syntax error in the preview build) is annotated at the
+  docs file's line in the workspace with the loader's message. The comment and the terminal name the loader by its
+  package and the file by its workspace path and line, instead of the loader chain's capsule and `.pnpm` paths. A
+  relative path in a build error (`./node_modules/…`, `../…`) is no longer mangled into `.index.js` or `..ui/…`.
+- Less noise in CI runs: a merge whose lane is already gone (the branch's deletion archived it, or the branch had no
+  lane) and the release pull request's merge say nothing about it. A branch behind the default branch is mentioned
+  only when main has newer config of the lane's components, and the note names them. In GitHub Actions and the other
+  CI services, `bitx install` doesn't repeat the `pnpm-lock.yaml` warning and lists peer conflicts on one line. The
+  bit.lock line in CI says the next release commits it. Vitest no longer warns that `envFile` is deprecated (bitx
+  passes `envDir: false` to Vite 6.3 and later).
+- The `ci init` GitHub workflow is template v7: a deleted branch's run and an unmerged pull request's `closed` run,
+  which only archive a lane, skip restoring the package store and runtime caches (about 20 s each).
+- `ci init` on a CI file whose bitx block already uses the secret (a rerun, an upgrade, `--force`) no longer asks to
+  `gh secret set` it: it lists the commit, with a one-line reminder that the secret must be set in the repository.
+  `ci init --check` and `ci init` no longer call a hand-edited block "up to date": it's kept, and not compared with
+  the template.
 - `bitx ci run` on the default branch: a bump keyword (`BIT-BUMP-MINOR`, `BIT-BUMP-MAJOR`, a conventional commit)
   applies to the components its own pull request changed. A merge that changes no component, such as a README-only
   pull request titled with `BIT-BUMP-MINOR`, tags nothing and writes no commit-back. Its keyword used to stay pending

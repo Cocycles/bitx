@@ -1419,7 +1419,14 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         report.vulnerable = osv.vulnerable;
         report.osv_unavailable = osv.unavailable;
         report.held_back = r.held_back.clone();
-        // packages the registry couldn't answer for: reported, the rest installed (like an unpublished version)
+        // packages the registry couldn't answer for: reported, the rest installed (like an unpublished version) - but
+        // bitx's own installs in ~/.bitx (Bit's runtime, the default preview) must be complete: they fail, as a
+        // fetch that fails does, nothing changed
+        if !r.failed.is_empty() && is_bitx_own_install(&ws.root) {
+            report.failures.extend(r.failed.iter().cloned());
+            report.fetch_failed = true;
+            return Ok(report);
+        }
         report.unresolved.extend(r.failed.iter().cloned());
         report.min_release_age_hours = age.minutes / 60;
         for p in r.packages.values() {
@@ -1611,6 +1618,12 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
                 if !r.incomplete.contains(&p.id) {
                     cache_pkgs.insert(p.id.clone(), v);
                 }
+            }
+            // (bitx's own installs must be complete, as above)
+            if !r.failed.is_empty() && is_bitx_own_install(&ws.root) {
+                report.failures.extend(r.failed.iter().cloned());
+                report.fetch_failed = true;
+                return Ok(report);
             }
             report.unresolved.extend(r.failed.iter().filter(|f| !report.unresolved.contains(f)).cloned().collect::<Vec<_>>());
             for (key, name, spec) in &to_resolve {
@@ -5311,6 +5324,13 @@ pub(crate) fn age_policy(ws: &Workspace) -> Result<resolve::AgePolicy> {
         if let Some(s) = owner_of(&e.id().scope) {
             exempt_scopes.insert(s);
         }
+    }
+    // bitx's own installs in ~/.bitx (Bit's runtime, the default preview, the core templates): Bit's own packages as a
+    // Bit release pins them, freshly published ones too - those installs must be complete, and a range held back there
+    // is a package missing. Everything else keeps the guard (a generator env's npm dependencies at latest), and an
+    // explicit BITX_MIN_RELEASE_AGE is the user's choice for all of them
+    if is_bitx_own_install(&ws.root) && std::env::var_os("BITX_MIN_RELEASE_AGE").is_none() {
+        exempt_scopes.extend(registry::BIT_CLOUD_SCOPES.iter().map(|s| format!("{s}/")));
     }
     Ok(resolve::AgePolicy { minutes, exempt_scopes: exempt_scopes.into_iter().collect(), exclude })
 }

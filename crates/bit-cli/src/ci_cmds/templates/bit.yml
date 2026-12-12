@@ -27,8 +27,8 @@ permissions:
 
 concurrency:
   # one run per branch at a time; a running one is never cancelled mid-export. GitHub keeps one pending run per
-  # group and cancels an older pending one: on {{default-branch}}, the next run releases its merge too (with a
-  # .bitmap, the bump keywords of every commit since the last .bitmap commit-back)
+  # group and cancels an older pending one: on {{default-branch}}, the next run releases its merge too (each merge's
+  # bump keyword bumps only the components that merge changed)
   # (a delete event's ref_name is the default branch: its group is the deleted branch's)
   group: bit-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
   cancel-in-progress: false
@@ -52,6 +52,8 @@ jobs:
           # npm's too, and fail without an npm lockfile)
           package-manager-cache: false
       - name: Cache the bitx package store
+        # (a deleted branch, a pull request closed unmerged: only its lane archived - no install, no envs)
+        if: github.event_name != 'delete' && github.event.action != 'closed'
         uses: actions/cache@v6
         with:
           path: ~/.bitx/store
@@ -64,6 +66,7 @@ jobs:
         run: echo "version=$(bitx version --build)" >> "$GITHUB_OUTPUT"
       - name: Cache Bit's runtime
         # Bit's runtime (~1 GB, the envs' build tools' host): one per bitx build (its version and commit), fetched once instead of every run
+        if: github.event_name != 'delete' && github.event.action != 'closed'
         uses: actions/cache@v6
         with:
           path: ~/.bitx/runtime

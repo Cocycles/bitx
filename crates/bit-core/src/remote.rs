@@ -739,8 +739,16 @@ impl Remote {
             "query": "query GET_SCOPE($id: String!) { getScope(id: $id) { isLegacy apis { url } } }",
             "variables": { "id": scope },
         });
-        let mut last_err = None;
-        for attempt in 0..3 {
+        // tries: a connection failure 3 times, as before; an answer that isn't one (a 5xx, an empty or garbled body)
+        // up to LOOKUP_TRIES times, waiting 0.5s, 1s, 2s, 4s - then the host counts as down, as a refused one does; no
+        // scope in a 200 (bit.cloud under load answers so for a moment) twice. "Not found" only when bit.cloud says
+        // so - in an error, or with no scope on both tries - else the lookup says bit.cloud couldn't be reached.
+        let mut last_err: Option<ureq::Error>;
+        // (the last answer that wasn't one, and how many tries said "no such scope")
+        let mut bad_answer: Option<String> = None;
+        let mut no_scope = 0u32;
+        let mut attempt = 0u32;
+        loop {
             let url = format!("{}/graphql", self.symphony);
             let req = self.agent.post(&url).header("content-type", "application/json");
             let req = match &self.token {
@@ -751,21 +759,38 @@ impl Remote {
                 Ok(mut resp) => {
                     // (the host answers: not down, whatever an earlier refusal said)
                     clear_down_lookup(&lookup);
-                    let v: Value = resp.body_mut().read_json().context("reading getScope response")?;
-                    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
-                        let msg = errs[0]["message"].as_str().unwrap_or("unknown error");
-                        if msg.contains("access denied") {
-                            bail!("scope \"{scope}\" was not found or you don't have access to it (are you logged in?)");
+                    last_err = None;
+                    let status = resp.status().as_u16();
+                    let text = resp.body_mut().read_to_string().unwrap_or_default();
+                    match lookup_answer(status, &text) {
+                        LookupAnswer::Url(url) => {
+                            self.scope_urls.lock().unwrap().insert(scope.to_string(), url.clone());
+                            save_scope_url(scope, Some(&url));
+                            return Ok(url);
                         }
-                        bail!("resolving scope \"{scope}\": {msg}");
+                        LookupAnswer::Error(msg) => {
+                            if msg.contains("access denied") {
+                                bail!("scope \"{scope}\" was not found or you don't have access to it (are you logged in?)");
+                            }
+                            bail!("resolving scope \"{scope}\": {msg}");
+                        }
+                        // (a quick lookup takes one "no such scope" for an answer: it must never stall)
+                        LookupAnswer::NoScope if self.quick || no_scope + 1 >= LOOKUP_NO_SCOPE_TRIES => {
+                            bail!("scope \"{scope}\" was not found on bit.cloud");
+                        }
+                        LookupAnswer::NoScope => {
+                            no_scope += 1;
+                            bad_answer = Some("no scope in bit.cloud's answer".into());
+                        }
+                        LookupAnswer::Transient(why) => bad_answer = Some(why),
                     }
-                    let url = v["data"]["getScope"]["apis"]["url"]
-                        .as_str()
-                        .ok_or_else(|| anyhow!("scope \"{scope}\" was not found on bit.cloud"))?
-                        .to_string();
-                    self.scope_urls.lock().unwrap().insert(scope.to_string(), url.clone());
-                    save_scope_url(scope, Some(&url));
-                    return Ok(url);
+                    // (a quick lookup asks twice at most: it must never stall)
+                    if attempt + 1 >= if self.quick { 2 } else { LOOKUP_TRIES } {
+                        break;
+                    }
+                    let wait = lookup_retry_wait() * 2u32.pow(attempt);
+                    crate::progress::log(&format!("scope lookup: {scope}: {} (try {}/{LOOKUP_TRIES}), asking again in {}ms", bad_answer.as_deref().unwrap_or(""), attempt + 1, wait.as_millis()));
+                    std::thread::sleep(wait);
                 }
                 Err(e) => {
                     // (quick: a network failure isn't retried - offline, three tries only triple the wait)
@@ -774,14 +799,23 @@ impl Remote {
                     // a timeout or an error answer is)
                     let give_up = refused_outright(&e) || (self.quick && network_error(&e) && !(attempt == 0 && matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect))));
                     last_err = Some(e);
-                    if give_up {
+                    if give_up || attempt + 1 >= 3 {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(500 * (u64::from(attempt) + 1)));
                 }
             }
+            attempt += 1;
         }
-        let e = last_err.unwrap();
+        let Some(e) = last_err else {
+            // bit.cloud answered every try, never with the scope or an error: it couldn't be asked, not "not found" -
+            // and the other scopes' lookups in this command fail at once (for DOWN_LOOKUP_TTL), not after as many tries
+            let why = bad_answer.unwrap_or_default();
+            let msg = format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({}) after {} tries - {why}; try again", url_host(&self.symphony), attempt + 1);
+            let down = DownLookup { cause: format!("{NO_ANSWER}{why}"), connect: false, since: std::time::Instant::now() };
+            DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(lookup.clone(), down);
+            return Err(anyhow::Error::new(Unreachable(msg)));
+        };
         // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
         // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
         if network_error(&e) {
@@ -1596,6 +1630,9 @@ struct DownLookup {
     since: std::time::Instant,
 }
 
+/// A down lookup host's cause when it answered, never usably (5xx, garbled), rather than refused the connection.
+const NO_ANSWER: &str = "no usable answer: ";
+
 /// How long a refused lookup host counts as down: a one-shot command's lookups all fall inside it.
 const DOWN_LOOKUP_TTL: Duration = Duration::from_secs(45);
 
@@ -1603,7 +1640,11 @@ impl DownLookup {
     /// The error a lookup of `scope` through the down host fails with: the same as the refused one's.
     fn error(&self, scope: &str, lookup: &str) -> anyhow::Error {
         let host = lookup.strip_prefix("lookup:").unwrap_or(lookup);
-        let msg = format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({})", self.cause);
+        let msg = match self.cause.strip_prefix(NO_ANSWER) {
+            // (it answered, never usably: not the network)
+            Some(why) => format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({host}) - {why}; try again"),
+            None => format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({})", self.cause),
+        };
         // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
         if self.connect {
             return anyhow::Error::new(HostUnreachable { host: lookup.to_string(), msg });
@@ -1629,6 +1670,58 @@ fn down_lookup(lookup: &str) -> Option<DownLookup> {
 fn clear_down_lookup(lookup: &str) {
     if let Some(d) = DOWN_LOOKUPS.lock().unwrap().as_mut() {
         d.remove(lookup);
+    }
+}
+
+/// How many times a scope lookup is asked when bit.cloud's answer isn't one (a 5xx, a garbled body, no scope).
+const LOOKUP_TRIES: u32 = 5;
+/// How many answers without the scope make it "not found" (bit.cloud under load answers so for a moment): asked once
+/// more, half a second later - a scope that really isn't there costs that much.
+const LOOKUP_NO_SCOPE_TRIES: u32 = 2;
+
+/// The first wait before a lookup is asked again (doubled after each): 0.5s, else `BITX_LOOKUP_RETRY_MS` (tests).
+fn lookup_retry_wait() -> Duration {
+    Duration::from_millis(std::env::var("BITX_LOOKUP_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500))
+}
+
+/// What bit.cloud's answer to a scope lookup (`getScope`) says.
+#[derive(Debug, PartialEq)]
+enum LookupAnswer {
+    /// the scope's URL
+    Url(String),
+    /// an error bit.cloud gave: its message (access denied, not found) - asking again says the same
+    Error(String),
+    /// a 200 with no scope in it: "not found" when it says so every time, else a moment's glitch
+    NoScope,
+    /// not an answer: a 5xx, a 408/429, an empty or garbled body (why) - asked again
+    Transient(String),
+}
+
+fn lookup_answer(status: u16, text: &str) -> LookupAnswer {
+    let v: Option<Value> = serde_json::from_str(text).ok();
+    if status >= 500 || status == 408 || status == 429 {
+        return LookupAnswer::Transient(format!("HTTP {status}"));
+    }
+    let Some(v) = v.filter(Value::is_object) else {
+        let why = if text.trim().is_empty() { "an empty answer".to_string() } else { "an answer that isn't JSON".to_string() };
+        // (a 4xx with a body that isn't GraphQL's: an answer, said with its status)
+        if status >= 400 {
+            return LookupAnswer::Error(format!("HTTP {status}"));
+        }
+        return LookupAnswer::Transient(why);
+    };
+    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+        return LookupAnswer::Error(errs[0]["message"].as_str().unwrap_or("unknown error").to_string());
+    }
+    if status >= 400 {
+        return LookupAnswer::Error(format!("HTTP {status}"));
+    }
+    if v.get("data").is_none_or(|d| !d.is_object()) {
+        return LookupAnswer::Transient("an answer without data".into());
+    }
+    match v["data"]["getScope"]["apis"]["url"].as_str() {
+        Some(u) if !u.is_empty() => LookupAnswer::Url(u.to_string()),
+        _ => LookupAnswer::NoScope,
     }
 }
 
@@ -2077,5 +2170,93 @@ mod push_retry_tests {
         let err = remote.push_hub(&[("org.s/abc".into(), b"obj".to_vec())], None).unwrap_err().to_string();
         assert!(err.contains("failed scopes: org.s") && err.contains("org.s: unable to save Version object: the policy version is not a valid semver"), "{err}");
         server.join().unwrap();
+    }
+
+    /// A lookup server on 127.0.0.1 answering each request with the next raw reply (then the last one again);
+    /// counts the requests.
+    fn lookup_server(replies: Vec<String>) -> (String, std::sync::Arc<Mutex<usize>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(Mutex::new(0usize));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let n = {
+                    let mut c = seen.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                answer(&mut s, &replies[(n - 1).min(replies.len() - 1)]);
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    /// (as `Remote::new`'s agent: an error status is an answer, not a transport error)
+    fn lookup_remote(url: String) -> Remote {
+        let mut r = remote_at(url);
+        r.agent = crate::platform::http_agent("scope", |c| c.http_status_as_error(false));
+        r
+    }
+
+    /// bit.cloud's lookup glitching for a moment - a 502, an empty body, garbled JSON, a 200 without the scope - is
+    /// asked again until it answers with the scope.
+    #[test]
+    fn a_glitching_scope_lookup_is_asked_again() {
+        std::env::set_var("BITX_LOOKUP_RETRY_MS", "1");
+        let scope = format!("acme.glitch-{}", rand_u32());
+        let found = http("200 OK", r#"{"data":{"getScope":{"isLegacy":false,"apis":{"url":"https://scope.test"}}}}"#);
+        let (url, count) = lookup_server(vec![http("502 Bad Gateway", "<html>bad gateway</html>"), http("200 OK", ""), http("200 OK", "{\"da"), http("200 OK", r#"{"data":{"getScope":null}}"#), found]);
+        assert_eq!(lookup_remote(url).scope_url(&scope).unwrap(), "https://scope.test");
+        assert_eq!(*count.lock().unwrap(), 5);
+    }
+
+    /// "Not found" only when bit.cloud says so: in an error at once, or with no scope on every try. Answers that
+    /// aren't one, on every try: bit.cloud couldn't be asked - never "not found".
+    #[test]
+    fn a_scope_is_not_found_only_when_bit_cloud_says_so() {
+        std::env::set_var("BITX_LOOKUP_RETRY_MS", "1");
+        let scope = format!("acme.missing-{}", rand_u32());
+        let (url, count) = lookup_server(vec![http("200 OK", r#"{"data":{"getScope":null}}"#)]);
+        let e = lookup_remote(url).scope_url(&scope).unwrap_err();
+        assert_eq!(e.to_string(), format!("scope \"{scope}\" was not found on bit.cloud"));
+        assert!(!is_unreachable(&e));
+        assert_eq!(*count.lock().unwrap(), LOOKUP_NO_SCOPE_TRIES as usize);
+        let (url, count) = lookup_server(vec![http("200 OK", r#"{"errors":[{"message":"scope not found"}]}"#)]);
+        let e = lookup_remote(url).scope_url(&scope).unwrap_err();
+        assert!(e.to_string().contains("scope not found"), "{e:#}");
+        assert_eq!(*count.lock().unwrap(), 1);
+        let (url, count) = lookup_server(vec![http("503 Service Unavailable", "busy")]);
+        let e = lookup_remote(url.clone()).scope_url(&scope).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("couldn't get an answer from bit.cloud") && msg.contains("HTTP 503") && !msg.contains("not found"), "{msg}");
+        assert!(is_unreachable(&e), "{msg}");
+        assert_eq!(*count.lock().unwrap(), LOOKUP_TRIES as usize);
+        // (exhausted: the host counts as down, as a refused one does - the next scope's lookup fails at once)
+        assert!(down_lookup(&format!("lookup:{}", url_host(&url))).is_some());
+        let t = std::time::Instant::now();
+        let e = lookup_remote(url.clone()).scope_url(&format!("{scope}-other")).unwrap_err();
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        let msg = format!("{e:#}");
+        assert!(msg.contains("couldn't get an answer from bit.cloud") && msg.contains("HTTP 503") && !msg.contains("network") && is_unreachable(&e), "{msg}");
+        assert_eq!(*count.lock().unwrap(), LOOKUP_TRIES as usize, "the down host was asked again");
+    }
+
+    #[test]
+    fn lookup_answers() {
+        assert_eq!(lookup_answer(200, r#"{"data":{"getScope":{"apis":{"url":"u"}}}}"#), LookupAnswer::Url("u".into()));
+        assert_eq!(lookup_answer(200, r#"{"data":{"getScope":null}}"#), LookupAnswer::NoScope);
+        assert_eq!(lookup_answer(200, r#"{"data":{"getScope":{"apis":null}}}"#), LookupAnswer::NoScope);
+        assert_eq!(lookup_answer(200, r#"{"errors":[{"message":"access denied"}]}"#), LookupAnswer::Error("access denied".into()));
+        assert!(matches!(lookup_answer(200, ""), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(200, "<html>"), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(200, "{}"), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(502, r#"{"errors":[{"message":"bad gateway"}]}"#), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(429, ""), LookupAnswer::Transient(_)));
+        assert_eq!(lookup_answer(401, "nope"), LookupAnswer::Error("HTTP 401".into()));
     }
 }

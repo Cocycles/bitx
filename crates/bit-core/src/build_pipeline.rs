@@ -422,6 +422,43 @@ pub fn output_log() -> PathBuf {
     crate::platform::bitx_dir().join("logs").join("build-output.log")
 }
 
+/// How many of the build output's last lines a CI job's log gets when the build fails ([`show_output_log`]).
+const OUTPUT_TAIL: usize = 80;
+
+/// Where the last build's full output is, for a failed build's message: its log file on a developer's machine. On a
+/// CI runner the file goes with the runner: when the build's output went to the job's log as it ran
+/// (`full_build_output`, CI's default), the message says it's there - printing its tail again would show each error
+/// twice, and the logger's lines bitx leaves out (its "✔ … Succeeded in" steps of a failed build) - else its last
+/// lines are printed first (a collapsible group) and the message says so.
+pub fn show_output_log() -> String {
+    let path = output_log();
+    if !on_ci_runner() {
+        return format!("the tasks' full output: {}", path.display());
+    }
+    if full_build_output() {
+        return "the tasks' output is in the job's log above".into();
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return "the tasks printed nothing more".into();
+    }
+    let tail = &lines[lines.len().saturating_sub(OUTPUT_TAIL)..];
+    let title = if tail.len() < lines.len() { format!("the tasks' output (its last {} of {} lines)", tail.len(), lines.len()) } else { "the tasks' output".to_string() };
+    crate::ci_format::group_untimed(&title);
+    for l in tail {
+        println!("{l}");
+    }
+    crate::ci_format::end_group();
+    format!("{title}: in the job's log above")
+}
+
+/// A CI provider's runner (its own variable, or `CI`), whose files go with it - not output just redirected to a file.
+fn on_ci_runner() -> bool {
+    let ci_set = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
+    ci_set || crate::ci_format::ci().is_some_and(|c| c.provider != crate::ci_format::Provider::Generic)
+}
+
 /// Copies the build host's output to [`output_log`], its status lines (Bit's logger: "building …", "running tasks …",
 /// "testing components …") to the live line; every line to the terminal when `echo`. Each line is activity for the
 /// idle watchdog ([`HostActivity`]).

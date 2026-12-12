@@ -83,6 +83,9 @@ pub struct CompileReport {
     pub host_files: usize,
     /// env → (profile label, components)
     pub envs: BTreeMap<String, (String, usize)>,
+    /// the components of `unsupported` that have no compiler because an env isn't installed, with that env's id: on
+    /// it, or on a workspace env that couldn't be built because its env is one of them ([`envs_not_installed`])
+    pub env_not_installed: Vec<(ComponentId, String)>,
     pub ms: u128,
 }
 
@@ -412,6 +415,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
             report.envs.entry(env).or_insert_with(|| (label, 0)).1 += n;
         }
     }
+    report.env_not_installed = envs_not_installed(&report.unsupported);
     report.ms = t0.elapsed().as_millis();
     if report.compiled > 0 && nm.is_dir() {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -1010,6 +1014,47 @@ fn with_source(map: String, rel: &str) -> String {
 
 // ---- reading an env's compiler setup -------------------------------------------------------------
 
+/// Why a component has no compiler when its env isn't installed ([`env_profile`])
+fn not_installed(env: &str, version: &str) -> String {
+    format!("{env}@{version}{}", not_installed_suffix())
+}
+
+fn not_installed_suffix() -> String {
+    format!(" is not installed (run {BIT} install)")
+}
+
+/// The components of `unsupported` (component, why) left without a compiler by an env that isn't installed, each with
+/// that env's id (no version): the components on it, and those on a workspace env that has no env file - not built,
+/// as its own env is one that isn't installed - and so on down such a chain.
+pub fn envs_not_installed(unsupported: &[(ComponentId, String)]) -> Vec<(ComponentId, String)> {
+    let suffix = not_installed_suffix();
+    // each component's root cause, when it's an env that isn't installed
+    let mut root: Vec<Option<String>> = unsupported
+        .iter()
+        .map(|(_, why)| why.strip_suffix(&suffix).map(|e| e.rsplit_once('@').map_or(e, |(n, _)| if n.is_empty() { e } else { n }).to_string()))
+        .collect();
+    // a workspace env not built because its env isn't installed: its components' "no env file in <its package>"
+    loop {
+        let known: Vec<(String, String)> = unsupported.iter().zip(&root).filter_map(|((id, _), r)| r.as_ref().map(|r| (crate::deps::detect::component_package_name(id), r.clone()))).collect();
+        let mut changed = false;
+        for (i, (_, why)) in unsupported.iter().enumerate() {
+            if root[i].is_some() {
+                continue;
+            }
+            let Some(dir) = why.strip_prefix("no env file in ") else { continue };
+            let dir = dir.replace('\\', "/");
+            if let Some((_, r)) = known.iter().find(|(pkg, _)| dir.ends_with(&format!("/{pkg}"))) {
+                root[i] = Some(r.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    unsupported.iter().zip(root).filter_map(|((id, _), r)| r.map(|r| (id.clone(), r))).collect()
+}
+
 fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &HashMap<String, String>) -> Result<Profile> {
     match env {
         // EnvEnv (envs' env) is the aspect env with other packaging: the same compiler
@@ -1034,7 +1079,7 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
     let pkg = component_package_name(&id);
     let dir = match ws_envs.get(env) {
         Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
-        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!("{env}@{version} is not installed (run {BIT} install)"))?,
+        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!(not_installed(env, version)))?,
     };
     // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
     // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own
@@ -2104,4 +2149,37 @@ pub(crate) fn walkdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod env_not_installed_tests {
+    use super::*;
+
+    /// Components with no compiler because an env isn't installed: on it, and on a workspace env that couldn't be
+    /// built because its own env is that one (its package has no env file) - attributed to the missing env; any
+    /// other reason stays a compiler bitx lacks.
+    #[test]
+    fn components_on_a_missing_env_and_on_a_workspace_env_built_on_it() {
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let ws_env = id("acme.design/envs/my-env");
+        let pkg = crate::deps::detect::component_package_name(&ws_env);
+        let unsupported = vec![
+            (ws_env.clone(), not_installed("bitdev.node/node-env", "5.0.3")),
+            (id("acme.design/button"), format!("no env file in /ws/node_modules/{pkg}")),
+            (id("acme.design/card"), format!("no env file in C:\\ws\\node_modules\\{}", pkg.replace('/', "\\"))),
+            (id("acme.design/readme"), not_installed("bitdev.general/readme-env", "2.0.2")),
+            (id("acme.design/other"), "a compiler bitx doesn't know".to_string()),
+        ];
+        let got = envs_not_installed(&unsupported);
+        let envs: Vec<(String, String)> = got.iter().map(|(c, e)| (c.to_string(), e.clone())).collect();
+        assert_eq!(
+            envs,
+            vec![
+                (ws_env.to_string(), "bitdev.node/node-env".to_string()),
+                (id("acme.design/button").to_string(), "bitdev.node/node-env".to_string()),
+                (id("acme.design/card").to_string(), "bitdev.node/node-env".to_string()),
+                (id("acme.design/readme").to_string(), "bitdev.general/readme-env".to_string()),
+            ]
+        );
+    }
 }

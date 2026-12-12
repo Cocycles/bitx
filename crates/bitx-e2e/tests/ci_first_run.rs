@@ -127,6 +127,10 @@ impl Cloud {
                     format!("{export_end}\n")
                 } else if path == "/graphql" && text.contains("getScope") {
                     json!({ "data": { "getScope": { "isLegacy": false, "apis": { "url": base } } } }).to_string()
+                } else if path == "/graphql" && text.contains("getJob") {
+                    // Ripple CI: the export's job, finished
+                    let job = json!({ "id": "job-1", "slug": "job-1-slug", "laneId": "acme.shop/feature-cart", "status": { "startedAt": "2026-11-07T10:00:00.000Z", "finishedAt": "2026-11-07T10:01:00.000Z", "phase": "SUCCESS" }, "ciGraph": "{\"nodes\":[]}" });
+                    json!({ "data": { "getJob": job } }).to_string()
                 } else if path == "/graphql" {
                     json!({ "data": null }).to_string()
                 } else {
@@ -282,10 +286,17 @@ fn an_older_block_is_outdated_not_hand_edited_and_keeps_its_secret_on_upgrade() 
     // the existing secret keeps working: same variable, same secret
     assert!(text.contains("BIT_CONFIG_USER_TOKEN: ${{ secrets.BIT_CONFIG_USER_TOKEN }}") && !text.contains("secrets.BIT_CLOUD_TOKEN"), "{text}");
     assert!(text.contains("path: ~/.bitx/runtime"), "{text}");
-    assert!(out.contains("gh secret set BIT_CONFIG_USER_TOKEN -R acme/shop"), "{out}");
+    // the block had its secret: a reminder that it must be set instead of its steps, and the commit
+    assert!(!out.contains("gh secret set"), "{out}");
+    assert!(out.contains("1. Commit and push it") && out.contains("the block bitx wrote before already uses the secret BIT_CONFIG_USER_TOKEN: make sure it's set in the repository"), "{out}");
     // and it's current now
     let out = h.bit("ci init --check");
     assert!(!out.contains("outdated"), "{out}");
+    // a rerun (or --force over an untouched block) asks for no secret either
+    for line in ["ci init", "ci init --force"] {
+        let out = h.bit(line);
+        assert!(out.contains("is up to date") && !out.contains("gh secret set") && !out.contains("Commit and push"), "{line}: {out}");
+    }
 }
 
 // ---------------------------------------------------------------- the developer's pull of CI's versions
@@ -324,3 +335,51 @@ fn after_a_pull_of_ci_versions_status_lists_them_to_import_and_install_fetches_t
     let out = h.bit("status");
     assert!(!out.contains("TO IMPORT") && !out.contains("invalid"), "{out}");
 }
+
+// ---------------------------------------------------------------- the Ripple CI wait, from bit.cloud's answer
+
+/// GitHub Actions' variables for pull request #7 of acme/shop, from `feature/cart` (its head) to main.
+fn github_pull_request(h: &Helper) -> Vec<(String, String)> {
+    let head = git(&h.ws, &["rev-parse", "HEAD"]);
+    let file = h.root.join("event-pull-request.json");
+    let event = json!({ "action": "opened", "repository": { "default_branch": "main", "full_name": "acme/shop" }, "pull_request": { "number": 7, "title": "Cart", "body": "", "html_url": "https://github.com/acme/shop/pull/7", "merged": false, "head": { "ref": "feature/cart", "sha": head }, "base": { "ref": "main" } } });
+    fs::write(&file, event.to_string()).unwrap();
+    vec![
+        ("GITHUB_ACTIONS".into(), "true".into()),
+        ("GITHUB_EVENT_NAME".into(), "pull_request".into()),
+        ("GITHUB_EVENT_PATH".into(), file.to_string_lossy().to_string()),
+        ("GITHUB_REPOSITORY".into(), "acme/shop".into()),
+    ]
+}
+
+/// A pull request's `--wait` follows bit.cloud's answer to the export: listing no Ripple CI job (an empty
+/// `metadata.jobs`, or none at all), there's nothing to wait for - said, and the run passes at once without asking
+/// Ripple CI; listing one, that job is looked up and reported.
+#[test]
+fn a_pull_requests_wait_follows_bit_clouds_answer_to_the_export() {
+    let stored = |jobs: Option<Value>| {
+        let mut data = json!({ "successIds": [format!("{SCOPE}/comp1"), format!("{SCOPE}/comp2")] });
+        if let Some(j) = jobs {
+            data["metadata"] = json!({ "jobs": j });
+        }
+        json!({ "end": true, "data": data })
+    };
+    for (end, listed) in [(stored(Some(json!([]))), false), (stored(None), false), (stored(Some(json!(["job-1-slug"]))), true)] {
+        let h = repo();
+        let cloud = Cloud::start(end.clone());
+        let mut env = github_pull_request(&h);
+        env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
+        env.push(("BIT_CONFIG_SYMPHONY_URL".into(), cloud.url.clone()));
+        let r = ci(&h, &["ci", "run", "--skip-install", "--no-verify", "--wait", "--wait-timeout", "20s", "--wait-interval", "50ms"], &refs(&env));
+        assert!(r.ok, "{end}:\n{}", r.out);
+        assert!(cloud.reqs().iter().any(|q| q.path.starts_with("/exporter/api/put")), "no export:\n{}", r.out);
+        assert!(!r.out.contains("waiting for Ripple CI"), "{end}:\n{}", r.out);
+        if listed {
+            assert!(r.out.contains("Ripple CI job job-1-slug") && r.out.contains("Ripple CI success"), "{end}:\n{}", r.out);
+        } else {
+            assert!(r.out.contains("nothing for Ripple CI to build: bit.cloud started no Ripple CI job for the export"), "{end}:\n{}", r.out);
+            assert!(!r.out.contains("◆ Ripple CI job"), "{end}:\n{}", r.out);
+        }
+    }
+}
+

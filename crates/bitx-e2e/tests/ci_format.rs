@@ -93,6 +93,24 @@ fn github_test_and_check_types_annotate_their_problems() {
     assert!(summary.contains("### bitx check-types · ❌ type errors") && summary.contains("| `comp1/index.ts:1:14` | TS2322 |"), "{summary}");
 }
 
+/// A new component on the default env (`teambit.harmony/node`, as legacy gives it) whose spec file can't load: legacy
+/// reports "no test counts reported (tester reported errors)" and fails, and bitx says the same apart from a failed test
+/// - in the terminal, the job summary and the run's failure (the pull request's comment).
+#[test]
+fn a_spec_file_that_does_not_load_is_not_called_a_failed_test() {
+    let h = ws();
+    h.write("comp3/index.js", "module.exports = 3;\n");
+    h.write("comp3/comp3.spec.js", "const { three } = require('./missing.js');\nit('is three', () => {\n  expect(three).toBe(3);\n});\n");
+    h.bit("add comp3");
+    let r = h.run("test comp3");
+    assert!(!r.ok, "a spec file that couldn't run fails, as legacy: {}", r.out);
+    assert!(r.out.contains("1 component · 1 spec file couldn't run: no tests ran"), "{}", r.out);
+    let (out, ok, summary) = github(&h, "test comp3");
+    assert!(!ok, "{out}");
+    assert!(out.lines().any(|l| l.starts_with("::error file=comp3/comp3.spec.js") && l.contains("title=Test failed · the spec file couldn't run · my-scope/comp3::Cannot find module './missing.js'")), "{out}");
+    assert!(summary.contains("❌ failed: 1 spec file couldn't run: no tests ran"), "{summary}");
+}
+
 #[test]
 fn github_lint_annotates_a_lint_error() {
     let h = ws();
