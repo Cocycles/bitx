@@ -74,6 +74,32 @@ version this file doesn't describe, and the section becomes the GitHub release's
   `gh secret set` it: it lists the commit, with a one-line reminder that the secret must be set in the repository.
   `ci init --check` and `ci init` no longer call a hand-edited block "up to date": it's kept, and not compared with
   the template.
+- `bitx ci run` on the default branch: a bump keyword (`BIT-BUMP-MINOR`, `BIT-BUMP-MAJOR`, a conventional commit)
+  applies to the components its own pull request changed. A merge that changes no component, such as a README-only
+  pull request titled with `BIT-BUMP-MINOR`, tags nothing and writes no commit-back. Its keyword used to stay pending
+  and bump the next unrelated merge, which published the wrong version. It now bumps nothing, and the run says so.
+  When one run releases several merges together, each keyword bumps only the components its pull request changed
+  (the commits of a rebase-merged pull request count as one merge: grouped by the git host's pull request, else, when
+  the host doesn't say, by the push that brought them). The other components bump by their API change
+  or as a patch, and auto-tagged dependents bump as they always do. A keyword in a pull request that changes the
+  workspace's configuration (`workspace.jsonc`, a root manifest) also bumps the changed components that no released
+  merge's files touch, such as a dependency bump; lockfiles count as configuration. In a single-package repository
+  the root package owns every file but the workspace's own (configuration, lockfiles). A deletion stays a patch,
+  keyword or not, as the comment says. The version message (and so the Ripple CI job's name and message)
+  now lists only the merges whose changes the run releases, not a README merge that released nothing.
+- The pull request's comment:
+  - A bump keyword in a pull request with no API change is now shown: the heading says "minor bump by keyword", and
+    a **Bump** line lists each changed component with its next version.
+  - A pull request whose merge tags no component, such as a move, no longer also says "1 component changed …, with
+    no public API change" next to "Nothing to snap".
+  - The comment says "component", not "unit", as the CLI does.
+  - In release-PR mode, a deletion's note says the next release pull request records it, not merging.
+  - A component that's deleted on bit.cloud and re-added by the pull request is now reported. The heading says
+    "deleted on bit.cloud", and a note explains that merging releases nothing of it until `bitx recover <id>` is
+    committed. Once it's recovered, the comment says so ("♻️ recovered"). Its bump is now computed from its last
+    version, as the release computes it. It used to be computed from the base branch, where its files were missing,
+    so the comment promised a minor bump that the release didn't tag. The lane line no longer says "the branch
+    changes no component" for a branch that recovers one: it says merging releases the recovery.
 - `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
   instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
   or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
