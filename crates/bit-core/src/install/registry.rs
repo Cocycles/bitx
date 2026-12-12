@@ -17,8 +17,16 @@ pub const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 /// for them (npm has only some of their versions, and other tarballs for some of those)
 pub const BIT_CLOUD_SCOPES: &[&str] = &["@teambit", "@bitdev", "@bitdesign"];
 
-/// What a company registry needs for Bit's packages, as said in messages
+/// What helps when Bit's packages can't come from `registry`, as said in messages: npm's own registry (bit.cloud's
+/// left out - `BITX_BIT_CLOUD=off`, `installFromBitDevRegistry: false`) doesn't have the ones only on bit.cloud; a
+/// company registry has to proxy bit.cloud for Bit's scopes
 pub fn bit_cloud_scopes_hint(registry: &str) -> String {
+    if is_npm_registry(registry) {
+        return format!(
+            "{registry} is npm's registry, which doesn't have Bit's packages that are only on bit.cloud, and bit.cloud's registry is off here (BITX_BIT_CLOUD=off or installFromBitDevRegistry: false): allow bit.cloud, or use a company registry that proxies {BIT_REGISTRY} for {}",
+            BIT_CLOUD_SCOPES.join(", ")
+        );
+    }
     format!("{registry} has to proxy {BIT_REGISTRY} for {} (and npm for the rest)", BIT_CLOUD_SCOPES.join(", "))
 }
 pub const BIT_REGISTRY: &str = "https://node-registry.bit.cloud";
@@ -1505,5 +1513,16 @@ mod release_lock_registry_tests {
         assert_eq!(not_bit_cloud_for(&[("npm_config_registry", company)]).as_deref(), Some(company));
         assert_eq!(not_bit_cloud_for(&[("npm_config_registry", company), ("npm_config_@teambit:registry", "https://node-registry.bit.cloud/")]).as_deref(), Some(company));
         assert_eq!(not_bit_cloud_for(&[("npm_config_@teambit:registry", company)]).as_deref(), Some(company));
+    }
+
+    /// What helps when Bit's packages don't come: a company registry proxies bit.cloud for Bit's scopes; npm's own
+    /// registry (bit.cloud's left out) can't have the ones only on bit.cloud - never "npm has to proxy bit.cloud"
+    #[test]
+    fn bit_cloud_scopes_hint_by_registry() {
+        let company = bit_cloud_scopes_hint("https://artifactory.example.com/api/npm/npm");
+        assert!(company.contains("has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign"), "{company}");
+        let npm = bit_cloud_scopes_hint(&npm_registry());
+        assert!(!npm.contains("has to proxy"), "{npm}");
+        assert!(npm.contains("only on bit.cloud") && npm.contains("allow bit.cloud, or use a company registry that proxies"), "{npm}");
     }
 }
