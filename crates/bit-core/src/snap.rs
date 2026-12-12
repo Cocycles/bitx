@@ -588,7 +588,12 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     // entry found again isn't a second deletion to release
     // (Some(true): deleted; Some(false): its head isn't a deletion; None: the local scope can't say - its head's
     // Version isn't here - and an unknown never lets a deletion through)
+    // (on a lane, the head a deletion goes on is the lane's: its state is the lane head's, when the lane has the
+    // component - main's head may not even be in the local scope)
     let already_deleted = |id: &ComponentId| -> Option<bool> {
+        if let Some(h) = lane.as_ref().and_then(|l| l.head_of(id)) {
+            return crate::import::deleted_state(&repo, h);
+        }
         let Some(model) = ModelComponent::load(&repo, id).ok().flatten() else { return if id.scope.is_empty() { Some(false) } else { None } };
         match model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
             Some(h) => crate::import::deleted_state(&repo, &h),
