@@ -152,7 +152,7 @@ bitx doesn't know fails. It never falls back to the legacy CLI.
 | --- | --- | --- |
 | `bit ci verify` | `bitx ci verify` | Status, then build and test every component |
 | `bit ci pr` | `bitx ci pr` | Adds `--change-request`, `--wait`, `--keep-lane`, `--dry-run`, `--json` |
-| `bit ci merge` | `bitx ci merge` | Bump: flag, else commit keyword (`BIT-BUMP-MAJOR`/`MINOR`, conventional commits), else **API change** |
+| `bit ci merge` | `bitx ci merge` | Bump: flag, else commit keyword (`BIT-BUMP-MAJOR`/`MINOR`, conventional commits) for the components its own pull request changed, else **API change** |
 | none | `bitx ci run` | Reads the git event and runs the matching step |
 | none | `bitx ci init` | Writes the GitHub, GitLab, Azure or Bitbucket file. `--migrate`, `--check`, `--dry-run`. |
 

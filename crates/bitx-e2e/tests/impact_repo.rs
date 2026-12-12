@@ -69,7 +69,7 @@ fn markdown_is_the_pull_request_report() {
     let h = workspace();
     let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
     assert!(md.starts_with("### 🔴 2 API changes · 2 breaking (major)\n"), "{md}");
-    assert!(md.contains("| Unit | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
+    assert!(md.contains("| Component | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
     assert!(md.contains("🔴 **Breaks `../app`** · 3 uses\n\n- `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
     assert!(md.contains("- `retryPayment`: passes 1 argument"), "{md}");
     assert_eq!(md.matches("**Breaks `../app`**").count(), 1, "the repository once: {md}");
