@@ -73,6 +73,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A build that fails in CI no longer ends with `the tasks' full output: ~/.bitx/logs/build-output.log`, a file that
   disappears with the runner. The output's last 80 lines are printed to the job's log in a collapsible group, and the
   error points there. On a developer's machine, the error still gives the file's path.
+- A failing test's pull request comment and check name what failed, for every tester bitx runs: Vitest, Mocha and an
+  env's own tester now report their per-test results, as Jest did, so the comment and check list the failed tests
+  (at most 10), each with its spec file and line and its assertion's first line, instead of "their output is in the
+  log above". In GitHub Actions each failed test gets one annotation (Vitest's own GitHub reporter no longer adds a
+  second). `bitx test --junit` gets Vitest's, Mocha's and an env tester's results too.
+- `bitx test` says a spec file that couldn't run (a missing import, a syntax error) apart from a failed test, as
+  legacy's results do: `✖ <env>  1 component · 1 spec file couldn't run: no tests ran`, or `2 failed tests`. The job
+  summary and the pull request's comment say the same.
+- A bundler's "Module build failed" error (an MDX docs file's syntax error in the preview build) is annotated at the
+  docs file's line in the workspace with the loader's message. The comment and the terminal name the loader by its
+  package and the file by its workspace path and line, instead of the loader chain's capsule and `.pnpm` paths. A
+  relative path in a build error (`./node_modules/…`, `../…`) is no longer mangled into `.index.js` or `..ui/…`.
+- Less noise in CI runs: a merge whose lane is already gone (the branch's deletion archived it, or the branch had no
+  lane) and the release pull request's merge say nothing about it. A branch behind the default branch is mentioned
+  only when main has newer config of the lane's components, and the note names them. In GitHub Actions and the other
+  CI services, `bitx install` doesn't repeat the `pnpm-lock.yaml` warning and lists peer conflicts on one line. The
+  bit.lock line in CI says the next release commits it. Vitest no longer warns that `envFile` is deprecated (bitx
+  passes `envDir: false` to Vite 6.3 and later).
+- The `ci init` GitHub workflow is template v7: a deleted branch's run and an unmerged pull request's `closed` run,
+  which only archive a lane, skip restoring the package store and runtime caches (about 20 s each).
+- `ci init` on a CI file whose bitx block already uses the secret (a rerun, an upgrade, `--force`) no longer asks to
+  `gh secret set` it: it lists the commit, with a one-line reminder that the secret must be set in the repository.
+  `ci init --check` and `ci init` no longer call a hand-edited block "up to date": it's kept, and not compared with
+  the template.
 - `bitx ci run` on the default branch: a bump keyword (`BIT-BUMP-MINOR`, `BIT-BUMP-MAJOR`, a conventional commit)
   applies to the components its own pull request changed. A merge that changes no component, such as a README-only
   pull request titled with `BIT-BUMP-MINOR`, tags nothing and writes no commit-back. Its keyword used to stay pending

@@ -1771,7 +1771,12 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
         // config tagged on main since the lane forked comes onto the lane - unless the PR branch hasn't merged
         // main in git yet (its sources are still the older fork point's)
         if branch_behind_default(st) {
-            note(st, "PR branch is behind the default branch: main's newer config isn't synced onto the lane (merging or rebasing the default branch picks it up)");
+            // (said only when main has config the lane's components lack: a stale branch alone is no news)
+            let pending = bit_core::merge::config_from_main(&ws()?, &Remote::new(), false).unwrap_or_default();
+            let ids: Vec<String> = pending.iter().filter(|s| s.skipped.is_none()).map(|s| s.id.to_string()).collect();
+            if !ids.is_empty() {
+                note(st, &format!("PR branch is behind the default branch: main's newer config of {} isn't synced onto the lane (merging or rebasing the default branch picks it up)", ids.join(", ")));
+            }
         } else {
             sync_config_from_main(st, lane)?;
         }
@@ -3161,10 +3166,12 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
         }
     } else {
         match source_branch(st, initial_sha) {
+            // the release pull request's branch: CI's own, never snapped onto a lane
+            Some(b) if ws().ok().and_then(|w| release::branch(&w, "").ok()).as_deref() == Some(b.as_str()) => None,
             Some(b) => {
                 let id = branch_lane(st, &b);
                 if let Some(id) = &id {
-                    note(st, &format!("attempting to archive the lane of source branch {b} → {id}"));
+                    note(st, &format!("source branch {b}'s lane: {id}"));
                 }
                 id
             }
@@ -3196,10 +3203,9 @@ fn other_merges_lanes(st: &Style, released: &[(String, String)], merged: &str, o
 /// repositories release them; the last release archives). Never fails the merge.
 fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::HashMap<String, String>) {
     let Some(lane) = lane else { return };
-    // the branch's deletion runs too, and often archives the lane first: gone is what the cleanup wants
-    let gone = || println!(" {} lane '{lane}' isn't on the remote: nothing to archive", st.dim("·"));
+    // the branch's deletion runs too, and often archives the lane first (or the branch changed no component, and got
+    // none): gone is what the cleanup wants - nothing to say, every merge
     if matches!(remote_has_lane(&lane), Ok(false)) {
-        gone();
         return;
     }
     match lane_releasable(&lane, released) {
@@ -3215,9 +3221,9 @@ fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::H
     }
     match archive_lane(st, &lane) {
         Ok(true) => println!(" {} lane '{lane}' archived", st.green("✓")),
-        Ok(false) => gone(),
+        Ok(false) => {}
         // (the lane's own "not found" only: a scope that isn't found, or an auth error, is an error)
-        Err(e) if is_lane_not_found(&format!("{e:#}"), &lane) => gone(),
+        Err(e) if is_lane_not_found(&format!("{e:#}"), &lane) => {}
         Err(e) => println!(" {} error archiving lane '{lane}': {e:#}", st.red("✖")),
     }
 }
