@@ -75,6 +75,8 @@ pub fn import_quiet(ids: Vec<String>) -> Result<()> {
 /// How long status's lookups on the side wait to connect: twice that (a connect timeout is tried once more) is what
 /// a blackholed remote costs.
 const SIDE_LOOKUP_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a lookup that got no answer isn't asked again (status's, on the side).
+const UNANSWERED_TTL_SECS: u64 = 600;
 
 /// A manifest-mode workspace fresh from git (a clone, a pull of CI's versions): the versions bit.lock records whose
 /// objects the local scope doesn't have yet are fetched - what `bitx import` does - before a command that reads them,
@@ -131,13 +133,36 @@ pub fn fetch_pending_objects() {
     } else {
         wanted
     };
+    // a lookup that got no answer (offline, a scope the remote doesn't have, refused) isn't asked again for a while:
+    // status runs often, and each would pay the lookup again
+    let unanswered = ws.scope_path.join("cache").join("nbit").join("lookups-unanswered");
+    let all_key = format!("{}\n--\n{key}", wanted.join("\n"));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let recently_unanswered = std::fs::read_to_string(&unanswered).ok().and_then(|t| {
+        let (at, k) = t.split_once('\n')?;
+        (k == all_key).then(|| at.trim().parse::<u64>().ok()).flatten()
+    }).is_some_and(|at| now.saturating_sub(at) < UNANSWERED_TTL_SECS);
+    if recently_unanswered && (!wanted.is_empty() || ask_soft) {
+        bit_core::progress::log("bit.lock's versions and soft tags: no answer a few minutes ago - not asked again yet");
+        return;
+    }
+    let remember_unanswered = || {
+        if bit_core::read_only::on() {
+            return;
+        }
+        if let Some(dir) = unanswered.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&unanswered, format!("{now}\n{all_key}"));
+    };
     let st = Style::detect();
     if !wanted.is_empty() {
         eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
         // (bounded, as status runs it: an unreachable remote costs the connect timeout once)
         let opts = ImportOptions { objects_only: true, ..Default::default() };
         if do_import(&ws, &Remote::quick_with(SIDE_LOOKUP_CONNECT), &wanted, &opts).is_err() {
-            // (unreachable: its soft tags aren't asked about too - the next command tries both again)
+            // (no answer: its soft tags aren't asked about too - a later command tries both again)
+            remember_unanswered();
             return;
         }
     }
@@ -154,12 +179,15 @@ pub fn fetch_pending_objects() {
             }
             Err(_) => false,
         };
-        // (only an answer is remembered: offline, the next command asks again)
+        // (an answer is remembered until the soft tags change; no answer, for a few minutes)
         if answered {
             if let Some(dir) = asked.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(&asked, &key);
+            let _ = std::fs::remove_file(&unanswered);
+        } else {
+            remember_unanswered();
         }
     }
 }

@@ -2665,7 +2665,14 @@ fn a_fresh_clone_after_a_release_installs_and_shows_the_released_versions() {
     h.write(".bit/scope.json", &serde_json::to_string_pretty(&offline).unwrap());
     h.run("status --json");
     assert!(lock_entry(&h.read("bit.lock"), "packages/a")["nextVersion"].is_object(), "offline: nothing settled\n{}", h.read("bit.lock"));
+    // (no answer is remembered for a few minutes - status runs often: a status right after doesn't ask again)
+    let unanswered = h.ws.join(".bit/cache/nbit/lookups-unanswered");
+    assert!(unanswered.is_file(), "the unanswered lookup is remembered");
     h.write(".bit/scope.json", &scope_json);
+    h.run("status --json");
+    assert!(lock_entry(&h.read("bit.lock"), "packages/a")["nextVersion"].is_object(), "not asked again yet\n{}", h.read("bit.lock"));
+    // (those minutes passed)
+    fs::remove_file(&unanswered).unwrap();
     assert!(h.run("status --json").ok);
     assert_eq!(lock_entry(&h.read("bit.lock"), "packages/a")["version"], next_a.as_str(), "online again: settled\n{}", h.read("bit.lock"));
     git(&h, &["reset", "-q", "--hard"]);
@@ -2710,6 +2717,38 @@ fn a_deletion_whose_release_run_was_cancelled_is_released_by_the_next_merge() {
     fresh_scope(&h);
     let out = release_run(&h, &cloud, &gh, "a rerun");
     assert!(!out.contains("tagged") && !out.contains("soft tag(s) already released"), "{out}");
+}
+
+/// A release pull request squash-merged with only its title as the message (the commit lists no deletion): its
+/// deletion is still released - once - from what the commit took out of bit.lock.
+#[test]
+fn a_deletion_released_by_a_squash_merge_with_only_the_title_is_released_once() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let (_, b_patch, _, _) = lock_versions(&h, "packages/b");
+    git(&h, &["rm", "-rq", "packages/b"]);
+    git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "the deletion's merge");
+    let pull = open_release_pull(&gh);
+    let title = pull["title"].as_str().unwrap().to_string();
+    // the description lists the deletion too (a squash merge keeping the description keeps it)
+    assert!(pull["body"].as_str().unwrap().contains(&format!("Bitx-Release-Delete: {R}/b@{b_patch}")), "{pull}");
+    // squash-merged, the message only the title
+    git(&h, &["fetch", "-q", "origin"]);
+    git(&h, &["merge", "-q", "--squash", "origin/bitx/release"]);
+    git(&h, &["commit", "-q", "-m", &format!("{title} (#40)")]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    assert!(!git(&h, &["log", "-1", "--format=%B"]).contains("Bitx-Release-Delete"));
+    fresh_scope(&h);
+    let out = release_run(&h, &cloud, &gh, "the squashed release's run");
+    assert!(out.contains("tagged 1 component") && out.contains(&format!("{R}/b@{b_patch}")) && out.contains("(deleted)"), "{out}");
+    let remote: Vec<String> = h.json(&format!("list {R}")).as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert!(!remote.contains(&format!("{R}/b")), "{remote:?}");
+    fresh_scope(&h);
+    let out = release_run(&h, &cloud, &gh, "a rerun");
+    assert!(!out.contains("tagged"), "{out}");
 }
 
 /// A pull request that drops a package's bit.lock entry along with its directory (not a release commit) releases

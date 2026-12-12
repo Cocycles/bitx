@@ -1065,6 +1065,25 @@ pub fn drop_lock_entries(root: &Path, ids: &HashSet<String>) -> Result<Vec<Strin
     Ok(dropped)
 }
 
+/// The entries of `before_lock` that `after_lock` (both bit.lock texts) no longer has - by path and id - each with the
+/// next patch of the version it was on (a released deletion's version): (id, version).
+pub fn dropped_lock_entries(before_lock: &str, after_lock: &str) -> Vec<(String, String)> {
+    let (Ok(before), Ok(after)) = (parse_lock_text(before_lock), parse_lock_text(after_lock)) else { return Vec::new() };
+    let Some(before) = before["components"].as_object() else { return Vec::new() };
+    let empty = Map::new();
+    let after = after["components"].as_object().unwrap_or(&empty);
+    let ids: HashSet<&str> = after.values().filter_map(|l| l["id"].as_str()).collect();
+    before
+        .iter()
+        .filter(|(path, l)| !after.contains_key(*path) && l["id"].as_str().is_some_and(|id| !ids.contains(id)))
+        .filter_map(|(_, l)| {
+            let base = l["version"].as_str().filter(|v| !v.is_empty()).or_else(|| l["nextVersion"]["version"].as_str())?;
+            let next = crate::semver::Semver::parse(base)?.inc("patch", None)?;
+            Some((l["id"].as_str()?.to_string(), next.to_string()))
+        })
+        .collect()
+}
+
 /// Release-PR mode, on the default branch: the deletions a release commit released by taking them out of bit.lock
 /// ([`drop_lock_entries`]) - `planned`, the (id, version) its message lists - put back in bit.lock (the working copy,
 /// not committed) from `before_lock` (bit.lock as the commit before the release had it), each with the soft tag the
