@@ -577,9 +577,18 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     }
     // what legacy tags: new and modified components and, on main, those whose head is a snap
     // (--unmodified: every component; --snapped: only the snapped ones)
+    // a deletion its scope already records (its head is a deletion, at any version) is never recorded again: an old
+    // entry found again isn't a second deletion to release
+    let already_deleted = |id: &ComponentId| -> bool {
+        ModelComponent::load(&repo, id).ok().flatten().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h))).is_some_and(|h| crate::import::head_is_deleted(&repo, &h))
+    };
     let pending = |s: &ComponentStatus| -> bool {
-        // a deletion to record (bitx delete), whatever else
+        // a deletion to record (bitx delete), whatever else - unless it's recorded already
         if s.pending_delete {
+            if already_deleted(&s.id) {
+                crate::progress::log(&format!("{verb}: {} is already deleted on its scope: not deleted again", s.id));
+                return false;
+            }
             return true;
         }
         match tagging {

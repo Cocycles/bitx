@@ -50,11 +50,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- Release-PR mode: the run on the default branch no longer re-releases a deletion released long ago. It found an
-  older release pull request's commit on the release branch (merged with a merge commit), read it as a squashed
-  release, and tagged the deletion again; the export failed, and so did every later merge. It now reads only the
-  default branch's own history and only its newest release. A squashed release must carry the release pull
-  request's title, naming its deletions. A deletion that its scope already records is never planned again.
+- Release-PR mode: the run on the default branch no longer re-releases a deletion released long ago. It read the
+  git history for release commits, found an older release pull request's commit on the release branch, and tagged
+  that deletion again; the export failed, and so did every later merge. It no longer reads the history: a pending
+  deletion stays in bit.lock until it's released, and a deletion whose component is already deleted on its scope,
+  at any version, is never planned, tagged or exported again (its entry is dropped quietly).
 - `bitx ci run`'s status blocks no longer show a release pull request's released versions as changed, behind and
   soft-tagged before the import: released soft tags are settled before the status.
 - A recovered component whose recovery was released through the release pull request no longer shows as
@@ -71,12 +71,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   short connect timeout, so an unreachable network costs seconds), an unreleased soft tag isn't looked up again
   until bit.lock's soft tags change, and a lookup that got no answer isn't repeated for 10 minutes. The IDE's
   status runs read-only (`BITX_READ_ONLY=1`) and writes nothing.
-- Release-PR mode: after a release that deleted a component, main's bit.lock kept the entry (with its version and
-  soft tag) for a directory that no longer exists. The release pull request's commit now drops it and lists the
-  deletion in its message and in the pull request's description. A release squash-merged with only its title is
-  recognised by what its commit takes out of bit.lock. The run on the default branch releases the deletions of
-  recent release commits, so a release whose own run was cancelled is released by the next merge's run. A pull
-  request that drops an entry itself releases nothing.
+- Release-PR mode: a deletion is released however the release pull request is merged (a merge commit, a squash
+  with only its title, a rebase), and by the next merge's run when the release's own run was cancelled. The release
+  pull request's commit keeps the pending deletion in bit.lock with its next version (a patch), and the run on the
+  default branch releases it from there like any other pending release. Once the deletion is on its scope, the
+  settle drops the entry, so the next release pull request's commit leaves no entry for the directory that's gone.
 - `bitx ci run --wait` no longer waits for a Ripple CI build that never starts. When an export has nothing for Ripple
   CI to build (it only deletes components, or bit.cloud's answer to the export lists no Ripple CI job), the run says
   "nothing for Ripple CI to build" and passes at once with a neutral check. It used to wait until `--wait-timeout`

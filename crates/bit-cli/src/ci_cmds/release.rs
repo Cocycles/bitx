@@ -85,23 +85,6 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     *guard = Some(Rollback::capture(&w)?);
     let guard = guard.as_mut().expect("captured above");
 
-    // the deletions a release pull request's commit released by taking them out of bit.lock (main keeps no entry for
-    // a directory that's gone): back with their planned versions, for the tag below to record them. Only a release
-    // commit's (its message lists them) - a pull request dropping an entry releases nothing - and from the commit
-    // before it, so a later merge's run still finds them when the release's own run didn't finish (cancelled)
-    let mut restored_ids: Vec<String> = Vec::new();
-    if !opts.dry_run {
-        for (release, planned) in release_deletions(&w.root) {
-            let root = w.root.to_string_lossy().to_string();
-            let Ok(before) = git(&["-C", &root, "show", &format!("{release}^1:./bit.lock")]) else { continue };
-            let restored = bit_core::workspace::manifest::restore_released_deletions(&w.root, &before, &planned)?;
-            if !restored.is_empty() {
-                bit_core::progress::log(&format!("ci: deletions the release commit {release} took out of bit.lock: {}", restored.join(", ")));
-            }
-            restored_ids.extend(restored);
-        }
-    }
-
     sum.phase("import");
     import_current_objects()?;
     let w = ws()?;
@@ -111,8 +94,6 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     }
     // (a dry run writes nothing, bit.lock included)
     let settled = if opts.dry_run { Vec::new() } else { bit_core::snap::settle_soft_tags(&w, Some(&Remote::new()))? };
-    // (a release commit's deletion released earlier, found again: settled and left out quietly)
-    let settled: Vec<_> = settled.into_iter().filter(|(id, _)| !restored_ids.contains(&id.to_string())).collect();
     if !settled.is_empty() {
         note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
     }
@@ -182,108 +163,7 @@ fn release(st: &Style, opts: &super::RunOptions, sum: &mut Summary, guard: &mut 
     Ok(tagged.snapped.iter().map(|s| (s.id.to_string(), s.hash.clone())).collect())
 }
 
-/// The release pull request's commit message lists each deletion it releases: `Bitx-Release-Delete: <id>@<version>`.
-const DELETE_TRAILER: &str = "Bitx-Release-Delete:";
-/// How far back the run on the default branch looks for release commits (commits, every parent).
-const RELEASE_LOOKBACK: &str = "300";
-
-/// The deletions the last release took out of bit.lock, for the run on the default branch: (the release commit - the
-/// one whose parent had them - and [(id, version)]). Only the default branch's own history (first parents), and only
-/// its newest release: the releases before it were released by their own runs, or by a run after them (a deletion
-/// already released is left out by the run: `snap::settle_in`). The release commit is
-/// - a merge commit's second parent (the release branch's commit), listing the deletions in its message;
-/// - a squash or rebase merge listing them in its message (or its description, kept by the squash);
-/// - a squash merge with only the release pull request's title: its deletions, from what it took out of bit.lock.
-fn release_deletions(root: &std::path::Path) -> Vec<(String, Vec<(String, String)>)> {
-    let root = root.to_string_lossy().to_string();
-    // (a shallow checkout: deepened to the look-back)
-    if git(&["-C", &root, "rev-parse", "--is-shallow-repository"]).is_ok_and(|s| s == "true") {
-        let _ = git(&["-C", &root, "fetch", "-q", &format!("--deepen={RELEASE_LOOKBACK}"), "origin"]);
-    }
-    let Ok(log) = git(&["-C", &root, "log", "--first-parent", "-n", RELEASE_LOOKBACK, "--format=%H%x1f%P%x1f%B%x1e", "HEAD"]) else { return Vec::new() };
-    let listed = |body: &str| -> Vec<(String, String)> {
-        body.lines().filter_map(|l| l.trim().strip_prefix(DELETE_TRAILER)).filter_map(|v| v.trim().rsplit_once('@').map(|(id, ver)| (id.to_string(), ver.to_string()))).collect()
-    };
-    for rec in log.split('\x1e') {
-        let mut parts = rec.trim().splitn(3, '\x1f');
-        let (Some(sha), Some(parents)) = (parts.next().map(str::trim), parts.next().map(str::trim)) else { continue };
-        let body = parts.next().unwrap_or_default();
-        if sha.is_empty() {
-            continue;
-        }
-        let parents: Vec<&str> = parents.split_whitespace().collect();
-        if let [_, second, ..] = parents.as_slice() {
-            // a merge commit: the release branch's commit is its second parent
-            let Ok(side) = git(&["-C", &root, "log", "-1", "--format=%ae%x1f%B", second]) else { continue };
-            let (email, side_body) = side.split_once('\x1f').unwrap_or_default();
-            let planned = listed(side_body);
-            if !planned.is_empty() {
-                return vec![(second.to_string(), planned)];
-            }
-            if email == RELEASE_EMAIL && side_body.lines().next().is_some_and(is_release_title) {
-                // the newest release, with no deletion
-                return Vec::new();
-            }
-            continue;
-        }
-        let planned = listed(body);
-        if !planned.is_empty() {
-            return vec![(sha.to_string(), planned)];
-        }
-        let subject = body.lines().next().unwrap_or_default();
-        if is_release_title(subject) {
-            if let Some(release) = squashed_release(&root, sha, subject) {
-                return release.map(|p| vec![(sha.to_string(), p)]).unwrap_or_default();
-            }
-        }
-    }
-    Vec::new()
-}
-
-/// The release pull request's commit author (`commit_versions`).
-const RELEASE_EMAIL: &str = "bit-ci[bot]@bit.cloud";
-
-/// A release pull request's title (`title`), as a squash merge keeps it (` (#N)` after it): `release: N components`, or
-/// `release: <name> <version>[ (deleted)], …`.
-fn is_release_title(subject: &str) -> bool {
-    let s = subject.trim();
-    let s = match s.rsplit_once(" (#") {
-        Some((t, n)) if n.trim_end_matches(')').chars().all(|c| c.is_ascii_digit()) && n.ends_with(')') => t,
-        _ => s,
-    };
-    let Some(rest) = s.strip_prefix("release: ") else { return false };
-    if let Some(n) = rest.strip_suffix(" components") {
-        return n.chars().all(|c| c.is_ascii_digit()) && !n.is_empty();
-    }
-    rest.split(", ").all(|item| {
-        let item = item.strip_suffix(" (deleted)").unwrap_or(item);
-        item.rsplit_once(' ').is_some_and(|(name, v)| !name.is_empty() && bit_core::semver::Semver::parse(v).is_some())
-    })
-}
-
-/// A commit with a release pull request's title on the default branch's own history (a squash merge): None when it
-/// isn't shaped like one (it changes more than bit.lock and the packages' manifests - the versions a release writes);
-/// else Some of the deletions it took out of bit.lock - each a patch of the version it was on, and named in the title
-/// when the title names the components - or None when it released none.
-fn squashed_release(root: &str, sha: &str, title: &str) -> Option<Option<Vec<(String, String)>>> {
-    let files = git(&["-C", root, "diff", "--name-only", &format!("{sha}^1"), sha]).ok()?;
-    let versioned = |f: &str| {
-        let name = f.rsplit('/').next().unwrap_or(f);
-        matches!(name, "package.json" | "Cargo.toml" | "pyproject.toml" | "pom.xml") || f == bit_core::workspace::manifest::LOCK || f == bit_core::workspace::BITMAP
-    };
-    let files: Vec<&str> = files.lines().map(str::trim).filter(|f| !f.is_empty()).collect();
-    if !files.contains(&bit_core::workspace::manifest::LOCK) || !files.iter().all(|f| versioned(f)) {
-        return None;
-    }
-    let before = git(&["-C", root, "show", &format!("{sha}^1:./bit.lock")]).ok()?;
-    let after = git(&["-C", root, "show", &format!("{sha}:./bit.lock")]).ok()?;
-    let itemized = !title.contains(" components");
-    let dropped: Vec<(String, String)> = bit_core::workspace::manifest::dropped_lock_entries(&before, &after)
-        .into_iter()
-        .filter(|(id, v)| !itemized || title.contains(&format!("{} {v} (deleted)", id.rsplit('/').next().unwrap_or(id))))
-        .collect();
-    Some((!dropped.is_empty()).then_some(dropped))
-}/// One planned release: the component, its version now, the next, and why.
+/// One planned release: the component, its version now, the next, and why.
 struct Planned {
     id: String,
     from: String,
@@ -402,12 +282,6 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
             removed: s.removed,
         })
         .collect();
-    // a deletion's entry out of bit.lock: merged, main keeps none for the directory that's gone (the run on the
-    // default branch finds it in the parent's bit.lock to release it)
-    let removed: std::collections::HashSet<String> = soft.snapped.iter().filter(|s| s.removed).map(|s| s.id.to_string()).collect();
-    if !removed.is_empty() {
-        bit_core::workspace::manifest::drop_lock_entries(&w.root, &removed)?;
-    }
     let mut paths: Vec<String> = soft.manifests.clone();
     for f in [bit_core::workspace::manifest::LOCK, bit_core::workspace::BITMAP] {
         if w.root.join(f).exists() {
@@ -418,14 +292,7 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
     add.extend(paths.iter().map(String::as_str));
     git(&add)?;
     let subject = title(&planned);
-    // (the deletions it releases, for the run on the default branch: their entries leave bit.lock with this commit)
-    let mut message = subject.clone();
-    let deletes: Vec<String> = planned.iter().filter(|p| p.removed).map(|p| format!("{DELETE_TRAILER} {}@{}", p.id, p.to)).collect();
-    if !deletes.is_empty() {
-        message.push_str("\n\n");
-        message.push_str(&deletes.join("\n"));
-    }
-    git(&["-c", "user.name=Bit CI", "-c", "user.email=bit-ci[bot]@bit.cloud", "commit", "-q", "--no-verify", "-m", &message])?;
+    git(&["-c", "user.name=Bit CI", "-c", "user.email=bit-ci[bot]@bit.cloud", "commit", "-q", "--no-verify", "-m", &subject])?;
     // (over the branch's head as the remote has it right before this push - one made in between isn't overwritten)
     let lease = match git(&["ls-remote", "origin", &format!("refs/heads/{release_branch}")]) {
         Ok(l) => format!("--force-with-lease=refs/heads/{release_branch}:{}", l.split_whitespace().next().unwrap_or("")),
@@ -456,10 +323,6 @@ fn describe(planned: &[Planned], sum: &Summary, default: &str) -> (String, Strin
     }
     if planned.iter().any(|p| p.removed) {
         md.push_str("\nA deleted component's version records its deletion: its scope marks it deleted.\n");
-        // (the deletions for the run on the default branch, as the commit's message lists them: a squash merge that
-        // keeps the description keeps them)
-        let deletes: Vec<String> = planned.iter().filter(|p| p.removed).map(|p| format!("{DELETE_TRAILER} {}@{}", p.id, p.to)).collect();
-        md.push_str(&format!("\n<!--\n{}\n-->\n", deletes.join("\n")));
     }
     md.push_str(&format!("\n<sub>Regenerated by `bitx ci run` after every merge to `{default}` (edits here are replaced). To pick a version, run `bitx tag --soft <id>@<version>` in a pull request.</sub>\n"));
     (title(planned), md)
