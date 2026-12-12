@@ -2,7 +2,7 @@
 
 #### API changes · since `main`
 
-| Unit | Change | Verdict | Bump |
+| Component | Change | Verdict | Bump |
 |---|---|---|---|
 | [`acme.shop/price`](https://bit.cloud/acme/shop/price) | `legacyTotal` export removed | 🔴 breaking | **major** |
 

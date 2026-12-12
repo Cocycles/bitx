@@ -722,6 +722,17 @@ fn bump_previews(sum: &Summary, w: &Workspace, i: &bit_core::impact::Impact) -> 
         };
         asks.insert(id.clone(), ask);
     }
+    // a keyword bumps the changed components without an API change too; a recovered one is released again
+    for id in &p.changed {
+        if asks.contains_key(id) {
+            continue;
+        }
+        if let Some(kw) = &p.keyword {
+            asks.insert(id.clone(), bit_core::snap::PreviewAsk::Release(kw.bump.to_string()));
+        } else if p.recovered.contains(id) {
+            asks.insert(id.clone(), bit_core::snap::PreviewAsk::Api("patch".into()));
+        }
+    }
     for id in &p.deleted {
         asks.insert(id.clone(), bit_core::snap::PreviewAsk::Deleted);
     }
@@ -792,6 +803,12 @@ fn heading(sum: &Summary, b: &Build, run_error: Option<&str>) -> String {
         (Some(a), Some(d)) => Some(format!("{a} · {d}")),
         (a, d) => a.or(d),
     };
+    // (no API change, but a keyword bumps what merging tags: said, not only "no public API changes")
+    let keyword = sum.merge_preview.as_ref().filter(|p| !p.changed.is_empty() && sum.impact.as_ref().is_some_and(|i| imd::level(i) == Level::None)).and_then(|p| p.keyword.as_ref()).map(|k| format!("{} bump by keyword", k.bump));
+    let remote_deleted = sum.merge_preview.as_ref().map(|p| p.remote_deleted.len()).filter(|n| *n > 0).map(|n| format!("⚠️ {n} deleted on bit.cloud"));
+    let recovered = sum.merge_preview.as_ref().map(|p| p.recovered.len()).filter(|n| *n > 0).map(|n| format!("♻️ {n} recovered"));
+    let api = [api, keyword, remote_deleted, recovered].into_iter().flatten().collect::<Vec<_>>();
+    let api = (!api.is_empty()).then(|| api.join(" · "));
     if run_error.is_some() {
         return [Some(format!("❌ `bitx ci {}` failed", sum.command)), api].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     }
@@ -821,6 +838,7 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
     }
     md.push_str(&lane_line(sum));
     md.push_str(&impact_section(sum));
+    md.push_str(&merge_notes(sum));
     md.push_str(&build_section(sum, b, &links));
     md.push_str(&review_line(sum));
     md.push_str(&footer(sum, &links));
@@ -922,7 +940,10 @@ fn impact_section(sum: &Summary) -> String {
     // the Bump column: what merging tags (the same release types, versions and 0.x reading as `ci merge`, the
     // commit's keyword, only what the merge releases)
     let next = w.as_ref().map(|w| bump_previews(sum, w, i));
-    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), ..Default::default() };
+    // (a pull request whose merge tags no component - a move, a re-add of what's released - says so in its build
+    // section: not also that a component changed)
+    let tags_nothing = sum.merge_preview.as_ref().is_some_and(|p| p.changed.is_empty() && p.deleted.is_empty());
+    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), changed_line: !tags_nothing, ..Default::default() };
     let mut md = imd::body(i, &o);
     // the deletions merging records: a patch each, its scope marking it deleted
     let deleted: Vec<String> = next.iter().flatten().filter(|(_, p)| p.deleted).map(|(id, p)| {
@@ -933,15 +954,17 @@ fn impact_section(sum: &Summary) -> String {
         format!("{}{versions}", imd::code(id))
     }).collect();
     if !deleted.is_empty() {
-        md.push_str(&format!("**🗑️ Deleted** (merging records the deletion as a patch; its scope marks it deleted): {}\n\n", deleted.join(", ")));
+        let how = if sum.merge_preview.as_ref().is_some_and(|p| p.release_pr) { "the next release pull request records the deletion as a patch; its scope then marks it deleted" } else { "merging records the deletion as a patch; its scope marks it deleted" };
+        md.push_str(&format!("**🗑️ Deleted** ({how}): {}\n\n", deleted.join(", ")));
     }
-    // the changes are since the pull request's base; the merge bumps each unit from its last version
-    let bumps = next.as_ref().is_some_and(|n| n.values().any(|p| !p.deleted));
+    // the changes are since the pull request's base; the merge bumps each component from its last version (said
+    // under the API changes' Bump column: without one, the keyword's line says what it bumps)
+    let bumps = !i.api_changes.is_empty() && next.as_ref().is_some_and(|n| n.values().any(|p| !p.deleted));
     if let (Some(base), true) = (i.base.as_deref(), bumps) {
         let what = match sum.merge_preview.as_ref() {
-            Some(p) if p.release_pr => "what the next release pull request tags, from each unit's last version".to_string(),
+            Some(p) if p.release_pr => "what the next release pull request tags, from each component's last version".to_string(),
             Some(MergePreview { keyword: Some(kw), .. }) => format!("what merging tags - {}", kw.note()),
-            _ => "what merging tags, from each unit's last version".to_string(),
+            _ => "what merging tags, from each component's last version".to_string(),
         };
         md.push_str(&format!("<sub>API changes since {}; Bump: {what}.</sub>\n\n", imd::code(base)));
     }
@@ -951,9 +974,50 @@ fn impact_section(sum: &Summary) -> String {
     md
 }
 
+/// What merging does beyond the API changes' Bump column: a keyword's bump of the changed components without an
+/// API change, components deleted on the remote that merging won't release (and how to bring them back), and
+/// recovered ones it releases again.
+fn merge_notes(sum: &Summary) -> String {
+    let Some(p) = &sum.merge_preview else { return String::new() };
+    let w = ws().ok();
+    let empty = bit_core::impact::Impact::default();
+    let next = w.as_ref().map(|w| bump_previews(sum, w, sum.impact.as_ref().unwrap_or(&empty))).unwrap_or_default();
+    let with_api = |id: &str| sum.impact.as_ref().is_some_and(|i| i.api_changes.get(id).is_some_and(|c| !c.is_empty()));
+    let versions = |id: &str| match next.get(id).and_then(|n| Some((n.from.as_ref()?, n.to.as_ref()?, &n.release))) {
+        Some((f, t, r)) => format!("{} **{r}** · {f} → {t}", imd::code(id)),
+        None => imd::code(id),
+    };
+    let mut md = String::new();
+    if let (Some(kw), false) = (&p.keyword, p.release_pr) {
+        let listed: Vec<String> = p.changed.iter().filter(|id| !with_api(id) && !p.recovered.contains(*id)).map(|id| versions(id)).collect();
+        if !listed.is_empty() {
+            md.push_str(&format!("**Bump** ({}): {}\n\n", kw.note(), listed.join(", ")));
+        }
+    }
+    let recovered: Vec<String> = p.recovered.iter().filter(|id| !with_api(id)).map(|id| versions(id)).collect();
+    if !p.recovered.is_empty() {
+        let who = if p.release_pr { "the next release pull request releases it again" } else { "merging releases it again" };
+        let listed = if recovered.is_empty() { p.recovered.iter().map(|id| imd::code(id)).collect::<Vec<_>>().join(", ") } else { recovered.join(", ") };
+        md.push_str(&format!("**♻️ Recovered** (deleted on bit.cloud; {who}, bumped from its last version): {listed}\n\n"));
+    }
+    if !p.remote_deleted.is_empty() {
+        let ids: Vec<String> = p.remote_deleted.iter().map(|id| imd::code(id)).collect();
+        let first = p.remote_deleted.iter().next().map(String::as_str).unwrap_or_default();
+        md.push_str(&format!(
+            "> ⚠️ Deleted on bit.cloud: {} - its last version records the deletion, so merging releases nothing of it. To release it again, run `bitx recover {first}` on this branch and commit the result.\n\n",
+            ids.join(", ")
+        ));
+    }
+    md
+}
+
 /// A run that snapped nothing, said as the lane's state is: the branch changes no component (no lane), or the lane
 /// has its changes already.
 fn nothing_to_snap(sum: &Summary) -> &'static str {
+    // (merging releases something the lane doesn't snap - a recovery: not "changes no component")
+    if sum.merge_preview.as_ref().is_some_and(|p| !p.changed.is_empty() || !p.deleted.is_empty()) && matches!(sum.lane_sync.as_ref().map(|l| l.mode), Some("none" | "emptied")) {
+        return "Nothing to snap on a lane: merging releases what's said above.\n\n";
+    }
     match sum.lane_sync.as_ref().map(|l| l.mode) {
         Some("none" | "emptied") => "Nothing to snap: this pull request changes no component.\n\n",
         _ => "Nothing new to snap: the lane already has this pull request's changes.\n\n",
@@ -975,7 +1039,7 @@ fn build_section(sum: &Summary, b: &Build, links: &RunLinks) -> String {
     }
     if !sum.components.is_empty() {
         let built = b.build.report.is_some() || b.build.state == BuildState::Running;
-        let mut head = vec!["Unit", "Version"];
+        let mut head = vec!["Component", "Version"];
         if local.is_some() {
             head.push("Built in CI");
         }
@@ -1673,7 +1737,7 @@ mod tests {
         let md = markdown(&s, &b, None);
         // (the headline's bump is the Bump column's: a never-tagged unit's first version is 0.x, a breaking change a minor)
         assert!(md.contains(&format!("### {PRODUCT} · 🔴 1 API change · 1 breaking (minor, 0.x) · ✅ Ripple CI passed")) && md.contains("| minor · 0.1.0 (0.x: a breaking change bumps the minor) |"), "{md}");
-        assert!(md.contains("#### API changes · since `main @ 0123456`") && md.contains("| Unit | Change | Verdict | Bump |"), "{md}");
+        assert!(md.contains("#### API changes · since `main @ 0123456`") && md.contains("| Component | Change | Verdict | Bump |"), "{md}");
         assert!(md.find("#### API changes").unwrap() < md.find("#### Build").unwrap(), "{md}");
         assert!(md.contains("```diff\n- export function formatPrice(a: number): string\n+ export function formatPrice(a: number, b: string): string\n```"), "{md}");
         assert_eq!(check_title(&s, &b, None), "🔴 1 API change · 1 breaking (minor, 0.x) · ✅ Ripple CI passed");
@@ -1682,11 +1746,44 @@ mod tests {
         assert!(md.contains(&format!("### {PRODUCT} · ❌ Ripple CI failed · 🔴 1 API change")), "{md}");
         // no API change at all
         let md = markdown(&with_api(vec![]), &b, None);
-        assert!(md.contains("✅ No public API changes · ✅ Ripple CI passed") && md.contains("1 unit changed since `main @ 0123456`, with no public API change."), "{md}");
+        assert!(md.contains("✅ No public API changes · ✅ Ripple CI passed") && md.contains("1 component changed since `main @ 0123456`, with no public API change."), "{md}");
         // impact that couldn't be measured is said, not the run's failure
         let mut s = summary();
         s.impact_note = Some("`main` isn't in this checkout (check out with `fetch-depth: 0`)".into());
         assert!(markdown(&s, &b, None).contains("> ⚠️ Impact unavailable: `main` isn't in this checkout (check out with `fetch-depth: 0`)"));
+    }
+
+    /// What merging does, said wherever the API table doesn't: a keyword's bump with no API change, nothing changed
+    /// when the merge tags nothing, a deletion as the release pull request records it, a component deleted on the
+    /// remote (and how to recover it), a recovered one released again.
+    #[test]
+    fn the_comment_says_what_merging_does_without_an_api_change() {
+        let none = || Build { build: Job::none(BuildState::NoJob, "nothing exported"), simulation: None, comment: None, check: None };
+        let preview = |changed: &[&str]| MergePreview { changed: changed.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        // a keyword, no API change: its bump is in the heading and listed
+        let mut s = with_api(vec![]);
+        s.merge_preview = Some(MergePreview { keyword: Some(Keyword { bump: "minor", in_title: true, sha: String::new() }), ..preview(&["acme.shop/cart"]) });
+        let md = markdown(&s, &none(), None);
+        assert!(md.contains("✅ No public API changes · minor bump by keyword"), "{md}");
+        assert!(md.contains("**Bump** (the pull request's title asks for a minor bump: the components it changes bumped minor") && md.contains("`acme.shop/cart`"), "{md}");
+        assert!(!md.contains(" unit"), "{md}");
+        // the merge tags nothing (a move, a re-add): no "1 component changed" next to "Nothing to snap"
+        let mut s = with_api(vec![]);
+        s.components.clear();
+        s.status = "no-changes";
+        s.lane_sync = Some(LaneSync { mode: "none", text: "not created: the branch changes no component".into(), mirrors: None, previous: None });
+        s.merge_preview = Some(preview(&[]));
+        let md = markdown(&s, &none(), None);
+        assert!(md.contains("Nothing to snap: this pull request changes no component.") && !md.contains("changed since"), "{md}");
+        // deleted on the remote, re-added here: said, with how to recover it
+        s.merge_preview = Some(MergePreview { remote_deleted: ["acme.shop/billing".to_string()].into_iter().collect(), release_pr: true, ..preview(&[]) });
+        let md = markdown(&s, &none(), None);
+        assert!(md.contains("⚠️ 1 deleted on bit.cloud") && md.contains("> ⚠️ Deleted on bit.cloud: `acme.shop/billing`") && md.contains("`bitx recover acme.shop/billing`"), "{md}");
+        // recovered: released again
+        s.merge_preview = Some(MergePreview { recovered: ["acme.shop/billing".to_string()].into_iter().collect(), release_pr: true, ..preview(&["acme.shop/billing"]) });
+        let md = markdown(&s, &none(), None);
+        assert!(md.contains("**♻️ Recovered** (deleted on bit.cloud; the next release pull request releases it again, bumped from its last version): `acme.shop/billing`"), "{md}");
+        assert!(md.contains("♻️ 1 recovered") && md.contains("Nothing to snap on a lane: merging releases what's said above.") && !md.contains("Nothing to snap: this pull request"), "{md}");
     }
 
     #[test]
