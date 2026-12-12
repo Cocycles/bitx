@@ -836,7 +836,7 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
     if let Some(e) = run_error {
         md.push_str(&failure(sum, e, &links));
     }
-    md.push_str(&lane_line(sum));
+    md.push_str(&lane_line(sum, run_error));
     md.push_str(&impact_section(sum));
     md.push_str(&merge_notes(sum));
     md.push_str(&build_section(sum, b, &links));
@@ -847,8 +847,13 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
 
 /// What this run did to the branch's lane: created, updated on top, reset to a force-pushed branch, ... - a reader
 /// of the pull request sees why the lane's history changed.
-fn lane_line(sum: &Summary) -> String {
+fn lane_line(sum: &Summary, run_error: Option<&str>) -> String {
     let (Some(lane), Some(s)) = (&sum.lane, &sum.lane_sync) else { return String::new() };
+    // the run failed before its export landed: the lane made here isn't on bit.cloud (and the rollback removes it)
+    if let (Some(e), true) = (run_error, sum.exported.is_empty()) {
+        let why = if e.starts_with(QUEUED) { "its export is queued on bit.cloud behind another export of the scope" } else { "the run failed before it was exported" };
+        return format!("**Lane** {} not on bit.cloud: {why}.\n\n", imd::code(lane));
+    }
     let name = match &sum.lane_url {
         Some(u) => format!("[{}]({u})", imd::code(lane)),
         None => imd::code(lane),
@@ -872,6 +877,9 @@ fn review_line(sum: &Summary) -> String {
 /// What failed, for a reader of the pull request: the build's failures are its own section; an error of the setup
 /// (credentials, permissions, the registry, the network) is one sentence, its raw text left to the job log; any
 /// other error its first line.
+/// How a CI export's queued error (bit_core's ExportQueued, said for CI) starts.
+const QUEUED: &str = "bit.cloud is busy with another export of ";
+
 fn failure(sum: &Summary, e: &str, links: &RunLinks) -> String {
     let see = match &links.job_log {
         Some(u) => format!(" [See the job log]({u})."),

@@ -50,6 +50,18 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- An export that bit.cloud queues behind another export of the same scope ("busy with export …") no longer fails a
+  CI run at once and rolls it back:
+  - `bitx ci` sends it again, waiting longer each time, for up to 5 minutes (`BITX_CI_EXPORT_BUSY_WAIT`, in seconds).
+    It passes as soon as bit.cloud takes the export, or shows (by the scope's heads) that it completed the queued one.
+  - Still queued after that, the run fails and says which export holds the scope and since when. Its advice is for
+    CI: re-run the job in a few minutes. If that export has held the scope for over 15 minutes, bit.cloud's queue looks
+    stuck, and the advice is to ask bit.cloud support to release that export id, then re-run the job.
+  - The snaps or tags are kept, not rolled back, since bit.cloud completes the queued export with those versions.
+  - The pull request's comment no longer says "Lane … created" for a lane that isn't on bit.cloud: it says the
+    lane's export is queued (or, after another failure, that the run failed before its export).
+  - A terminal's `bitx export` still reports the queue at once, now with how long the blocking export has held the
+    scope, and the stuck-queue advice when it's over 15 minutes.
 - Release-PR mode: a component first released through the release pull request is now settled. bit.lock records it
   as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
   skip or refuse it. Now the settle records its released version and its scope, as for the other released

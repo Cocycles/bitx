@@ -1403,9 +1403,15 @@ fn finish_run(st: &Style, r: Result<()>, sum: &mut Summary, guard: Option<&Rollb
         // (outside any collapsed CI group)
         bit_core::ci_format::end_group();
         println!(" {} {e:#}", st.red("✖"));
-        if let Some(g) = guard {
-            sum.phase("rollback");
-            sum.rollback = Some(g.roll_back(st));
+        match guard {
+            // (queued: bit.cloud completes the export with these very versions - undoing them here would leave this
+            // workspace without what bit.cloud ends up with)
+            Some(_) if is_export_queued(e) => sum.rollback = Some("no - bit.cloud queued the export: its versions are kept, bit.cloud completes it".into()),
+            Some(g) => {
+                sum.phase("rollback");
+                sum.rollback = Some(g.roll_back(st));
+            }
+            None => {}
         }
     }
     sum.finish(&r);
@@ -1573,7 +1579,7 @@ fn export_once(st: &Style, git: Option<&GitContext>, sum: &mut Summary, guard: &
     let ws = ws()?;
     let t = Instant::now();
     let prog = crate::progress_view::Progress::start("export");
-    let r = bit_core::export::export_with(&ws, &Remote::new(), &bit_core::export::ExportOptions { git: git.cloned(), ..Default::default() });
+    let r = bit_core::export::export_with(&ws, &Remote::new(), &bit_core::export::ExportOptions { git: git.cloned(), busy_wait: Some(busy_wait()), ..Default::default() });
     prog.finish();
     match r {
         Ok(r) => {
@@ -1591,6 +1597,18 @@ fn export_once(st: &Style, git: Option<&GitContext>, sum: &mut Summary, guard: &
             Err(e)
         }
     }
+}
+
+/// How long a CI export queued behind another export of its scope is waited out (sent again): 5 minutes, else
+/// `BITX_CI_EXPORT_BUSY_WAIT` (seconds).
+fn busy_wait() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("BITX_CI_EXPORT_BUSY_WAIT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300))
+}
+
+/// Whether a run's error is an export bit.cloud queued behind another of the scope: its objects are pending there,
+/// and bit.cloud completes it once the scope is free.
+pub(super) fn is_export_queued(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<bit_core::remote::ExportQueued>().is_some())
 }
 
 /// Whether the remote has the lane (asked by name, not every lane).
