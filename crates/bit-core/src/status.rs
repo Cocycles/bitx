@@ -323,8 +323,8 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
     // back after the release): the released versions are the current ones - else every later change would read the
     // released ones as changes and snap them again
     let released = if ws.is_manifest_mode() {
-        let (settled, dropped) = crate::snap::settle_in(&ws.root, bitmap, r);
-        !settled.is_empty() || !dropped.is_empty()
+        let (settled, dropped, cleared) = crate::snap::settle_in(&ws.root, bitmap, r);
+        !settled.is_empty() || !dropped.is_empty() || cleared
     } else {
         false
     };

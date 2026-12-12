@@ -614,6 +614,12 @@ pub(crate) fn head_is_deleted(repo: &Repository, hash: &str) -> bool {
     Version::load(repo, hash).ok().flatten().is_some_and(|v| is_deleted(&v))
 }
 
+/// Whether the Version `hash` records its component's deletion: None when the local scope can't say (the Version
+/// isn't here, or can't be read) - for a guard that must not let an unknown through.
+pub(crate) fn deleted_state(repo: &Repository, hash: &str) -> Option<bool> {
+    Version::load(repo, hash).ok().flatten().map(|v| is_deleted(&v))
+}
+
 /// Whether the imported version is deleted: it records the deletion, or the head's deletion covers it (`delete
 /// --range` / `--snaps`, legacy getRemoveInfo). The head's Version is fetched when the local scope lacks it.
 fn version_deleted(repo: &Repository, remote: &Remote, model: &ModelComponent, ver: &Version) -> bool {

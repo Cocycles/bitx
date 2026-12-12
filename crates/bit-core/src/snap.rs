@@ -283,8 +283,8 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
     }
     let mut bitmap = ws.bitmap()?;
     let repo = Repository::open(&ws.scope_path)?;
-    let (settled, dropped) = settle_in(&ws.root, &mut bitmap, &repo);
-    if !settled.is_empty() || !dropped.is_empty() {
+    let (settled, dropped, cleared) = settle_in(&ws.root, &mut bitmap, &repo);
+    if !settled.is_empty() || !dropped.is_empty() || cleared {
         ws.write_bitmap(&bitmap)?;
     }
     Ok(settled)
@@ -295,8 +295,9 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
 /// and each deleted package whose version records its deletion left out (released: its scope marks it deleted, so
 /// bit.lock has nothing more to track). What a release pull request's merge leaves behind, the lock not committed
 /// back: status, snap, tag and the CI runs then see the released versions, not changes since the previous ones.
-/// Returns the settled (component, version) and the deletions left out.
-pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>) {
+/// Returns the settled (component, version), the deletions left out, and whether a released recovery's marker was
+/// cleared.
+pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>, bool) {
     let mut settled = Vec::new();
     // (a new package's too: its first release came through the release pull request - it's exported now, in its
     // default scope)
@@ -326,17 +327,49 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         settled.push((id, next));
     }
     // a deletion released: its version records it (one meant for main from a lane - `removeOnMain` - stays marked)
+    // - and a deletion its scope already records at any version (released before, its soft tag a later version: an
+    // old release found again): never deleted twice
     let recorded = |e: &crate::workspace::BitMapEntry| -> bool {
-        if !e.is_soft_removed() || e.is_new() || e.next_version().is_some() || e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removeOnMain"] == true) {
+        if !e.is_soft_removed() || e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removeOnMain"] == true) {
             return false;
         }
-        ModelComponent::load(repo, &e.id()).ok().flatten().and_then(|m| m.resolve(e.version())).is_some_and(|h| crate::import::head_is_deleted(repo, &h))
+        let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { return false };
+        let at_version = !e.is_new() && e.next_version().is_none() && model.resolve(e.version()).is_some_and(|h| crate::import::head_is_deleted(repo, &h));
+        at_version || model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).is_some_and(|h| crate::import::head_is_deleted(repo, &h))
     };
     let dropped: Vec<ComponentId> = bitmap.entries.iter().filter(|e| recorded(e)).map(|e| e.id()).collect();
     if !dropped.is_empty() {
         bitmap.entries.retain(|e| !dropped.contains(&e.id()));
     }
-    (settled, dropped)
+    // a recovery released: the version the package is on isn't a deletion, so its pending `removed: false` is done
+    // (a release pull request's release, bit.lock not committed back) - else status keeps saying it's restored
+    // (on main: on a lane, a package restored there is recovered against the lane's head, not bit.lock's version)
+    let mut cleared = false;
+    let on_lane = bitmap.lane_id().is_some();
+    for e in bitmap.entries.iter_mut().filter(|_| !on_lane) {
+        if !e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false) || e.is_new() || e.next_version().is_some() {
+            continue;
+        }
+        // (and its head isn't a deletion past it: a recovery of a version behind a deleted head - bit.lock behind
+        // the scope - is still pending)
+        let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { continue };
+        let Some(at) = model.resolve(e.version()).filter(|h| repo.has(h)) else { continue };
+        if crate::import::deleted_state(repo, &at) != Some(false) {
+            continue;
+        }
+        let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
+        if !head.as_ref().is_some_and(|h| *h == at || crate::import::deleted_state(repo, h) == Some(false)) {
+            continue;
+        }
+        if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
+            c.shift_remove("teambit.component/remove");
+            if c.is_empty() {
+                e.value.as_object_mut().map(|o| o.shift_remove("config"));
+            }
+        }
+        cleared = true;
+    }
+    (settled, dropped, cleared)
 }
 
 /// Whether the Version `hash` has the files of the package at `root_dir`: as they are now, or as one of the last
@@ -551,10 +584,36 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     }
     // what legacy tags: new and modified components and, on main, those whose head is a snap
     // (--unmodified: every component; --snapped: only the snapped ones)
+    // a deletion its scope already records (its head is a deletion, at any version) is never recorded again: an old
+    // entry found again isn't a second deletion to release
+    // (Some(true): deleted; Some(false): its head isn't a deletion; None: the local scope can't say - its head's
+    // Version isn't here - and an unknown never lets a deletion through)
+    // (on a lane, the head a deletion goes on is the lane's: its state is the lane head's, when the lane has the
+    // component - main's head may not even be in the local scope)
+    let already_deleted = |id: &ComponentId| -> Option<bool> {
+        if let Some(h) = lane.as_ref().and_then(|l| l.head_of(id)) {
+            return crate::import::deleted_state(&repo, h);
+        }
+        let Some(model) = ModelComponent::load(&repo, id).ok().flatten() else { return if id.scope.is_empty() { Some(false) } else { None } };
+        match model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) {
+            Some(h) => crate::import::deleted_state(&repo, &h),
+            None => Some(false),
+        }
+    };
     let pending = |s: &ComponentStatus| -> bool {
-        // a deletion to record (bitx delete), whatever else
+        // a deletion to record (bitx delete), whatever else - unless it's recorded already, or that's unknown
         if s.pending_delete {
-            return true;
+            return match already_deleted(&s.id) {
+                Some(false) => true,
+                Some(true) => {
+                    crate::progress::log(&format!("{verb}: {} is already deleted on its scope: not deleted again", s.id));
+                    false
+                }
+                None => {
+                    eprintln!(" ⚠ {}: whether it's already deleted on its scope is unknown (its head isn't in the local scope): its deletion isn't recorded - run \"{BIT} import\" and {verb} again", s.id);
+                    false
+                }
+            };
         }
         match tagging {
             None => snap_unmodified || s.is_new || s.is_modified(),

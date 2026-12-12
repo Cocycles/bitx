@@ -1195,6 +1195,8 @@ fn default_branch(st: &Style) -> String {
 /// `bitx ci run` fetches the objects of the versions .bitmap names before its first status (a fresh runner has none)
 pub(crate) static IMPORT_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static INSTALL_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A dry run writes nothing, bit.lock included: the status blocks don't settle bit.lock's released soft tags first.
+pub(crate) static DRY_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The exported components whose .bitmap version the local scope doesn't have, as `id@version`.
 pub(crate) fn missing_bitmap_objects() -> Result<Vec<String>> {
@@ -1231,6 +1233,14 @@ fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusRep
     if INSTALL_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
         section(st, "📦 Installing dependencies");
         crate::remote_cmds::install_prefetching(false, false, false, false, false, false, &[])?;
+    }
+    // manifest mode: bit.lock's soft tags a release pull request's merge released (it isn't committed back) settled
+    // first - else the status below reads the released versions as changes, "behind" and soft-tagged
+    if ws()?.is_manifest_mode() && !DRY_RUN.load(std::sync::atomic::Ordering::Relaxed) {
+        let settled = bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
+        if !settled.is_empty() {
+            note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+        }
     }
     section(st, "📊 Workspace Status");
     let ws = ws()?;
@@ -1440,6 +1450,9 @@ impl std::fmt::Display for AlreadyPrinted {
 impl std::error::Error for AlreadyPrinted {}
 
 fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
+    DRY_RUN.store(opts.dry_run, std::sync::atomic::Ordering::Relaxed);
+    // (`ci pr --dry-run` is legacy's: everything but the export - its snaps stay local. `ci run --dry-run` writes
+    // nothing: it turns read-only mode on for the whole run)
     let started = Instant::now();
     let ws0 = ws()?;
     let lane_str = match &opts.lane {
