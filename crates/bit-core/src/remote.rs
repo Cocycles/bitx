@@ -1200,14 +1200,10 @@ impl Remote {
             // exporting again only joins the queue
             let all_text = format!("{} {}", end["message"].as_str().unwrap_or_default(), errors.join(" "));
             if all_text.contains("server is busy by other exports") {
-                let current = all_text.split("current export-id in queue is \"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("another export");
+                let current = all_text.split("current export-id in queue is \"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("another export").to_string();
                 // the scope: the failed one, else the message's `scope "<name>". error: …`
                 let scope = failed.first().cloned().or_else(|| all_text.split("scope \"").nth(1).and_then(|s| s.split('"').next()).map(String::from)).unwrap_or_else(|| "the scope".into());
-                bail!(
-                    "bit.cloud queued this export: {scope} is busy with export {current}, and bit.cloud will complete yours after it, in a few minutes.\n  \
-                     Don't export again (it would only join the queue). In a few minutes: on a lane, `{BIT} lane fetch` brings bit.cloud's state here\n  \
-                     (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run {BIT} export again or contact support."
-                );
+                return Err(anyhow::Error::new(ExportQueued { scope, current, waited: None, ci: false, pending: Vec::new() }));
             }
             // refused for the token (bit.cloud's "please make sure that your logged in to bit.cloud"): which token
             // was sent and what to do about it, bit.cloud's own words kept
@@ -1348,6 +1344,86 @@ impl Read for SentTracker<'_> {
         Ok(n)
     }
 }
+
+/// An export bit.cloud queued behind another export of the same scope (legacy's ServerIsBusy, after its exporter
+/// waited a minute for the scope): its objects are pending on bit.cloud, which completes it once the scope is free -
+/// not refused. `current` is the export holding the scope (`<epoch ms>-<random>`).
+#[derive(Debug, Clone)]
+pub struct ExportQueued {
+    pub scope: String,
+    pub current: String,
+    /// how long bitx waited for the queue to clear, sending the export again (`ExportOptions::busy_wait`), and how
+    /// many times it was sent
+    pub waited: Option<(Duration, u32)>,
+    /// said for a CI job (its advice: re-run the job), not a terminal's user
+    pub ci: bool,
+    /// what bit.cloud shows once it completed the queued export (`org.s/comp@1.2.3`, or `lane org.s/name`): a CI job
+    /// re-run before that would make new versions (their hashes aren't the queued ones') that conflict with it
+    pub pending: Vec<String>,
+}
+
+/// How long an export may hold a scope before bit.cloud's queue counts as stuck (a normal export takes a minute or
+/// two; bit.cloud completes a queued one "in a few minutes").
+const QUEUE_STUCK_AFTER: Duration = Duration::from_secs(15 * 60);
+
+impl ExportQueued {
+    /// How long the export holding the scope has held it: its id starts with the time it began (ms since the epoch).
+    pub fn holding_for(&self) -> Option<Duration> {
+        let ms: u64 = self.current.split('-').next()?.parse().ok()?;
+        let began = std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        std::time::SystemTime::now().duration_since(began).ok()
+    }
+
+    /// Whether the export holding the scope has held it so long that bit.cloud's queue looks stuck.
+    pub fn stuck(&self) -> bool {
+        self.holding_for().is_some_and(|d| d >= QUEUE_STUCK_AFTER)
+    }
+}
+
+/// `73m`, `2h 05m`, `45s`: a wait or an age in words.
+fn rough_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=89 => format!("{s}s"),
+        90..=5399 => format!("{}m", (s + 30) / 60),
+        _ => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+impl std::fmt::Display for ExportQueued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (scope, current) = (&self.scope, &self.current);
+        let age = self.holding_for().map(|d| format!(", started {} ago", rough_duration(d))).unwrap_or_default();
+        let waited = self.waited.map(|(d, n)| format!("bitx waited {} for it to clear, sending the export {n} time{}.", rough_duration(d), if n == 1 { "" } else { "s" }));
+        if self.ci {
+            // (the first line is the pull request's one-line reason: the wait and the advice on the next)
+            writeln!(f, "bit.cloud is busy with another export of {scope} (export {current}{age}): this export is queued behind it.")?;
+            // (a re-run makes new versions, whose hashes aren't the queued ones': before bit.cloud completed the queued
+            // export they'd conflict with it - after, the re-run takes bit.cloud's)
+            let shows = match self.pending.len() {
+                0 => format!("bit.cloud has completed the queued export to {scope}"),
+                n if n <= 4 => format!("bit.cloud shows {}", self.pending.join(", ")),
+                n => format!("bit.cloud shows {} and {} more", self.pending[..3].join(", "), n - 3),
+            };
+            let rerun = format!("Re-run this job once {shows}: a run before that makes new versions that conflict with the queued ones.");
+            let advice = if self.stuck() {
+                format!("Export {current} has held {scope} for over 15 minutes: bit.cloud's export queue for {scope} looks stuck, and no export to it completes until it's released. Ask bit.cloud support to release export {current}. {rerun}")
+            } else {
+                format!("bit.cloud completes a queued export once {scope} is free (usually within minutes). {rerun}")
+            };
+            write!(f, "  {}", waited.into_iter().chain([advice]).collect::<Vec<_>>().join(" "))
+        } else {
+            writeln!(f, "bit.cloud queued this export: {scope} is busy with export {current}{age}, and bit.cloud will complete yours after it.{}", waited.map(|w| format!(" {w}")).unwrap_or_default())?;
+            if self.stuck() {
+                write!(f, "  Export {current} has held {scope} for over 15 minutes: bit.cloud's export queue for {scope} looks stuck, and no export to it completes until it's released.\n  Ask bit.cloud support to release export {current}; then `{BIT} export` again (it sends only what bit.cloud doesn't have).")
+            } else {
+                write!(f, "  Don't export again (it would only join the queue). In a few minutes: on a lane, `{BIT} lane fetch` brings bit.cloud's state here\n  (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run {BIT} export again or contact support.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportQueued {}
 
 /// An export's answer lost after its objects were sent (the connection dropped): bit.cloud may have stored
 /// it, or be storing it still - not a failed export.
@@ -2258,5 +2334,30 @@ mod push_retry_tests {
         assert!(matches!(lookup_answer(502, r#"{"errors":[{"message":"bad gateway"}]}"#), LookupAnswer::Transient(_)));
         assert!(matches!(lookup_answer(429, ""), LookupAnswer::Transient(_)));
         assert_eq!(lookup_answer(401, "nope"), LookupAnswer::Error("HTTP 401".into()));
+    }
+
+    /// A queued export says how long the export holding the scope has held it, and - for a CI job or a terminal -
+    /// what to do: wait, or (held over 15 minutes) ask support to release it.
+    #[test]
+    fn a_queued_export_says_how_long_the_scope_is_held_and_what_to_do() {
+        let id = |ago: u64| format!("{}-1", (std::time::SystemTime::now() - Duration::from_secs(ago)).duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+        let q = |ago: u64, ci: bool| ExportQueued { scope: "org.s".into(), current: id(ago), waited: ci.then_some((Duration::from_secs(300), 4)), ci, pending: vec!["org.s/a@1.0.1".into()] };
+        assert!(q(60, false).holding_for().is_some_and(|d| d >= Duration::from_secs(60) && d < Duration::from_secs(70)));
+        assert!(!q(60, false).stuck() && q(20 * 60, false).stuck());
+        assert!(ExportQueued { current: "another export".into(), ..q(0, false) }.holding_for().is_none());
+        let t = q(60, false).to_string();
+        assert!(t.starts_with("bit.cloud queued this export: org.s is busy with export ") && t.contains("started 60s ago") && t.contains("Don't export again"), "{t}");
+        let t = q(73 * 60, false).to_string();
+        assert!(t.contains("started 73m ago") && t.contains("looks stuck") && t.contains("Ask bit.cloud support to release export"), "{t}");
+        let t = q(60, true).to_string();
+        assert!(t.starts_with("bit.cloud is busy with another export of org.s (export ") && t.contains("bitx waited 5m for it to clear, sending the export 4 times") && t.contains("Re-run this job once bit.cloud shows org.s/a@1.0.1: a run before that makes new versions that conflict with the queued ones."), "{t}");
+        assert!(!t.contains("lane fetch"), "{t}");
+        let t = q(3 * 3600, true).to_string();
+        assert!(t.contains("started 3h 00m ago") && t.contains("Ask bit.cloud support to release export") && t.contains("Re-run this job once bit.cloud shows org.s/a@1.0.1"), "{t}");
+        let many = ExportQueued { pending: (1..=6).map(|i| format!("org.s/c{i}@1.0.0")).collect(), ..q(60, true) }.to_string();
+        assert!(many.contains("bit.cloud shows org.s/c1@1.0.0, org.s/c2@1.0.0, org.s/c3@1.0.0 and 3 more"), "{many}");
+        assert_eq!(rough_duration(Duration::from_secs(45)), "45s");
+        assert_eq!(rough_duration(Duration::from_secs(300)), "5m");
+        assert_eq!(rough_duration(Duration::from_secs(2 * 3600 + 5 * 60)), "2h 05m");
     }
 }

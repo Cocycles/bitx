@@ -3182,6 +3182,8 @@ impl Cli {
                     resend: Vec::new(),
                     origin: None,
                     only: None,
+                    // (a terminal's export reports bit.cloud's queue at once)
+                    busy_wait: None,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),

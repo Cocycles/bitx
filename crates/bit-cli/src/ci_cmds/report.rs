@@ -836,7 +836,7 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
     if let Some(e) = run_error {
         md.push_str(&failure(sum, e, &links));
     }
-    md.push_str(&lane_line(sum));
+    md.push_str(&lane_line(sum, run_error));
     md.push_str(&impact_section(sum));
     md.push_str(&merge_notes(sum));
     md.push_str(&build_section(sum, b, &links));
@@ -845,10 +845,25 @@ pub(super) fn markdown(sum: &Summary, b: &Build, run_error: Option<&str>) -> Str
     redact(&md)
 }
 
+/// How a CI export's queued error (bit_core's ExportQueued, said for CI) starts.
+const QUEUED: &str = "bit.cloud is busy with another export of ";
+
 /// What this run did to the branch's lane: created, updated on top, reset to a force-pushed branch, ... - a reader
 /// of the pull request sees why the lane's history changed.
-fn lane_line(sum: &Summary) -> String {
+fn lane_line(sum: &Summary, run_error: Option<&str>) -> String {
     let (Some(lane), Some(s)) = (&sum.lane, &sum.lane_sync) else { return String::new() };
+    // the run failed before its export landed: a lane this run created isn't on bit.cloud; one it was updating or
+    // resetting is there as the last run left it
+    if let (Some(e), true) = (run_error, sum.exported.is_empty()) {
+        let why = if e.starts_with(QUEUED) { "this run's export is queued on bit.cloud behind another export of the scope" } else { "the run failed before its export" };
+        return match s.mode {
+            "created" | "recreated" => format!("**Lane** {} not on bit.cloud: {why}.\n\n", imd::code(lane)),
+            _ => {
+                let was = s.previous.as_deref().map(|p| format!(" (it still mirrors `{}`)", &p[..7.min(p.len())])).unwrap_or_default();
+                format!("**Lane** {} not updated on bit.cloud{was}: {why}.\n\n", imd::code(lane))
+            }
+        };
+    }
     let name = match &sum.lane_url {
         Some(u) => format!("[{}]({u})", imd::code(lane)),
         None => imd::code(lane),
@@ -1711,6 +1726,29 @@ mod tests {
         s.lane_url = None;
         let md = markdown(&s, &with_job(job("RUNNING", "RUNNING"), None), None);
         assert!(md.contains("**Lane** `acme.shop/fix-cart` reset to match the force-pushed branch: `1111111` isn't in its history any more (mirrors `2222222`).\n"), "{md}");
+    }
+
+    /// A run that failed before its export: a lane it created isn't on bit.cloud; one it was updating or resetting is
+    /// there as the last run left it - neither "created" nor "updated".
+    #[test]
+    fn a_failed_runs_lane_line_says_what_bit_cloud_has() {
+        let b = Build { build: Job::none(BuildState::NoJob, "the run failed"), simulation: None, comment: None, check: None };
+        let queued = "bit.cloud is busy with another export of acme.shop (export 1-1): this export is queued behind it.";
+        let mut s = summary();
+        s.lane_sync = Some(LaneSync { mode: "created", text: "created for the branch (mirrors `2222222`)".into(), mirrors: Some("2222222".into()), previous: None });
+        let md = markdown(&s, &b, Some(queued));
+        assert!(md.contains("**Lane** `acme.shop/fix-cart` not on bit.cloud: this run's export is queued on bit.cloud behind another export of the scope.\n") && !md.contains("created for the branch"), "{md}");
+        for mode in ["fast-forward", "reset-rewritten", "reset-base-moved"] {
+            s.lane_sync = Some(LaneSync { mode, text: "updated: this commit's snaps on top (mirrors `2222222`, was `1111111`)".into(), mirrors: Some("2222222".into()), previous: Some("1111111111".into()) });
+            let md = markdown(&s, &b, Some(queued));
+            assert!(md.contains("**Lane** `acme.shop/fix-cart` not updated on bit.cloud (it still mirrors `1111111`): this run's export is queued"), "{mode}: {md}");
+            let md = markdown(&s, &b, Some("snap failed: something"));
+            assert!(md.contains("not updated on bit.cloud (it still mirrors `1111111`): the run failed before its export."), "{mode}: {md}");
+        }
+        // exported, then failed (a build): the lane line is what the run did
+        s.exported.push(("acme.shop".into(), "bit.cloud".into()));
+        let md = markdown(&s, &b, Some("the Ripple CI build failed"));
+        assert!(md.contains("updated: this commit's snaps on top"), "{md}");
     }
 
     #[test]
