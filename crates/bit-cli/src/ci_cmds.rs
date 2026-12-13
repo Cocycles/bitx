@@ -250,8 +250,8 @@ struct Summary {
 #[derive(Clone, Default)]
 struct BranchScope {
     unchanged: std::collections::HashSet<bit_core::models::ComponentId>,
-    /// the branch changed the workspace's dependencies (a root manifest or lockfile): a component's change of
-    /// dependencies alone may be the branch's
+    /// the branch changed a file outside every component that may change their dependencies or build (any but docs
+    /// and the like - may_change_dependencies): nothing is left out
     dependencies_changed: bool,
 }
 
@@ -273,9 +273,8 @@ impl BranchScope {
         let bitmap = ws.bitmap().ok()?;
         let dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| !d.is_empty() && d != ".").collect();
         let under = |p: &str, d: &str| p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
-        const DEPENDENCY_FILES: &[&str] = &["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", ".npmrc", ".yarnrc.yml", "workspace.jsonc", "Cargo.toml", "Cargo.lock"];
         let in_a_component = |p: &str| p.strip_prefix(prefix.as_str()).is_some_and(|w| dirs.iter().any(|d| under(w, d)));
-        let dependencies_changed = repo_paths.iter().filter(|p| !in_a_component(p)).any(|p| DEPENDENCY_FILES.contains(&p.rsplit('/').next().unwrap_or(p)));
+        let dependencies_changed = repo_paths.iter().filter(|p| !in_a_component(p)).any(|p| may_change_dependencies(p));
         let unchanged = bitmap
             .entries
             .iter()
@@ -288,6 +287,29 @@ impl BranchScope {
             .collect();
         Some(BranchScope { unchanged, dependencies_changed })
     }
+}
+
+/// Whether a changed file outside every component's directory may change components' dependencies or build - any
+/// file but the few that can't (docs, CI config, licenses, git's own files, images; bit.lock and .bitmap, whose
+/// entries are compared one by one). Fail-safe: a manifest or lockfile of any toolchain (pom.xml, pyproject.toml,
+/// go.mod, ...) counts without being listed.
+fn may_change_dependencies(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    let dirs = [".github/", ".gitlab/", ".circleci/", ".vscode/", ".idea/", ".devcontainer/", "docs/", "doc/"];
+    if dirs.iter().any(|d| path.starts_with(d) || path.contains(&format!("/{d}"))) {
+        return false;
+    }
+    let files = ["bit.lock", ".bitmap", ".gitignore", ".gitattributes", ".gitmodules", ".mailmap", ".editorconfig", "codeowners", ".gitlab-ci.yml", ".travis.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml"];
+    if files.contains(&lower.as_str()) {
+        return false;
+    }
+    let prefixes = ["license", "licence", "notice", "changelog", "authors", "contributing", "code_of_conduct", "security"];
+    if prefixes.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+    let extensions = [".md", ".mdx", ".markdown", ".rst", ".adoc", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp"];
+    !extensions.iter().any(|x| lower.ends_with(x))
 }
 
 /// What merging a pull request releases, read from its checkout before its lane changes anything: the components a
@@ -3472,6 +3494,18 @@ pub(super) fn continued_note(ids: &[bit_core::models::ComponentId]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Outside every component, any changed file counts as a change of dependencies (so nothing is left out of a pull
+    /// request's snap) - a manifest or lockfile of any toolchain - but docs, CI config and the like don't.
+    #[test]
+    fn any_file_outside_the_components_may_change_dependencies_but_docs() {
+        for p in ["pyproject.toml", "uv.lock", "poetry.lock", "requirements-dev.txt", "pom.xml", "build.gradle.kts", "settings.gradle", "go.mod", "go.sum", "bunfig.toml", "deno.json", "package.json", "pnpm-lock.yaml", "Cargo.lock", "sub/workspace.jsonc", "tsconfig.json", "scripts/gen.mjs"] {
+            assert!(may_change_dependencies(p), "{p} counts");
+        }
+        for p in ["README.md", "docs/guide/intro.txt", "sub/docs/x.json", ".github/workflows/ci.yml", "LICENSE", "LICENSE-APACHE", "CHANGELOG.md", ".gitignore", "bit.lock", ".bitmap", "assets/logo.svg", "CONTRIBUTING.md"] {
+            assert!(!may_change_dependencies(p), "{p} doesn't count");
+        }
+    }
 
     #[test]
     fn a_released_deletion_is_labelled_deleted() {

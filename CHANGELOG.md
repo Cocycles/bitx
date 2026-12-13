@@ -116,8 +116,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
   or lists them in its report. This happened when the branch forked before a release pull request merged. A
   component the branch doesn't change since it forked is at main's released version on the lane, and isn't snapped
   for a change of its dependencies alone. It is still snapped when its files differ from that version or from the
-  lane's (main's unreleased changes merged in, a change the branch reverted), when the branch changed a root
-  manifest or lockfile, and as a dependent of the branch's changes. Git's diff counts a file moved out of a
+  lane's (main's unreleased changes merged in, a change the branch reverted), when the branch changed any file
+  outside the components other than docs and the like (a manifest or lockfile of any toolchain), and as a dependent of the branch's changes. Git's diff counts a file moved out of a
   component and file names it would quote. In manifest mode, a lane whose base moved with new versions in bit.lock
   is now reset as in a `.bitmap` workspace, rather than getting its stale snaps on top.
 - `build` no longer patches a dependent's tsconfig to accept `.ts`-extension imports, which legacy and Ripple CI
