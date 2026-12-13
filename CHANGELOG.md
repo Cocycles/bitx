@@ -61,6 +61,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- `bitx install` no longer prints a line when Bit's runtime update waits because a process is using the runtime.
+  The next install updates it, and the runtime in use keeps working. The deferral, with the process holding the
+  runtime, goes to the diagnostics log (`~/.bitx/logs/bitx.log`).
 - bit.cloud refusing the token's Ripple CI reads ("access denied") is said plainly: "the token can't read Ripple CI
   jobs for <owner>: access denied". Without `--wait` it's a warning annotation (the check run stays neutral); with
   `--wait` the run fails, saying what token it needs. Before, it read as "Ripple CI not checked" and nothing more.
