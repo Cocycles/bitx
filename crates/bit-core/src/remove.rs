@@ -375,10 +375,19 @@ pub struct RecoverReport {
     pub not_deleted: Vec<ComponentId>,
 }
 
-/// `bitx recover <pattern>` (legacy recover): undoes `delete`.
+/// `bitx recover <pattern>` (legacy recover): undoes `delete`, from what the local scope knows.
 pub fn recover(ws: &Workspace, pattern: &str) -> Result<RecoverReport> {
+    recover_with(ws, None, pattern)
+}
+
+/// `bitx recover <pattern>` (legacy recover): undoes `delete`. With a remote, whether a tracked component is deleted
+/// is its scope's answer, as `bitx import` would fetch it (legacy reads the head remotely): a fresh clone's local
+/// scope may not have the head that records the deletion. A recovery sits on the deleted head - the next tag goes on
+/// top of it, as legacy's import of a deleted component puts it there - not on the last version before it, which
+/// the scope has a newer version than (every later tag would fail on it).
+pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, pattern: &str) -> Result<RecoverReport> {
     let mut bitmap = ws.bitmap()?;
-    let repo = Repository::open(&ws.scope_path)?;
+    let mut repo = Repository::open(&ws.scope_path)?;
     let mut report = RecoverReport { restored: vec![], undeleted: vec![], to_import: vec![], not_deleted: vec![] };
     let wild = pattern.contains('*');
     let mut targets: Vec<ComponentId> = Vec::new();
@@ -422,10 +431,55 @@ pub fn recover(ws: &Workspace, pattern: &str) -> Result<RecoverReport> {
         return Ok(report);
     }
     let bitmap_lane = bitmap.lane_id().and_then(|l| crate::heads::LaneId::parse(&l));
+    // the scope's heads of the tracked targets (on main: a lane's heads come with the lane): fetched first, the local scope's view may be behind (a fresh clone, a deletion released since).
+    // Unreachable, the local scope answers - and that's said
+    if let Some(remote) = remote.filter(|_| bitmap_lane.is_none()) {
+        let ask: Vec<String> = bitmap
+            .entries
+            .iter()
+            // (exported ones, and manifest mode's new packages: one added back after its deletion was released)
+            .filter(|e| targets.contains(&e.id()) && !e.id().scope.is_empty() && (!e.is_new() || ws.is_manifest_mode()))
+            .map(|e| e.id().to_string())
+            .collect();
+        if !ask.is_empty() {
+            let opts = crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
+            if let Err(err) = crate::import::import(ws, remote, &ask, &opts) {
+                eprintln!(" ⚠ couldn't ask the remote whether {} {} deleted ({err:#}): the local scope answers", ask.join(", "), if ask.len() == 1 { "is" } else { "are" });
+            }
+            repo = Repository::open(&ws.scope_path)?;
+        }
+    }
     for id in targets {
         let e = bitmap.entries.iter_mut().find(|e| e.id() == id).expect("target");
-        let marked = e.value["config"]["teambit.component/remove"].is_object();
         let model = ModelComponent::load(&repo, &id)?;
+        // the head: on a lane, the lane's
+        let lane_head = bitmap_lane.as_ref().and_then(|l| crate::heads::Lane::load(&repo, l).ok().flatten()).and_then(|l| l.head_of(&id).cloned());
+        let on_lane = lane_head.is_some();
+        let head = lane_head.or_else(|| model.as_ref().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h))));
+        let head_cfg = head
+            .as_ref()
+            .and_then(|h| crate::models::Version::load(&repo, h).ok().flatten())
+            .and_then(|v| v.value["extensions"].as_array().and_then(|a| a.iter().find(|x| crate::models::ext_id(x).as_deref() == Some("teambit.component/remove")).map(|x| x["config"].clone())))
+            .unwrap_or(Value::Null);
+        let head_deleted = head_cfg["removed"] == true || head_cfg["range"].is_string() || head_cfg["snaps"].is_array();
+        // marked recovered (`removed: false`), the entry onto the deleted head on main: the recovery's tag is the
+        // next version after it
+        let mark_recovered = |e: &mut crate::workspace::BitMapEntry| {
+            let o = e.value.as_object_mut().expect("entry");
+            if let (false, Some(h), Some(m), true) = (on_lane, head.as_ref(), model.as_ref(), head_cfg["removed"] == true) {
+                o.insert("version".into(), m.display_version(h).into());
+                o.insert("scope".into(), id.scope.clone().into());
+                o.shift_remove("defaultScope");
+                o.shift_remove("nextVersion");
+            }
+            let config = o.entry("config").or_insert_with(|| json!({}));
+            if let Some(c) = config.as_object_mut() {
+                c.insert("teambit.component/remove".into(), json!({ "removed": false }));
+            }
+        };
+        // a local deletion marker (`bitx delete`); a recovery already marked (`removed: false`) is checked again
+        // below, not undone
+        let marked = e.value["config"]["teambit.component/remove"].is_object() && e.value["config"]["teambit.component/remove"]["removed"] != false;
         if marked {
             let stored = model.as_ref().and_then(|m| m.resolve(e.version())).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten());
             if let Some(o) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -440,25 +494,21 @@ pub fn recover(ws: &Workspace, pattern: &str) -> Result<RecoverReport> {
                     if !ws.root.join(&dir).is_dir() {
                         crate::import::write_files(ws, &repo, &v, &dir)?;
                     }
-                    report.restored.push(id);
+                    // the deletion was released meanwhile (its scope's head records it): recovered from there
+                    if head_deleted {
+                        mark_recovered(e);
+                        report.undeleted.push(id);
+                    } else {
+                        report.restored.push(id);
+                    }
                 }
                 _ => report.to_import.push(id.to_string()),
             }
             continue;
         }
-        // tracked without a local marker: deleted in its head (removed / range / snaps) - on a lane, the lane's head
-        let lane_head = bitmap_lane.as_ref().and_then(|l| crate::heads::Lane::load(&repo, l).ok().flatten()).and_then(|l| l.head_of(&id).cloned());
-        let head_cfg = lane_head
-            .or_else(|| model.as_ref().and_then(|m| m.head()))
-            .and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten())
-            .and_then(|v| v.value["extensions"].as_array().and_then(|a| a.iter().find(|x| crate::models::ext_id(x).as_deref() == Some("teambit.component/remove")).map(|x| x["config"].clone())))
-            .unwrap_or(Value::Null);
-        if head_cfg["removed"] == true || head_cfg["range"].is_string() || head_cfg["snaps"].is_array() {
-            let o = e.value.as_object_mut().expect("entry");
-            let config = o.entry("config").or_insert_with(|| json!({}));
-            if let Some(c) = config.as_object_mut() {
-                c.insert("teambit.component/remove".into(), json!({ "removed": false }));
-            }
+        // tracked without a local marker: deleted in its head (removed / range / snaps)
+        if head_deleted {
+            mark_recovered(e);
             report.undeleted.push(id);
         } else {
             report.not_deleted.push(id);
@@ -466,6 +516,74 @@ pub fn recover(ws: &Workspace, pattern: &str) -> Result<RecoverReport> {
     }
     ws.write_bitmap(&bitmap)?;
     Ok(report)
+}
+
+/// Manifest mode: the directory a component's package had before its deletion took it out of bit.lock - the newest
+/// committed bit.lock (of the last 200 commits touching it) with an entry of that id - when it's free now (missing or
+/// empty). A recovery writes the package back there, where the workspace's package globs find it, rather than in
+/// the default directory.
+pub fn former_package_dir(ws: &Workspace, id: &str) -> Option<String> {
+    if !ws.is_manifest_mode() {
+        return None;
+    }
+    let wanted = ComponentId::parse_scoped(id).0;
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    let lock = crate::workspace::manifest::LOCK;
+    let log = git(&["log", "-n", "200", "--format=%H", "--", lock])?;
+    for c in log.lines().map(str::trim).filter(|c| !c.is_empty()) {
+        let Some(src) = git(&["show", &format!("{c}:./{lock}")]) else { continue };
+        let found = crate::workspace::manifest::parse_lock_components(&src).into_iter().find(|(_, e)| e["id"].as_str().is_some_and(|i| ComponentId::parse_scoped(i).0 == wanted)).map(|(d, _)| d);
+        if let Some(dir) = found {
+            let abs = ws.root.join(&dir);
+            let free = !abs.exists() || std::fs::read_dir(&abs).is_ok_and(|mut e| e.next().is_none());
+            return (free && !dir.is_empty() && dir != ".").then_some(dir);
+        }
+    }
+    None
+}
+
+/// Manifest mode: a deleted package's directory written back as git had it before the commit that deleted it - its
+/// package.json and the other files a component's Version doesn't keep (the import that follows writes the
+/// component's own files from its scope over them). The number of files written.
+pub fn restore_package_from_git(ws: &Workspace, dir: &str) -> usize {
+    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let Some(deleted) = git(&["log", "-n", "1", "--format=%H", "--diff-filter=D", "--", dir]).map(|o| String::from_utf8_lossy(&o).trim().to_string()).filter(|c| !c.is_empty()) else { return 0 };
+    let before = format!("{deleted}^");
+    let Some(list) = git(&["ls-tree", "-r", "--name-only", &before, "--", dir]) else { return 0 };
+    let mut written = 0;
+    for rel in String::from_utf8_lossy(&list).lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let path = ws.root.join(rel);
+        if path.exists() {
+            continue;
+        }
+        let Some(content) = git(&["show", &format!("{before}:./{rel}")]) else { continue };
+        if path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::write(&path, content).is_ok() {
+            written += 1;
+        }
+    }
+    written
+}
+
+/// The last version before a component's deletion on main: its head when that isn't a deletion, else the newest
+/// first-parent ancestor that isn't - fetched from its scope first (a fresh clone has none of it). A deletion's
+/// Version doesn't keep every file, so a recovery writes this one's files back, then sits on the deleted head.
+pub fn last_version_before_deletion(ws: &Workspace, remote: &crate::remote::Remote, id: &str) -> Option<String> {
+    let opts = crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
+    if let Err(e) = crate::import::import(ws, remote, &[id.to_string()], &opts) {
+        crate::progress::log(&format!("recover: fetching {id}: {e:#}"));
+    }
+    let repo = Repository::open(&ws.scope_path).ok()?;
+    let cid = ComponentId::parse_scoped(id).0;
+    let model = ModelComponent::load(&repo, &cid).ok().flatten()?;
+    let graph = crate::heads::VersionGraph::load(&repo, &cid).ok()?;
+    let mut h = model.head().or_else(|| model.latest_tag().map(|(_, h)| h))?;
+    for _ in 0..1000 {
+        if !crate::import::head_is_deleted(&repo, &h) {
+            return model.tag_of(&h);
+        }
+        h = graph.parents_of(&h).ok()?.into_iter().next()?;
+    }
+    None
 }
 
 /// The directory a removed component leaves empty: its parent, when nothing else is in it (legacy - one level).

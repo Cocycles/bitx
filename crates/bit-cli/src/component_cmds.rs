@@ -472,7 +472,7 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
 
 pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::remove::recover(&workspace()?, pattern)?;
+    let r = bit_core::remove::recover_with(&workspace()?, Some(&bit_core::remote::Remote::new()), pattern)?;
     if !r.restored.is_empty() {
         println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&r.restored))), st.dim("files written back from the local scope"));
     }
@@ -483,7 +483,28 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         println!(" {} {}", st.dim("·"), st.dim(&format!("{} wasn't deleted", which(&r.not_deleted))));
     }
     if !r.to_import.is_empty() {
-        crate::remote_cmds::import_with(r.to_import.clone(), None, false, true, false, skip_install, true)?;
+        // (manifest mode: a package goes back to the directory it had, where the workspace's globs find it)
+        let ws = workspace()?;
+        let (placed, rest): (Vec<(String, String)>, Vec<String>) = r.to_import.iter().fold((Vec::new(), Vec::new()), |(mut p, mut o), id| {
+            match bit_core::remove::former_package_dir(&ws, id) {
+                Some(dir) => p.push((id.clone(), dir)),
+                None => o.push(id.clone()),
+            }
+            (p, o)
+        });
+        for (id, dir) in placed {
+            // (the files of its last version before the deletion: a deletion's Version doesn't keep them all)
+            let at = match bit_core::remove::last_version_before_deletion(&ws, &bit_core::remote::Remote::new(), &id) {
+                Some(v) => format!("{id}@{v}"),
+                None => id.clone(),
+            };
+            // (and what git had there before the deletion: the package.json and other files no Version keeps)
+            bit_core::remove::restore_package_from_git(&ws, &dir);
+            crate::remote_cmds::import_with(vec![at], Some(dir), false, true, false, skip_install, true)?;
+        }
+        if !rest.is_empty() {
+            crate::remote_cmds::import_with(rest, None, false, true, false, skip_install, true)?;
+        }
         // back in .bitmap at their deleted head: marked recovered (`removed: false`) so the next snap undoes the deletion
         let ws = workspace()?;
         let mut again = Vec::new();

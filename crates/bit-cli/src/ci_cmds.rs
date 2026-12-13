@@ -233,6 +233,48 @@ struct Summary {
     lane_sync: Option<LaneSync>,
     /// a pull request's run: what merging it releases, as the merge will see it - the report's bumps say only that
     merge_preview: Option<MergePreview>,
+    /// a pull request's run in the release pull request's mode: what its branch doesn't change since it forked
+    branch_scope: Option<BranchScope>,
+}
+
+/// The release pull request's mode: main's bit.lock lags its releases until the release pull request merges, so a
+/// branch's bit.lock can be behind main's released versions (forked before a release merged) or carry main's
+/// unreleased changes (main merged into it). Its lane gets only what the branch itself changes since it forked from
+/// its base: the components whose files and bit.lock entry are as they were there are main's - at main's released
+/// versions on the lane, snapped only as dependents of what the branch changes.
+#[derive(Clone, Default)]
+struct BranchScope {
+    unchanged: std::collections::HashSet<bit_core::models::ComponentId>,
+    /// the branch changed the workspace's dependencies (a root manifest or lockfile): a component's change of
+    /// dependencies alone may be the branch's
+    dependencies_changed: bool,
+}
+
+impl BranchScope {
+    /// What the branch changes since `base` (a commit), by git: each component whose directory and bit.lock entry
+    /// are as they were at `base` is unchanged. None when git can't tell.
+    fn read(ws: &Workspace, base: &str) -> Option<BranchScope> {
+        let git = |args: &[&str]| Command::new("git").arg("-C").arg(&ws.root).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+        let paths: Vec<String> = git(&["diff", "--name-only", "--relative", base, "HEAD", "--"])?.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let lock_at = |rev: &str| bit_core::workspace::manifest::parse_lock_components(&git(&["show", &format!("{rev}:./{}", bit_core::workspace::manifest::LOCK)]).unwrap_or_default());
+        let (before, now) = (lock_at(base), lock_at("HEAD"));
+        let bitmap = ws.bitmap().ok()?;
+        let dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| !d.is_empty() && d != ".").collect();
+        let under = |p: &str, d: &str| p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
+        const DEPENDENCY_FILES: &[&str] = &["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", ".npmrc", "workspace.jsonc", "Cargo.toml", "Cargo.lock"];
+        let dependencies_changed = paths.iter().filter(|p| !dirs.iter().any(|d| under(p, d))).any(|p| DEPENDENCY_FILES.contains(&p.rsplit('/').next().unwrap_or(p)));
+        let unchanged = bitmap
+            .entries
+            .iter()
+            .filter(|e| !e.root_dir().is_empty() && e.root_dir() != ".")
+            // (a deletion or a recovery is the branch's)
+            .filter(|e| e.config().and_then(|c| c.get("teambit.component/remove")).is_none())
+            .filter(|e| !paths.iter().any(|p| under(p, e.root_dir())))
+            .filter(|e| before.contains_key(e.root_dir()) && before.get(e.root_dir()) == now.get(e.root_dir()))
+            .map(|e| e.id())
+            .collect();
+        Some(BranchScope { unchanged, dependencies_changed })
+    }
 }
 
 /// What merging a pull request releases, read from its checkout before its lane changes anything: the components a
@@ -389,6 +431,7 @@ impl Summary {
             fail_on: FailOn::default(),
             lane_sync: None,
             merge_preview: None,
+            branch_scope: None,
         }
     }
 
@@ -1523,8 +1566,20 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
         } else {
             Some(&verified)
         };
+        let base_commit = pull_request_base(&w.root, &base);
+        // (the release pull request's mode: main's bit.lock lags its releases - only what the branch changes since
+        // it forked goes on its lane)
+        if release_pr && w.is_manifest_mode() {
+            sum.branch_scope = base_commit.as_deref().and_then(|b| BranchScope::read(&w, b));
+        }
         match report {
-            Some(r) => sum.merge_preview = Some(MergePreview::read(&w, r, pull_request_base(&w.root, &base).as_deref(), opts.pull_title.as_deref(), release_pr)),
+            Some(r) => {
+                let mut preview = MergePreview::read(&w, r, base_commit.as_deref(), opts.pull_title.as_deref(), release_pr);
+                if let Some(sc) = sum.branch_scope.as_ref().filter(|sc| !sc.dependencies_changed) {
+                    preview.changed.retain(|id| !sc.unchanged.iter().any(|u| u.to_string() == *id));
+                }
+                sum.merge_preview = Some(preview);
+            }
             None => println!(" {} what merging releases couldn't be read: the report's bumps are each component's API change", st.yellow("⚠")),
         }
     }
@@ -1561,11 +1616,23 @@ fn snap_all(st: &Style, message: &str, sum: &mut Summary, guard: &mut Rollback) 
     section(st, "📦 Snapping Components");
     let ws = ws()?;
     let t = Instant::now();
+    let scope = sum.branch_scope.clone();
+    if let Some(sc) = &scope {
+        at_main_released_versions(st, &ws, sc)?;
+    }
     sum.record_api(&ws, false);
     let prog = crate::progress_view::Progress::start("snap");
-    let r = bit_core::snap::snap(&ws, message, &[]);
+    let r = match &scope {
+        Some(sc) => bit_core::snap::snap_leaving_out(&ws, message, &sc.unchanged, sc.dependencies_changed),
+        None => bit_core::snap::snap(&ws, message, &[]).map(|r| (r, Vec::new())),
+    };
     prog.finish();
-    let r = r?;
+    let (r, left_out) = r?;
+    if !left_out.is_empty() {
+        let ids: Vec<String> = left_out.iter().map(|i| i.to_string()).collect();
+        let shown = if ids.len() > 10 { format!("{} and {} more", ids[..10].join(", "), ids.len() - 10) } else { ids.join(", ") };
+        note(st, &format!("{} component(s) the branch doesn't change since it forked aren't snapped (main's changes, which main's release pull request releases): {shown}", ids.len()));
+    }
     guard.snapped.extend(r.snapped.iter().map(|s| s.id.clone()));
     sum.record_released(&r.snapped);
     for (id, why) in &r.skipped {
@@ -1805,7 +1872,7 @@ fn pr_reusing_lane(st: &Style, lane: &LaneId, message: &str, opts: &PrOptions, o
         let branch_versions: std::collections::HashMap<bit_core::models::ComponentId, String> = ws()?.bitmap()?.entries.iter().filter(|e| !e.is_new()).map(|e| (e.id(), e.version().to_string())).collect();
         ci_switch(st, &lane.to_string(), true).with_context(|| format!("Failed to switch to remote lane {lane}"))?;
         adopt_new_components_of_lane(st, lane)?;
-        keep_branch_versions_off_lane(st, lane, &branch_versions)?;
+        keep_branch_versions_off_lane(st, lane, &branch_versions, sum.branch_scope.as_ref())?;
         // config tagged on main since the lane forked comes onto the lane - unless the PR branch hasn't merged
         // main in git yet (its sources are still the older fork point's)
         if branch_behind_default(st) {
@@ -2016,10 +2083,11 @@ fn git_is_ancestor(a: &str, b: &str) -> Option<bool> {
     }
 }
 
-/// Whether the workspace's `.bitmap` differs between two commits: a base branch's new versions (a lane's snaps
-/// take their parents from `.bitmap`); None when git can't tell.
+/// Whether the workspace's `.bitmap` (manifest mode: `bit.lock`) differs between two commits: a base branch's new
+/// versions (a lane's snaps take their parents from it); None when git can't tell.
 fn bitmap_changed_between(a: &str, b: &str) -> Option<bool> {
-    let bitmap = ws().ok()?.root.join(bit_core::workspace::BITMAP);
+    let w = ws().ok()?;
+    let bitmap = w.root.join(if w.is_manifest_mode() { bit_core::workspace::manifest::LOCK } else { bit_core::workspace::BITMAP });
     let out = Command::new("git").args(["diff", "--quiet", a, b, "--"]).arg(&bitmap).output().ok()?;
     match out.status.code() {
         Some(0) => Some(false),
@@ -2056,7 +2124,7 @@ fn adopt_new_components_of_lane(st: &Style, lane: &LaneId) -> Result<()> {
 /// files (forceOurs). On a branch behind main those files are an older version than main's head: snapped, they'd
 /// revert what main released since the branch forked. Each such component stays at the version the branch's
 /// `.bitmap` has - unchanged by the branch, nothing to snap - as on a lane created from the branch's `.bitmap`.
-fn keep_branch_versions_off_lane(st: &Style, lane: &LaneId, branch: &std::collections::HashMap<bit_core::models::ComponentId, String>) -> Result<()> {
+fn keep_branch_versions_off_lane(st: &Style, lane: &LaneId, branch: &std::collections::HashMap<bit_core::models::ComponentId, String>, scope: Option<&BranchScope>) -> Result<()> {
     let w = ws()?;
     let on_lane: std::collections::HashSet<bit_core::models::ComponentId> = match bit_core::heads::Lane::load(&bit_core::repo::Repository::open(&w.scope_path)?, lane)? {
         Some(l) => l.components.into_keys().collect(),
@@ -2069,6 +2137,12 @@ fn keep_branch_versions_off_lane(st: &Style, lane: &LaneId, branch: &std::collec
         if on_lane.contains(&id) || e.is_new() {
             continue;
         }
+        // a deletion or a recovery (`bitx recover`: on the head that records the deletion) is the branch's change,
+        // not a version main moved; a component the branch doesn't change at all stays at main's released version
+        // (the release pull request's mode: BranchScope)
+        if e.config().and_then(|c| c.get("teambit.component/remove")).is_some() || scope.is_some_and(|sc| sc.unchanged.contains(&id)) {
+            continue;
+        }
         let Some(version) = branch.get(&id).filter(|v| !v.is_empty() && v.as_str() != e.version()) else { continue };
         let Some(o) = e.value.as_object_mut() else { continue };
         o.insert("version".into(), version.clone().into());
@@ -2078,6 +2152,36 @@ fn keep_branch_versions_off_lane(st: &Style, lane: &LaneId, branch: &std::collec
         w.write_bitmap(&bitmap)?;
         let shown = if kept.len() > 10 { format!("{} and {} more", kept[..10].join(", "), kept.len() - 10) } else { kept.join(", ") };
         note(st, &format!("{} component(s) main moved since the branch forked stay at the branch's versions (the branch doesn't change them): {shown}", kept.len()));
+    }
+    Ok(())
+}
+
+/// The release pull request's mode: each component the branch doesn't change (BranchScope) and the lane doesn't have
+/// goes to main's released version - its head on main, when that isn't a deletion - so what the branch's lane snaps
+/// depends on main's released versions, not on the older ones a lagging bit.lock names.
+fn at_main_released_versions(st: &Style, w: &Workspace, sc: &BranchScope) -> Result<()> {
+    let repo = bit_core::repo::Repository::open(&w.scope_path)?;
+    let mut bitmap = w.bitmap()?;
+    let on_lane: std::collections::HashSet<bit_core::models::ComponentId> = match bitmap.lane_id().and_then(|l| LaneId::parse(&l)) {
+        Some(l) => bit_core::heads::Lane::load(&repo, &l)?.map(|l| l.components.into_keys().collect()).unwrap_or_default(),
+        None => Default::default(),
+    };
+    let mut moved = Vec::new();
+    for e in bitmap.entries.iter_mut().filter(|e| sc.unchanged.contains(&e.id()) && !e.is_new() && !on_lane.contains(&e.id())) {
+        let id = e.id();
+        let Some(model) = bit_core::models::ModelComponent::load(&repo, &id)? else { continue };
+        let Some(head) = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)) else { continue };
+        if model.resolve(e.version()).as_deref() == Some(head.as_str()) || bit_core::import::deleted_state(&repo, &head) != Some(false) {
+            continue;
+        }
+        let Some(o) = e.value.as_object_mut() else { continue };
+        o.insert("version".into(), model.display_version(&head).into());
+        moved.push(format!("{id}@{}", model.display_version(&head)));
+    }
+    if !moved.is_empty() {
+        w.write_bitmap(&bitmap)?;
+        let shown = if moved.len() > 10 { format!("{} and {} more", moved[..10].join(", "), moved.len() - 10) } else { moved.join(", ") };
+        note(st, &format!("{} component(s) the branch doesn't change are at main's released versions: {shown}", moved.len()));
     }
     Ok(())
 }

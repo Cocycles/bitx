@@ -339,7 +339,10 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         }
         // the head is a deletion (made elsewhere - one made here is pending, not checked out): the component leaves
         // the workspace (legacy); one deleted with --update-main stays until it reaches main
-        if opts.to == To::Head && to_hash != from_hash && crate::import::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
+        // (a recovered one - `bitx recover` marked it `removed: false` - stays: checked out at that head, the recovery
+        // still pending, as legacy's isRecovered entry)
+        let recovered = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+        if opts.to == To::Head && to_hash != from_hash && !recovered && crate::import::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
             removals.push((id.clone(), entry.root_dir().to_string()));
             continue;
         }
@@ -369,7 +372,7 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
     if !report.merge_pending.is_empty() {
         return Err(merge_pending_failure(&report.merge_pending));
     }
-    if !opts.patterns.is_empty() && plans.is_empty() && report.skipped.is_empty() && report.up_to_date == 0 {
+    if !opts.patterns.is_empty() && plans.is_empty() && removals.is_empty() && report.skipped.is_empty() && report.up_to_date == 0 {
         bail!("no workspace component matches {}", opts.patterns.join(", "));
     }
     let config_conflicts = if merge_local_config { local_config_conflicts(&repo, &bitmap, &plans, opts) } else { Vec::new() };
@@ -458,6 +461,10 @@ fn local_config_conflicts(repo: &Repository, bitmap: &crate::workspace::bitmap::
             };
             let mut result = merger.merge();
             result.results.retain(|r| local.keys().any(|k| bare_aspect_id(k) == bare_aspect_id(&r.id)));
+            // (a recovery's `removed: false` against the deleted head it recovers: the recovery is the point, kept)
+            if local.get("teambit.component/remove").is_some_and(|r| r["removed"] == false) {
+                result.results.retain(|r| bare_aspect_id(&r.id) != "teambit.component/remove");
+            }
             result.has_conflicts().then_some(result)
         })
         .collect()

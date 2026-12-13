@@ -295,8 +295,8 @@ pub fn settle_released_soft_tags(ws: &Workspace) -> Result<Vec<(ComponentId, Str
 /// and each deleted package whose version records its deletion left out (released: its scope marks it deleted, so
 /// bit.lock has nothing more to track). What a release pull request's merge leaves behind, the lock not committed
 /// back: status, snap, tag and the CI runs then see the released versions, not changes since the previous ones.
-/// Returns the settled (component, version), the deletions left out, and whether a released recovery's marker was
-/// cleared.
+/// Returns the settled (component, version), the deletions left out, and whether a recovery changed (a released
+/// one's marker cleared, one behind its deleted head moved onto it).
 pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::BitMap, repo: &Repository) -> (Vec<(ComponentId, String)>, Vec<ComponentId>, bool) {
     let mut settled = Vec::new();
     // (a new package's too: its first release came through the release pull request - it's exported now, in its
@@ -354,11 +354,21 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         // the scope - is still pending)
         let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { continue };
         let Some(at) = model.resolve(e.version()).filter(|h| repo.has(h)) else { continue };
+        let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
+        // a recovery behind the head that records the deletion (an older recover left it on the last version before
+        // it): it goes onto that head, where a recovery belongs - else every tag fails, the scope having a newer
+        // version than the one it's on - and stays pending
+        // (not one whose release this settle just found: a deletion past it came after the recovery was released)
+        let released_now = settled.iter().any(|(id, _)| *id == e.id());
+        if let Some(h) = head.as_ref().filter(|h| !released_now && **h != at && crate::import::deleted_state(repo, h) == Some(true)) {
+            e.value["version"] = model.display_version(h).into();
+            cleared = true;
+            continue;
+        }
         if crate::import::deleted_state(repo, &at) != Some(false) {
             continue;
         }
-        let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
-        if !head.as_ref().is_some_and(|h| *h == at || crate::import::deleted_state(repo, h) == Some(false)) {
+        if !released_now && !head.as_ref().is_some_and(|h| *h == at || crate::import::deleted_state(repo, h) == Some(false)) {
             continue;
         }
         if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
@@ -425,6 +435,23 @@ thread_local! {
     static DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// `snap --skip-auto-snap`: the dependents aren't snapped along
     static SKIP_AUTO_SNAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A pull request's snap (`ci pr`, the release pull request's mode): the components in `leave_out` - the branch
+/// doesn't change them since it forked from its base - aren't snapped for their own changes (main's, which its
+/// release takes care of), only as dependents of what the branch changes. `keep_dependency_updates`: the branch
+/// changed the workspace's dependencies (a root manifest or lockfile), so one of them whose only change is its
+/// dependencies is still snapped. Returns the report and the components it left out.
+pub fn snap_leaving_out(ws: &Workspace, message: &str, leave_out: &std::collections::HashSet<ComponentId>, keep_dependency_updates: bool) -> Result<(SnapReport, Vec<ComponentId>)> {
+    LEAVE_OUT.with(|l| *l.borrow_mut() = Some((leave_out.clone(), keep_dependency_updates, Vec::new())));
+    let r = make_versions(ws, message, &[], None, None, false);
+    let left = LEAVE_OUT.with(|l| l.borrow_mut().take()).map(|(_, _, left)| left).unwrap_or_default();
+    Ok((r?, left))
+}
+
+thread_local! {
+    /// set by snap_leaving_out for its make_versions call: (left out, keep dependency updates, the ones it did)
+    static LEAVE_OUT: std::cell::RefCell<Option<(std::collections::HashSet<ComponentId>, bool, Vec<ComponentId>)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `snap --skip-auto-snap` (legacy): the snapped components' dependents in the workspace aren't snapped along.
@@ -636,6 +663,19 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             candidates.push(s);
         }
     }
+    // a pull request's components its branch doesn't change: left out (snap_leaving_out) - a deletion or a
+    // recovery is the branch's own, never left out
+    LEAVE_OUT.with(|l| {
+        if let Some((leave, keep_deps, left)) = l.borrow_mut().as_mut() {
+            candidates.retain(|c| {
+                let out = leave.contains(&c.id) && !c.pending_delete && !c.recovered && !(*keep_deps && !c.files_modified());
+                if out {
+                    left.push(c.id.clone());
+                }
+                !out
+            });
+        }
+    });
     // manifest mode, nothing named: a package with no files to version (all of them ignored - a fixture a test
     // generates) isn't one of the repo's to version - skipped, said
     if ws.is_manifest_mode() && only.is_empty() {

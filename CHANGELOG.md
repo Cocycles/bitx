@@ -50,6 +50,25 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
+  scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
+  Without its files in the workspace it writes them back from the scope, as legacy's `bit recover` does. The
+  recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to stay
+  on the version before the deletion, and every later tag on the default branch failed with "current version is
+  older than the latest".
+- A recovery that an older bitx left on the version before its deleted head no longer breaks the default branch's
+  runs: status, tag and CI move it onto the deleted head, and it stays pending until it's released. A recovery whose
+  release is found while a newer deletion is the head is done; it isn't recovered again.
+- `bitx ci run` on a pull request keeps a recovered component at its recovered version, and no longer resets it to
+  the version the branch had before.
+- `bitx checkout head <id>` finds a recovered component whose head is the deletion, and keeps it recovered, instead
+  of "no workspace component matches".
+- Release-PR mode: a pull request behind the default branch no longer snaps main's components on its lane or lists
+  them in its report. This happened when the branch forked before a release pull request merged, or merged main
+  while main had unreleased changes. Its lane gets only what the branch changes since it forked; the other
+  components stay at main's released versions, and are snapped only as dependents of the branch's changes. In
+  manifest mode, a lane whose base moved with new versions in bit.lock is now reset as in a `.bitmap` workspace,
+  rather than getting its stale snaps on top.
 - Release-PR mode: the run on the default branch no longer re-releases a deletion released long ago. It read the
   git history for release commits, found an older release pull request's commit on the release branch, and tagged
   that deletion again; the export failed, and so did every later merge. It no longer reads the history: a pending

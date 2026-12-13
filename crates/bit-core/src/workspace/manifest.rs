@@ -993,6 +993,12 @@ pub(crate) fn read_lock_value(root: &Path) -> Result<Value> {
     super::jsonc::parse(&src.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).context("parsing bit.lock")
 }
 
+/// bit.lock's `components` from its text (a commit's, from git): empty when it doesn't parse.
+pub fn parse_lock_components(src: &str) -> BTreeMap<String, Value> {
+    let v = super::jsonc::parse(&src.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")).unwrap_or(Value::Null);
+    v["components"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+}
+
 pub fn read_lock(root: &Path) -> Result<BTreeMap<String, Value>> {
     let v = read_lock_value(root)?;
     Ok(v["components"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default())
