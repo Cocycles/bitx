@@ -939,7 +939,8 @@ fn bump_previews(sum: &Summary, w: &Workspace, i: &bit_core::impact::Impact) -> 
         if let Some(kw) = &p.keyword {
             asks.insert(id.clone(), bit_core::snap::PreviewAsk::Release(kw.bump.to_string()));
         } else if p.recovered.contains(id) {
-            asks.insert(id.clone(), bit_core::snap::PreviewAsk::Api("patch".into()));
+            // (a recovery re-adds its API: a feature)
+            asks.insert(id.clone(), bit_core::snap::PreviewAsk::Api("minor".into()));
         }
     }
     for id in &p.deleted {

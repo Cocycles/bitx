@@ -105,6 +105,9 @@ pub struct BitMap {
     pub schema: String,
     pub lane: Option<Value>,
     pub entries: Vec<BitMapEntry>,
+    /// manifest mode: released deletions' records bit.lock keeps (path, record) - not components; a recovery puts the
+    /// package back at its path
+    pub released_deletions: Vec<(String, Value)>,
 }
 
 impl BitMap {

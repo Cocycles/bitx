@@ -89,6 +89,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx recover` of a component that isn't in the workspace puts it back where it was. In manifest mode bit.lock now
+  keeps a record of a released deletion (its path, id and the version that recorded the deletion, marked
+  `deleted`) instead of dropping the entry, and recover writes the package there. With no record, the package goes
+  under the package manager's workspace globs (pnpm-workspace.yaml, package.json `workspaces`) rather than
+  `{scope}/{name}`, which those globs don't list: the package then had no main file, and the pull request failed.
+  `--path` still decides. The package.json it writes has the version bit.lock records (the deleted head) and keeps
+  the env (`bit.env`). In pnpm mode its install updates pnpm-lock.yaml; with a pnpm-lock.yaml bitx doesn't keep, it
+  says to run `pnpm install`.
+- Release-PR mode: a pull request recovering a component snaps the recovery on its lane, so the pull request builds
+  what merging releases. It said "a recovery has nothing to snap on a lane" and created none.
+- Release-PR mode: main's recovery, merged into a branch before its release, is no longer reported as the branch's
+  own recovery, nor snapped on the branch's lane; only a recovery the branch's bit.lock changed since its fork is.
+- A recovery re-adds the component's API: the pull request's report shows it as a feature, as `bitx impact` does,
+  and the release bumps it as one (at least a minor; below 1.0 that's a patch). The report said "No public API
+  changes" while the impact report said "feature · minor".
+
 - `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
   scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
   The recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to

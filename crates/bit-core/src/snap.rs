@@ -338,6 +338,15 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         at_version || model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).is_some_and(|h| crate::import::head_is_deleted(repo, &h))
     };
     let dropped: Vec<ComponentId> = bitmap.entries.iter().filter(|e| recorded(e)).map(|e| e.id()).collect();
+    // (bit.lock keeps where it was, and its deletion: a recovery puts it back there)
+    for e in bitmap.entries.iter().filter(|e| dropped.contains(&e.id())) {
+        let model = ModelComponent::load(repo, &e.id()).ok().flatten();
+        let version = model.as_ref().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h)).map(|h| m.display_version(&h))).unwrap_or_else(|| e.version().to_string());
+        let record = crate::workspace::manifest::released_deletion_record(&e.id().to_string(), &version);
+        let dir = e.root_dir().to_string();
+        bitmap.released_deletions.retain(|(p, _)| *p != dir);
+        bitmap.released_deletions.push((dir, record));
+    }
     if !dropped.is_empty() {
         bitmap.entries.retain(|e| !dropped.contains(&e.id()));
     }
@@ -521,7 +530,7 @@ thread_local! {
 /// A pull request's snap (`ci pr`, the release pull request's mode): the components in `leave_out` - the branch
 /// doesn't change them since it forked from its base - aren't snapped for a change of their dependencies or config
 /// alone (main's, which its release takes care of), only as dependents of what the branch changes. One whose files
-/// differ from the version it's on, a new one, a deletion or a recovery is snapped anyway. `keep_dependency_updates`:
+/// differ from the version it's on, a new one or a deletion is snapped anyway. `keep_dependency_updates`:
 /// the branch changed the workspace's dependencies (a root manifest or lockfile): nothing is left out. Returns the
 /// report and the components it left out.
 pub fn snap_leaving_out(ws: &Workspace, message: &str, leave_out: &std::collections::HashSet<ComponentId>, keep_dependency_updates: bool) -> Result<(SnapReport, Vec<ComponentId>)> {
@@ -763,7 +772,8 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
             candidates.retain(|c| {
                 // (whenever unsure, snapped: files that differ from the version it's on - main's released head, or
                 // the lane's - are snapped whatever git says, so no lane keeps files that aren't the branch's)
-                let out = leave.contains(&c.id) && !c.pending_delete && !c.recovered && !c.is_new && !c.files_modified() && !*keep_deps;
+                // (a recovery in `leave` is main's, pending its release: the branch's own changed its bit.lock entry)
+                let out = leave.contains(&c.id) && !c.pending_delete && !c.is_new && !c.files_modified() && !*keep_deps;
                 if out {
                     left.push(c.id.clone());
                 }

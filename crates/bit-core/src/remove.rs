@@ -541,8 +541,12 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
     let name = recorded.get("name").and_then(|n| n.as_str()).map(String::from).or_else(|| dr["data"]["packageName"].as_str().map(String::from)).unwrap_or_else(|| crate::deps::detect::default_package_name(&cid));
     let mut pj = serde_json::Map::new();
     pj.insert("name".into(), name.into());
-    if crate::semver::Semver::parse(&version).is_some() {
-        pj.insert("version".into(), version.clone().into());
+    // the version bit.lock records for it: the head that recorded its deletion (the recovery sits there), else the
+    // version its files come from
+    let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h)).filter(|h| crate::import::head_is_deleted(&repo, h)).map(|h| model.display_version(&h));
+    let recorded_version = head.filter(|v| crate::semver::Semver::parse(v).is_some()).unwrap_or_else(|| version.clone());
+    if crate::semver::Semver::parse(&recorded_version).is_some() {
+        pj.insert("version".into(), recorded_version.into());
     }
     if pkg["config"]["avoidPublishToNPM"] == true {
         pj.insert("private".into(), true.into());
@@ -579,6 +583,10 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
     if out_dir || !recorded_dist.is_empty() {
         let which = if recorded_dist.is_empty() { "its path fields".to_string() } else { recorded_dist.join(", ") };
         notes.push(format!("{which} as the env's build layout records them (dist/...) - its own build (tsconfig outDir) may put them elsewhere"));
+    }
+    // its env, as its package.json named it (`bit.env`; the version pinned in workspace.jsonc)
+    if let Some(env) = ext("teambit.envs/envs")["config"]["env"].as_str().filter(|e| !e.is_empty()) {
+        pj.insert("bit".into(), json!({ "env": env.split('@').next().unwrap_or(env) }));
     }
     let mut resolved_only = Vec::new();
     // the ranges its package.json declared: the dependency policy the Version records (`source: config`)
@@ -622,6 +630,21 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
         missing.push(format!("the version ranges of {} (their resolved versions written)", resolved_only.join(", ")));
     }
     Ok(missing)
+}
+
+/// Manifest mode: where `recover` writes back a component that isn't in the workspace (without `--path`): the path
+/// bit.lock's record of its released deletion keeps, else `<dir>/<name>` under the first `dir/*` glob the
+/// package manager's workspace declares (pnpm-workspace.yaml, package.json workspaces) - when free. None: the
+/// workspace's defaultDirectory.
+pub fn recover_dir(ws: &Workspace, id: &str) -> Option<String> {
+    if !ws.is_manifest_mode() {
+        return None;
+    }
+    let cid = ComponentId::parse_scoped(id).0;
+    let recorded = ws.bitmap().ok()?.released_deletions.iter().find(|(_, r)| r["id"].as_str().is_some_and(|i| ComponentId::parse_scoped(i).0 == cid)).map(|(p, _)| p.clone());
+    let leaf = cid.name.rsplit('/').next().unwrap_or(&cid.name).to_string();
+    let globbed = || crate::workspace::manifest::new_component_dir(&ws.root, ws.config().ok().flatten().as_ref(), &leaf);
+    recorded.filter(|d| check_recover_path(ws, d).is_ok()).or_else(|| globbed().filter(|d| check_recover_path(ws, d).is_ok()))
 }
 
 /// A source file (TypeScript, JSX): not what a package.json's `main` names.

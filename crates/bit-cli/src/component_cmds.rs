@@ -500,8 +500,11 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
                 Some(v) => format!("{id}@{v}"),
                 None => id.clone(),
             };
-            // (with --path, nothing in the workspace is written over: the directory was checked free)
-            crate::remote_cmds::import_with(vec![at], path.clone(), false, true, false, true, path.is_none())?;
+            // where: --path, else (manifest mode) where bit.lock recorded it before its deletion, else under the
+            // workspace's package globs - the default directory otherwise. Nothing in the workspace is written over:
+            // the directory is free
+            let place = path.clone().or_else(|| bit_core::remove::recover_dir(&ws, id));
+            crate::remote_cmds::import_with(vec![at], place.clone(), false, true, false, true, place.is_none())?;
             let ws = workspace()?;
             let dir = ws.bitmap()?.entries.iter().find(|e| e.id() == bit_core::models::ComponentId::parse_scoped(id).0).map(|e| e.root_dir().to_string());
             if let Some(dir) = dir {
@@ -530,6 +533,28 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
         if !skip_install {
             println!();
             crate::remote_cmds::install(false, false, false, false, false, false)?;
+        }
+        // a pnpm-lock.yaml bitx doesn't keep (not pnpm mode) that doesn't list the package: pnpm's frozen installs fail
+        // until it does - said (in pnpm mode the install above updated it)
+        let ws = workspace()?;
+        if let Ok(lock) = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")) {
+            let missing: Vec<&str> = written.iter().map(|(_, d, _)| d.as_str()).filter(|d| !lock.contains(&format!("\n  {d}:"))).collect();
+            if !missing.is_empty() {
+                println!(" {} pnpm-lock.yaml doesn't list {} yet: run {} to add it (bitx updates it only with \"lockfile\": \"pnpm\" in workspace.jsonc)", st.yellow("⚠"), missing.join(", "), if skip_install { bit_core::cmds!("{BIT} install").to_string() } else { "pnpm install".to_string() });
+            }
+        }
+    }
+    // recovered in place (its files there already) with a pnpm-lock.yaml: installed, so the lockfile lists it again
+    // as install keeps it (pnpm mode; otherwise install says the lockfile isn't bitx's)
+    if r.to_import.is_empty() && (!r.undeleted.is_empty() || !r.restored.is_empty()) && !skip_install && workspace()?.root.join("pnpm-lock.yaml").is_file() {
+        println!();
+        crate::remote_cmds::install(false, false, false, false, false, false)?;
+        let ws = workspace()?;
+        let lock = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")).unwrap_or_default();
+        let bitmap = ws.bitmap()?;
+        let missing: Vec<String> = r.undeleted.iter().chain(r.restored.iter()).filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string())).filter(|d| !lock.contains(&format!("\n  {d}:"))).collect();
+        if !missing.is_empty() {
+            println!(" {} pnpm-lock.yaml doesn't list {} yet: run pnpm install to add it (bitx updates it only with \"lockfile\": \"pnpm\" in workspace.jsonc)", st.yellow("⚠"), missing.join(", "));
         }
     }
     if !r.restored.is_empty() || !r.undeleted.is_empty() {

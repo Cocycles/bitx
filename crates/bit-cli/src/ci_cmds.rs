@@ -279,8 +279,8 @@ impl BranchScope {
             .entries
             .iter()
             .filter(|e| !e.root_dir().is_empty() && e.root_dir() != ".")
-            // (a deletion or a recovery is the branch's)
-            .filter(|e| e.config().and_then(|c| c.get("teambit.component/remove")).is_none())
+            // (a deletion or a recovery is the branch's when its bit.lock entry changed since the base: compared below -
+            // main's pending recovery merged into the branch isn't)
             .filter(|e| !paths.iter().any(|p| under(p, e.root_dir())))
             .filter(|e| before.contains_key(e.root_dir()) && before.get(e.root_dir()) == now.get(e.root_dir()))
             .map(|e| e.id())
@@ -489,15 +489,16 @@ impl Summary {
                             // no API change to report, and a deleted one is reported as its deletion
                             if let Some(p) = &self.merge_preview {
                                 impact.api_changes.retain(|id, _| p.changed.contains(id));
-                                // a component recovered after its deletion on the remote: its files aren't in the
-                                // base, so everything reads as added - the release compares it with its last version
+                                // a component recovered after its deletion on the remote re-adds its API: its files
+                                // aren't in the base, so everything reads as added - a feature, as `bitx impact` says
+                                // and the release bumps it (at least a minor). A breaking change since its last version
+                                // is what's reported instead, as the release bumps that
                                 if !p.recovered.is_empty() {
                                     let since_last = bit_core::api::changed_components(ws, true);
                                     for id in &p.recovered {
-                                        match since_last.iter().find(|(c, _)| c.to_string() == *id) {
-                                            Some((_, c)) => impact.api_changes.insert(id.clone(), c.clone()),
-                                            None => impact.api_changes.remove(id),
-                                        };
+                                        if let Some((_, c)) = since_last.iter().find(|(c, _)| c.to_string() == *id).filter(|(_, c)| bit_core::api::bump(c) == "major") {
+                                            impact.api_changes.insert(id.clone(), c.clone());
+                                        }
                                     }
                                 }
                             }
@@ -1621,6 +1622,12 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
                         bit_core::import::deleted_state(repo, &head) == Some(false) && bit_core::snap::files_match_version(&w.root, e.root_dir(), repo, &head)
                     };
                     preview.changed.retain(|id| !sc.unchanged.iter().any(|u| u.to_string() == *id && at_released(u)));
+                }
+                // a recovery the branch didn't make (main's, pending its release, merged in) isn't the branch's
+                if let Some(sc) = sum.branch_scope.as_ref() {
+                    let mains: Vec<String> = preview.recovered.iter().filter(|id| sc.unchanged.iter().any(|u| u.to_string() == **id)).cloned().collect();
+                    preview.recovered.retain(|id| !mains.contains(id));
+                    preview.changed.retain(|id| !mains.contains(id));
                 }
                 sum.merge_preview = Some(preview);
             }

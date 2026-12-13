@@ -999,9 +999,26 @@ pub fn parse_lock_components(src: &str) -> BTreeMap<String, Value> {
     v["components"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
 }
 
+/// bit.lock's tracked components: (path, entry), released deletions' records (`deleted`) left out.
 pub fn read_lock(root: &Path) -> Result<BTreeMap<String, Value>> {
     let v = read_lock_value(root)?;
-    Ok(v["components"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default())
+    Ok(v["components"].as_object().map(|o| o.iter().filter(|(_, v)| !is_released_deletion(v)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default())
+}
+
+/// A released deletion's record in bit.lock: its path, id and the version that recorded the deletion - kept so a
+/// recovery puts the package back where it was. Not a tracked component.
+pub fn is_released_deletion(entry: &Value) -> bool {
+    entry["deleted"] == true
+}
+
+/// A released deletion's record for bit.lock (see [`is_released_deletion`]).
+pub fn released_deletion_record(id: &str, version: &str) -> Value {
+    json!({ "id": id, "version": version, "deleted": true, "config": { "teambit.component/remove": { "removed": true } } })
+}
+
+/// bit.lock's released deletions' records: (path, entry).
+fn read_released_deletions(root: &Path) -> Vec<(String, Value)> {
+    read_lock_value(root).ok().and_then(|v| v["components"].as_object().map(|o| o.iter().filter(|(_, v)| is_released_deletion(v)).map(|(k, v)| (k.clone(), v.clone())).collect())).unwrap_or_default()
 }
 
 /// The `packages` section (Null when there is none). In pnpm mode (workspace.jsonc `"installer": "pnpm"`) the
@@ -1293,8 +1310,8 @@ fn recovered_config() -> Value {
 }
 
 /// Of the tracked packages in the workspace (not `absent`), those whose version records their deletion. Only on a lane:
-/// there a package's version is the lane's head, which a snap of its deletion moved (bit.lock has main's). On main a
-/// tag of a deletion takes the package out of bit.lock, so no entry is on one.
+/// there a package's version is the lane's head, which a snap of its deletion moved (bit.lock has main's), or - one the
+/// lane doesn't have - main's, a recovery of a deletion released there. On main a recovery keeps its marker in bit.lock.
 fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<String>) -> HashSet<String> {
     let mut out = HashSet::new();
     let Some(lane) = read_state(scope_path).ok().and_then(|s| {
@@ -1311,7 +1328,13 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
         }
         let Some(id) = l["id"].as_str() else { continue };
         let cid = crate::models::ComponentId::parse_scoped(id).0;
-        if lane.head_of(&cid).is_some_and(|h| crate::import::head_is_deleted(&repo, h)) {
+        // (the lane's head; a package the lane doesn't have is on main's version - bit.lock's: a recovery of a
+        // deletion released on main, which the lane snaps)
+        let at = lane.head_of(&cid).cloned().or_else(|| {
+            let v = l["version"].as_str().filter(|v| !v.is_empty())?;
+            crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
+        });
+        if at.is_some_and(|h| crate::import::head_is_deleted(&repo, &h)) {
             out.insert(path.clone());
         }
     }
@@ -1462,7 +1485,10 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         }
     }
     let lane = read_state(scope_path)?["lane"].clone();
-    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries: entries.into_values().collect() })
+    let entries: Vec<BitMapEntry> = entries.into_values().collect();
+    // released deletions' records whose path no package took again
+    let released_deletions = read_released_deletions(root).into_iter().filter(|(p, _)| !lock.contains_key(p) && !entries.iter().any(|e| e.root_dir() == p)).collect();
+    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries, released_deletions })
 }
 
 /// The files that persist a `BitMap` in manifest mode: `bit.lock` and the local lane state.
@@ -1553,6 +1579,19 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                 components.insert(p.clone(), l.clone());
             }
         }
+        components.sort_keys();
+    }
+    // a released deletion's record (its path and id, `deleted`): kept while its directory stays gone and no package
+    // took the path - where a recovery puts it back
+    let ids: HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
+    let mut kept_deletion = false;
+    for (p, l) in &bitmap.released_deletions {
+        if !components.contains_key(p.as_str()) && !root.join(p).is_dir() && !l["id"].as_str().is_some_and(|id| ids.contains(id)) {
+            components.insert(p.clone(), l.clone());
+            kept_deletion = true;
+        }
+    }
+    if kept_deletion {
         components.sort_keys();
     }
     // the packages section is install's: kept as is
