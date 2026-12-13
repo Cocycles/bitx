@@ -316,7 +316,9 @@ fn locks(root: Option<&Path>) -> String {
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Some(root) = root {
         paths.push(root.join("node_modules").join(".bitx-install.lock"));
-        for scope in [root.join(".bit"), root.join(".git").join("bit")] {
+        let mut scopes = vec![root.join(".bit"), crate::workspace::scope_path_for(root)];
+        scopes.dedup();
+        for scope in scopes {
             for f in [".bitx-background.lock", ".bitx-api-refresh.lock", ".bitx-export.lock", ".bitx-journal.lock"] {
                 paths.push(scope.join(f));
             }

@@ -89,6 +89,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Ripple CI read bit.cloud refuses now says how to fix it, in the pull request's comment, its check run and the
+  job's warning: "the token can't read Ripple CI for <owner>: set BIT_CLOUD_TOKEN to a token with Ripple access".
+  The reason is no longer double-parenthesised, and the old "the build itself isn't affected" is gone.
+- Rerunning a release run (`GITHUB_RUN_ATTEMPT` above 1) with `--wait` that has nothing new to export checks the
+  scope's latest release build on Ripple CI again. A rerun of a run that failed on the Ripple CI read now fails the
+  same way. It used to pass, since it exported nothing and so read nothing.
+- The errors extracted from a Ripple CI build log (`bitx ripple errors`, and the `--wait` report) keep only the
+  error lines and their context. The build pipeline's success and progress lines (`✔ … Succeeded`,
+  `- (3/12) [Tester: …]`, `⚠ … skipped`) are dropped.
+- A failed workspace verification lists its issues, one component a line (capped at 20), in the run's error and so
+  in the pull request's comment. It used to say only "Workspace status verification failed".
+- `impact --repo` says "files use the package" when one package changed, not "the packages".
+- A merge whose source branch never got a lane says so ("its lane … was never created, or the branch's deletion
+  archived it already"), instead of saying the lane is archived.
+- In a `git worktree` checkout (whose `.git` is a file), the local scope now lives in the worktree's git directory
+  (`git rev-parse --git-dir`), as a clone's lives in `.git`. Commands no longer leave an untracked `.bit/` in the
+  worktree. An existing `.bit` is still used, and `git worktree remove` removes the scope with the worktree.
 - `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
   scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
   The recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to

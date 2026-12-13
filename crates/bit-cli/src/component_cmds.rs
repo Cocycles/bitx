@@ -1537,7 +1537,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
-        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} the packages safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" })) } else { String::new() };
+        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
         section(&c.kind, String::new(), c.target.clone());
         println!("   {verdict}{safe}");
         if let Some(e) = &c.error {

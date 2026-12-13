@@ -518,11 +518,22 @@ fn a_release_whose_ripple_job_the_token_cant_read_warns_and_with_wait_fails() {
     let denied = RippleJob { denied: true, ..RippleJob::default() };
     let (_h, r, _) = release(denied.clone(), &["ci", "run", "--skip-install", "--no-verify"]);
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI jobs for acme: access denied"), "{}", r.out);
+    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI for acme: set BIT_CLOUD_TOKEN to a token with Ripple access"), "{}", r.out);
     let args: Vec<&str> = ["ci", "run", "--skip-install", "--no-verify"].into_iter().chain(WAIT).collect();
-    let (_h, r, _) = release(denied, &args);
+    let (h, r, _, cloud) = release_with(stored_with_job(), denied, &args);
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for acme: access denied"), "{}", r.out);
+    let refused = "--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI for acme: set BIT_CLOUD_TOKEN to a token with Ripple access";
+    assert!(r.out.contains(refused), "{}", r.out);
+    // rerunning the job: nothing new to export, and Ripple CI is read again - the rerun fails the same way
+    let mut env = github_push(&h, "main");
+    env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
+    env.push(("BIT_CONFIG_SYMPHONY_URL".into(), cloud.url.clone()));
+    env.push(("GITHUB_RUN_ATTEMPT".into(), "2".into()));
+    let exports = cloud.reqs().iter().filter(|q| q.path.starts_with("/exporter/api/put")).count();
+    let r = ci(&h, &args, &refs(&env));
+    assert_eq!(cloud.reqs().iter().filter(|q| q.path.starts_with("/exporter/api/put")).count(), exports, "the rerun exported:\n{}", r.out);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains(refused), "{}", r.out);
 }
 
 // ---------------------------------------------------------------- an export bit.cloud queues behind another

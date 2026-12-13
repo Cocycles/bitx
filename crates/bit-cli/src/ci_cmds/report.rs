@@ -600,18 +600,18 @@ fn supersede(j: &mut Job, lane: &str) {
 }
 
 /// Why Ripple CI couldn't be read, for the pull request: bit.cloud refusing the token is said plainly, naming the
-/// owner whose jobs it can't read ([`DENIED`]); anything else is the error's first line.
+/// owner whose jobs it can't read, with the fix ([`DENIED`]); anything else is the error's first line.
 fn ripple_unreadable_reason(e: &str, owner: &str) -> String {
     let l = e.to_ascii_lowercase();
     if l.contains("access denied") || l.contains("unauthorized") || l.contains("forbidden") {
-        format!("the token can't read Ripple CI jobs for {owner}{DENIED} (the build itself isn't affected: see it on bit.cloud)")
+        format!("the token can't read Ripple CI for {owner}{DENIED}")
     } else {
         e.to_string()
     }
 }
 
-/// How a refused Ripple CI read ends its reason.
-const DENIED: &str = ": access denied";
+/// How a refused Ripple CI read ends its reason: the fix.
+const DENIED: &str = ": set BIT_CLOUD_TOKEN to a token with Ripple access";
 
 /// Whether bit.cloud refused the token reading the job.
 fn is_denied(j: &Job) -> bool {
@@ -625,7 +625,7 @@ fn owner_of(lane_or_scope: &str) -> String {
 
 /// Why `--wait` fails when bit.cloud refuses the token reading Ripple CI.
 fn denied_for_wait(owner: &str) -> String {
-    format!("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for {owner}{DENIED}. Set the BIT_CLOUD_TOKEN environment variable to a bit.cloud access token that can read {owner}'s Ripple CI jobs. Without --wait the run warns instead")
+    format!("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI for {owner}{DENIED}. Without --wait the run warns instead")
 }
 
 /// A warning annotation (and its line in the log): the job couldn't be read.
@@ -645,28 +645,38 @@ const RELEASE_PEEK: Duration = Duration::from_secs(20);
 /// failed build, or one that can't be read, is a warning (annotation and summary, with the job's link and errors),
 /// never the run's failure. With `--wait` the job is waited for, and a failed build fails the run - after the
 /// commit-back, so the repository is never behind the scope. Nothing exported, or bit.cloud naming no job: nothing
-/// to check.
+/// to check - except a rerun with `--wait` (its first attempt exported, this one has nothing to): the scope's latest
+/// release build is checked again, so a rerun fails as the first attempt did instead of hiding it.
 pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: &ReportOptions) -> Result<()> {
-    if r.is_err() || opts.dry_run || sum.pull.is_some() || sum.lane.as_deref() != Some("main") || sum.exported.is_empty() {
+    if r.is_err() || opts.dry_run || sum.pull.is_some() || sum.lane.as_deref() != Some("main") {
         return r;
     }
-    if let Some(why) = nothing_to_build(sum) {
-        note(st, why);
+    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun()).then(|| ws().ok().and_then(|w| w.default_scope().ok().flatten()).map(|s| s.to_string())).flatten();
+    if sum.exported.is_empty() && rerun_scope.is_none() {
         return r;
     }
-    // (an export bit.cloud didn't answer - another remote - names no job: no Ripple CI build to look for)
-    if sum.ripple_jobs.is_empty() {
-        return r;
+    if rerun_scope.is_none() {
+        if let Some(why) = nothing_to_build(sum) {
+            note(st, why);
+            return r;
+        }
+        // (an export bit.cloud didn't answer - another remote - names no job: no Ripple CI build to look for)
+        if sum.ripple_jobs.is_empty() {
+            return r;
+        }
     }
     sum.phase("ripple ci");
     section(st, "🌊 Ripple CI");
     let started = Instant::now();
     let budget = if opts.wait { opts.timeout } else { RELEASE_PEEK };
-    let owner = owner_of(sum.exported.first().map(|(s, _)| s.as_str()).unwrap_or_default());
+    let owner = owner_of(rerun_scope.as_deref().or(sum.exported.first().map(|(s, _)| s.as_str())).unwrap_or_default());
     let client = ripple::Client::new().map(|c| c.with_deadline(started + budget)).map_err(|e| format!("{e:#}"));
     let no_login = client.as_ref().is_ok_and(|c| !c.logged_in());
     let mut job = match &client {
-        Ok(c) if c.logged_in() => find_release_job(st, c, sum, opts, started, &owner),
+        Ok(c) if c.logged_in() => match &rerun_scope {
+            Some(scope) => find_rerun_job(st, c, scope, &owner),
+            None => find_release_job(st, c, sum, opts, started, &owner),
+        },
         Ok(_) => Job::none(BuildState::Unknown, "not logged in to bit.cloud"),
         Err(why) => Job::none(BuildState::Unknown, why.clone()),
     };
@@ -736,6 +746,35 @@ fn find_release_job(st: &Style, client: &ripple::Client, sum: &Summary, opts: &R
                 println!(" {} couldn't read the Ripple CI job: {e:#}", st.yellow("⚠"));
                 return Job::none(BuildState::Unknown, ripple_unreadable_reason(&format!("{e:#}"), owner));
             }
+        }
+    }
+}
+
+/// Whether this run is a rerun of an earlier one (GitHub Actions' `GITHUB_RUN_ATTEMPT` above 1).
+fn is_rerun() -> bool {
+    std::env::var("GITHUB_RUN_ATTEMPT").ok().and_then(|a| a.trim().parse::<u32>().ok()).is_some_and(|n| n > 1)
+}
+
+/// A rerun's release build: the scope's latest Ripple CI job on main (no simulation, no lane's). None found: nothing
+/// to check.
+fn find_rerun_job(st: &Style, client: &ripple::Client, scope: &str, owner: &str) -> Job {
+    note(st, "a rerun with nothing new to export: checking the release's Ripple CI build again");
+    let filters = ripple::JobFilters { scopes: Some(vec![scope.to_string()]), ..Default::default() };
+    match client.list_jobs(&filters, 20, None) {
+        Ok(jobs) => {
+            let on_main = |j: &ripple::RippleJob| !j.simulation.unwrap_or(false) && j.lane_id.as_deref().is_none_or(|l| l.is_empty() || l == "main" || l.ends_with("/main"));
+            let Some(job) = jobs.into_iter().find(on_main) else { return Job::none(BuildState::NoJob, format!("Ripple CI shows no release build of {scope}")) };
+            let job = client.get_job(job.id()).ok().flatten().unwrap_or(job);
+            let mut j = Job::found(client, job);
+            println!(" {} Ripple CI job {}  {}", st.cyan("◆"), j.slug(), st.dim(j.url.as_deref().unwrap_or("")));
+            if j.state != BuildState::Running {
+                read_results(client, &mut j);
+            }
+            j
+        }
+        Err(e) => {
+            println!(" {} couldn't read the Ripple CI job: {e:#}", st.yellow("⚠"));
+            Job::none(BuildState::Unknown, ripple_unreadable_reason(&format!("{e:#}"), owner))
         }
     }
 }

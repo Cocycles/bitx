@@ -1118,14 +1118,32 @@ pub fn ci_graph_nodes(job: &RippleJob) -> Vec<CiGraphNode> {
     out
 }
 
-/// The error section of a build log: from the earliest line with an error marker to the end, else the last 30
-/// lines. The named-Error marker is case-sensitive and needs a word start, so a serialized `isUserError: true`
-/// at the end of a log doesn't cut off the real error above it.
+/// The error section of a build log: from the earliest line with an error marker to the end, without the build
+/// pipeline's success and progress lines in it (`✔ … Succeeded`, `- (3/12) [Tester: …]`, `⚠ … skipped`), else the
+/// last 30 lines. The named-Error marker is case-sensitive and needs a word start, so a serialized `isUserError:
+/// true` at the end of a log doesn't cut off the real error above it.
 pub fn extract_errors_from_log(messages: &[String]) -> Vec<String> {
     if let Some(start) = messages.iter().position(|m| has_error_marker(&strip_ansi(m))) {
-        return messages[start..].to_vec();
+        return messages[start..].iter().filter(|m| !is_progress_line(&strip_ansi(m))).cloned().collect();
     }
     messages[messages.len().saturating_sub(30)..].to_vec()
+}
+
+/// A build pipeline line that reports success or progress, not an error: `✔ …`, `- (3/12) [Task]`, `⚠ … skipped`,
+/// `… Succeeded`. A line with an error marker is never one.
+fn is_progress_line(line: &str) -> bool {
+    let t = line.trim();
+    if has_error_marker(t) {
+        return false;
+    }
+    let step = |s: &str| {
+        let s = s.trim_start();
+        let Some(rest) = s.strip_prefix('(') else { return false };
+        let Some((n, rest)) = rest.split_once(')') else { return false };
+        n.split_once('/').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())) && rest.trim_start().starts_with('[')
+    };
+    let lower = t.to_ascii_lowercase();
+    t.starts_with('✔') || t.starts_with('✓') || t.strip_prefix('-').is_some_and(step) || step(t) || (t.starts_with('⚠') && lower.contains("skipped")) || lower.ends_with("succeeded") || lower.ends_with("succeeded.")
 }
 
 fn has_error_marker(line: &str) -> bool {
@@ -1762,6 +1780,26 @@ mod tests {
         assert!(!has_error_marker("Errors: none"));
         let long: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
         assert_eq!(extract_errors_from_log(&long).len(), 30);
+    }
+
+    #[test]
+    fn error_extraction_drops_success_and_progress_lines() {
+        let log = lines(&[
+            "installing",
+            "a.ts(1,1): error TS5097: An import path can only end with a '.ts' extension",
+            "\x1b[32m✔\x1b[39m compile typescript components. Succeeded",
+            "  - (3/12) [Tester: test] running",
+            "(4/12) [Linter: lint]",
+            "⚠ (5/12) [Preview: preview] skipped",
+            "The following errors were found while running the build pipeline",
+            "Failed task 1: \"compiler:TypescriptCompile\" of env \"acme.envs/node\"",
+            "component: s/a",
+            "    a.ts(1,1): error TS5097: An import path can only end with a '.ts' extension",
+        ]);
+        let out = extract_errors_from_log(&log);
+        assert_eq!(out, vec![log[1].clone(), log[6].clone(), log[7].clone(), log[8].clone(), log[9].clone()]);
+        assert!(!is_progress_line("- (2/3) [Compile] failed: Error: boom"));
+        assert!(!is_progress_line("- an item"));
     }
 
     #[test]

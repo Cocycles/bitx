@@ -1296,6 +1296,31 @@ pub(crate) fn missing_bitmap_objects() -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// At most this many components' issues in a failed verification's error (the pull request's comment shows it).
+const MAX_VERIFY_ISSUES: usize = 20;
+
+/// What fails a verification, one component a line (`acme.shop/cart: main file removed`), at most
+/// [`MAX_VERIFY_ISSUES`] then how many more: its snap/tag blockers (`strict`: its warnings too). Empty: it passes.
+fn verify_issues(report: &bit_core::status::StatusReport, strict: bool) -> Vec<String> {
+    let mut lines: Vec<String> = report
+        .components
+        .iter()
+        .filter_map(|s| {
+            let mut what: Vec<String> = s.issue_list().iter().map(|(t, d)| if d.is_empty() { crate::pretty::issue_name(t).to_string() } else { format!("{}: {}", crate::pretty::issue_name(t), d.join(", ")) }).collect();
+            if strict {
+                what.extend(s.warnings.iter().map(|w| crate::pretty::issue_name(w).to_string()));
+            }
+            (!what.is_empty()).then(|| format!("{}: {}", s.id, what.join(" · ")))
+        })
+        .collect();
+    if lines.len() > MAX_VERIFY_ISSUES {
+        let more = lines.len() - MAX_VERIFY_ISSUES;
+        lines.truncate(MAX_VERIFY_ISSUES);
+        lines.push(format!("… and {more} more component{}", if more == 1 { "" } else { "s" }));
+    }
+    lines
+}
+
 /// The workspace status, printed; an error when it has snap/tag blockers (`strict`: any issue or warning). In a
 /// `bitx ci run`, the dependencies are installed first (once).
 fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusReport> {
@@ -1327,9 +1352,9 @@ fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusRep
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let opts = crate::pretty::Options { verbose: false, all: false, warnings: strict };
     print!("{}", crate::pretty::render(&report, &name, started.elapsed(), &opts, st));
-    let fail = report.components.iter().any(|s| !s.issue_list().is_empty() || (strict && !s.warnings.is_empty()));
-    if fail {
-        bail!("Workspace status verification failed");
+    let issues = verify_issues(&report, strict);
+    if !issues.is_empty() {
+        bail!("Workspace status verification failed\n{}", issues.join("\n"));
     }
     println!(" {} {}", st.green("✓"), "workspace status is correct");
     Ok(report)
@@ -3383,8 +3408,11 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
             Some(b) if ws().ok().and_then(|w| release::branch(&w, "").ok()).as_deref() == Some(b.as_str()) => None,
             Some(b) => {
                 let id = branch_lane(st, &b);
-                if let Some(id) = &id {
-                    note(st, &format!("source branch {b}: its lane {id} is archived (unless the branch's deletion did it already)"));
+                // (a branch that changed no component never got a lane; one whose deletion ran first lost it already)
+                match &id {
+                    Some(id) if matches!(remote_has_lane(id), Ok(false)) => note(st, &format!("source branch {b}: its lane {id} was never created, or the branch's deletion archived it already")),
+                    Some(id) => note(st, &format!("source branch {b}: its lane {id} is archived")),
+                    None => {}
                 }
                 id
             }

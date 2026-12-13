@@ -893,8 +893,25 @@ fn a_merge_whose_lane_the_branch_deletion_archived_first_says_nothing_of_it() {
     assert!(r.out.contains("tagged 1 component"), "{}", r.out);
     assert!(!r.out.contains("nothing to archive") && !r.out.contains("attempting to archive"), "{}", r.out);
     assert!(!r.out.contains("error archiving") && !r.out.contains("✖"), "{}", r.out);
-    // the source branch's lane note says what becomes of it
-    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart is archived (unless the branch's deletion did it already)"), "{}", r.out);
+    // the source branch's lane note says what became of it
+    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart was never created, or the branch's deletion archived it already"), "{}", r.out);
+    assert!(!r.out.contains("is archived"), "{}", r.out);
+}
+
+/// A merged branch that never got a lane (no CI run snapped it): the cleanup doesn't say its lane is archived.
+#[test]
+fn a_merge_of_a_branch_that_never_got_a_lane_says_so() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #7 from acme/fix/cart"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let gh = github(json!([{ "number": 7, "merged_at": "2026-11-01T00:00:00Z", "head": { "ref": "fix/cart" }, "base": { "ref": "main" } }]));
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "--no-verify", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart was never created"), "{}", r.out);
+    assert!(!r.out.contains("is archived"), "{}", r.out);
 }
 
 #[test]
@@ -1946,10 +1963,11 @@ fn a_ripple_ci_status_bitx_cant_read_says_why_and_links_the_builds() {
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("➖ Ripple CI not checked") && !body.contains("unknown"), "{body}");
     assert!(body.contains("[builds on bit.cloud](") && body.contains("/~lane/fix-cart/~ripple-ci)"), "{body}");
-    assert!(body.contains("the token can't read Ripple CI jobs for ci-scope: access denied"), "{body}");
+    assert!(body.contains("(the token can't read Ripple CI for ci-scope: set BIT\\_CLOUD\\_TOKEN to a token with Ripple access)"), "{body}");
+    assert!(!body.contains("((") && !body.contains("))") && !body.contains("isn't affected"), "{body}");
     assert!(body.contains("**Lane** `ci-scope/fix-cart` created"), "{body}");
     // the job's log says it, as a warning annotation: the check stays neutral, the run passes
-    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI jobs for ci-scope: access denied"), "{}", r.out);
+    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI for ci-scope: set BIT_CLOUD_TOKEN to a token with Ripple access"), "{}", r.out);
     assert_eq!(gh.checks()[0]["conclusion"], "neutral");
     // nothing new to export: no new build is expected
     let r = run("synchronize");
@@ -1967,9 +1985,26 @@ fn wait_fails_when_the_token_cant_read_ripple_ci() {
     let gh = GitHubApi::start();
     let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for ci-scope: access denied"), "{}", r.out);
+    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI for ci-scope: set BIT_CLOUD_TOKEN to a token with Ripple access"), "{}", r.out);
     // the pull request got its report first
     assert!(gh.comments()[0]["body"].as_str().unwrap().contains("Ripple CI not checked"), "{:?}", gh.comments());
+}
+
+/// A failed verification's pull request comment lists the issues that failed it, not only that it failed.
+#[test]
+fn a_failed_verification_lists_its_issues_in_the_pull_request() {
+    let h = on_branch();
+    let mut s = h.read("comp1/index.js");
+    s.push_str("\nrequire('definitely-not-installed-pkg-xyz');\n");
+    h.write("comp1/index.js", &s);
+    git(&h, &["commit", "-q", "-am", "use a missing package"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--plain", &[]);
+    assert!(!r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("Workspace status verification failed"), "{body}");
+    assert!(body.contains("comp1: missing packages") && body.contains("definitely-not-installed-pkg-xyz"), "{body}");
 }
 
 #[test]
