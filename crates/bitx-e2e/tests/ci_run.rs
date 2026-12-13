@@ -3758,10 +3758,50 @@ fn another_package_in_a_tracked_directory(pending_deletion: bool) {
     assert!(ids("newComponents").iter().any(|i| i.ends_with("zed")), "zed is new: {st}");
     assert!(!ids("modifiedComponents").iter().any(|i| i.ends_with("/b")), "b isn't modified by zed's files: {st}");
     assert_eq!(lock_entry(&h.read("bit.lock"), "packages/b"), before, "bit.lock's entry stays as it was");
+    // a tag leaves zed out, says why - never tags its code as b
     let r = h.run("tag -m release");
-    assert!(!r.ok && r.out.contains(&format!("bit.lock tracks {R}/b there")) && !r.out.contains(&format!("{R}/b@")), "{}", r.out);
+    assert!(r.out.contains(&format!("bit.lock tracks {R}/b there")) && r.out.contains("left out") && !r.out.contains(&format!("{R}/b@")) && !r.out.contains(&format!("◆ {R}/b ")), "{}", r.out);
     assert!(h.read("packages/b/index.ts").contains("zed"), "zed's files stay");
     assert_eq!(lock_entry(&h.read("bit.lock"), "packages/b"), before);
+    // a fresh clone (the version's objects not here): a tag never releases zed as b either
+    fresh_scope(&h);
+    let r = h.run("tag -m release");
+    assert!(!r.out.contains(&format!("{R}/b@")) && !r.out.contains(&format!("◆ {R}/b ")), "{}", r.out);
+}
+
+/// The release pull request's lag: main's committed bit.lock still has a released deletion's entry (its soft tag the
+/// deletion), and a new package is merged at its path: the deletion is done, the package is new - main's runs go on.
+#[test]
+fn a_new_package_at_a_released_deletions_path_is_released_as_itself() {
+    let (h, cloud, gh, _, _) = released_deletion_of_b(false);
+    h.write("packages/b/package.json", "{\n  \"name\": \"zed\",\n  \"version\": \"1.0.0\",\n  \"main\": \"index.ts\"\n}\n");
+    h.write("packages/b/index.ts", "export const zed = 1;\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "feat: zed"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    fresh_scope(&h);
+    let out = release_run(&h, &cloud, &gh, "zed's merge");
+    assert!(!out.contains(&format!("◆ {R}/b")) && !out.contains("left out"), "{out}");
+    let pull = open_release_pull(&gh);
+    let title = pull["title"].as_str().unwrap_or_default();
+    assert!(title.contains("zed") && !title.contains(" b "), "zed is released as itself: {pull}\n{out}");
+    // and later runs too
+    fresh_scope(&h);
+    release_run(&h, &cloud, &gh, "a rerun");
+}
+
+/// A new package sharing a file with a deleted one, at its path (the deletion released): never adopted under the
+/// deleted id - whatever its files, another name at a deleted component's path is another component.
+#[test]
+fn a_new_package_sharing_a_file_with_a_deleted_one_isnt_tagged_as_it() {
+    let (h, _cloud, _gh, before, _) = released_deletion_of_b(false);
+    git(&h, &["checkout", &before, "--", "packages/b/index.ts"]);
+    h.write("packages/b/package.json", "{\n  \"name\": \"zed\",\n  \"version\": \"1.0.0\",\n  \"main\": \"zed.ts\"\n}\n");
+    h.write("packages/b/zed.ts", "export const zed = 1;\n");
+    fresh_scope(&h);
+    h.bit("import");
+    let r = h.run("tag -m zed");
+    assert!(!r.out.contains(&format!("{R}/b@")) && !r.out.contains(&format!("◆ {R}/b ")), "zed released under b's id\n{}", r.out);
 }
 
 #[test]

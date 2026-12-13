@@ -429,6 +429,17 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         }
         cleared = true;
     }
+    // an entry another package's directory displaced (synthesize), its deletion released since (its scope's head, or
+    // its soft tag, records it): done - dropped, so that package is new and the release goes on
+    let before = bitmap.displaced.len();
+    bitmap.displaced.retain(|(_, l)| {
+        let Some(id) = l["id"].as_str().map(|i| ComponentId::parse_scoped(i).0) else { return true };
+        let Some(model) = ModelComponent::load(repo, &id).ok().flatten() else { return true };
+        let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
+        let soft = l["nextVersion"]["version"].as_str().and_then(|n| model.resolve(n));
+        ![head, soft].into_iter().flatten().any(|h| crate::import::deleted_state(repo, &h) == Some(true))
+    });
+    cleared |= bitmap.displaced.len() != before;
     (settled, dropped, cleared)
 }
 
@@ -490,12 +501,14 @@ pub fn files_match_version(root: &std::path::Path, root_dir: &str, repo: &Reposi
     !files.is_empty() && files.iter().all(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash))
 }
 
-/// Whether any file of the Version `hash` is at the package at `root_dir`, as the Version has it (by its Source hash).
-pub fn any_file_matches_version(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
-    let Some(files) = Version::load(repo, hash).ok().flatten().map(|v| v.files()) else { return false };
+/// Whether the main file of the Version `hash` is at the package at `root_dir`, as the Version has it (by its Source
+/// hash).
+pub fn main_file_matches_version(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
+    let Some(v) = Version::load(repo, hash).ok().flatten() else { return false };
+    let Some(main) = v.main_file().map(String::from) else { return false };
     let source = |raw: Vec<u8>, rel: &str| RawObject::source(crate::workspace::files::contents_for_versioning(root_dir, rel, normalize_eol(raw))).hash;
     let dir = |rel: &str| if root_dir.is_empty() || root_dir == "." { rel.to_string() } else { format!("{root_dir}/{rel}") };
-    files.iter().any(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash))
+    v.files().iter().filter(|f| f.relative_path == main).any(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash))
 }
 
 pub(crate) fn released_files_match(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
@@ -831,19 +844,31 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     if candidates.is_empty() {
         return Ok(SnapReport { snapped: vec![], lane: lane_id, skipped, manifests: vec![], notes: vec![] });
     }
-    // a package in a directory bit.lock tracks another component in (a deleted package's, its deletion maybe pending
-    // its release; or a package renamed in place): never versioned silently as either - said, with the ways out
-    for c in &candidates {
-        let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
-        if let Some((_, l)) = bitmap.displaced.iter().find(|(p, _)| p == e.root_dir()) {
-            bail!(
-                "{} holds the package of {}, while bit.lock tracks {} there (deleted, its deletion maybe not released yet; or replaced).\nmove the new package to a directory of its own - or, if it's {} renamed, put its old name back and run \"{BIT} rename\"",
-                e.root_dir(),
-                c.id,
-                l["id"].as_str().unwrap_or("another component"),
-                l["id"].as_str().unwrap_or("that component")
-            );
+    // a package in a directory bit.lock tracks another component in, whose deletion isn't released yet (or a live
+    // one it replaced): never versioned silently as either - left out, said, with the ways out; the rest goes on
+    let mut displaced_out = Vec::new();
+    candidates.retain(|c| {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { return true };
+        let Some((_, l)) = bitmap.displaced.iter().find(|(p, _)| p == e.root_dir()) else { return true };
+        let other = l["id"].as_str().unwrap_or("another component");
+        displaced_out.push((c.id.clone(), format!("left out: {} holds this package while bit.lock tracks {other} there (deleted, its deletion not released yet; or replaced) - move it to a directory of its own, or if it's {other} renamed, put its old name back and run \"{BIT} rename\"", e.root_dir())));
+        false
+    });
+    for (id, why) in &displaced_out {
+        eprintln!(" ⚠ {id}: {why}");
+    }
+    // a tag of a package whose name isn't its tracked component's, when the local scope can't tell whether it's the
+    // same one (a fresh clone): refused until an import says
+    if tagging.is_some() {
+        for c in &candidates {
+            let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
+            if bitmap.unsure_packages.iter().any(|p| p == e.root_dir()) {
+                bail!("{}: its package.json names another package than {}, and the local scope can't tell whether it's the same component (its version isn't here) - run \"{BIT} import\" first, then tag again", e.root_dir(), c.id);
+            }
         }
+    }
+    if candidates.is_empty() {
+        return Ok(SnapReport { snapped: vec![], lane: lane_id, skipped, manifests: vec![], notes: vec![] });
     }
     // auto-snap: workspace components that depend (transitively) on what's snapped get new versions
     // pointing at the new snaps (legacy auto-tag), snapped after their dependencies
