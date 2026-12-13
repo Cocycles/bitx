@@ -1167,7 +1167,7 @@ fn impact_section(sum: &Summary) -> String {
     // (a pull request whose merge tags no component - a move, a re-add of what's released - says so in its build
     // section: not also that a component changed)
     let tags_nothing = sum.merge_preview.as_ref().is_some_and(|p| p.changed.is_empty() && p.deleted.is_empty());
-    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), changed_line: !tags_nothing, ..Default::default() };
+    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), changed_line: !tags_nothing, deleted: sum.merge_preview.as_ref().map(|p| &p.deleted), ..Default::default() };
     let mut md = imd::body(i, &o);
     // the deletions merging records: a patch each, its scope marking it deleted
     let deleted: Vec<String> = next.iter().flatten().filter(|(_, p)| p.deleted).map(|(id, p)| {
@@ -1179,7 +1179,9 @@ fn impact_section(sum: &Summary) -> String {
     }).collect();
     if !deleted.is_empty() {
         let how = if sum.merge_preview.as_ref().is_some_and(|p| p.release_pr) { "the next release pull request records the deletion as a patch; its scope then marks it deleted" } else { "merging records the deletion as a patch; its scope marks it deleted" };
-        md.push_str(&format!("**🗑️ Deleted** ({how}): {}\n\n", deleted.join(", ")));
+        // (its whole public API is removed: what `bitx impact` calls breaking, said here too - the release is a patch)
+        let api = if deleted.len() == 1 { "its public API is removed, breaking anything still using it" } else { "their public APIs are removed, breaking anything still using them" };
+        md.push_str(&format!("**🗑️ Deleted** ({api}; {how}): {}\n\n", deleted.join(", ")));
     }
     // the changes are since the pull request's base; the merge bumps each component from its last version (said
     // under the API changes' Bump column: without one, the keyword's line says what it bumps)

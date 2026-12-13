@@ -2105,6 +2105,9 @@ enum Cmd {
         /// (legacy's: bitx's log lists hidden snaps too)
         #[arg(long, hide = true)]
         show_hidden: bool,
+        /// the log as the component's remote scope has it
+        #[arg(short = 'r', long)]
+        remote: bool,
     },
     /// Show which version last changed each line of a component file
     ///
@@ -3190,6 +3193,7 @@ impl Cli {
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
+            Cmd::Log { id, limit, json, parents, one_line, full_hash, full_message, remote: true, .. } => crate::workspace_cmds::log_remote(&id, limit, json, parents, one_line, full_hash, full_message),
             Cmd::Log { id, limit, json, parents, one_line, full_hash, full_message, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
                 crate::workspace_cmds::log(&id, limit, json, parents, one_line, full_hash, full_message)
@@ -4110,7 +4114,7 @@ pub enum RippleCmd {
     },
     /// show job details and component build task summaries (auto-detects current lane, or your last export when on main)
     Log {
-        /// the Ripple CI job ID (optional — auto-detects from current lane, or your last export when on main)
+        /// the Ripple CI job: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane, or your last export when on main)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4124,7 +4128,7 @@ pub enum RippleCmd {
     },
     /// show build errors for a Ripple CI job (auto-detects current lane, or your last export when on main)
     Errors {
-        /// the Ripple CI job ID (optional — auto-detects from current lane, or your last export when on main)
+        /// the Ripple CI job: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane, or your last export when on main)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4138,7 +4142,7 @@ pub enum RippleCmd {
     },
     /// retry a failed Ripple CI job (auto-detects current lane when no job-id given)
     Retry {
-        /// the Ripple CI job ID to retry (optional — auto-detects from current lane)
+        /// the Ripple CI job to retry: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4149,7 +4153,7 @@ pub enum RippleCmd {
     },
     /// stop a running Ripple CI job (auto-detects current lane when no job-id given)
     Stop {
-        /// the Ripple CI job ID to stop (optional — auto-detects from current lane)
+        /// the Ripple CI job to stop: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]

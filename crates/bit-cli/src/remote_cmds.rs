@@ -1462,7 +1462,9 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
     if !r.peer_conflicts.is_empty() && (seen_before || fresh_each_run) && !verbose {
         let n = r.peer_conflicts.len();
         let why = if seen_before { bit_core::cmds!("unchanged · {BIT} install --verbose") } else { bit_core::cmds!("{BIT} install --verbose lists them") };
-        println!("\n {} {}  {}", st.yellow("⚠"), st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(why));
+        // (CI: information - the same conflicts every run, never the run's to fix - not a warning)
+        let icon = notice_icon(&st, fresh_each_run);
+        println!("\n {icon} {}  {}", st.bold(&format!("{n} peer {}", plural(n, "conflict", "conflicts"))), st.dim(why));
     } else if !r.peer_conflicts.is_empty() {
         let n = r.peer_conflicts.len();
         println!(
@@ -1506,9 +1508,10 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             }
         }
         let n = r.vulnerable.len();
+        // (CI: information for the pull request's reviewer - a run doesn't fail or fix it - not a warning)
         println!(
             "\n {} {}  {}",
-            st.yellow("⚠"),
+            notice_icon(&st, ci_service()),
             st.bold(&format!("{n} new package {} with known vulnerabilities", plural(n, "version", "versions"))),
             st.dim(bit_core::cmds!("{BIT} audit for details"))
         );
@@ -2009,6 +2012,14 @@ pub fn run_tests(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
 fn ci_env() -> bool {
     std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0")
 }
+
+/// An install notice's icon: a warning locally, information in CI (`◌`: the same notice on every run, not the run's
+/// to act on).
+fn notice_icon(st: &Style, ci: bool) -> String {
+    if ci { st.dim(NOTICE_CI) } else { st.yellow("⚠") }
+}
+
+const NOTICE_CI: &str = "◌";
 
 /// A CI service's job (GitHub Actions, GitLab, Azure, …: its own variable, not only `CI`): a fresh checkout every run,
 /// where a note for the developer's machine would repeat on every run.
@@ -3711,6 +3722,13 @@ fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRu
 #[cfg(test)]
 mod test_failure_tests {
     use super::*;
+
+    #[test]
+    fn an_install_notice_is_information_in_ci() {
+        let st = Style { color: false, width: 80 };
+        assert_eq!(notice_icon(&st, true), "◌");
+        assert_eq!(notice_icon(&st, false), "⚠");
+    }
     use bit_core::ci_format::{Annotation, Level};
     use bit_core::test_runner::{CaseResult, FileResult};
 

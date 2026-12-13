@@ -555,7 +555,7 @@ fn pull_request_closed_unmerged_closes_the_change_request_and_archives_the_lane(
     assert!(remote_lanes(&h).is_empty(), "{out}");
     // a rerun: already closed, the lane already gone
     let out = ci_run(&h, &cloud, "pull_request", pull_request(&h, "closed", false, "Cart fix"), "");
-    assert!(out.contains("already closed") && out.contains("isn't on the remote"), "{out}");
+    assert!(out.contains("already closed") && out.contains("no lane 'ci-scope/fix-cart' on the remote (the branch never snapped one, or it's archived already)"), "{out}");
     assert_eq!(cloud.count("closeChangeRequest"), 1);
 }
 
@@ -893,6 +893,8 @@ fn a_merge_whose_lane_the_branch_deletion_archived_first_says_nothing_of_it() {
     assert!(r.out.contains("tagged 1 component"), "{}", r.out);
     assert!(!r.out.contains("nothing to archive") && !r.out.contains("attempting to archive"), "{}", r.out);
     assert!(!r.out.contains("error archiving") && !r.out.contains("✖"), "{}", r.out);
+    // the source branch's lane note says what becomes of it
+    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart is archived (unless the branch's deletion did it already)"), "{}", r.out);
 }
 
 #[test]
@@ -3331,6 +3333,8 @@ fn the_pull_requests_bumps_are_what_merging_tags() {
     let body = comment(&h, &gh);
     assert!(body.contains("🗑️ 1 deleted") && body.contains("**🗑️ Deleted**") && body.contains(&format!("`ci-scope/b` {b} → {b_patch}")), "{body}\n{out}");
     assert!(!body.contains(&format!("{b} → {b_major}")) && !body.contains("breaking (major)"), "{body}");
+    // its API is gone, as `bitx impact` says: never "with no public API change"
+    assert!(!body.contains("no public API change") && body.contains("its public API is removed, breaking anything still using it"), "{body}");
     // a deletion alone doesn't fail the check (at most one to review)
     assert!(gh.checks().iter().all(|c| c["conclusion"] != "failure"), "{:?}\n{out}", gh.checks());
     assert!(body.contains("merging records the deletion as a patch"), "{body}");

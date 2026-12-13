@@ -52,6 +52,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   other variables bitx reads are listed by name. Secrets are masked (a configured registry's path and every URL's
   query too) and no source file is included. `doctor`'s other flags (`--save`, `--archive`) are unchanged.
 
+- `bitx log <id> --remote` (`-r`), as legacy's `bit log --remote`: the history the component's remote scope has,
+  printed as legacy prints it (with `--one-line`, `--parents`, `--full-hash`, `--full-message` and `--json` too). A
+  component the scope doesn't have fails with "no history on <scope> for <id>".
+- `bitx ripple log|errors|retry|stop` take a job's slug (`<owner>-<scope>-<name>-<hash>`) or its bit.cloud Ripple CI
+  URL, not only its id: what bit.cloud's pages and a pull request's comment show no longer fails with "JobId is not
+  valid".
+
 ### Changed
 
 - bit.cloud refusing the token's Ripple CI reads ("access denied") is said plainly: "the token can't read Ripple CI
@@ -82,6 +89,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Manifest mode: the default `bitx status` shows a unit whose dependencies (or env version) changed since its last
+  tag - `◌ dependencies` and what changed - and counts it among the changed units, as legacy's status and `--classic`
+  do. It was listed with no marker, though the next tag releases it.
+- Manifest mode: right after `bitx delete`, before git stages the deletion, status shows the deleted packages as
+  deleted (the next snap or tag removes them), not "kept, not removed".
+- An env bump is listed once in status' dependency updates, not twice (as a dev dependency and as an extension).
+- A pull request that deletes a component no longer says "with no public API change": the deletion's line says its
+  public API is removed, breaking anything still using it, as `bitx impact` does. The release is still a patch.
+- `bitx ripple list` shows a multi-line job name (a commit with a body) by its first line, keeping the table intact.
+- CI: the note on packages continuing the versions released to their scope names them. A release's summary lists a
+  deletion as `id@version (deleted)`, as the tag step does. The release pull request's change column says "first
+  release" for a new component instead of "patch".
+- CI wording: a pull request's lane the remote doesn't have says it was never snapped or is archived already (not
+  only "isn't on the remote"), the merge run's cleanup says what happened to the source branch's lane, status'
+  BEHIND section says "newer versions" on main (tags, not snaps), and the peer-conflicts and vulnerable-packages
+  notices of an install in CI are information (`◌`), not warnings, since they repeat on every run.
 - A build that covers only some components no longer loads two copies of React in Jest ("Invalid hook call").
   Workspace components outside the build were copied into the build directory with their source files still linked
   into the workspace, or, when reached only through another component, linked there whole. An env's Jest mapping to

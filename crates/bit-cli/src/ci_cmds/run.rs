@@ -546,7 +546,7 @@ fn delete_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) -
 fn remove_remote_lane(st: &Style, lane: &LaneId) -> Result<()> {
     section(st, "🧹 Lane Cleanup");
     if !remote_has_lane(lane)? {
-        println!(" {} lane '{lane}' isn't on the remote: nothing to archive", st.dim("·"));
+        println!(" {} {}", st.dim("·"), super::no_remote_lane(lane));
         return Ok(());
     }
     if !archive_lane(st, lane)? && remote_has_lane(lane)? {
