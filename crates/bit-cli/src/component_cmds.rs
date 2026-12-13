@@ -470,9 +470,16 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
     Ok(())
 }
 
-pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
+pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::remove::recover(&workspace()?, pattern)?;
+    // `--path`: one component, into a directory of the workspace that's free - checked before anything is written
+    if let Some(p) = &path {
+        if pattern.contains(['*', '?', '{', '[']) {
+            anyhow::bail!("--path takes one component: \"{pattern}\" is a pattern - recover them one by one");
+        }
+        bit_core::remove::check_recover_path(&workspace()?, p)?;
+    }
+    let r = bit_core::remove::recover_with(&workspace()?, Some(&bit_core::remote::Remote::new()), pattern)?;
     if !r.restored.is_empty() {
         println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&r.restored))), st.dim("files written back from the local scope"));
     }
@@ -483,7 +490,26 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         println!(" {} {}", st.dim("·"), st.dim(&format!("{} wasn't deleted", which(&r.not_deleted))));
     }
     if !r.to_import.is_empty() {
-        crate::remote_cmds::import_with(r.to_import.clone(), None, false, true, false, skip_install, true)?;
+        let ws = workspace()?;
+        let remote = bit_core::remote::Remote::new();
+        let mut written: Vec<(String, String, Vec<String>)> = Vec::new();
+        for id in &r.to_import {
+            // the files of its last version before the deletion (a deletion's Version doesn't keep them all), where
+            // --path says, else in the workspace's default directory (the scope records no directory)
+            let at = match bit_core::remove::last_version_before_deletion(&ws, &remote, id) {
+                Some(v) => format!("{id}@{v}"),
+                None => id.clone(),
+            };
+            // (with --path, nothing in the workspace is written over: the directory was checked free)
+            crate::remote_cmds::import_with(vec![at], path.clone(), false, true, false, true, path.is_none())?;
+            let ws = workspace()?;
+            let dir = ws.bitmap()?.entries.iter().find(|e| e.id() == bit_core::models::ComponentId::parse_scoped(id).0).map(|e| e.root_dir().to_string());
+            if let Some(dir) = dir {
+                // manifest mode: its package.json, made from what its Version records
+                let missing = bit_core::remove::write_package_json_from_scope(&ws, id, &dir)?;
+                written.push((id.clone(), dir, missing));
+            }
+        }
         // back in .bitmap at their deleted head: marked recovered (`removed: false`) so the next snap undoes the deletion
         let ws = workspace()?;
         let mut again = Vec::new();
@@ -494,6 +520,16 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         }
         if !again.is_empty() {
             println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&again))), st.dim("not deleted on the next snap or tag"));
+        }
+        for (id, dir, missing) in &written {
+            println!("   {} {}", st.dim(&format!("{id} restored in")), dir);
+            if !missing.is_empty() {
+                println!("   {} {}", st.yellow("!"), st.dim(&format!("its package.json is made from what its version records - check: {}", missing.join("; "))));
+            }
+        }
+        if !skip_install {
+            println!();
+            crate::remote_cmds::install(false, false, false, false, false, false)?;
         }
     }
     if !r.restored.is_empty() || !r.undeleted.is_empty() {

@@ -270,6 +270,8 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
     let mut plans: Vec<Plan> = Vec::new();
     let mut removals: Vec<(ComponentId, String)> = Vec::new();
     let mut made_available: Vec<ComponentId> = Vec::new();
+    // recovered components whose files are up to date, onto their deleted head: (id, version)
+    let mut moved_to: Vec<(ComponentId, String)> = Vec::new();
     let refs = crate::heads::RemoteRefs::new(&repo);
     crate::progress::phase(format!("comparing {} components with their target versions", bitmap.entries.iter().filter(|e| matches(&e.id())).count()), 0);
     for entry in &bitmap.entries {
@@ -339,9 +341,36 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
         }
         // the head is a deletion (made elsewhere - one made here is pending, not checked out): the component leaves
         // the workspace (legacy); one deleted with --update-main stays until it reaches main
-        if opts.to == To::Head && to_hash != from_hash && crate::import::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
+        // (a recovered one - `bitx recover` marked it `removed: false` - stays: checked out at that head, the recovery
+        // still pending, as legacy's isRecovered entry)
+        let recovered = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
+        if opts.to == To::Head && to_hash != from_hash && !recovered && crate::import::head_is_deleted(&repo, &to_hash) && !removes_on_main(&repo, &to_hash) {
             removals.push((id.clone(), entry.root_dir().to_string()));
             continue;
+        }
+        // a recovered one behind its deleted head: the files of its last version before the deletion (a deletion's
+        // Version may not keep them all - checked out, the rest would be removed from the workspace), the entry on the
+        // deleted head, as `recover` leaves it
+        if recovered && to_hash != from_hash && crate::import::head_is_deleted(&repo, &to_hash) {
+            let graph = VersionGraph::load(&repo, &id)?;
+            let mut live = Some(to_hash.clone());
+            for _ in 0..1000 {
+                match &live {
+                    Some(h) if crate::import::head_is_deleted(&repo, h) => live = graph.parents_of(h)?.into_iter().next(),
+                    _ => break,
+                }
+            }
+            if let Some(live) = live.filter(|l| !crate::import::head_is_deleted(&repo, l)) {
+                match plan_component(ws, &repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &live, opts, &mut report)? {
+                    Some(mut plan) => {
+                        plan.to_hash = to_hash.clone();
+                        plan.to = model.display_version(&to_hash);
+                        plans.push(plan);
+                    }
+                    None => moved_to.push((id.clone(), model.display_version(&to_hash))),
+                }
+                continue;
+            }
         }
         if let Some(plan) = plan_component(ws, &repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &to_hash, opts, &mut report)? {
             plans.push(plan);
@@ -369,7 +398,7 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
     if !report.merge_pending.is_empty() {
         return Err(merge_pending_failure(&report.merge_pending));
     }
-    if !opts.patterns.is_empty() && plans.is_empty() && report.skipped.is_empty() && report.up_to_date == 0 {
+    if !opts.patterns.is_empty() && plans.is_empty() && removals.is_empty() && moved_to.is_empty() && report.skipped.is_empty() && report.up_to_date == 0 {
         bail!("no workspace component matches {}", opts.patterns.join(", "));
     }
     let config_conflicts = if merge_local_config { local_config_conflicts(&repo, &bitmap, &plans, opts) } else { Vec::new() };
@@ -389,6 +418,11 @@ fn checkout_with(ws: &Workspace, remote: &Remote, opts: &Options, scopes: Option
     let mut txn = Transaction::new();
     write_plans(ws, &plans, &mut bitmap, &mut report)?;
     apply_local_config_conflicts(ws, &mut bitmap, &config_conflicts, opts.strategy, &mut report)?;
+    for e in bitmap.entries.iter_mut() {
+        if let Some((_, v)) = moved_to.iter().find(|(id, _)| *id == e.id()) {
+            e.value["version"] = v.clone().into();
+        }
+    }
     for e in bitmap.entries.iter_mut().filter(|e| made_available.contains(&e.id())) {
         if let Some(o) = e.value.as_object_mut() {
             o.shift_remove("isAvailableOnCurrentLane");
@@ -458,6 +492,10 @@ fn local_config_conflicts(repo: &Repository, bitmap: &crate::workspace::bitmap::
             };
             let mut result = merger.merge();
             result.results.retain(|r| local.keys().any(|k| bare_aspect_id(k) == bare_aspect_id(&r.id)));
+            // (a recovery's `removed: false` against the deleted head it recovers: the recovery is the point, kept)
+            if local.get("teambit.component/remove").is_some_and(|r| r["removed"] == false) {
+                result.results.retain(|r| bare_aspect_id(&r.id) != "teambit.component/remove");
+            }
             result.has_conflicts().then_some(result)
         })
         .collect()

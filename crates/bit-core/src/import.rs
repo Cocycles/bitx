@@ -616,7 +616,7 @@ pub(crate) fn head_is_deleted(repo: &Repository, hash: &str) -> bool {
 
 /// Whether the Version `hash` records its component's deletion: None when the local scope can't say (the Version
 /// isn't here, or can't be read) - for a guard that must not let an unknown through.
-pub(crate) fn deleted_state(repo: &Repository, hash: &str) -> Option<bool> {
+pub fn deleted_state(repo: &Repository, hash: &str) -> Option<bool> {
     Version::load(repo, hash).ok().flatten().map(|v| is_deleted(&v))
 }
 
