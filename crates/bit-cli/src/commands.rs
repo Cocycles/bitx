@@ -4227,8 +4227,8 @@ pub enum CiCmd {
         /// then open the lane's bit.cloud change request, or update it (title and description from the pull request)
         #[arg(long)]
         change_request: bool,
-        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails (or when
-        /// there is no bit.cloud login to read it: BIT_CLOUD_TOKEN)
+        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails (or, for an
+        /// export to bit.cloud, when there is no bit.cloud login to read it: BIT_CLOUD_TOKEN)
         #[arg(long)]
         wait: bool,
         /// how long --wait waits for the build (e.g. 30m, 1h)
@@ -4293,8 +4293,8 @@ pub enum CiCmd {
         #[arg(long)]
         ignore_build_errors: bool,
 
-        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails (or when
-        /// there is no bit.cloud login to read it: BIT_CLOUD_TOKEN)
+        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails (or, for an
+        /// export to bit.cloud, when there is no bit.cloud login to read it: BIT_CLOUD_TOKEN)
         #[arg(long)]
         wait: bool,
         /// how long --wait waits for the build (e.g. 30m, 1h)

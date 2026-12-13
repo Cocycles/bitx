@@ -323,6 +323,7 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         link_capsule_versions(ws, capsules, store, &at_root)?;
         let bitmap = ws.bitmap()?;
         let outside = components_outside(&ws_nm, &own);
+        prune_deps(&root.join(DEPS_DIR), &outside.iter().map(|(p, _)| p.as_str()).collect());
         // beside the capsules, outside node_modules, as legacy's capsule of a dependency is: tools treat what's in
         // node_modules as a library - TypeScript doesn't type-check a `.ts` entry there (TS7016: no declarations),
         // Jest doesn't transform it - and a workspace component is resolved as source
@@ -363,6 +364,24 @@ fn components_outside(ws_nm: &Path, own: &HashMap<&str, &Path>) -> Vec<(String, 
 /// Where the build root holds the workspace components outside the build
 /// (`<root>/.bitx-deps/<package>`), each linked from the root's node_modules.
 const DEPS_DIR: &str = ".bitx-deps";
+
+/// The copies in `<root>/.bitx-deps` of packages no longer outside the build (built now, or gone from the
+/// workspace) removed: the root's node_modules mustn't reach a stale copy, and it isn't left to grow.
+fn prune_deps(deps: &Path, keep: &std::collections::HashSet<&str>) {
+    for e in std::fs::read_dir(deps).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('@') && e.file_type().is_ok_and(|t| t.is_dir()) {
+            for s in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                if !keep.contains(format!("{name}/{}", s.file_name().to_string_lossy()).as_str()) {
+                    crate::platform::remove_link(&s.path());
+                }
+            }
+            let _ = std::fs::remove_dir(e.path());
+        } else if !keep.contains(name.as_str()) {
+            crate::platform::remove_link(&e.path());
+        }
+    }
+}
 
 /// The component a workspace package dir is (its package.json's `componentId`).
 fn component_of_package(dir: &Path) -> Option<ComponentId> {
@@ -665,11 +684,18 @@ impl Drop for LegacyBitmap {
 struct PreviewBundle {
     dir: PathBuf,
     stash: PathBuf,
+    /// `<root>.preview-bundle.pending`: written while the bundle may be in the workspace for a build, removed after -
+    /// left by a build that was killed, it says the workspace's bundle is the build's (freshly written, unmarked)
+    pending: PathBuf,
     /// whether `public` was made for the bundle (removed with it, when it's left empty)
     made_public: bool,
     /// false: the workspace's own bundle, left alone
     ours: bool,
 }
+
+/// In a bundle the build keeps (written as it moves the bundle out): a bundle in the workspace with it is the
+/// build's, left by a build that was killed while it was in - moved out again by the next.
+const BUNDLE_MARKER: &str = ".bitx-build-bundle";
 
 impl PreviewBundle {
     fn bring(ws_root: &Path, root: &Path) -> Self {
@@ -677,15 +703,20 @@ impl PreviewBundle {
         let dir = public.join("bit-preview");
         let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let stash = root.with_file_name(format!("{name}.preview-bundle"));
+        let pending = root.with_file_name(format!("{name}.preview-bundle.pending"));
         let made_public = public.symlink_metadata().is_err();
         if dir.symlink_metadata().is_ok() {
-            return PreviewBundle { dir, stash, made_public, ours: false };
-        }
-        if stash.is_dir() && std::fs::create_dir_all(&public).is_ok() && std::fs::rename(&stash, &dir).is_err() {
+            // a build's own leftover (killed while the bundle was in): the build's again; else the workspace's
+            let leftover = dir.join(BUNDLE_MARKER).is_file() || std::fs::read_to_string(&pending).is_ok_and(|p| Path::new(p.trim()) == dir);
+            if !leftover {
+                return PreviewBundle { dir, stash, pending, made_public, ours: false };
+            }
+        } else if stash.is_dir() && std::fs::create_dir_all(&public).is_ok() && std::fs::rename(&stash, &dir).is_err() {
             // (another filesystem: the preview task builds it again)
             let _ = std::fs::remove_dir_all(&stash);
         }
-        PreviewBundle { dir, stash, made_public, ours: true }
+        let _ = std::fs::write(&pending, dir.to_string_lossy().as_bytes());
+        PreviewBundle { dir, stash, pending, made_public, ours: true }
     }
 }
 
@@ -695,16 +726,18 @@ impl Drop for PreviewBundle {
             return;
         }
         if self.dir.symlink_metadata().is_ok() {
+            let _ = std::fs::write(self.dir.join(BUNDLE_MARKER), "");
             let _ = std::fs::remove_dir_all(&self.stash);
             if std::fs::rename(&self.dir, &self.stash).is_err() {
                 let _ = std::fs::remove_dir_all(&self.dir);
             }
         }
-        if self.made_public {
+        if self.made_public || self.dir.parent().is_some_and(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())) {
             if let Some(public) = self.dir.parent() {
                 let _ = std::fs::remove_dir(public);
             }
         }
+        let _ = std::fs::remove_file(&self.pending);
     }
 }
 
@@ -1305,6 +1338,61 @@ mod tests {
         drop(PreviewBundle::bring(&ws, &root));
         assert!(bundle.join("own.js").is_file());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// a build killed while the bundle is in the workspace (its guard never dropped) leaves it there: the next build
+    /// knows it for its own - by the pending record when the killed build wrote it, by the marker when it was moved
+    /// back in - and moves it out again, never mistaking it for the workspace's
+    #[test]
+    fn a_preview_bundle_a_killed_build_left_is_moved_out_by_the_next() {
+        let base = std::env::temp_dir().join(format!("bitx-preview-bundle-kill-{}", uuid::Uuid::new_v4().simple()));
+        let (ws, root) = (base.join("ws"), base.join("capsules").join("abc"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let bundle = ws.join("public/bit-preview");
+        let stash = base.join("capsules").join("abc.preview-bundle");
+        // killed while the preview task's freshly written bundle was in (unmarked)
+        let guard = PreviewBundle::bring(&ws, &root);
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("preview.js"), "fresh").unwrap();
+        std::mem::forget(guard);
+        drop(PreviewBundle::bring(&ws, &root));
+        assert!(!ws.join("public").exists(), "the killed build's bundle left the workspace");
+        assert_eq!(std::fs::read_to_string(stash.join("preview.js")).unwrap(), "fresh");
+        // killed while a kept bundle was moved back in: its marker says it's the build's (no pending record either)
+        std::mem::forget(PreviewBundle::bring(&ws, &root));
+        assert!(bundle.join(BUNDLE_MARKER).is_file());
+        let _ = std::fs::remove_file(base.join("capsules").join("abc.preview-bundle.pending"));
+        drop(PreviewBundle::bring(&ws, &root));
+        assert!(!ws.join("public").exists() && stash.join("preview.js").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// a copy in `.bitx-deps` of a package no longer outside the build (built now, or gone) is removed
+    #[test]
+    fn copies_no_longer_outside_the_build_are_pruned() {
+        let deps = std::env::temp_dir().join(format!("bitx-deps-prune-{}", uuid::Uuid::new_v4().simple()));
+        for p in ["@s/kept", "@s/built", "@gone/x", "plain", "plain-gone"] {
+            std::fs::create_dir_all(deps.join(p)).unwrap();
+            std::fs::write(deps.join(p).join("package.json"), "{}").unwrap();
+        }
+        prune_deps(&deps, &["@s/kept", "plain"].into_iter().collect());
+        let mut left: Vec<String> = walkdir_names(&deps);
+        left.sort();
+        assert_eq!(left, ["@s", "@s/kept", "plain"]);
+        let _ = std::fs::remove_dir_all(&deps);
+    }
+
+    fn walkdir_names(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('@') {
+                out.extend(std::fs::read_dir(e.path()).unwrap().flatten().map(|s| format!("{n}/{}", s.file_name().to_string_lossy())));
+            }
+            out.push(n);
+        }
+        out
     }
 
     #[test]

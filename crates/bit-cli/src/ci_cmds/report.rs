@@ -423,6 +423,7 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     // (its reads aren't asked again past --wait-timeout)
     let client = ripple::Client::new().map(|c| c.with_deadline(started + opts.timeout)).map_err(|e| format!("{e:#}"));
     // `--wait` gates the run on Ripple CI: without a bit.cloud login it can't, and the run fails (after the report)
+    // when the export went to bit.cloud
     let no_login = client.as_ref().is_ok_and(|c| !c.logged_in());
     let client = client.and_then(|c| if c.logged_in() { Ok(c) } else { Err("not logged in to bit.cloud".into()) });
     let build = match &client {
@@ -462,12 +463,18 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     let state = b.state();
     sum.build = Some(b);
     match state {
-        _ if opts.wait && no_login => Err(anyhow!("{}", NO_LOGIN_FOR_WAIT)),
+        _ if fails_without_login(opts.wait, no_login, sum) => Err(anyhow!("{}", NO_LOGIN_FOR_WAIT)),
         BuildState::Failed => Err(anyhow!("the Ripple CI build failed: {}", failed_list(sum))),
         BuildState::TimedOut => Err(anyhow!("the Ripple CI build didn't finish within --wait-timeout {}", crate::progress_view::duration(opts.timeout))),
         BuildState::Stopped if opts.wait => Err(anyhow!("the Ripple CI build was stopped")),
         _ => Ok(()),
     }
+}
+
+/// Whether the run fails for want of a bit.cloud login: `--wait` asked for the Ripple CI build of an export that went
+/// to bit.cloud. An export to a scope directory or a self-hosted scope server has no Ripple CI build to wait for.
+fn fails_without_login(wait: bool, no_login: bool, sum: &Summary) -> bool {
+    wait && no_login && sum.exported.iter().any(|(_, at)| at == "bit.cloud")
 }
 
 /// Why `--wait` fails without a bit.cloud login.
@@ -1901,6 +1908,23 @@ mod tests {
         let md = markdown(&s, &b, Some("The following errors were found while running the build pipeline"));
         assert!(md.contains("The build in this job failed: its failed tasks are below."), "{md}");
         assert!(md.contains("| ❌ failed: JestTest |") && md.contains("<details><summary>❌ `acme.shop/cart` · `teambit.defender/tester:JestTest`</summary>"), "{md}");
+    }
+
+    /// `--wait` without a login fails only for an export to bit.cloud: a scope directory or a self-hosted scope
+    /// server has no Ripple CI build to wait for
+    #[test]
+    fn wait_without_a_login_fails_only_for_an_export_to_bit_cloud() {
+        let mut s = summary();
+        s.exported.clear();
+        s.exported.push(("acme.shop".into(), "file:///scopes/acme.shop".into()));
+        s.exported.push(("acme.tools".into(), "https://scopes.acme.example/acme.tools".into()));
+        assert!(!fails_without_login(true, true, &s));
+        s.exported.push(("acme.ui".into(), "bit.cloud".into()));
+        assert!(fails_without_login(true, true, &s));
+        assert!(!fails_without_login(false, true, &s) && !fails_without_login(true, false, &s));
+        s.exported.clear();
+        assert!(!fails_without_login(true, true, &s), "nothing exported: nothing to wait for");
+        assert!(NO_LOGIN_FOR_WAIT.contains("BIT_CLOUD_TOKEN") && NO_LOGIN_FOR_WAIT.contains("bitx login"), "{NO_LOGIN_FOR_WAIT}");
     }
 
     /// a task runs per env, each on its env's components: the count is the distinct components across them (never

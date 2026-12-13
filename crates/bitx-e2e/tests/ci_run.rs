@@ -1455,25 +1455,21 @@ fn without_wait_the_pull_request_gets_the_links_and_a_running_build() {
     assert_eq!(cloud.count("getJob"), 0);
 }
 
-/// `--wait` with no bit.cloud login can't check the Ripple CI build: the run fails and says how to log in (the token
-/// variable by name) - the pull request still gets its report. Without --wait the same run passes, the build
-/// unchecked.
+/// `--wait` with no bit.cloud login and an export to a scope directory (or a self-hosted scope server): there's no
+/// Ripple CI build to wait for, so the run passes with the build unchecked - the failure is for an export to
+/// bit.cloud only (`report::fails_without_login`, unit-tested with the error's wording).
 #[test]
-fn wait_without_a_bit_cloud_login_fails_and_says_how_to_log_in() {
+fn wait_without_a_login_passes_when_the_export_went_to_a_scope_directory() {
     let h = on_branch();
     let cloud = Cloud::start();
     cloud.ripple(vec!["SUCCESS"], vec![]);
     let gh = GitHubApi::start();
     let no_login = [("BIT_CONFIG_USER_TOKEN", ""), ("BIT_CLOUD_TOKEN", "")];
-    let event = |action: &str| Some(("pull_request", pull_request(&h, action, false, "Cart fix")));
-    let r = ci_run_with(&h, &cloud, Some(&gh.url), event("opened"), "--no-verify --wait-interval 50ms --wait", &no_login);
-    assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("--wait needs a bit.cloud login") && r.out.contains("BIT_CLOUD_TOKEN") && r.out.contains("bitx login"), "{}", r.out);
-    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "the export ran before the wait: {}", r.out);
-    assert!(gh.comments()[0]["body"].as_str().unwrap().contains("Ripple CI not checked"), "{}", r.out);
-    // without --wait: not a failure
-    let r = ci_run_with(&h, &cloud, Some(&gh.url), event("synchronize"), "--no-verify", &no_login);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--no-verify --wait-interval 50ms --wait", &no_login);
     assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains("--wait needs a bit.cloud login"), "{}", r.out);
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "{}", r.out);
+    assert!(gh.comments()[0]["body"].as_str().unwrap().contains("Ripple CI not checked"), "{}", r.out);
 }
 
 #[test]

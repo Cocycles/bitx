@@ -177,6 +177,17 @@ fn link_file(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str) ->
 /// `src`'s tree at `dst`, links followed (a linked package's files are links to the component's sources), its
 /// node_modules left out.
 pub(crate) fn copy_deref(src: &Path, dst: &Path) -> Result<()> {
+    copy_deref_in(src, dst, &mut Vec::new())
+}
+
+/// [`copy_deref`] with the real paths of the dirs being copied (`chain`): a dir link to one of them (an ancestor:
+/// `up -> ..`) would copy forever - left out.
+fn copy_deref_in(src: &Path, dst: &Path, chain: &mut Vec<PathBuf>) -> Result<()> {
+    let real = crate::platform::Canonical::canonical(src).unwrap_or_else(|_| src.to_path_buf());
+    if chain.contains(&real) {
+        return Ok(());
+    }
+    chain.push(real);
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)?.flatten() {
         let name = e.file_name();
@@ -185,13 +196,19 @@ pub(crate) fn copy_deref(src: &Path, dst: &Path) -> Result<()> {
         }
         let from = e.path();
         let to = dst.join(&name);
-        let meta = std::fs::metadata(&from)?;
+        // (a dangling link: nothing to copy)
+        let Ok(meta) = std::fs::metadata(&from) else { continue };
         if meta.is_dir() {
-            copy_deref(&from, &to)?;
+            let target = crate::platform::Canonical::canonical(from.as_path()).unwrap_or_else(|_| from.clone());
+            if chain.contains(&target) {
+                continue;
+            }
+            copy_deref_in(&from, &to, chain)?;
         } else {
             std::fs::copy(&from, &to)?;
         }
     }
+    chain.pop();
     Ok(())
 }
 

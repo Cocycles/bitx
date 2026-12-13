@@ -30,8 +30,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
-- `bitx ci run --wait` (and `ci pr --wait`) fails when there's no bit.cloud login to read the Ripple CI build,
-  instead of passing with the build "not checked". The error says how to log in: set the `BIT_CLOUD_TOKEN`
+- `bitx ci run --wait` (and `ci pr --wait`) fails when the export went to bit.cloud and there's no bit.cloud login
+  to read its Ripple CI build, instead of passing with the build "not checked". An export to a scope directory or a
+  self-hosted scope server has no Ripple CI build, and passes as before. The error says how to log in: set the `BIT_CLOUD_TOKEN`
   environment variable (a bit.cloud access token; `BIT_CONFIG_USER_TOKEN` works too) in the CI job, or run
   `bitx login`. The pull request still gets its report. Without `--wait`, nothing changes.
 - The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
@@ -61,9 +62,13 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the build is now a copy beside the capsules (outside `node_modules`, as legacy's dependency capsules are) that holds
   its files themselves and gets its component's own dependency versions (the ones pinned in its directory) from the
   build's package store. `ci merge --build` and `ci pr --build` no longer fail and roll back on such workspaces.
+  A copy no longer outside the build (built now, or removed) is pruned, and a directory link pointing at an ancestor
+  is left out of a copy instead of being followed forever.
 - A build no longer leaves Bit's preview bundle (`public/bit-preview`) in the workspace: it's kept beside the build
   directory and reused by the next build. The `ci` commit-back never stages that bundle, bitx's preview scratch
   directories or the CI caches (`.bitx-store`, `.bitx-runtime`), even when the workspace's `.gitignore` lacks them.
+  A build killed while the bundle was in the workspace leaves it marked as the build's: the next build moves it
+  out again rather than taking it for the workspace's own.
 - The summary of a `--build` run counts each component once across envs: "122/115 built" is now "122/122 built". Each
   task row names its env, because a task runs once per env.
 - A command that doesn't load the workspace (`cat-object --scope <dir>`, the account commands) no longer
