@@ -85,6 +85,20 @@ impl StoreMap {
     }
 }
 
+/// A published package (an extracted package in bitx's store, `package_dir`) copied to `at` in the build root: a
+/// clone (or hard links) of its files - the store's own entry is never written to (its `node_modules`, the build's
+/// links to its dependencies, is made in the copy).
+pub fn copy_package(package_dir: &Path, at: &Path) -> Result<()> {
+    crate::platform::remove_link(at);
+    if let Some(parent) = at.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    clone_tree(package_dir, at, None).with_context(|| format!("copying {} into the build root", package_dir.display()))?;
+    // (the store's completion marker isn't the package's)
+    let _ = fs::remove_file(at.join(".complete"));
+    Ok(())
+}
+
 /// The links among a materialized package's own files (all but its `node_modules`) that lead out of it replaced by
 /// copies of what they point at (a dir's tree, followed). A dangling link is dropped, and so is a link to a dir the
 /// package (`source`, its workspace dir by its real path) is inside: copying it would copy the package into itself.

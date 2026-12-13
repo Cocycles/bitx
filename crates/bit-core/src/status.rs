@@ -1085,6 +1085,21 @@ fn component_status(
     let pending = |mut st: ComponentStatus| -> Result<ComponentStatus> {
         st.import_pending = true;
         st.pending_import_deps = fs_deps_without_version(ctx, ignore, entry, root_dirs);
+        // the install's status (lock first): its dependencies as its files and manifest declare them, as a new
+        // component's - an install that couldn't fetch its version would otherwise plan without it, and drop its
+        // packages and its env's from bit.lock
+        if ctx.lock_first {
+            let prefix = format!("{}/", entry.root_dir());
+            let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+            let files = component_files(ignore, entry.root_dir(), &nested)?;
+            if !files.is_empty() {
+                let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
+                let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
+                if let Ok((_, issues)) = from_filesystem(ctx, entry, &files, &hashes, &empty) {
+                    st.issues = issues;
+                }
+            }
+        }
         Ok(st)
     };
     let (Some(repo), Some(refs)) = (repo, refs) else {

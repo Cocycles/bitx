@@ -89,6 +89,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A build covering only some components (`snap --build`, `tag --build`, `ci pr --build`, `build <ids>`) takes an
+  exported, unmodified dependency it doesn't build as its published package, as legacy's isolator does: its dist and
+  declarations as its env built them. Before, it took the workspace's copy, which has no declarations; a dependent
+  type-checked through an `exports` `types` condition at `dist/*.d.ts` missed the dependency's type-only exports
+  (TS2724 / TS2305). Only the dependencies the build reaches are looked up, each answer is bounded (8 s) and
+  remembered for the build, and a registry host that fails to answer isn't asked again. A new or modified
+  dependency, one whose dependencies lead back to a component the build builds (directly or through others), or one
+  published without declarations keeps the workspace's copy.
+- The CI annotation for a build failure without a file kept component ids whole: `cocycles.slice/oven` was written
+  `cocycles.sliceoven`, read as a path.
+- An install that can't fetch the component versions bit.lock records (no access to their scope, no answer) no longer
+  writes a lock without what those components need. It says so, plans them from their files and manifests as new
+  components, and keeps bit.lock's entries for their envs' packages; an upgrade or a removed dependency in them is
+  still recorded. The next install asks again at once, and a lookup that got no answer is remembered with the
+  credentials it was asked with: a login since, or a token in the environment, asks again.
 - `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
   scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
   The recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to
