@@ -101,6 +101,37 @@ version this file doesn't describe, and the section becomes the GitHub release's
   bit.lock's packages and says so, instead of writing a lock without those versions' env packages. The next install
   asks again at once, and a lookup that got no answer is remembered with the credentials it was asked with: a login
   since, or a token in the environment, asks again.
+- `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
+  scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
+  The recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to
+  stay on the version before the deletion, and every later tag on the default branch failed with "current version
+  is older than the latest".
+- `bitx recover` of a component that isn't in the workspace writes it back from the scope, as legacy's
+  `bit recover` does: the files of its last version before the deletion, into the workspace's default directory or
+  the one `--path <dir>` names, and it prints where. `--path` takes one component and a directory inside the
+  workspace that's empty or new and no component uses; anything else is refused before anything is written. In
+  manifest mode the package.json is made from what the version records: the name, the version, the manifest fields
+  a tag keeps, `private`, and the dependencies with their declared ranges. What it can't know is said: `scripts` and
+  other fields a tag doesn't keep, a `main` it didn't record, and path fields recorded in the env's build layout
+  for a package whose own build uses a tsconfig `outDir`.
+- A recovery that an older bitx left on the version before its deleted head no longer breaks the default branch's
+  runs: status, tag and CI move it onto the deleted head, when no live version lies between, and it stays pending
+  until it's released. A recovery released since (a live version past the one it's on) is done: its marker goes,
+  and on a live head the entry follows it. A branch still recovering a component that was recovered and deleted
+  again since doesn't undo the new deletion.
+- `bitx ci run` on a pull request keeps a recovered component at its recovered version, and no longer resets it to
+  the version the branch had before.
+- `bitx checkout head <id>` finds a recovered component whose head is the deletion, and keeps it recovered, instead
+  of "no workspace component matches". It checks out the files of the last version before the deletion, so none of
+  the component's files is removed.
+- Release-PR mode: a pull request behind the default branch no longer snaps main's released components on its lane
+  or lists them in its report. This happened when the branch forked before a release pull request merged. A
+  component the branch doesn't change since it forked is at main's released version on the lane, and isn't snapped
+  for a change of its dependencies alone. It is still snapped when its files differ from that version or from the
+  lane's (main's unreleased changes merged in, a change the branch reverted), when the branch changed any file
+  outside the components other than docs and the like (a manifest or lockfile of any toolchain), and as a dependent of the branch's changes. Git's diff counts a file moved out of a
+  component and file names it would quote. In manifest mode, a lane whose base moved with new versions in bit.lock
+  is now reset as in a `.bitmap` workspace, rather than getting its stale snaps on top.
 - `build` no longer patches a dependent's tsconfig to accept `.ts`-extension imports, which legacy and Ripple CI
   don't do. Since 0.1.0-alpha.19, a TypeScript compile reading a dependency's `.ts` source that imports by `.ts`
   paths got `rewriteRelativeImportExtensions`, but only when the dependency was built in the same run. A PR check

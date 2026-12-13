@@ -1369,6 +1369,9 @@ enum Cmd {
         skip_dependency_installation: bool,
         #[arg(long, hide = true)]
         skip_write_config_files: bool,
+        /// where a component not in the workspace is written back (default: the workspace's defaultDirectory)
+        #[arg(long)]
+        path: Option<String>,
     },
     /// Deprecate components (recorded on the next snap or tag)
     #[command(alias = "d")]
@@ -3000,7 +3003,7 @@ impl Cli {
                 }
                 crate::component_cmds::merge(pattern.as_deref(), auto_merge_resolve.as_deref(), manual, abort, resolve, no_snap, message.as_deref())
             }
-            Cmd::Recover { pattern, skip_dependency_installation, .. } => crate::component_cmds::recover(&pattern, skip_dependency_installation),
+            Cmd::Recover { pattern, skip_dependency_installation, path, .. } => crate::component_cmds::recover(&pattern, skip_dependency_installation, path),
             Cmd::Remove { patterns, force, track, keep_files, silent } => crate::component_cmds::remove(&patterns, force, track, keep_files, silent),
             Cmd::Deprecate { pattern, new_id, range } => crate::component_cmds::deprecate(&pattern, new_id.as_deref(), range.as_deref()),
             Cmd::EjectConf { pattern, propagate, override_ } => crate::component_cmds::eject_conf(&pattern, propagate, override_),
