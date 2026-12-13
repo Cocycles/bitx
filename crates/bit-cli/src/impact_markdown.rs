@@ -447,10 +447,12 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
         return format!("⚠️ **{name}** couldn't be read: {}\n\n", text(e));
     }
     if c.uses.is_empty() {
-        return if c.files_using == 0 {
+        return if c.imports_nothing() {
             format!("✅ **{name}** doesn't import what changed\n\n")
         } else {
-            format!("✅ **{name}** is safe: {} the packages, none of what changed\n\n", if c.files_safe == 1 { "1 file uses".to_string() } else { format!("{} files use", c.files_safe) })
+            // (TypeScript's files when syntax saw no import: a package reached under another name)
+            let n = if c.files_safe > 0 { c.files_safe } else { c.typescript.as_ref().map_or(0, |t| t.checked) };
+            format!("✅ **{name}** is safe: {} the packages, none of what changed\n\n", if n == 1 { "1 file uses".to_string() } else { format!("{n} files use") })
         };
     }
     // the repository once, with its worst verdict and every use; then one line per reason, what breaks first
