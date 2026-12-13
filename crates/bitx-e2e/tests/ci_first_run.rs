@@ -91,6 +91,21 @@ struct Cloud {
     reqs: Arc<Mutex<Vec<Req>>>,
 }
 
+/// The export's Ripple CI job on the mock: its phase (a failed one fails comp1's container, its Sign task), its
+/// container's build log (None: the log can't be fetched), or bit.cloud refusing the token's reads.
+#[derive(Clone)]
+struct RippleJob {
+    phase: &'static str,
+    log: Option<Vec<String>>,
+    denied: bool,
+}
+
+impl Default for RippleJob {
+    fn default() -> Self {
+        RippleJob { phase: "SUCCESS", log: Some(Vec::new()), denied: false }
+    }
+}
+
 impl Cloud {
     fn start(export_end: Value) -> Self {
         Self::start_seq(vec![export_end])
@@ -98,6 +113,10 @@ impl Cloud {
 
     /// The exporter answering each `put` with the next of `export_ends` (the last one again after them).
     fn start_seq(export_ends: Vec<Value>) -> Self {
+        Self::start_with(export_ends, RippleJob::default())
+    }
+
+    fn start_with(export_ends: Vec<Value>, ripple: RippleJob) -> Self {
         let answers = Arc::new(Mutex::new(std::collections::VecDeque::from(export_ends)));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -129,22 +148,41 @@ impl Cloud {
                 let path = first.split_whitespace().nth(1).unwrap_or_default().to_string();
                 rec.lock().unwrap().push(Req { path: path.clone(), auth });
                 let text = String::from_utf8_lossy(&body).to_string();
+                let mut out = stream;
+                if path.starts_with("/ripple-ci/api/job/log/") {
+                    match &ripple.log {
+                        Some(lines) => {
+                            let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+                            for l in lines {
+                                let _ = write!(out, "data: {}\n\n", json!({ "message": l }));
+                            }
+                        }
+                        None => {
+                            let _ = write!(out, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                        }
+                    }
+                    continue;
+                }
                 let resp = if path.starts_with("/exporter/api/put") {
                     let mut a = answers.lock().unwrap();
                     let end = if a.len() > 1 { a.pop_front().unwrap() } else { a.front().cloned().unwrap() };
                     format!("{end}\n")
                 } else if path == "/graphql" && text.contains("getScope") {
                     json!({ "data": { "getScope": { "isLegacy": false, "apis": { "url": base } } } }).to_string()
+                } else if path == "/graphql" && ripple.denied && (text.contains("getJob") || text.contains("listJobs")) {
+                    json!({ "errors": [{ "message": "access denied" }] }).to_string()
+                } else if path == "/graphql" && text.contains("getComponentBuildSummary") {
+                    json!({ "data": { "getComponentBuildSummary": { "id": format!("{SCOPE}/comp1"), "name": "comp1", "tasks": [{ "name": "Sign", "status": { "status": "FAILURE" } }] } } }).to_string()
                 } else if path == "/graphql" && text.contains("getJob") {
                     // Ripple CI: the export's job, finished
-                    let job = json!({ "id": "job-1", "slug": "job-1-slug", "laneId": "acme.shop/feature-cart", "status": { "startedAt": "2026-11-07T10:00:00.000Z", "finishedAt": "2026-11-07T10:01:00.000Z", "phase": "SUCCESS" }, "ciGraph": "{\"nodes\":[]}" });
+                    let graph = if ripple.phase == "FAILURE" { json!({ "nodes": [{ "id": "comp1-container", "attr": { "ids": [format!("{SCOPE}/comp1@0.0.1")], "status": { "name": "comp1-container", "phase": "FAILURE" } } }] }) } else { json!({ "nodes": [] }) };
+                    let job = json!({ "id": "job-1", "slug": "job-1-slug", "laneId": "acme.shop/feature-cart", "status": { "startedAt": "2026-11-07T10:00:00.000Z", "finishedAt": "2026-11-07T10:01:00.000Z", "phase": ripple.phase }, "ciGraph": graph.to_string() });
                     json!({ "data": { "getJob": job } }).to_string()
                 } else if path == "/graphql" {
                     json!({ "data": null }).to_string()
                 } else {
                     String::new()
                 };
-                let mut out = stream;
                 let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}", resp.len());
             }
         });
@@ -389,6 +427,84 @@ fn a_pull_requests_wait_follows_bit_clouds_answer_to_the_export() {
             assert!(!r.out.contains("◆ Ripple CI job"), "{end}:\n{}", r.out);
         }
     }
+}
+
+// ---------------------------------------------------------------- a release's Ripple CI build
+
+/// bit.cloud storing the export and naming the Ripple CI job it started.
+fn stored_with_job() -> Value {
+    json!({ "end": true, "data": { "successIds": [format!("{SCOPE}/comp1"), format!("{SCOPE}/comp2")], "metadata": { "jobs": ["job-1-slug"] } } })
+}
+
+/// A build log whose Sign task failed comp1 (a registry refusing its package).
+fn sign_failure_log() -> Vec<String> {
+    ["signing 2 components", "The following errors were found while running the build pipeline", "Failed task 1: \"teambit.pkg/pkg:PublishComponents\"", "component: acme.shop/comp1", "Error: npm ERR! 403 Forbidden - PUT https://registry.npmjs.org/@acme%2fshop.comp1", "Found 1 errors in 1 components"].iter().map(|s| s.to_string()).collect()
+}
+
+/// The repository's main with comp1 and comp2 new, released by `args` (`ci run` on the push, or `ci merge`) against
+/// a bit.cloud whose Ripple CI job is `ripple`.
+fn release(ripple: RippleJob, args: &[&str]) -> (Helper, Run, String) {
+    let h = repo();
+    git(&h.ws, &["checkout", "-q", "main"]);
+    let cloud = Cloud::start_with(vec![stored_with_job()], ripple);
+    let summary = h.root.join("summary.md");
+    let mut env = github_push(&h, "main");
+    env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
+    env.push(("BIT_CONFIG_SYMPHONY_URL".into(), cloud.url.clone()));
+    env.push(("GITHUB_STEP_SUMMARY".into(), summary.to_string_lossy().to_string()));
+    let r = ci(&h, args, &refs(&env));
+    assert!(cloud.reqs().iter().any(|q| q.path.starts_with("/exporter/api/put")), "no export:\n{}", r.out);
+    // the commit-back landed whatever Ripple CI said: the repository is never behind the scope
+    let origin = h.root.join("origin.git");
+    let last = git(&h.root, &["--git-dir", origin.to_str().unwrap(), "log", "-1", "--format=%s", "main"]);
+    assert!(last.contains("[skip ci]"), "no commit-back on origin ({last}):\n{}", r.out);
+    let md = fs::read_to_string(&summary).unwrap_or_default();
+    (h, r, md)
+}
+
+const WAIT: [&str; 5] = ["--wait", "--wait-timeout", "20s", "--wait-interval", "50ms"];
+
+/// A release run looks at the Ripple CI job its export started: without --wait, a failed build is a warning - its
+/// errors in the log, warning annotations, the summary - and the run passes; with --wait the run fails, after the
+/// commit-back. `ci run` on the push to main and `ci merge` alike.
+#[test]
+fn a_releases_failed_ripple_build_warns_and_with_wait_fails_after_the_commit_back() {
+    let failed = RippleJob { phase: "FAILURE", log: Some(sign_failure_log()), denied: false };
+    for args in [vec!["ci", "run", "--skip-install", "--no-verify"], vec!["ci", "merge"]] {
+        let (_h, r, md) = release(failed.clone(), &args);
+        assert!(r.ok, "without --wait a failed Ripple CI build doesn't fail the release ({args:?}):\n{}", r.out);
+        assert!(r.out.contains("◆ Ripple CI job job-1-slug") && r.out.contains("Ripple CI failed"), "{}", r.out);
+        assert!(r.out.contains("✖ acme.shop/comp1 · Sign") && r.out.contains("teambit.pkg/pkg:PublishComponents") && r.out.contains("Error: npm ERR! 403 Forbidden"), "{}", r.out);
+        assert!(r.out.contains("full log: https://bit.cloud/") && r.out.contains("/job/job-1-slug"), "{}", r.out);
+        assert!(r.out.contains("::warning title=Ripple CI failed for the release::the release's export built with errors on Ripple CI (the run passes without --wait): acme.shop/comp1"), "{}", r.out);
+        assert!(r.out.contains("::warning title=Ripple CI · acme.shop/comp1 · Sign::"), "{}", r.out);
+        assert!(!r.out.contains("::error title=Ripple CI"), "{}", r.out);
+        assert!(md.contains("| Ripple build | [failed") && md.contains("Error: npm ERR! 403 Forbidden"), "{md}");
+
+        let args: Vec<&str> = args.iter().copied().chain(WAIT).collect();
+        let (_h, r, _) = release(failed.clone(), &args);
+        assert!(!r.ok, "{args:?}:\n{}", r.out);
+        assert!(r.out.contains("the Ripple CI build of the release failed: acme.shop/comp1"), "{}", r.out);
+        assert!(r.out.contains("::error title=Ripple CI · acme.shop/comp1 · Sign::") && r.out.contains("Error: npm ERR! 403 Forbidden"), "{}", r.out);
+        assert!(!r.out.contains("Rolling Back"), "nothing to roll back after the export:\n{}", r.out);
+    }
+    // a passing build: said, no warning
+    let (_h, r, _) = release(RippleJob::default(), &["ci", "run", "--skip-install", "--no-verify"]);
+    assert!(r.ok && r.out.contains("Ripple CI success") && !r.out.contains("::warning title=Ripple CI"), "{}", r.out);
+}
+
+/// bit.cloud refusing the token's Ripple CI reads: without --wait a warning naming the owner, the run passes; with
+/// --wait the run fails saying so.
+#[test]
+fn a_release_whose_ripple_job_the_token_cant_read_warns_and_with_wait_fails() {
+    let denied = RippleJob { denied: true, ..RippleJob::default() };
+    let (_h, r, _) = release(denied.clone(), &["ci", "run", "--skip-install", "--no-verify"]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI jobs for acme: access denied"), "{}", r.out);
+    let args: Vec<&str> = ["ci", "run", "--skip-install", "--no-verify"].into_iter().chain(WAIT).collect();
+    let (_h, r, _) = release(denied, &args);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for acme: access denied"), "{}", r.out);
 }
 
 // ---------------------------------------------------------------- an export bit.cloud queues behind another

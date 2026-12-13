@@ -21,6 +21,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
   each line carries its process' pid. Tokens, `Authorization` headers, npmrc credentials (`_authToken`, `_auth`,
   `_password`), passwords in URLs and the environment's token variables are masked. A healthy command adds a handful
   of lines.
+- `bitx ci run --wait` (and `ci pr --wait`) show a failed Ripple CI build's errors, not only which components and
+  tasks failed: each failed component's errors per failed task, extracted from its build log as `bitx ripple errors`
+  does. They go to the job log (outside the collapsed Ripple CI group, with the job's link), to the CI's annotations
+  (an error with a file and line on its line - GitHub's annotations, GitLab's Code Quality report - and one per
+  failed component), and folded into the pull request's comment and check run. A failed `--simulate` gets the same.
+  The output is bounded: 25 lines per component and 150 in all in the job log, 20 and 100 in the comment, long lines
+  clipped, the rest counted with a pointer to the full log. A build log that can't be fetched is said, and the
+  report stays as before (the components, their failed tasks, the job's link); the run fails for the build, never
+  for its log.
+- Release runs check Ripple CI: `ci merge`, and `ci run` on a push to the default branch (the release pull
+  request's merge too), look at the Ripple CI job their export started, after the export and its `.bitmap`
+  commit-back. Without `--wait`, one bounded look (about 20 s): a failed build, or a job that can't be read, is a
+  warning - a GitHub or GitLab warning annotation, the job's link and its errors in the log and the job summary - and
+  the run passes. With `--wait` (new on `ci merge`, with `--wait-timeout`) the run waits for the build and fails when
+  it fails, its errors shown; the commit-back has landed by then, so a Ripple CI failure never leaves the repository
+  behind the scope. Before, these runs didn't look at Ripple CI at all, and a release failing there stayed green.
 - `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
   (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
   the running bitx processes and what they started (and the workspace's Node processes) with their ages, bitx's lock
@@ -30,6 +46,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- bit.cloud refusing the token's Ripple CI reads ("access denied") is said plainly: "the token can't read Ripple CI
+  jobs for <owner>: access denied". Without `--wait` it's a warning annotation (the check run stays neutral); with
+  `--wait` the run fails, saying what token it needs. Before, it read as "Ripple CI not checked" and nothing more.
 - The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
   (`bitx ci init --release-mode pr`, manifest mode only); every workspace, manifest mode included, releases on merge by
   default. A CI file that already has `--release-mode pr` keeps it when `ci init` runs again (and `ci init --check`
