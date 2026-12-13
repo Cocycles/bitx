@@ -50,6 +50,16 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `build` no longer patches a dependent's tsconfig to accept `.ts`-extension imports, which legacy and Ripple CI
+  don't do. Since 0.1.0-alpha.19, a TypeScript compile reading a dependency's `.ts` source that imports by `.ts`
+  paths got `rewriteRelativeImportExtensions`, so a PR check could pass while Ripple failed with "TS5097: An import
+  path can only end with a '.ts' extension". It only did so for a dependency built in the same run, so
+  `bitx build <dependent>` failed where the full build passed. The env's compiler now runs with the env's own
+  config: such a build fails with TS5097, as in Ripple, until the env's tsconfig allows those imports. A full build
+  also no longer drops that error: a diagnostic in another env's component's capsule was left out as that env's to
+  report, but an env that doesn't compile never reports it. Now it's left out only when that component's own compile
+  reported it. Project references to a dependency's capsule without a tsconfig are still dropped, as upstream Bit
+  does, so the failure is Ripple's TS5097 rather than "TS5083: Cannot read file".
 - Release-PR mode: the run on the default branch no longer re-releases a deletion released long ago. It read the
   git history for release commits, found an older release pull request's commit on the release branch, and tagged
   that deletion again; the export failed, and so did every later merge. It no longer reads the history: a pending
