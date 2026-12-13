@@ -144,6 +144,37 @@ pub fn env_package_json(root: &Path, env: &str, workspace: bool, main_file: &str
     env_host_answer_any(root, env)?.get("packageJson").filter(|m| m.is_object()).cloned()
 }
 
+/// What legacy's RemoveTypesTask reads of an env: whether it has package.json props at all (`getPackageJsonProps`,
+/// a `package()` generator's), and their `types`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvPackageTypes {
+    /// the env couldn't be asked (or answered `{}` from a cache that doesn't say which case it is)
+    Unknown,
+    /// the env has no package.json props (no `package()`, no `getPackageJsonProps`)
+    NoProps,
+    /// the env's props, with their `types` if they set one
+    Props(Option<String>),
+}
+
+/// [`EnvPackageTypes`] of `env`: Bit's core envs' values, the env's cached props when they say something, else the
+/// env loaded in the env host, which says whether the env defines package.json props at all.
+pub fn env_package_types(root: &Path, env: &str, main_file: &str) -> EnvPackageTypes {
+    let types = |m: &Value| m["types"].as_str().map(String::from);
+    let bare = env.split('@').next().unwrap_or(env);
+    if let Some(d) = readme_defaults(bare, main_file).or_else(|| core_defaults(bare)) {
+        return d.into_iter().find(|(n, _)| *n == PKG_ASPECT).map(|(_, d)| EnvPackageTypes::Props(types(&d["packageJsonModification"]))).unwrap_or(EnvPackageTypes::Unknown);
+    }
+    // (cached props that set something come from props the env has; `{}` may be an env with none)
+    if let Some(m) = env_pkg_modification(root, env, false).or_else(|| env_pkg_modification(root, env, true)).filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
+        return EnvPackageTypes::Props(types(&m));
+    }
+    match env_host_answer_any(root, env) {
+        Some(a) if a["packageJsonDefined"] == Value::Bool(false) => EnvPackageTypes::NoProps,
+        Some(a) if a["packageJsonDefined"] == Value::Bool(true) && a["packageJson"].is_object() => EnvPackageTypes::Props(types(&a["packageJson"])),
+        _ => EnvPackageTypes::Unknown,
+    }
+}
+
 /// The package.json props of a Version's env, for a Version that recorded none (an older bitx's, whose env data
 /// came without them): what legacy recomputes when it loads the component (the pkg aspect's onCompAspectReCalc).
 pub fn version_env_package_json(root: &Path, v: &Value) -> Option<Value> {

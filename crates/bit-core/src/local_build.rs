@@ -1003,15 +1003,27 @@ pub(crate) fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignor
 }
 
 /// legacy's RemoveTypesProp, a snap and tag task that runs before the pack (Ripple's published package; `--build` runs
-/// legacy's own task, sign and the build without a pipeline this): the package.json's `types` is removed when it has a `main` (a declarations-only component keeps
-/// it), whatever the component's own `packageJson` config set it to - unless the env's own package.json props set a
-/// `types` other than the `{main}.ts` legacy's TypeScript adds for the build.
-pub(crate) fn remove_types_prop(pj: &mut Value, env_types: Option<&str>) {
-    if env_types.is_some_and(|t| t != "{main}.ts") {
-        return;
+/// legacy's own task, sign and the build without a pipeline this): the package.json's `types` is removed when it and
+/// `main` are set (JavaScript-truthy: a declarations-only component keeps it), whatever the component's own
+/// `packageJson` config set it to - unless the env has package.json props whose `types` isn't the `{main}.ts`
+/// legacy's TypeScript adds for the build (props without `types` too: `undefined !== '{main}.ts'`). An env with no
+/// props, or one that couldn't be asked, has it removed.
+pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPackageTypes) {
+    use crate::env_aspects::EnvPackageTypes;
+    if let EnvPackageTypes::Props(t) = env {
+        if t.as_deref() != Some("{main}.ts") {
+            return;
+        }
     }
+    let truthy = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(_) => true,
+    };
     if let Some(o) = pj.as_object_mut() {
-        if o.get("main").is_some_and(|m| !m.is_null()) && o.get("types").is_some_and(|t| !t.is_null()) {
+        if truthy(o.get("main")) && truthy(o.get("types")) {
             // (shift_remove: the other props keep their order)
             o.shift_remove("types");
         }
@@ -1034,10 +1046,8 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .collect::<Result<_>>()?;
     let mut pj = package_json(id, &name, &version, &v, &ws.root)?;
     // (the env's own `types`: what decides whether legacy's RemoveTypesProp runs)
-    let env_types = crate::snap::env_of(&v.value)
-        .and_then(|env| crate::env_aspects::env_package_json(&ws.root, &env, false, v.value["mainFile"].as_str().unwrap_or("index.ts")))
-        .and_then(|p| p["types"].as_str().map(String::from));
-    remove_types_prop(&mut pj, env_types.as_deref());
+    let env_types = crate::snap::env_of(&v.value).map_or(crate::env_aspects::EnvPackageTypes::Unknown, |env| crate::env_aspects::env_package_types(&ws.root, &env, v.value["mainFile"].as_str().unwrap_or("index.ts")));
+    remove_types_prop(&mut pj, &env_types);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
         if f.relative_path == "package.json" {
@@ -1363,20 +1373,27 @@ mod tests {
 
     #[test]
     fn types_go_unless_the_env_sets_its_own() {
+        use crate::env_aspects::EnvPackageTypes::*;
         let pj = json!({ "name": "a", "main": "dist/index.js", "types": "dist/index.d.ts", "type": "module" });
-        let mut gone = pj.clone();
-        remove_types_prop(&mut gone, Some("{main}.ts"));
-        assert_eq!(gone, json!({ "name": "a", "main": "dist/index.js", "type": "module" }));
-        let mut unknown = pj.clone();
-        remove_types_prop(&mut unknown, None);
-        assert!(unknown.get("types").is_none());
-        // the env's own `types`, or no main (declarations only): kept
-        let mut own = pj.clone();
-        remove_types_prop(&mut own, Some("dist/{main}.d.ts"));
-        assert_eq!(own, pj);
-        let mut dts = json!({ "name": "a", "types": "index.d.ts" });
-        remove_types_prop(&mut dts, Some("{main}.ts"));
-        assert_eq!(dts["types"], "index.d.ts");
+        let after = |env: crate::env_aspects::EnvPackageTypes, pj: &Value| {
+            let mut out = pj.clone();
+            remove_types_prop(&mut out, &env);
+            out
+        };
+        assert_eq!(after(Props(Some("{main}.ts".into())), &pj), json!({ "name": "a", "main": "dist/index.js", "type": "module" }));
+        // an env with no props, or not known: removed
+        assert!(after(NoProps, &pj).get("types").is_none());
+        assert!(after(Unknown, &pj).get("types").is_none());
+        // props of its own: its `types`, or none at all (`undefined !== '{main}.ts'`) - kept
+        assert_eq!(after(Props(Some("dist/{main}.d.ts".into())), &pj), pj);
+        assert_eq!(after(Props(None), &pj), pj);
+        // legacy's truthiness: no main, or an empty one (declarations only) - kept; an empty `types` stays as it is
+        let dts = json!({ "name": "a", "types": "index.d.ts" });
+        assert_eq!(after(NoProps, &dts), dts);
+        let empty_main = json!({ "name": "a", "main": "", "types": "index.d.ts" });
+        assert_eq!(after(NoProps, &empty_main), empty_main);
+        let empty_types = json!({ "name": "a", "main": "dist/index.js", "types": "" });
+        assert_eq!(after(NoProps, &empty_types), empty_types);
     }
 
     #[test]

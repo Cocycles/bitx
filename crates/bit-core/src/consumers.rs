@@ -704,8 +704,10 @@ impl Scan<'_> {
     fn line(&self, span: Span) -> usize {
         self.cm.lookup_char_pos(span.lo).line
     }
+    /// a changed package's specifier, or a subpath of one (`@acme/pkg/sub`: the package is imported, whether or not
+    /// the subpath has changes of its own)
     fn wanted(&self, spec: &str) -> bool {
-        self.targets.contains_key(spec)
+        self.targets.contains_key(spec) || self.targets.keys().any(|k| spec.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('/')))
     }
     fn bind(&mut self, local: &Ident, spec: &str, export: Option<String>) {
         self.decl_spans.insert((local.span.lo.0, local.span.hi.0));
@@ -1653,6 +1655,18 @@ mod tests {
         assert_eq!(u, [(2, "retryPayment".into(), "breaks".into())]);
         let u = uses("import { PaymentError } from '@acme/checkout-flow';\nexport const A = () => <PaymentError />;\n", "a.tsx");
         assert_eq!(u.len(), 2, "{u:?}");
+    }
+
+    /// a subpath import of a changed package with no API change: the file imports it (counted), and uses nothing
+    /// that changed
+    #[test]
+    fn a_subpath_import_of_a_changed_package_counts_as_an_import() {
+        let targets: HashMap<String, Vec<ApiChange>> = HashMap::from([("@acme/pkg".to_string(), Vec::new())]);
+        let (imports, uses) = scan(Path::new("a.ts"), "import { x } from '@acme/pkg/sub';\nexport const y = x;\n", &targets).expect("parses");
+        assert_eq!((imports, uses.len()), (1, 0));
+        // (another package sharing the prefix isn't it)
+        let (imports, _) = scan(Path::new("a.ts"), "import { x } from '@acme/pkg-other';\n", &targets).expect("parses");
+        assert_eq!(imports, 0);
     }
 
     #[test]

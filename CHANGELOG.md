@@ -112,13 +112,15 @@ version this file doesn't describe, and the section becomes the GitHub release's
   now reads a changed package's source, also when the workspace's link of the package (a directory in
   `node_modules`) has compiled JavaScript in `dist` and the package's entry points go there: it had counted no files
   reaching the changes locally, and some on a fresh clone in CI. When TypeScript reaches more files than import the
-  packages (through the repository's own files), both counts are shown.
+  packages (through the repository's own files), both counts are shown. A subpath import (`@acme/pkg/sub`) of a
+  changed package counts as importing it.
 - `bitx impact`'s "within your changes" no longer lists a component as using a change it only reaches through
   another component: `dough  used by billing, oven · reached by web through menu`. The JSON has the new
   `withinThrough` (per change, each such component and the one it goes through); `withinChanges` is unchanged.
 - A snap or tag to a directory scope without `--build` (bitx's own compile and pack) packs no top-level `types` field
   when the package has a `main`, as Ripple publishes it. Legacy's RemoveTypesProp runs before every snap and tag pack
-  and removes it whatever the component's own `packageJson` config says, unless the env sets a `types` of its own.
+  and removes it whatever the component's own `packageJson` config says, unless the env has package.json props whose
+  `types` isn't `{main}.ts` (props without `types` too); an env without props has it removed.
   `--build`, `ci --build` (legacy's snap and tag pipelines) and `sign` already dropped it. The `exports` map's `types`
   conditions are kept. `bitx build`'s capsules and the workspace link keep `types`, as legacy's `bit build` does.
 

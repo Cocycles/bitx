@@ -115,6 +115,24 @@ fn a_repo_importing_a_change_without_an_api_change_uses_it_safely() {
     assert!(md.contains("is safe: 3 files use the packages, none of what changed") && !md.contains("doesn't import"), "{md}");
 }
 
+/// A repository importing only a subpath of the changed package (`@acme/checkout-flow/sub`), judged by syntax alone:
+/// it imports the package - counted, safe - not "doesn't import what changed".
+#[test]
+fn a_subpath_import_of_a_changed_package_is_an_import() {
+    let h = workspace();
+    h.write("packages/checkout-flow/index.ts", "export interface PaymentError { code: string }\nexport function retryPayment(orderId: string): Promise<boolean> { return Promise.resolve(orderId !== ''); }\nexport function other(): number { return 2; }\n");
+    let sub = h.root.join("sub");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(sub.join("src/a.ts"), "import { helper } from '@acme/checkout-flow/sub';\nexport const a = helper;\n").unwrap();
+    let r = h.run_with("impact --base HEAD --offline --repo ../sub --json", &[("BITX_IMPACT_TYPESCRIPT", "off")]);
+    assert!(r.ok, "{}", r.out);
+    let v: serde_json::Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
+    assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(1), Some(1)), "{v}");
+    let r = h.run_with("impact --base HEAD --offline --repo ../sub", &[("BITX_IMPACT_TYPESCRIPT", "off")]);
+    let out = common::strip_ansi(&r.out);
+    assert!(!out.contains("doesn't import what changed") && out.contains("1 file uses the packages safely"), "{out}");
+}
+
 /// Three changed packages, `web` → `menu` → `dough`: within the changes, dough is used by menu and only reached by
 /// web, through menu - web doesn't import dough, so it isn't listed as using it.
 #[test]
