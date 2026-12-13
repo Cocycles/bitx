@@ -103,9 +103,6 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `impact --repo` says "files use the package" when one package changed, not "the packages".
 - A merge whose source branch never got a lane says so ("its lane … was never created, or the branch's deletion
   archived it already"), instead of saying the lane is archived.
-- In a `git worktree` checkout (whose `.git` is a file), the local scope now lives in the worktree's git directory
-  (`git rev-parse --git-dir`), as a clone's lives in `.git`. Commands no longer leave an untracked `.bit/` in the
-  worktree. An existing `.bit` is still used, and `git worktree remove` removes the scope with the worktree.
 - `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
   scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
   The recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to

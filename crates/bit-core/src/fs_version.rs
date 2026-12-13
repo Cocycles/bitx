@@ -534,7 +534,7 @@ impl WorkspaceContext {
 /// with unmerged.json's mergedConfig - arrays concatenated).
 fn load_merge_configs(root: &Path) -> HashMap<ComponentId, std::result::Result<Map<String, Value>, String>> {
     let mut out = HashMap::new();
-    let scope = [root.join(".bit"), crate::workspace::scope_path_for(root)].into_iter().find(|p| p.join("unmerged.json").exists());
+    let scope = [root.join(".bit"), root.join(".git").join("bit")].into_iter().find(|p| p.join("unmerged.json").exists());
     let mut merged: HashMap<ComponentId, Map<String, Value>> = HashMap::new();
     if let Some(entries) = scope.and_then(|s| std::fs::read(s.join("unmerged.json")).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
         for e in entries.as_array().into_iter().flatten() {

@@ -210,31 +210,18 @@ pub fn not_a_workspace(start: &Path) -> String {
     }
 }
 
-/// Bit's `Consumer._getScopePath` rule: `.bit` if it exists, else `bit` in the checkout's git directory, else `.bit`.
-/// The git directory is `.git` itself, or - a `git worktree` (or submodule) checkout, whose `.git` is a file - the
-/// directory its `gitdir:` names (`git rev-parse --git-dir`): a worktree gets no untracked `.bit/` a clone doesn't.
+/// Same rule as Bit's `Consumer._getScopePath`: `.bit` if it exists, else `.git/bit` when `.git` is a
+/// real directory, else `.bit`.
 pub fn scope_path_for(root: &Path) -> PathBuf {
     let dot_bit = root.join(".bit");
     if dot_bit.is_dir() {
         return dot_bit;
     }
-    match git_dir_of(root) {
-        Some(git_dir) => git_dir.join("bit"),
-        None => dot_bit,
-    }
-}
-
-/// The git directory of the checkout at `root`: `.git` when it's a directory, else the existing directory a `.git`
-/// file's `gitdir: <path>` names (relative to `root`). None without either.
-pub fn git_dir_of(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     if dot_git.is_dir() {
-        return Some(dot_git);
+        return dot_git.join("bit");
     }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let named = Path::new(text.lines().next()?.trim().strip_prefix("gitdir:")?.trim());
-    let dir = if named.is_absolute() { named.to_path_buf() } else { root.join(named) };
-    dir.is_dir().then_some(dir)
+    dot_bit
 }
 
 /// `teambit.workspace/workspace.componentPackageJson`: a .bitmap workspace reading its components' package.json files
@@ -265,33 +252,4 @@ pub fn root_package_json_policy(root: &Path) -> (std::collections::BTreeMap<Stri
         }
     }
     (deps, peers)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A clone's scope is in `.git`; a worktree's (its `.git` a file naming its git directory) in that directory -
-    /// never an untracked `.bit` in the checkout; an existing `.bit` is kept.
-    #[test]
-    fn the_scope_is_in_the_checkouts_git_directory_in_a_worktree_too() {
-        let dir = std::env::temp_dir().join(format!("bitx-scope-path-{}", uuid::Uuid::new_v4().simple()));
-        let (main, wt) = (dir.join("main"), dir.join("wt"));
-        std::fs::create_dir_all(main.join(".git").join("worktrees").join("wt")).unwrap();
-        std::fs::create_dir_all(&wt).unwrap();
-        assert_eq!(scope_path_for(&main), main.join(".git").join("bit"));
-        std::fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/wt\n").unwrap();
-        assert_eq!(scope_path_for(&wt), wt.join("../main/.git/worktrees/wt").join("bit"));
-        let abs = main.join(".git").join("worktrees").join("wt");
-        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", abs.display())).unwrap();
-        assert_eq!(scope_path_for(&wt), abs.join("bit"));
-        // a git directory that isn't there, or no git at all: `.bit`
-        std::fs::write(wt.join(".git"), "gitdir: ../nowhere\n").unwrap();
-        assert_eq!(scope_path_for(&wt), wt.join(".bit"));
-        std::fs::remove_file(wt.join(".git")).unwrap();
-        assert_eq!(scope_path_for(&wt), wt.join(".bit"));
-        std::fs::create_dir_all(main.join(".bit")).unwrap();
-        assert_eq!(scope_path_for(&main), main.join(".bit"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

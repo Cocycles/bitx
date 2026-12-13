@@ -1,6 +1,5 @@
 //! bit commands inside a git worktree (e2e/harmony/git-worktree.e2e.ts): a worktree (whose `.git` is a file) gets
-//! its own scope on the first command - in the worktree's git directory (`git rev-parse --git-dir`), as a clone's is
-//! in `.git` (legacy makes a standalone `.bit`, an untracked directory a clone doesn't have), imports, snaps and lanes stay in it, the main workspace is
+//! its own standalone `.bit` scope on the first command, imports, snaps and lanes stay in it, the main workspace is
 //! untouched, and a worktree nested in the main workspace never resolves (and wipes) the main scope. Assertions are
 //! on state: files and directories, `list --json`, `lane list --json`, the component's head (`cat-component`),
 //! `status --json`, exit codes.
@@ -118,21 +117,12 @@ fn the_first_command_does_not_throw_enotdir() {
     assert!(!first.contains("ENOTDIR"), "{first}");
 }
 
-/// The worktree's scope: `bit` in its own git directory (`.git/worktrees/<name>`), never the main checkout's.
-fn worktree_scope(wt: &Path) -> PathBuf {
-    PathBuf::from(git(wt, &["rev-parse", "--absolute-git-dir"]).trim()).join("bit")
-}
-
-/// … › should auto-init a scope of its own for the worktree (never compose .git/bit). bitx: in the worktree's git
-/// directory, as a clone's is in `.git` - no untracked `.bit/` in the worktree (legacy: a standalone `.bit`).
+/// … › should auto-init a standalone ".bit" scope inside the worktree (never compose .git/bit).
 #[test]
 fn the_worktree_gets_a_standalone_scope() {
     let (_h, wt, _) = with_worktree();
-    let scope = worktree_scope(&wt);
-    assert!(scope.join("objects").is_dir(), "{}", scope.display());
-    assert!(scope.join("scope.json").is_file());
-    assert!(!wt.join(".bit").exists());
-    assert!(git(&wt, &["status", "--porcelain", "--untracked-files=all"]).lines().all(|l| !l.contains(".bit/")));
+    assert!(wt.join(".bit").join("objects").is_dir());
+    assert!(wt.join(".bit").join("scope.json").is_file());
 }
 
 /// … › bit import and bit status in the worktree › bit status should run successfully (no ENOTDIR crash).
@@ -204,16 +194,14 @@ fn the_main_workspace_does_not_know_the_worktree_lane() {
     assert!(!names.contains(&"worktree-lane".to_string()), "{lanes}");
 }
 
-/// … › git worktree remove cleans up the scope › the worktree directory (and its scope) should be gone.
+/// … › git worktree remove cleans up the scope › the worktree directory (including its .bit scope) should be gone.
 #[test]
 fn removing_the_worktree_removes_its_scope() {
     let (h, wt, _) = snapped_in_worktree();
     must(&h, &wt, &["lane", "create", "worktree-lane"]);
-    let scope = worktree_scope(&wt);
     git(&h.ws, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
     git(&h.ws, &["worktree", "prune"]);
     assert!(!wt.exists());
-    assert!(!scope.exists(), "{}", scope.display());
 }
 
 // ---------------------------------------------------------------- a worktree nested inside the main workspace
@@ -249,7 +237,6 @@ fn a_nested_worktree_uses_its_own_scope() {
     must(&h, &wt, &["remote", "add", &remote_url(&h)]);
     must(&h, &wt, &["import"]);
     must(&h, &wt, &["status"]);
-    assert!(worktree_scope(&wt).join("objects").is_dir());
-    assert!(!wt.join(".bit").exists());
+    assert!(wt.join(".bit").join("objects").is_dir());
     assert!(main_objects_non_empty(&h));
 }
