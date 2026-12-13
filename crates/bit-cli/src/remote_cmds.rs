@@ -85,16 +85,23 @@ const UNANSWERED_TTL_SECS: u64 = 600;
 /// (offline, no access) leaves the command to report them as before. A .bitmap workspace keeps legacy's "please use
 /// bit import" note.
 pub fn fetch_pending_objects() {
+    let _ = fetch_pending(false);
+}
+
+/// [`fetch_pending_objects`]; Some(why) when bit.lock's exported versions the local scope lacks stay missing (no
+/// answer, refused). `install`: an install asks again whatever an earlier command got - it would otherwise plan
+/// without those versions' envs.
+fn fetch_pending(install: bool) -> Option<String> {
     // (BITX_BIT_CLOUD=off: only the scopes the workspace has as its own remotes - file:// or http:// in scope.json -
     // never bit.cloud)
     let cloud_off = bit_core::remote::bit_cloud_off();
-    let Ok(cwd) = std::env::current_dir() else { return };
-    let Ok(ws) = Workspace::find(&cwd) else { return };
+    let Ok(cwd) = std::env::current_dir() else { return None };
+    let Ok(ws) = Workspace::find(&cwd) else { return None };
     if !ws.is_manifest_mode() {
-        return;
+        return None;
     }
     // bit.lock's exported versions whose Version object isn't here (read from bit.lock and the scope: no status)
-    let Ok(lock) = bit_core::workspace::manifest::read_lock(&ws.root) else { return };
+    let Ok(lock) = bit_core::workspace::manifest::read_lock(&ws.root) else { return None };
     let repo = bit_core::repo::Repository::open(&ws.scope_path).ok();
     let have = |id: &bit_core::models::ComponentId, v: &str| {
         repo.as_ref().is_some_and(|r| bit_core::models::ModelComponent::load(r, id).ok().flatten().and_then(|m| m.resolve(v)).is_some_and(|h| r.has(&h)))
@@ -136,15 +143,17 @@ pub fn fetch_pending_objects() {
     // a lookup that got no answer (offline, a scope the remote doesn't have, refused) isn't asked again for a while:
     // status runs often, and each would pay the lookup again
     let unanswered = ws.scope_path.join("cache").join("nbit").join("lookups-unanswered");
-    let all_key = format!("{}\n--\n{key}", wanted.join("\n"));
+    // (with the credentials it was asked with: a login since, or a token in the environment now, asks again)
+    let credentials = bit_core::remote::GlobalConfig::load().token().map(|t| bit_core::hash::sha1_hex(t.as_bytes())[..12].to_string()).unwrap_or_else(|| "none".into());
+    let all_key = format!("{credentials}\n{}\n--\n{key}", wanted.join("\n"));
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let recently_unanswered = std::fs::read_to_string(&unanswered).ok().and_then(|t| {
         let (at, k) = t.split_once('\n')?;
         (k == all_key).then(|| at.trim().parse::<u64>().ok()).flatten()
     }).is_some_and(|at| now.saturating_sub(at) < UNANSWERED_TTL_SECS);
-    if recently_unanswered && (!wanted.is_empty() || ask_soft) {
+    if recently_unanswered && !install && (!wanted.is_empty() || ask_soft) {
         bit_core::progress::log("bit.lock's versions and soft tags: no answer a few minutes ago - not asked again yet");
-        return;
+        return None;
     }
     let remember_unanswered = || {
         if bit_core::read_only::on() {
@@ -160,10 +169,16 @@ pub fn fetch_pending_objects() {
         eprintln!(" {} {}", st.dim("·"), st.dim(&format!("fetching {} component version{} recorded in bit.lock, not in the local scope yet", wanted.len(), if wanted.len() == 1 { "" } else { "s" })));
         // (bounded, as status runs it: an unreachable remote costs the connect timeout once)
         let opts = ImportOptions { objects_only: true, ..Default::default() };
-        if do_import(&ws, &Remote::quick_with(SIDE_LOOKUP_CONNECT), &wanted, &opts).is_err() {
+        if let Err(e) = do_import(&ws, &Remote::quick_with(SIDE_LOOKUP_CONNECT), &wanted, &opts) {
             // (no answer: its soft tags aren't asked about too - a later command tries both again)
             remember_unanswered();
-            return;
+            // (what's still missing: a refused scope's versions, while another scope's came)
+            let missing = still_missing(&ws, &wanted);
+            if missing.is_empty() {
+                return None;
+            }
+            let shown = if missing.len() > 3 { format!("{}, +{} more", missing[..3].join(", "), missing.len() - 3) } else { missing.join(", ") };
+            return Some(format!("{} component version{} bit.lock records couldn't be fetched ({shown}): {}", missing.len(), if missing.len() == 1 { "" } else { "s" }, first_line(&format!("{e:#}"))));
         }
     }
     if ask_soft {
@@ -190,6 +205,25 @@ pub fn fetch_pending_objects() {
             remember_unanswered();
         }
     }
+    None
+}
+
+/// Which of `wanted` (`id@version`) the local scope still lacks.
+fn still_missing(ws: &Workspace, wanted: &[String]) -> Vec<String> {
+    let repo = bit_core::repo::Repository::open(&ws.scope_path).ok();
+    wanted
+        .iter()
+        .filter(|w| {
+            let Some((id, v)) = w.rsplit_once('@') else { return false };
+            let cid = bit_core::models::ComponentId::parse_scoped(id).0;
+            !repo.as_ref().is_some_and(|r| bit_core::models::ModelComponent::load(r, &cid).ok().flatten().and_then(|m| m.resolve(v)).is_some_and(|h| r.has(&h)))
+        })
+        .cloned()
+        .collect()
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or(s)
 }
 
 /// Legacy's install imports first: its importer's pre-install hook runs `importCurrentObjects` - `bit import` with no
@@ -246,7 +280,13 @@ fn start_head_refresh() -> HeadRefresh {
     let Ok(cwd) = std::env::current_dir() else { return none };
     let Ok(ws) = Workspace::find(&cwd) else { return none };
     if ws.is_manifest_mode() {
-        fetch_pending_objects();
+        // versions that couldn't be fetched: their envs are unknown to this install, which then keeps bit.lock's
+        // entries rather than writing a lock without what they need
+        if let Some(why) = fetch_pending(true) {
+            eprintln!(" {} {why}", Style::detect().yellow("⚠"));
+            eprintln!("   {}", Style::detect().dim("bit.lock's packages are kept as they are; log in (bitx login) or check access to the scopes, then install again"));
+            bit_core::install::keep_lock_entries(&why);
+        }
         return none;
     }
     let remote = Remote::quick();

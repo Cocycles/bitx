@@ -324,12 +324,23 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         let bitmap = ws.bitmap()?;
         let outside = components_outside(&ws_nm, &own);
         prune_deps(&root.join(DEPS_DIR), &outside.iter().map(|(p, _)| p.as_str()).collect());
-        // beside the capsules, outside node_modules, as legacy's capsule of a dependency is: tools treat what's in
-        // node_modules as a library - TypeScript doesn't type-check a `.ts` entry there (TS7016: no declarations),
-        // Jest doesn't transform it - and a workspace component is resolved as source
+        // an exported, unmodified dependency as its published package (legacy's isolator installs it from the
+        // registry: filterUnmodifiedExportedDependencies) - its dist and declarations as its env built them. The
+        // workspace's copy holds bitx's workspace compile, without declarations: a dependent's type-check through an
+        // `exports` `types` condition at dist/*.d.ts would miss its type-only exports
+        let published = published_outside(ws, &bitmap, &outside, &own);
+        // the others beside the capsules, outside node_modules, as legacy's capsule of a dependency is: tools treat
+        // what's in node_modules as a library - TypeScript doesn't type-check a `.ts` entry there (TS7016: no
+        // declarations), Jest doesn't transform it - and a workspace component is resolved as source
         {
             use rayon::prelude::*;
-            outside.par_iter().try_for_each(|(pkg, dir)| store.materialize(dir, &root.join(DEPS_DIR).join(pkg)))?;
+            outside.par_iter().try_for_each(|(pkg, dir)| {
+                let at = root.join(DEPS_DIR).join(pkg);
+                match published.get(pkg) {
+                    Some(from) => crate::build_store::copy_package(from, &at),
+                    None => store.materialize(dir, &at),
+                }
+            })?;
         }
         for (pkg, dir) in &outside {
             let at = root.join(DEPS_DIR).join(pkg);
@@ -359,6 +370,86 @@ fn components_outside(ws_nm: &Path, own: &HashMap<&str, &Path>) -> Vec<(String, 
         .collect();
     out.sort();
     out
+}
+
+/// The workspace components outside the build that the build root takes as their published packages, by package
+/// name: the extracted package in bitx's store. As legacy's isolator decides (filterUnmodifiedExportedDependencies,
+/// then enforceDependencyClosedPackageSet): exported, unmodified, its version's package on the registry (a version
+/// that wasn't built or published isn't there), and not depending on a component the build builds - a package
+/// reaching back into the build stays the workspace's copy, as legacy keeps it a capsule. Anything else (a new or
+/// modified component, a registry that can't be read) keeps the workspace's copy.
+fn published_outside(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap, outside: &[(String, PathBuf)], own: &HashMap<&str, &Path>) -> HashMap<String, PathBuf> {
+    use rayon::prelude::*;
+    if outside.is_empty() {
+        return HashMap::new();
+    }
+    let modified: std::collections::HashSet<ComponentId> = match crate::status::quick_status(ws) {
+        Ok((modified, new)) => modified.into_iter().chain(new).collect(),
+        Err(e) => {
+            crate::progress::log(&format!("build root: the workspace's modified components unknown ({e:#}): the components outside the build are the workspace's copies"));
+            return HashMap::new();
+        }
+    };
+    let candidates: Vec<(&String, String)> = outside
+        .iter()
+        .filter_map(|(pkg, dir)| {
+            let id = component_of_package(dir)?;
+            let entry = bitmap.entries.iter().find(|e| e.id() == id)?;
+            if entry.scope().is_empty() || entry.is_new() || entry.local_only() || modified.contains(&id) {
+                return None;
+            }
+            let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+            let version = pj["version"].as_str().filter(|v| !v.is_empty())?.to_string();
+            Some((pkg, version))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return HashMap::new();
+    }
+    let (Ok(store), regs, dl) = (crate::install::registry::Store::open(), crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token()), crate::install::registry::Downloader::new()) else {
+        return HashMap::new();
+    };
+    candidates
+        .par_iter()
+        .filter_map(|(pkg, version)| {
+            let fetched = (|| -> Result<PathBuf> {
+                let integrity = dl.dist_integrity(&regs, pkg, version)?;
+                if !store.has(&integrity) {
+                    dl.fetch_into_store(&regs, &store, pkg, version, &integrity, true)?;
+                }
+                store.path_for(&integrity)
+            })();
+            let dir = match fetched {
+                Ok(d) => d,
+                Err(e) => {
+                    crate::progress::log(&format!("build root: {pkg}@{version} isn't installable from the registry ({e:#}): the workspace's copy"));
+                    return None;
+                }
+            };
+            let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            let into_build = ["dependencies", "peerDependencies", "optionalDependencies"].iter().flat_map(|k| pj[*k].as_object().into_iter().flatten()).find(|(n, _)| own.contains_key(n.as_str()));
+            if let Some((n, _)) = into_build {
+                crate::progress::log(&format!("build root: {pkg}@{version} depends on {n}, which the build builds: the workspace's copy"));
+                return None;
+            }
+            // (a package published with its sources as its types - an older build's - is no better than the workspace's
+            // copy, and in the build root its sources would be type-checked as the build's own)
+            if !declares_types(&dir, &pj) {
+                crate::progress::log(&format!("build root: {pkg}@{version} is published without declarations: the workspace's copy"));
+                return None;
+            }
+            crate::progress::log(&format!("build root: {pkg}@{version} as its published package"));
+            Some(((*pkg).clone(), dir))
+        })
+        .collect()
+}
+
+/// Whether a package's types entry - its `exports` `.` `types` condition, else `types` / `typings` - is a declaration
+/// file it has.
+fn declares_types(dir: &Path, pj: &Value) -> bool {
+    let exports = &pj["exports"];
+    let entry = [&exports["."]["types"], &exports["types"], &pj["types"], &pj["typings"]].into_iter().find_map(|v| v.as_str().or_else(|| v["default"].as_str()));
+    entry.is_some_and(|t| [".d.ts", ".d.mts", ".d.cts"].iter().any(|x| t.ends_with(x)) && dir.join(t.trim_start_matches("./")).is_file())
 }
 
 /// Where the build root holds the workspace components outside the build

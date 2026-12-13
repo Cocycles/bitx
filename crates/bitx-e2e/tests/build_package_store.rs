@@ -151,3 +151,29 @@ fn build_warns_about_an_env_bit_cannot_load() {
     let out = h.run("build --dir build");
     assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
 }
+
+/// An exported, unmodified dependency the build doesn't cover is its published package in the build root, as legacy's
+/// isolator installs it from the registry: its dist and declarations as its env built them. The workspace's copy holds
+/// bitx's workspace compile, without declarations: through a `types` entry at dist/*.d.ts (an `exports` `types`
+/// condition), a dependent's type-check missed the dependency's type-only exports.
+#[test]
+fn a_published_dependency_outside_the_build_brings_its_declarations() {
+    let h = Helper::with_remote(R);
+    h.write("comp2/src/shape.ts", "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n");
+    h.write("comp2/src/index.ts", "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n");
+    h.bit("add comp2 --main src/index.ts");
+    set_bitmap_config(&h, "comp2", json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }));
+    h.bit("install");
+    // tagged (a file scope's tag builds it: its package with the env's declarations), exported
+    h.bit("tag comp2");
+    h.bit("export");
+    h.write("comp1/index.ts", "import type { Shape } from '@remote-scope/comp2';\nimport { SHAPES } from '@remote-scope/comp2';\n\nexport const first: Shape = SHAPES[0];\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    // the workspace's copy of comp2 has no declarations: what the build root got before
+    let _ = fs::remove_file(h.path("node_modules/@remote-scope/comp2/dist/src/index.d.ts"));
+    let _ = fs::remove_file(h.path("node_modules/@remote-scope/comp2/dist/src/shape.d.ts"));
+    let out = h.run("build comp1");
+    assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS7016"), "{}", out.out);
+}

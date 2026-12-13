@@ -4175,6 +4175,26 @@ pub fn add_to_policy(ws: &Workspace, specs: &[String], peer: bool, prefix: &str)
     Ok(added)
 }
 
+/// Why this install keeps bit.lock's packages (None: it doesn't): the component versions bit.lock records couldn't be
+/// fetched (bit.cloud gave no answer, refused, or isn't reachable), so their envs - and the envs' packages - are
+/// unknown to the install. A lock written then would drop what those versions need; it's kept, and the next install
+/// that reaches the scopes writes it. Additions are still written.
+static LOCK_KEPT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// This install keeps bit.lock's existing package entries ([`LOCK_KEPT`]), for `why`.
+pub fn keep_lock_entries(why: &str) {
+    *LOCK_KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_string());
+}
+
+fn lock_kept() -> Option<String> {
+    LOCK_KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether `new` (a packages section) leaves out a root or a resolved package `old` has.
+fn drops_entries(old: &Value, new: &Value) -> bool {
+    ["roots", "resolved"].iter().any(|k| old[*k].as_object().into_iter().flatten().any(|(name, _)| new[*k].get(name).is_none()))
+}
+
 /// bit.lock's packages, written when they differ from what's there (or it's missing, or an older version):
 /// an install that changes nothing leaves it alone. Returns whether it was written.
 /// A packages section's non-empty sections (what a lock records).
@@ -4186,6 +4206,12 @@ fn write_lock_if_changed(root: &Path, packages: Value) -> Result<bool> {
     let lock = crate::workspace::manifest::read_lock_value(root)?;
     if lock["lockfileVersion"].as_u64() == Some(2) && lock_sections(&lock["packages"]) == lock_sections(&packages) {
         return Ok(false);
+    }
+    if let Some(why) = lock_kept() {
+        if drops_entries(&lock["packages"], &packages) {
+            crate::progress::log(&format!("install: bit.lock kept as it is ({why}): this install's packages would drop entries from it"));
+            return Ok(false);
+        }
     }
     crate::workspace::manifest::write_packages(root, &packages)?;
     crate::progress::log(&format!("install: bit.lock written ({} packages)", packages["resolved"].as_object().map_or(0, |m| m.len())));
@@ -7068,6 +7094,16 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 #[cfg(test)]
 mod tests {
     /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).
+    #[test]
+    fn a_lock_dropping_entries_is_told_apart_from_one_adding() {
+        let old = json!({ "roots": { "a": "a@1.0.0", "env": "env@1.0.0" }, "resolved": { "a@1.0.0": {}, "env@1.0.0": {} } });
+        let trimmed = json!({ "roots": { "a": "a@1.0.0" }, "resolved": { "a@1.0.0": {} } });
+        let added = json!({ "roots": { "a": "a@1.0.0", "env": "env@1.0.0", "b": "b@2.0.0" }, "resolved": { "a@1.0.0": {}, "env@1.0.0": {}, "b@2.0.0": {} } });
+        assert!(drops_entries(&old, &trimmed));
+        assert!(!drops_entries(&old, &added));
+        assert!(!drops_entries(&json!({}), &trimmed));
+    }
+
     #[test]
     fn a_package_matches_its_platforms_only() {
         use serde_json::json;
