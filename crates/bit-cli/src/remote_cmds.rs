@@ -280,12 +280,11 @@ fn start_head_refresh() -> HeadRefresh {
     let Ok(cwd) = std::env::current_dir() else { return none };
     let Ok(ws) = Workspace::find(&cwd) else { return none };
     if ws.is_manifest_mode() {
-        // versions that couldn't be fetched: their envs are unknown to this install, which then keeps bit.lock's
-        // entries rather than writing a lock without what they need
+        // versions that couldn't be fetched: said; the install plans those components from their files and manifests
+        // (status_for_install), as new ones, so bit.lock keeps what they need
         if let Some(why) = fetch_pending(true) {
             eprintln!(" {} {why}", Style::detect().yellow("⚠"));
-            eprintln!("   {}", Style::detect().dim("bit.lock's packages are kept as they are; log in (bitx login) or check access to the scopes, then install again"));
-            bit_core::install::keep_lock_entries(&why);
+            eprintln!("   {}", Style::detect().dim("their dependencies are installed as their files and manifests declare them; log in (bitx login) or check access to the scopes, then install again"));
         }
         return none;
     }

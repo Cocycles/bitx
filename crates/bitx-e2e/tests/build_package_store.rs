@@ -177,3 +177,27 @@ fn a_published_dependency_outside_the_build_brings_its_declarations() {
     let out = h.run("build comp1");
     assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS7016"), "{}", out.out);
 }
+
+/// The packages taken from the registry are dependency-closed, as legacy's enforceDependencyClosedPackageSet keeps
+/// them: comp3 is published and unmodified, but it depends on comp2, which is modified (the workspace's copy) - so comp3
+/// stays the workspace's copy too, rather than a package that would load another comp2.
+#[test]
+fn a_published_dependency_reaching_a_workspace_copy_stays_a_workspace_copy() {
+    let h = Helper::with_remote(R);
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.write("comp3/index.ts", "import { two } from '@remote-scope/comp2';\n\nexport const three = two + 1;\n");
+    h.bit("add comp2");
+    h.bit("add comp3");
+    h.bit("install");
+    h.bit("tag");
+    h.bit("export");
+    h.write("comp2/index.ts", "export const two = 2;\nexport const alsoTwo = 2;\n");
+    h.write("comp1/index.ts", "import { three } from '@remote-scope/comp3';\n\nexport const four = three + 1;\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    let out = h.run("build comp1 --log");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("@remote-scope/comp3 depends on a component the build builds or takes from the workspace"), "{}", out.out);
+    assert!(!out.out.contains("@remote-scope/comp2@0.0.1 as its published package"), "{}", out.out);
+}

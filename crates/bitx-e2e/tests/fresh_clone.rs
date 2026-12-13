@@ -71,8 +71,8 @@ fn files_with_a_dependency(h: &Helper) {
 }
 
 /// A clone whose scope refuses it at first (a scope server requiring a token it doesn't send): its first install can't
-/// fetch the versions bit.lock records, and keeps bit.lock's packages instead of writing a lock without what those
-/// versions need; the next install, with access (the scope itself), asks again at once - an unanswered lookup isn't an
+/// fetch the versions bit.lock records, and plans those components from their files and manifests (as new ones)
+/// instead of writing a lock without what they need - their env's packages too; the next install, with access (the scope itself), asks again at once - an unanswered lookup isn't an
 /// answer to remember - and installs from the same, full bit.lock.
 #[test]
 fn an_install_refused_by_the_scope_keeps_bit_lock_and_the_next_one_asks_again() {
@@ -99,7 +99,7 @@ fn an_install_refused_by_the_scope_keeps_bit_lock_and_the_next_one_asks_again() 
     h.keep(server);
 
     let refused = c.run_with("install", &[("BITX_BIT_CLOUD", "off")]);
-    assert!(refused.out.contains("couldn't be fetched"), "{}", refused.out);
+    assert!(refused.ok && refused.out.contains("couldn't be fetched"), "{}", refused.out);
     assert_eq!(fs::read_to_string(c.path("bit.lock")).unwrap(), lock, "{}", refused.out);
 
     c.connect(R, &h.root.join(R));
@@ -109,4 +109,47 @@ fn an_install_refused_by_the_scope_keeps_bit_lock_and_the_next_one_asks_again() 
     assert_eq!(fs::read_to_string(c.path("bit.lock")).unwrap(), lock, "{}", with_access.out);
     let status = c.run_with("status", &[("BITX_BIT_CLOUD", "off")]).out;
     assert!(!status.contains("objects missing"), "{status}\n{}", with_access.out);
+}
+
+/// While the scope refuses the clone, the install still records deliberate changes to a component it couldn't fetch:
+/// an upgrade and a removed dependency, beside its env's packages, which stay.
+#[test]
+fn an_install_refused_by_the_scope_still_records_deliberate_changes() {
+    let h = Helper::with_remote(R);
+    h.remove(".bitmap");
+    let reg = h.npm_registry(&["@ci"]);
+    for v in ["1.0.0", "1.1.0"] {
+        reg.publish(&h, &common::Package::new("@ci/heat", v).file("index.js", "exports.heat = (m) => `baked ${m}`;\n"));
+    }
+    reg.publish(&h, &common::Package::new("@ci/smoke", "1.0.0").file("index.js", "exports.smoke = 1;\n"));
+    let manifest = |heat: &str, smoke: bool| {
+        let smoke = if smoke { r#", "@ci/smoke": "1.0.0""# } else { "" };
+        format!(r#"{{ "name": "oven", "version": "2.3.0", "main": "index.ts", "dependencies": {{ "@ci/heat": "{heat}"{smoke} }} }}"#)
+    };
+    let write = |w: &Helper, heat: &str, smoke: bool| {
+        w.write("package.json", r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#);
+        w.write("packages/oven/package.json", &manifest(heat, smoke));
+        let import = if smoke { "import { smoke } from '@ci/smoke';\n" } else { "" };
+        w.write("packages/oven/index.ts", &format!("import {{ heat }} from '@ci/heat';\n{import}\nexport function bake(minutes: number): string {{ return heat(minutes); }}\n"));
+    };
+    write(&h, "1.0.0", true);
+    h.bit("install");
+    h.bit("tag -m first");
+    h.bit("export");
+    h.bit("install");
+
+    let server = common::start_scope_server(&h, &h.root.join(R), &["--require-token", "s3cret"]);
+    let c = h.another_workspace("clone", R);
+    c.remove(".bitmap");
+    write(&c, "1.1.0", false);
+    fs::copy(h.path("bit.lock"), c.path("bit.lock")).unwrap();
+    c.connect_url(R, &server.url);
+    h.keep(server);
+
+    let out = c.run_with("install --log", &[("BITX_BIT_CLOUD", "off")]);
+    assert!(out.ok && out.out.contains("couldn't be fetched"), "{}", out.out);
+    let lock = fs::read_to_string(c.path("bit.lock")).unwrap();
+    assert!(lock.contains("\"@ci/heat@1.1.0\"") && !lock.contains("@ci/heat@1.0.0"), "the upgrade: {lock}");
+    assert!(!lock.contains("@ci/smoke"), "the removed dependency: {lock}");
+    assert!(lock.contains("@types/node"), "the env's packages: {lock}\n{}", out.out);
 }

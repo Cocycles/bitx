@@ -374,81 +374,211 @@ fn components_outside(ws_nm: &Path, own: &HashMap<&str, &Path>) -> Vec<(String, 
 
 /// The workspace components outside the build that the build root takes as their published packages, by package
 /// name: the extracted package in bitx's store. As legacy's isolator decides (filterUnmodifiedExportedDependencies,
-/// then enforceDependencyClosedPackageSet): exported, unmodified, its version's package on the registry (a version
-/// that wasn't built or published isn't there), and not depending on a component the build builds - a package
-/// reaching back into the build stays the workspace's copy, as legacy keeps it a capsule. Anything else (a new or
-/// modified component, a registry that can't be read) keeps the workspace's copy.
+/// then enforceDependencyClosedPackageSet): only what the build reaches (its capsules' dependencies, and theirs), each
+/// exported, unmodified, its version's package on the registry with declarations (a version that wasn't built or
+/// published isn't there), and no package whose dependencies lead - directly or through others - to a component the
+/// build builds or one that stays the workspace's copy: that one stays the workspace's copy too, as legacy keeps it a
+/// capsule. Anything else (a new or modified component, a registry that can't be read) keeps the workspace's copy.
+/// Each lookup is bounded ([`PUBLISHED_LOOKUP`]), a host that fails to answer isn't asked again in the build, and an
+/// answer (published or not) is remembered for the process.
 fn published_outside(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap, outside: &[(String, PathBuf)], own: &HashMap<&str, &Path>) -> HashMap<String, PathBuf> {
     use rayon::prelude::*;
+    use std::collections::HashSet;
     if outside.is_empty() {
         return HashMap::new();
     }
-    let modified: std::collections::HashSet<ComponentId> = match crate::status::quick_status(ws) {
+    let outside_dirs: HashMap<&str, &Path> = outside.iter().map(|(p, d)| (p.as_str(), d.as_path())).collect();
+    // what the build reaches: its capsules' dependencies, then each reached package's (its published package's when
+    // it has one - a workspace link's package.json doesn't list its component dependencies)
+    let mut reached: Vec<String> = Vec::new();
+    let mut frontier: Vec<String> = own.values().flat_map(|d| package_deps(&read_package_json(d), true)).filter(|n| outside_dirs.contains_key(n.as_str())).collect();
+    frontier.sort();
+    frontier.dedup();
+    if frontier.is_empty() {
+        return HashMap::new();
+    }
+    let modified: HashSet<ComponentId> = match crate::status::quick_status(ws) {
         Ok((modified, new)) => modified.into_iter().chain(new).collect(),
         Err(e) => {
             crate::progress::log(&format!("build root: the workspace's modified components unknown ({e:#}): the components outside the build are the workspace's copies"));
             return HashMap::new();
         }
     };
-    let candidates: Vec<(&String, String)> = outside
-        .iter()
-        .filter_map(|(pkg, dir)| {
-            let id = component_of_package(dir)?;
-            let entry = bitmap.entries.iter().find(|e| e.id() == id)?;
-            if entry.scope().is_empty() || entry.is_new() || entry.local_only() || modified.contains(&id) {
-                return None;
-            }
-            let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
-            let version = pj["version"].as_str().filter(|v| !v.is_empty())?.to_string();
-            Some((pkg, version))
-        })
-        .collect();
-    if candidates.is_empty() {
-        return HashMap::new();
-    }
-    let (Ok(store), regs, dl) = (crate::install::registry::Store::open(), crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token()), crate::install::registry::Downloader::new()) else {
-        return HashMap::new();
-    };
-    candidates
-        .par_iter()
-        .filter_map(|(pkg, version)| {
-            let fetched = (|| -> Result<PathBuf> {
-                let integrity = dl.dist_integrity(&regs, pkg, version)?;
-                if !store.has(&integrity) {
-                    dl.fetch_into_store(&regs, &store, pkg, version, &integrity, true)?;
-                }
-                store.path_for(&integrity)
-            })();
-            let dir = match fetched {
-                Ok(d) => d,
-                Err(e) => {
-                    crate::progress::log(&format!("build root: {pkg}@{version} isn't installable from the registry ({e:#}): the workspace's copy"));
-                    return None;
-                }
+    let Ok(store) = crate::install::registry::Store::open() else { return HashMap::new() };
+    let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let dl = crate::install::registry::Downloader::new();
+    let down: std::sync::Mutex<HashSet<String>> = Default::default();
+    // package name -> its published package (dir, package.json)
+    let mut published: HashMap<String, (PathBuf, Value)> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    while !frontier.is_empty() {
+        let level: Vec<String> = frontier.drain(..).filter(|n| seen.insert(n.clone())).collect();
+        reached.extend(level.iter().cloned());
+        let found: Vec<(String, Option<(PathBuf, Value)>)> = level
+            .par_iter()
+            .map(|pkg| {
+                let dir = outside_dirs[pkg.as_str()];
+                let version = installable_version(bitmap, &modified, dir);
+                let got = version.and_then(|v| match published_package(&regs, &dl, &store, &down, pkg, &v) {
+                    Ok(d) => {
+                        let pj = read_package_json(&d);
+                        if declares_types(&d, &pj) {
+                            crate::progress::log(&format!("build root: {pkg}@{v} as its published package"));
+                            Some((d, pj))
+                        } else {
+                            crate::progress::log(&format!("build root: {pkg}@{v} is published without declarations: the workspace's copy"));
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        crate::progress::log(&format!("build root: {pkg}@{v} isn't installable from the registry ({e}): the workspace's copy"));
+                        None
+                    }
+                });
+                (pkg.clone(), got)
+            })
+            .collect();
+        for (pkg, got) in found {
+            let deps = match &got {
+                Some((_, pj)) => package_deps(pj, false),
+                None => package_deps(&read_package_json(outside_dirs[pkg.as_str()]), false),
             };
-            let pj: Value = std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-            let into_build = ["dependencies", "peerDependencies", "optionalDependencies"].iter().flat_map(|k| pj[*k].as_object().into_iter().flatten()).find(|(n, _)| own.contains_key(n.as_str()));
-            if let Some((n, _)) = into_build {
-                crate::progress::log(&format!("build root: {pkg}@{version} depends on {n}, which the build builds: the workspace's copy"));
-                return None;
+            frontier.extend(deps.into_iter().filter(|n| outside_dirs.contains_key(n.as_str()) && !seen.contains(n)));
+            if let Some(p) = got {
+                published.insert(pkg, p);
             }
-            // (a package published with its sources as its types - an older build's - is no better than the workspace's
-            // copy, and in the build root its sources would be type-checked as the build's own)
-            if !declares_types(&dir, &pj) {
-                crate::progress::log(&format!("build root: {pkg}@{version} is published without declarations: the workspace's copy"));
-                return None;
-            }
-            crate::progress::log(&format!("build root: {pkg}@{version} as its published package"));
-            Some(((*pkg).clone(), dir))
-        })
-        .collect()
+        }
+        frontier.sort();
+        frontier.dedup();
+    }
+    // dependency-closed (legacy's enforceDependencyClosedPackageSet): a published package reaching a component the
+    // build builds, or a workspace copy, stays a workspace copy itself - until nothing changes
+    loop {
+        let back: Vec<String> = published
+            .iter()
+            .filter(|(_, (_, pj))| package_deps(pj, false).iter().any(|n| own.contains_key(n.as_str()) || (outside_dirs.contains_key(n.as_str()) && !published.contains_key(n))))
+            .map(|(p, _)| p.clone())
+            .collect();
+        if back.is_empty() {
+            break;
+        }
+        for p in back {
+            crate::progress::log(&format!("build root: {p} depends on a component the build builds or takes from the workspace: the workspace's copy"));
+            published.remove(&p);
+        }
+    }
+    published.into_iter().map(|(p, (d, _))| (p, d)).collect()
 }
 
-/// Whether a package's types entry - its `exports` `.` `types` condition, else `types` / `typings` - is a declaration
-/// file it has.
+/// How long a build waits for a registry's answer about one dependency's package before it takes the workspace's copy.
+const PUBLISHED_LOOKUP: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The registry version of a workspace component outside the build, when it can be installed: exported (a scope in
+/// .bitmap, not local-only), not new, not modified - its link's `version` (a tag, or `0.0.0-<hash>` for a snap).
+fn installable_version(bitmap: &crate::workspace::bitmap::BitMap, modified: &std::collections::HashSet<ComponentId>, dir: &Path) -> Option<String> {
+    let id = component_of_package(dir)?;
+    let entry = bitmap.entries.iter().find(|e| e.id() == id)?;
+    if entry.scope().is_empty() || entry.is_new() || entry.local_only() || modified.contains(&id) {
+        return None;
+    }
+    read_package_json(dir)["version"].as_str().filter(|v| !v.is_empty()).map(String::from)
+}
+
+fn read_package_json(dir: &Path) -> Value {
+    std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+/// The package names a package.json depends on (runtime, peer, optional; `dev` too).
+fn package_deps(pj: &Value, dev: bool) -> Vec<String> {
+    let mut keys = vec!["dependencies", "peerDependencies", "optionalDependencies"];
+    if dev {
+        keys.push("devDependencies");
+    }
+    keys.iter().flat_map(|k| pj[*k].as_object().into_iter().flatten().map(|(n, _)| n.clone())).collect()
+}
+
+/// `name@version`'s published package, extracted in bitx's store: the workspace's file scopes' packages first, then a
+/// known integrity the store holds, then the registry - one bounded request ([`PUBLISHED_LOOKUP`]), not asked when its
+/// host already failed to answer in this build (`down`, and install's host cut-off). An answer is remembered for the
+/// process; a failure to connect isn't (it marks the host down instead).
+fn published_package(regs: &crate::install::registry::Registries, dl: &crate::install::registry::Downloader, store: &crate::install::registry::Store, down: &std::sync::Mutex<std::collections::HashSet<String>>, name: &str, version: &str) -> std::result::Result<PathBuf, String> {
+    use crate::install::registry::connection_level;
+    static ANSWERS: std::sync::Mutex<Option<HashMap<String, std::result::Result<PathBuf, String>>>> = std::sync::Mutex::new(None);
+    let key = format!("{name}@{version}");
+    if let Some(a) = ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned()) {
+        return a;
+    }
+    let remember = |a: std::result::Result<PathBuf, String>| {
+        ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.clone(), a.clone());
+        a
+    };
+    let in_store = |integrity: &str| store.path_for(integrity).ok().filter(|_| store.has(integrity));
+    // a file scope's package: its integrity read locally
+    if let Ok(Some(i)) = regs.scope_packages().integrity(name, version) {
+        if let Some(d) = in_store(&i) {
+            return remember(Ok(d));
+        }
+        return match dl.fetch_into_store(regs, store, name, version, &i, true) {
+            Ok(_) => remember(store.path_for(&i).map_err(|e| format!("{e:#}"))),
+            Err(e) => Err(format!("{e:#}")),
+        };
+    }
+    if let Some(d) = crate::install::registry::cached_integrity(name, version).and_then(|i| in_store(&i)) {
+        return remember(Ok(d));
+    }
+    let registry = regs.registry_for(name);
+    let host = crate::install::npm_config::host_of(&registry).unwrap_or_default();
+    if down.lock().unwrap_or_else(|e| e.into_inner()).contains(&host) || regs.host_cut_off(&registry, 1).is_some() {
+        return Err(format!("{host} didn't answer earlier in this build"));
+    }
+    let mark_down = |url: &str| {
+        regs.note_connection(url, true);
+        down.lock().unwrap_or_else(|e| e.into_inner()).insert(host.clone());
+    };
+    let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+    let meta = match dl.get_json_within(regs, &registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8", PUBLISHED_LOOKUP) {
+        Ok(m) => m,
+        Err(e) => {
+            let e = format!("{e:#}");
+            if connection_level(&e) {
+                mark_down(&url);
+                return Err(e);
+            }
+            // (an answer: not published, refused - the same for the rest of the build)
+            return remember(Err(e));
+        }
+    };
+    let dist = &meta["versions"][version]["dist"];
+    let Some(integrity) = dist["integrity"].as_str().map(String::from) else {
+        return remember(Err(format!("{name}@{version} isn't published on {registry}")));
+    };
+    if let Some(t) = dist["tarball"].as_str() {
+        regs.remember_tarball(name, version, t);
+    }
+    if let Some(d) = in_store(&integrity) {
+        return remember(Ok(d));
+    }
+    match dl.fetch_into_store(regs, store, name, version, &integrity, true) {
+        Ok(_) => remember(store.path_for(&integrity).map_err(|e| format!("{e:#}"))),
+        Err(e) => {
+            let e = format!("{e:#}");
+            if connection_level(&e) {
+                mark_down(&url);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Whether a package's types entry - its `exports` `.` `types` condition, else `types` / `typings`, else the
+/// declaration file beside its `main` (TypeScript's own fallback) - is a declaration file it has.
 fn declares_types(dir: &Path, pj: &Value) -> bool {
     let exports = &pj["exports"];
-    let entry = [&exports["."]["types"], &exports["types"], &pj["types"], &pj["typings"]].into_iter().find_map(|v| v.as_str().or_else(|| v["default"].as_str()));
+    let main_dts = pj["main"].as_str().and_then(|m| {
+        let m = m.trim_start_matches("./");
+        [(".js", ".d.ts"), (".cjs", ".d.cts"), (".mjs", ".d.mts")].iter().find_map(|(js, dts)| m.strip_suffix(js).map(|b| format!("{b}{dts}")))
+    });
+    let entry = [&exports["."]["types"], &exports["types"], &pj["types"], &pj["typings"]].into_iter().find_map(|v| v.as_str().or_else(|| v["default"].as_str()).map(String::from)).or(main_dts);
     entry.is_some_and(|t| [".d.ts", ".d.mts", ".d.cts"].iter().any(|x| t.ends_with(x)) && dir.join(t.trim_start_matches("./")).is_file())
 }
 
