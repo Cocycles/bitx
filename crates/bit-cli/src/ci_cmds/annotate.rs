@@ -240,16 +240,7 @@ pub(crate) fn build_sites(ws: &bit_core::workspace::Workspace, local: Option<&su
     if let Some(l) = local {
         found.extend(ci_format::build_annotations(ws, &l.report.tasks, l.loose));
     }
-    let bitmap = ws.bitmap().ok();
-    let paths = ci_format::PathMap::new(&ws.root);
-    for j in ripple {
-        for f in j.report.iter().flat_map(|r| &r.failed) {
-            let Some(id) = f.component_ids.first().map(|c| bit_core::ripple::strip_component_version(c).to_string()) else { continue };
-            let Some(root) = bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id)).map(|e| e.root_dir().to_string()) else { continue };
-            let text = f.error_lines(true).join("\n");
-            found.extend(ci_format::annotations(&ci_format::parse_any(&text), &paths, &id, Some(&root), "Ripple CI", None));
-        }
-    }
+    found.extend(ripple_annotations(ws, ripple));
     found
         .into_iter()
         .filter_map(|a| {
@@ -257,6 +248,29 @@ pub(crate) fn build_sites(ws: &bit_core::workspace::Workspace, local: Option<&su
             ws.root.join(&file).is_file().then(|| Site { path: format!("{prefix}{file}"), line, level: level(a.level), title: a.title, message: a.message })
         })
         .collect()
+}
+
+/// Ripple CI's failed containers' errors with a file and line in this workspace (workspace-relative paths): parsed
+/// from their whole logs, at their components' files. A superseded build has none.
+pub(crate) fn ripple_annotations(ws: &bit_core::workspace::Workspace, ripple: &[&super::report::Job]) -> Vec<ci_format::Annotation> {
+    let bitmap = ws.bitmap().ok();
+    let paths = ci_format::PathMap::new(&ws.root);
+    let mut found = Vec::new();
+    for j in ripple.iter().filter(|j| j.state != super::report::BuildState::Superseded) {
+        for f in j.report.iter().flat_map(|r| &r.failed) {
+            let Some(id) = f.component_ids.first().map(|c| bit_core::ripple::strip_component_version(c).to_string()) else { continue };
+            let Some(root) = bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id)).map(|e| e.root_dir().to_string()) else { continue };
+            let text = f.error_lines(true).join("\n");
+            found.extend(ci_format::annotations(&ci_format::parse_any(&text), &paths, &id, Some(&root), "Ripple CI", None));
+        }
+    }
+    found.retain(|a| a.line.is_some() && a.file.as_ref().is_some_and(|f| ws.root.join(f).is_file()));
+    // (the build log's text: never a secret on the pull request)
+    for a in &mut found {
+        a.message = super::report::redact_log(&a.message);
+        a.title = super::report::redact_log(&a.title);
+    }
+    found
 }
 
 #[cfg(test)]

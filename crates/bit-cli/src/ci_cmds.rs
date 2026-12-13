@@ -34,6 +34,7 @@ mod hosts;
 mod init;
 mod release;
 mod report;
+mod ripple_errors;
 mod run;
 mod token;
 pub use init::{init, InitOptions, Provider as CiProvider};
@@ -71,6 +72,10 @@ fn ws() -> Result<Workspace> {
         let _ = std::fs::create_dir_all(&d);
         let _ = std::fs::write(d.join("workspace.jsonc"), r#"{ "teambit.workspace/workspace": { "name": "test", "defaultScope": "acme.shop" } }"#);
         let _ = std::fs::write(d.join(".bitmap"), "{}");
+        // its local scope made here, once: `Workspace::find` creates a missing one, and tests running in parallel
+        // racing to - one seeing the scope's directory before its objects were in it - read no scope (a report's tag
+        // preview then fell back to its plain bumps)
+        let _ = Workspace::find(&d);
         d
     });
     Workspace::find(dir)
@@ -2196,6 +2201,11 @@ pub struct MergeOptions {
     pub json: bool,
     /// `ci run`: the merged lane's bit.cloud change request marked done before the lane is archived
     pub change_request: bool,
+    /// wait for the Ripple CI build of the release's export and fail when it fails (else one bounded look, a
+    /// failure a warning)
+    pub wait: bool,
+    pub wait_timeout: std::time::Duration,
+    pub wait_interval: std::time::Duration,
 }
 
 /// workspace.jsonc's `teambit.git/ci` config
@@ -2612,7 +2622,11 @@ pub fn merge(opts: MergeOptions) -> Result<()> {
     let mut sum = Summary::new("merge");
     let mut guard = None;
     let r = run_merge(&st, &opts, &mut sum, &mut guard);
-    finish_run(&st, r, &mut sum, guard.as_ref(), redirect, opts.json)
+    // after the export and its commit-back: a failed Ripple CI build has nothing to roll back
+    let ran = r.is_ok();
+    let report_opts = ReportOptions { wait: opts.wait, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: false, dry_run: false, no_export: false };
+    let r = report::check_release(&st, r, &mut sum, &report_opts);
+    finish_run(&st, r, &mut sum, guard.as_ref().filter(|_| !ran), redirect, opts.json)
 }
 
 fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {

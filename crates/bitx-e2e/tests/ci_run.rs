@@ -135,11 +135,12 @@ struct Cloud {
 }
 
 /// Ripple CI on the bit.cloud mock: the lane's one job, whose `getJob` answers walk through `phases` (the last one
-/// repeats); its container's build log streams `log` (SSE). None: the lane has no job.
+/// repeats); its container's build log streams `log` (SSE), or fails (`log_fails`: a 503). None: the lane has no job.
 struct Ripple {
     phases: Vec<&'static str>,
     polls: usize,
-    log: Vec<&'static str>,
+    log: Vec<String>,
+    log_fails: bool,
     /// a remote scope directory whose lane `fix-cart` is archived when the job finishes (a merge run racing it)
     archive: Option<std::path::PathBuf>,
 }
@@ -280,7 +281,11 @@ impl Cloud {
                 let mut out = stream;
                 // a build log: the container's lines as server-sent events
                 if first.split_whitespace().nth(1).is_some_and(|p| p.starts_with("/ripple-ci/api/job/log/")) {
-                    let log: Vec<&str> = ripple_state.lock().unwrap().as_ref().map(|r| r.log.clone()).unwrap_or_default();
+                    let (log, fails) = ripple_state.lock().unwrap().as_ref().map(|r| (r.log.clone(), r.log_fails)).unwrap_or_default();
+                    if fails {
+                        let _ = write!(out, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 11\r\nconnection: close\r\n\r\nunavailable");
+                        continue;
+                    }
                     let _ = write!(out, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
                     for l in log {
                         let _ = write!(out, "data: {}\n\n", json!({ "message": l }));
@@ -319,7 +324,15 @@ impl Cloud {
 
     /// The lane's Ripple CI job from now on: its phases, poll by poll, and its build log.
     fn ripple(&self, phases: Vec<&'static str>, log: Vec<&'static str>) {
-        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log, archive: None });
+        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log: log.into_iter().map(String::from).collect(), log_fails: false, archive: None });
+    }
+
+    /// The job's build log from now on (`None`: fetching it fails).
+    fn ripple_log(&self, log: Option<Vec<String>>) {
+        if let Some(r) = self.ripple.lock().unwrap().as_mut() {
+            r.log_fails = log.is_none();
+            r.log = log.unwrap_or_default();
+        }
     }
 
     /// The lane `fix-cart` is archived from the remote scope directory `dir` as the job finishes.
@@ -1531,6 +1544,105 @@ fn a_failed_build_is_reported_then_fails_the_run() {
     assert!(!r.out.contains("Rolling Back"), "{}", r.out);
 }
 
+/// A Ripple CI build log as the build pipeline writes it: `errors` of TypeScript's task in comp1, then a failed test.
+fn pipeline_log(errors: Vec<String>) -> Vec<String> {
+    let mut log = vec!["installing dependencies".to_string(), "The following errors were found while running the build pipeline".into(), "Failed task 1: \"teambit.typescript/typescript:TypescriptCompile\" of env \"teambit.harmony/node\"".into()];
+    log.extend(errors);
+    log.extend(["".to_string(), "Failed task 2: \"teambit.defender/tester:JestTest\"".into(), "  ● comp1 › adds".into(), "    at Object.<anonymous> (index.spec.js:4:3)".into(), "Found 2 errors in 1 components".into()]);
+    log
+}
+
+/// A failed build's errors, per failed task: in the job log (outside the collapsed group, with the job's link), as
+/// annotations (on their line when it has one, and one per component), and folded in the pull request's comment.
+#[test]
+fn a_failed_builds_errors_reach_the_log_the_annotations_and_the_comment() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "FAILURE"], vec![]);
+    let secret = "npm_abcdefghijklmnopqrstuvwxyz0123456789";
+    cloud.ripple_log(Some(pipeline_log(vec![
+        "index.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.".into(),
+        // a build log's line that would be a workflow command, and a token: neither does anything
+        "::warning title=injected::from the build log".into(),
+        format!("//registry.npmjs.org/:_authToken={secret}"),
+    ])));
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok, "{}", r.out);
+    let stop = r.out.find("::stop-commands::bitx-").unwrap_or_else(|| panic!("{}", r.out));
+    let token = r.out[stop + "::stop-commands::".len()..].lines().next().unwrap().to_string();
+    let injected = r.out.find("::warning title=injected::").unwrap_or_else(|| panic!("{}", r.out));
+    let resumed = r.out.find(&format!("\n::{token}::")).unwrap_or_else(|| panic!("commands resumed:\n{}", r.out));
+    assert!(stop < injected && injected < resumed, "{}", r.out);
+    assert!(!r.out.contains(secret), "{}", r.out);
+    let url = format!("https://bit.cloud/ci-scope/~lane/fix-cart/~ripple-ci/job/{JOB_SLUG}");
+    // the job log
+    let at = r.out.find("✖ ci-scope/comp1 · TypeScript").unwrap_or_else(|| panic!("{}", r.out));
+    let log = &r.out[at..];
+    assert!(log.contains("  teambit.typescript/typescript:TypescriptCompile\n       index.js(1,7): error TS2322: Type 'string'"), "{log}");
+    assert!(log.contains("  teambit.defender/tester:JestTest\n         ● comp1 › adds"), "{log}");
+    assert!(log.contains(&format!("full log: {url}")), "{log}");
+    assert!(!log.contains("Found 2 errors") && !log.contains("at Object.<anonymous>"), "{log}");
+    assert!(r.out[..at].rfind("::endgroup::") > r.out[..at].rfind("::group::"), "the errors are outside the collapsed group:\n{}", r.out);
+    // the annotations: on the line, and the component's
+    assert!(r.out.contains("::error file=comp1/index.js,line=1,col=7,title=TS2322 · ci-scope/comp1::Type 'string' is not assignable"), "{}", r.out);
+    assert!(r.out.contains("::error title=Ripple CI · ci-scope/comp1 · TypeScript::[teambit.typescript/typescript:TypescriptCompile]%0Aindex.js(1,7): error TS2322"), "{}", r.out);
+    let check = &gh.checks()[0];
+    let sent: Vec<Value> = gh.reqs().iter().filter(|q| q.path.contains("/check-runs")).flat_map(|q| q.body["output"]["annotations"].as_array().cloned().unwrap_or_default()).collect();
+    assert!(sent.iter().any(|a| a["path"] == "comp1/index.js" && a["start_line"] == 1 && a["annotation_level"] == "failure"), "{sent:?}\n{check}");
+    // the comment
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("| ❌ failed: TypeScript |"), "{body}");
+    assert!(body.contains("<details><summary>❌ `ci-scope/comp1` · TypeScript</summary>\n\n`teambit.typescript/typescript:TypescriptCompile`\n\n```\nindex.js(1,7): error TS2322"), "{body}");
+    assert!(body.contains("`teambit.defender/tester:JestTest`") && body.contains(&format!("The full log: [the Ripple CI job]({url})")), "{body}");
+    assert!(!body.contains(secret) && body.contains("_authToken=***"), "{body}");
+    assert!(!sent.iter().any(|a| a.to_string().contains(secret)), "{sent:?}");
+}
+
+/// A build log that can't be fetched: the report is what it was without it - the component, its failed task, the
+/// job's link - and says the log isn't there; the run fails for the build, not for the log.
+#[test]
+fn a_failed_build_whose_log_cant_be_fetched_is_still_reported() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "FAILURE"], vec![]);
+    cloud.ripple_log(None);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("the Ripple CI build failed: ci-scope/comp1"), "{}", r.out);
+    assert!(r.out.contains("✖ ci-scope/comp1 · TypeScript\n     the build log isn't available (it couldn't be fetched): see the full log\n   full log: https://bit.cloud/"), "{}", r.out);
+    assert!(r.out.contains("::error title=Ripple CI · ci-scope/comp1 · TypeScript::the build log isn't available"), "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("| ❌ failed: TypeScript |") && body.contains("<details><summary>❌ `ci-scope/comp1` · TypeScript</summary>") && body.contains("the build log isn't available"), "{body}");
+    assert_eq!(gh.checks()[0]["conclusion"], "failure");
+}
+
+/// A huge build log: the job log, the annotation and the comment show its first lines and how many more there are,
+/// a giant line clipped; the whole log is a link away.
+#[test]
+fn a_huge_build_log_is_capped() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "FAILURE"], vec![]);
+    let mut errors = vec![format!("index.js(1,1): error TS2322: {}", "x".repeat(100_000))];
+    errors.extend((2..=5000).map(|i| format!("index.js({i},1): error TS2304: Cannot find name 'n{i}'.")));
+    cloud.ripple_log(Some(pipeline_log(errors)));
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok, "{}", r.out);
+    let at = r.out.find("✖ ci-scope/comp1 · TypeScript").unwrap_or_else(|| panic!("{}", r.out));
+    let log = &r.out[at..r.out[at..].find("full log: ").map(|i| at + i).unwrap_or_else(|| panic!("{}", r.out))];
+    assert_eq!(log.matches("error TS2304").count(), 24, "25 lines of the component, the clipped one first:\n{log}");
+    // the first 25 of TypeScript's 5000, and JestTest's one line past the cap
+    assert!(log.contains("… 4976 more lines") && log.contains("  teambit.defender/tester:JestTest"), "{log}");
+    assert!(log.lines().all(|l| l.chars().count() < 500), "a giant line is clipped");
+    assert!(r.out.len() < 200_000, "the job log stays bounded: {} bytes", r.out.len());
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert_eq!(body.matches("error TS2304").count(), 19, "{body}");
+    assert!(body.contains("… 4981 more lines") && body.len() < 20_000, "{} bytes: {body}", body.len());
+}
+
 #[test]
 fn wait_times_out() {
     let h = on_branch();
@@ -1832,13 +1944,30 @@ fn a_ripple_ci_status_bitx_cant_read_says_why_and_links_the_builds() {
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("➖ Ripple CI not checked") && !body.contains("unknown"), "{body}");
     assert!(body.contains("[builds on bit.cloud](") && body.contains("/~lane/fix-cart/~ripple-ci)"), "{body}");
-    assert!(body.contains("didn't allow this token to read Ripple CI builds"), "{body}");
+    assert!(body.contains("the token can't read Ripple CI jobs for ci-scope: access denied"), "{body}");
     assert!(body.contains("**Lane** `ci-scope/fix-cart` created"), "{body}");
+    // the job's log says it, as a warning annotation: the check stays neutral, the run passes
+    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI jobs for ci-scope: access denied"), "{}", r.out);
+    assert_eq!(gh.checks()[0]["conclusion"], "neutral");
     // nothing new to export: no new build is expected
     let r = run("synchronize");
     assert!(r.ok, "{}", r.out);
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("➖ no new build: nothing new exported") && !body.contains("not checked"), "{body}");
+}
+
+/// `--wait` gates the run on Ripple CI: bit.cloud refusing the token's reads fails it, saying why.
+#[test]
+fn wait_fails_when_the_token_cant_read_ripple_ci() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["DENIED"], vec![]);
+    let gh = GitHubApi::start();
+    let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for ci-scope: access denied"), "{}", r.out);
+    // the pull request got its report first
+    assert!(gh.comments()[0]["body"].as_str().unwrap().contains("Ripple CI not checked"), "{:?}", gh.comments());
 }
 
 #[test]
@@ -2280,6 +2409,28 @@ fn gitlab_merge_request_reports_and_the_push_to_main_merges() {
     assert!(out.contains(r#""provider":"gitlab""#) && out.contains(r#""prNumber":7"#), "{out}");
     let desc = cloud.crs()[0]["description"].as_str().unwrap().to_string();
     assert!(desc.contains("Merged in git (pull request #7"), "{desc}");
+}
+
+/// On GitLab, a failed build's errors go to the job log, to the merge request's comment and - the ones with a file
+/// and line - to the job's Code Quality report.
+#[test]
+fn gitlab_gets_a_failed_builds_errors_in_its_code_quality_report() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["RUNNING", "FAILURE"], vec![]);
+    cloud.ripple_log(Some(pipeline_log(vec!["index.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.".into()])));
+    let api = HostApi::start("gitlab", merged_answer("gitlab"));
+    let report = h.root.join("gl-code-quality-report.json");
+    let mut vars = gitlab_mr(&h, &api);
+    vars.push(("BITX_CODEQUALITY_REPORT", report.to_string_lossy().to_string()));
+    let r = provider_run(&h, &cloud, &vars, "--no-verify --wait --wait-interval 50ms");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("✖ ci-scope/comp1 · TypeScript") && r.out.contains("index.js(1,7): error TS2322"), "{}", r.out);
+    assert!(r.out.contains("comp1/index.js:1:7: error TS2322: Type 'string' is not assignable"), "{}", r.out);
+    let entries: Vec<Value> = serde_json::from_str(&fs::read_to_string(&report).unwrap_or_else(|e| panic!("{e}: {}", r.out))).unwrap();
+    assert!(entries.iter().any(|e| e["location"]["path"] == "comp1/index.js" && e["location"]["lines"]["begin"] == 1 && e["check_name"] == "TS2322"), "{entries:?}");
+    let body = api.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("<details><summary>❌ `ci-scope/comp1` · TypeScript</summary>") && body.contains("error TS2322"), "{body}");
 }
 
 #[test]

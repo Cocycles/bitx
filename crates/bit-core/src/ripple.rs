@@ -204,6 +204,8 @@ const JOB_LOOKUP_DELAY_MS: u64 = 200;
 /// A build log stream ends after this long without data (SSE connections may stay open), or at the hard cap
 const LOG_IDLE: Duration = Duration::from_secs(3);
 const LOG_HARD_CAP: Duration = Duration::from_secs(30);
+/// The least a log is given past the caller's deadline (a job read at its very end still gets its errors).
+const LOG_MIN: Duration = Duration::from_secs(5);
 
 /// The phases `retry` accepts, and `stop`'s
 pub const RETRYABLE: PhaseCheck = PhaseCheck { allowed: &["FAILURE", "FAILED"], verb: "retry" };
@@ -506,6 +508,12 @@ impl FailedContainer {
             .collect()
     }
 
+    /// The error section's lines per failed task: [`error_lines`](Self::error_lines) split at the build pipeline's
+    /// `Failed task N: "<task>"` headers (see [`split_by_task`]). Empty without a log.
+    pub fn task_errors(&self) -> Vec<TaskErrors> {
+        split_by_task(&self.error_lines(false))
+    }
+
     /// Why the container failed when its build log has no error in it (`None`: the log has one, or there's
     /// no log): the build succeeded and was signed but the container still failed, or the log just stops mid-step
     /// (the container was stopped - out of memory, a timeout). The last step logged goes with it.
@@ -526,6 +534,67 @@ impl FailedContainer {
 pub struct UncapturedFailure {
     pub signed_succeeded: bool,
     pub last_step: String,
+}
+
+impl UncapturedFailure {
+    /// The failure said plainly, instead of a log tail that reads like a passing build.
+    pub fn reason(&self) -> &'static str {
+        if self.signed_succeeded {
+            "The build succeeded and was signed, but Ripple CI marked the container failed afterwards; the cause isn't in the build log."
+        } else {
+            "No error in the build log: it stops mid-step, so the container was likely stopped (out of memory, a timeout); the cause wasn't captured."
+        }
+    }
+}
+
+/// One failed task's lines of a build log's error section (`task`: None when the log names no task).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskErrors {
+    pub task: Option<String>,
+    pub lines: Vec<String>,
+}
+
+/// Error lines grouped by the build pipeline's `Failed task N: "<task>"` headers (legacy's build error, as
+/// `local_build` writes it too). When there are tasks, whatever comes before the first one goes - the preamble
+/// (`The following errors were found ...`), and the progress an earlier error-looking line pulled into the error
+/// section - and so does the closing `Found N errors in M components`: noise never pushes the tasks' errors past a
+/// report's caps. Lines without any header are one group without a task.
+pub fn split_by_task(lines: &[String]) -> Vec<TaskErrors> {
+    let mut out: Vec<TaskErrors> = Vec::new();
+    for l in lines {
+        match failed_task_header(l) {
+            Some(task) => out.push(TaskErrors { task: Some(task), lines: Vec::new() }),
+            None => match out.last_mut() {
+                Some(g) => g.lines.push(l.clone()),
+                None => out.push(TaskErrors { task: None, lines: vec![l.clone()] }),
+            },
+        }
+    }
+    if out.iter().any(|g| g.task.is_some()) {
+        if out.first().is_some_and(|g| g.task.is_none()) {
+            out.remove(0);
+        }
+        for g in out.iter_mut().filter(|g| g.task.is_some()) {
+            g.lines.retain(|l| !is_found_errors_line(l));
+        }
+    }
+    out
+}
+
+/// `Failed task 1: "compiler:TypescriptCompile" of env "..."` -> `compiler:TypescriptCompile`
+fn failed_task_header(line: &str) -> Option<String> {
+    let (n, rest) = line.trim().strip_prefix("Failed task ")?.split_once(':')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let name = rest.trim().strip_prefix('"')?.split('"').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `Found 2 errors in 1 components`
+fn is_found_errors_line(line: &str) -> bool {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    w.len() == 6 && w[0] == "Found" && w[1].parse::<u64>().is_ok() && w[2].starts_with("error") && w[3] == "in" && w[4].parse::<u64>().is_ok() && w[5].starts_with("component")
 }
 
 /// A job's build outcome per component: the failed containers with their logs, the components not built yet
@@ -690,11 +759,13 @@ impl Client {
     }
 
     /// A container's build log (its SSE stream's `message`s), ending after a quiet `LOG_IDLE` or at
-    /// `LOG_HARD_CAP`. Any failure is an empty log, as legacy has it.
+    /// `LOG_HARD_CAP` - sooner at the caller's deadline, though never under `LOG_MIN`. Any failure is an empty log,
+    /// as legacy has it.
     pub fn container_log(&self, job_id: &str, container: &str) -> Vec<String> {
         let Ok(token) = self.ensure_authenticated() else { return vec![] };
+        let cap = self.deadline.map_or(LOG_HARD_CAP, |d| d.saturating_duration_since(Instant::now()).clamp(LOG_MIN, LOG_HARD_CAP));
         let url = format!("{}/ripple-ci/api/job/log/{job_id}/{container}", self.api);
-        let agent: crate::platform::HttpAgent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(LOG_HARD_CAP)).http_status_as_error(false));
+        let agent: crate::platform::HttpAgent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(cap)).http_status_as_error(false));
         let Ok(resp) = crate::device::authorize(agent.get(&url).header("Accept", "text/event-stream"), "GET", &url, &token).call() else { return vec![] };
         if !resp.status().is_success() {
             return vec![];
@@ -710,7 +781,7 @@ impl Client {
                 }
             }
         });
-        let deadline = Instant::now() + LOG_HARD_CAP;
+        let deadline = Instant::now() + cap;
         let mut messages = Vec::new();
         loop {
             let wait = LOG_IDLE.min(deadline.saturating_duration_since(Instant::now()));
@@ -987,7 +1058,16 @@ pub fn extract_errors_from_log(messages: &[String]) -> Vec<String> {
 fn has_error_marker(line: &str) -> bool {
     let lower = line.to_lowercase();
     const PHRASES: [&str; 5] = ["errors were found", "failed task", "threw an error", "responded with the following error", "unable to find object"];
-    PHRASES.iter().any(|p| lower.contains(p)) || word_starts_with(&lower, "error:", false) || word_starts_with(&lower, "fail", true) || has_named_error(line)
+    PHRASES.iter().any(|p| lower.contains(p)) || word_starts_with(&lower, "error:", false) || word_starts_with(&lower, "fail", true) || has_named_error(line) || has_tsc_error(&lower)
+}
+
+/// TypeScript's `error TS2322:` (tsc prints no `error:`)
+fn has_tsc_error(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    lower.match_indices("error ts").any(|(i, m)| {
+        let digits = b[i + m.len()..].iter().take_while(|c| c.is_ascii_digit()).count();
+        (i == 0 || !is_word_byte(b[i - 1])) && digits > 0 && b.get(i + m.len() + digits) == Some(&b':')
+    })
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -1567,11 +1647,45 @@ mod tests {
         assert!(has_error_marker("1 failed task"));
         assert!(has_error_marker("Error: boom"));
         assert!(has_error_marker("tests FAIL here"));
+        assert!(has_error_marker("index.ts(3,7): error TS2322: Type 'string' is not assignable"));
+        assert!(!has_error_marker("no error TS here") && !has_error_marker("terror TS2322: x"));
         assert!(!has_error_marker("failures are listed below"));
         assert!(!has_error_marker("myerror: nope"));
         assert!(!has_error_marker("Errors: none"));
         let long: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
         assert_eq!(extract_errors_from_log(&long).len(), 30);
+    }
+
+    #[test]
+    fn errors_are_split_by_failed_task() {
+        let log = lines(&[
+            "installing",
+            "The following errors were found while running the build pipeline",
+            "Failed task 1: \"compiler:TypescriptCompile\" of env \"acme.envs/react\"",
+            "component: s/a",
+            "a.tsx(3,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+            "",
+            "Failed task 2: \"teambit.defender/tester:JestTest\"",
+            "  ● a › renders",
+            "    at Object.<anonymous> (a.spec.tsx:4:3)",
+            "Found 2 errors in 1 components",
+        ]);
+        let f = FailedContainer { container_name: "c".into(), component_ids: vec!["s/a".into()], log: Some(log) };
+        let groups = f.task_errors();
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0], TaskErrors { task: Some("compiler:TypescriptCompile".into()), lines: lines(&["component: s/a", "a.tsx(3,7): error TS2322: Type 'string' is not assignable to type 'number'."]) });
+        assert_eq!(groups[1], TaskErrors { task: Some("teambit.defender/tester:JestTest".into()), lines: lines(&["  ● a › renders"]) });
+        // no task headers: one group, nothing dropped
+        assert_eq!(split_by_task(&lines(&["Error: boom", "Found 1 errors in 1 components"])), vec![TaskErrors { task: None, lines: lines(&["Error: boom", "Found 1 errors in 1 components"]) }]);
+        assert!(split_by_task(&[]).is_empty());
+        // an inline tsc line starts the error section early: its progress lines don't push the task's error out
+        let mut log = lines(&["installing", "index.ts(1,1): error TS2304: Cannot find name 'x'."]);
+        log.extend((0..30).map(|i| format!("  - ({i}/30) [Pkg: pack] done")));
+        log.extend(lines(&["Failed task 1: \"compiler:TypescriptCompile\"", "a.tsx(3,7): error TS2322: the real one"]));
+        let f = FailedContainer { container_name: "c".into(), component_ids: vec!["s/a".into()], log: Some(log) };
+        assert_eq!(f.task_errors(), vec![TaskErrors { task: Some("compiler:TypescriptCompile".into()), lines: lines(&["a.tsx(3,7): error TS2322: the real one"]) }]);
+        assert_eq!(failed_task_header("Failed task x: \"y\""), None);
+        assert_eq!(failed_task_header("  Failed task 12: \"a:b\""), Some("a:b".into()));
     }
 
     #[test]

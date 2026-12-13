@@ -456,6 +456,10 @@ fn merge_default_branch(st: &Style, opts: &RunOptions, sum: &mut Summary, guard:
         no_bitmap_commit: false,
         json: false,
         change_request: opts.change_request,
+        // (`ci run` checks the release's Ripple CI build in its report, after the merge)
+        wait: false,
+        wait_timeout: opts.wait_timeout,
+        wait_interval: opts.wait_interval,
     };
     run_merge(st, &merge_opts, sum, guard)
 }

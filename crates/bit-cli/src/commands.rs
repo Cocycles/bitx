@@ -3035,7 +3035,7 @@ impl Cli {
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
                 crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
             }
-            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, .. }) => {
+            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
                 ci_create_scopes(create_scopes);
                 if [patch, minor, major, pre_release.is_some()].iter().filter(|x| **x).count() > 1 {
                     bail!("you can use only one of the following - patch, minor, major, pre-release");
@@ -3083,6 +3083,9 @@ impl Cli {
                     no_bitmap_commit,
                     json,
                     change_request: false,
+                    wait,
+                    wait_timeout,
+                    wait_interval,
                 })
             }
             Cmd::Ci(CiCmd::Sync { lane, branch, all, main, dry_run, init }) => {
@@ -4435,6 +4438,16 @@ pub enum CiCmd {
         /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
         #[arg(long)]
         create_scopes: bool,
+        /// wait for the Ripple CI build of the release's export and fail when it fails (after the .bitmap commit);
+        /// without it the run looks once, and a failed build is a warning
+        #[arg(long)]
+        wait: bool,
+        /// how long --wait waits for the build (e.g. 30m, 1h)
+        #[arg(long, default_value = "30m", value_parser = crate::ci_cmds::parse_duration)]
+        wait_timeout: std::time::Duration,
+        /// how often --wait polls the build
+        #[arg(long, default_value = "10s", value_parser = crate::ci_cmds::parse_duration, hide = true)]
+        wait_interval: std::time::Duration,
     },
     /// Reconciles Bit lanes and the main scope with git branches (pull requests: a git host isn't wired yet)
     Sync {

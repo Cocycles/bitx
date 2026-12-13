@@ -382,12 +382,7 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
         }
         // no error in the log: say so plainly instead of a log tail that reads like a passing build
         if let (false, Some(u)) = (full_log, f.uncaptured_failure()) {
-            let why = if u.signed_succeeded {
-                "The build succeeded and was signed, but Ripple CI marked the container failed afterwards; the cause isn't in the build log."
-            } else {
-                "No error in the build log: it stops mid-step, so the container was likely stopped (out of memory, a timeout); the cause wasn't captured."
-            };
-            lines.push(st.yellow(&format!("    {why}")));
+            lines.push(st.yellow(&format!("    {}", u.reason())));
             if !u.last_step.is_empty() {
                 lines.push(gray(&st, &format!("    last logged: {}", u.last_step)));
             }

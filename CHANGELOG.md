@@ -21,6 +21,30 @@ version this file doesn't describe, and the section becomes the GitHub release's
   each line carries its process' pid. Tokens, `Authorization` headers, npmrc credentials (`_authToken`, `_auth`,
   `_password`), passwords in URLs and the environment's token variables are masked. A healthy command adds a handful
   of lines.
+- `bitx ci run --wait` (and `ci pr --wait`) show a failed Ripple CI build's errors, not only which components and
+  tasks failed: each failed component's errors per failed task, extracted from its build log as `bitx ripple errors`
+  does. They go to the job log (outside the collapsed Ripple CI group, with the job's link), to the CI's annotations
+  (an error with a file and line on its line - GitHub's annotations, GitLab's Code Quality report - and one per
+  failed component), and folded into the pull request's comment and check run. A failed `--simulate` gets the same.
+  The output is bounded: 25 lines per component and 150 in all in the job log, 20 and 100 in the comment, long lines
+  clipped, the rest counted with a pointer to the full log. A build log that can't be fetched is said, and the
+  report stays as before (the components, their failed tasks, the job's link); the run fails for the build, never
+  for its log. The build log's lines can't run CI commands in the job log (GitHub's are printed between
+  `::stop-commands::` markers; Azure's `##vso[` and TeamCity's `##teamcity[` are broken up), and token-shaped
+  strings, `_authToken=` values and `Authorization` credentials are masked wherever its errors go.
+- Release runs check Ripple CI: `ci merge`, and `ci run` on a push to the default branch (the release pull
+  request's merge too), look at the Ripple CI job their export started, after the export and its `.bitmap`
+  commit-back. Without `--wait`, one bounded look (about 20 s): a failed build, or a job that can't be read, is a
+  warning - a GitHub or GitLab warning annotation, the job's link and its errors in the log and the job summary - and
+  the run passes. With `--wait` (new on `ci merge`, with `--wait-timeout`) the run waits for the build and fails when
+  it fails, its errors shown; the commit-back has landed by then, so a Ripple CI failure never leaves the repository
+  behind the scope. Before, these runs didn't look at Ripple CI at all, and a release failing there stayed green.
+  **This changes every repository set up with `bitx ci init`:** its CI file runs `bitx ci run --wait` on pushes to
+  the default branch too, so the release job now waits for Ripple CI (up to `--wait-timeout`, 30 minutes by default)
+  and fails when the build fails, when the token can't read Ripple CI, or when Ripple CI never shows the job
+  bit.cloud named (given up on after 5 minutes). An export bit.cloud started no job for is never waited for. To keep
+  release jobs from waiting, drop `--wait` from the push trigger's `bitx ci run` (the run then only warns), or set a
+  shorter `--wait-timeout`.
 - `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
   (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
   the running bitx processes and what they started (and the workspace's Node processes) with their ages, bitx's lock
@@ -30,6 +54,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- bit.cloud refusing the token's Ripple CI reads ("access denied") is said plainly: "the token can't read Ripple CI
+  jobs for <owner>: access denied". Without `--wait` it's a warning annotation (the check run stays neutral); with
+  `--wait` the run fails, saying what token it needs. Before, it read as "Ripple CI not checked" and nothing more.
 - `bitx ci run --wait` (and `ci pr --wait`) fails when the export went to bit.cloud and there's no bit.cloud login
   to read its Ripple CI build, instead of passing with the build "not checked". An export to a scope directory or a
   self-hosted scope server has no Ripple CI build, and passes as before. The error says how to log in: set the `BIT_CLOUD_TOKEN`
