@@ -518,50 +518,84 @@ pub fn recover_with(ws: &Workspace, remote: Option<&crate::remote::Remote>, patt
     Ok(report)
 }
 
-/// Manifest mode: the directory a component's package had before its deletion took it out of bit.lock - the newest
-/// committed bit.lock (of the last 200 commits touching it) with an entry of that id - when it's free now (missing or
-/// empty). A recovery writes the package back there, where the workspace's package globs find it, rather than in
-/// the default directory.
-pub fn former_package_dir(ws: &Workspace, id: &str) -> Option<String> {
-    if !ws.is_manifest_mode() {
-        return None;
+/// Manifest mode: the package.json of a package written back by `recover` (the import wrote its component files;
+/// a package.json isn't one of them), made from what its Version records: the package name, its tag as the version,
+/// the manifest fields a tag carries into `teambit.pkg/pkg`'s `packageJson` (paths as recorded - a package whose
+/// own build has a tsconfig `outDir` recorded them in the env's layout), `private`, and its dependencies with the
+/// ranges its dependency policy recorded (else the version it resolved). Nothing when there's one already, or out of manifest
+/// mode. Returns what the Version doesn't record, for the command to say.
+pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Result<Vec<String>> {
+    let path = ws.root.join(dir).join("package.json");
+    if !ws.is_manifest_mode() || path.exists() {
+        return Ok(Vec::new());
     }
-    let wanted = ComponentId::parse_scoped(id).0;
-    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
-    let lock = crate::workspace::manifest::LOCK;
-    let log = git(&["log", "-n", "200", "--format=%H", "--", lock])?;
-    for c in log.lines().map(str::trim).filter(|c| !c.is_empty()) {
-        let Some(src) = git(&["show", &format!("{c}:./{lock}")]) else { continue };
-        let found = crate::workspace::manifest::parse_lock_components(&src).into_iter().find(|(_, e)| e["id"].as_str().is_some_and(|i| ComponentId::parse_scoped(i).0 == wanted)).map(|(d, _)| d);
-        if let Some(dir) = found {
-            let abs = ws.root.join(&dir);
-            let free = !abs.exists() || std::fs::read_dir(&abs).is_ok_and(|mut e| e.next().is_none());
-            return (free && !dir.is_empty() && dir != ".").then_some(dir);
+    let cid = ComponentId::parse_scoped(id).0;
+    let repo = Repository::open(&ws.scope_path)?;
+    let Some(model) = ModelComponent::load(&repo, &cid)? else { return Ok(Vec::new()) };
+    let version = ws.bitmap()?.entries.iter().find(|e| e.id() == cid).map(|e| e.version().to_string()).unwrap_or_default();
+    let Some(v) = model.resolve(&version).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return Ok(Vec::new()) };
+    let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
+    let pkg = ext("teambit.pkg/pkg");
+    let dr = ext("teambit.dependencies/dependency-resolver");
+    let recorded = pkg["config"]["packageJson"].as_object().cloned().unwrap_or_default();
+    let name = recorded.get("name").and_then(|n| n.as_str()).map(String::from).or_else(|| dr["data"]["packageName"].as_str().map(String::from)).unwrap_or_else(|| crate::deps::detect::default_package_name(&cid));
+    let mut pj = serde_json::Map::new();
+    pj.insert("name".into(), name.into());
+    if crate::semver::Semver::parse(&version).is_some() {
+        pj.insert("version".into(), version.clone().into());
+    }
+    if pkg["config"]["avoidPublishToNPM"] == true {
+        pj.insert("private".into(), true.into());
+    }
+    for (k, val) in recorded.iter().filter(|(k, _)| k.as_str() != "name") {
+        pj.insert(k.clone(), val.clone());
+    }
+    if !pj.contains_key("main") {
+        if let Some(m) = v.main_file() {
+            pj.insert("main".into(), m.into());
         }
     }
-    None
-}
-
-/// Manifest mode: a deleted package's directory written back as git had it before the commit that deleted it - its
-/// package.json and the other files a component's Version doesn't keep (the import that follows writes the
-/// component's own files from its scope over them). The number of files written.
-pub fn restore_package_from_git(ws: &Workspace, dir: &str) -> usize {
-    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(&ws.root).args(args).stderr(std::process::Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
-    let Some(deleted) = git(&["log", "-n", "1", "--format=%H", "--diff-filter=D", "--", dir]).map(|o| String::from_utf8_lossy(&o).trim().to_string()).filter(|c| !c.is_empty()) else { return 0 };
-    let before = format!("{deleted}^");
-    let Some(list) = git(&["ls-tree", "-r", "--name-only", &before, "--", dir]) else { return 0 };
-    let mut written = 0;
-    for rel in String::from_utf8_lossy(&list).lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let path = ws.root.join(rel);
-        if path.exists() {
-            continue;
+    let mut resolved_only = Vec::new();
+    // the ranges its package.json declared: the dependency policy the Version records (`source: config`)
+    let declared = |name: &str, lifecycle: &str| -> Option<String> {
+        dr["data"]["policy"].as_array().into_iter().flatten().find(|p| p["dependencyId"] == name && p["lifecycleType"] == lifecycle && p["source"] == "config").and_then(|p| p["value"]["version"].as_str().map(String::from))
+    };
+    for (field, lifecycle) in [("dependencies", "runtime"), ("devDependencies", "dev"), ("peerDependencies", "peer")] {
+        let mut deps = serde_json::Map::new();
+        for p in dr["data"]["policy"].as_array().into_iter().flatten().filter(|p| p["lifecycleType"] == lifecycle && p["source"] == "config") {
+            if let (Some(name), Some(range)) = (p["dependencyId"].as_str(), p["value"]["version"].as_str()) {
+                deps.insert(name.to_string(), range.into());
+            }
         }
-        let Some(content) = git(&["show", &format!("{before}:./{rel}")]) else { continue };
-        if path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::write(&path, content).is_ok() {
-            written += 1;
+        for d in dr["data"]["dependencies"].as_array().into_iter().flatten() {
+            // (the env and what it brings are the env's, not the package's own)
+            if d["lifecycle"] != lifecycle || d["isExtension"] == true || d["source"].as_str().is_some_and(|s| s.starts_with("env")) {
+                continue;
+            }
+            let Some(name) = d["packageName"].as_str().or_else(|| d["id"].as_str().filter(|_| d["__type"] == "package")) else { continue };
+            if deps.contains_key(name) {
+                continue;
+            }
+            let range = match declared(name, lifecycle).or_else(|| d["versionRange"].as_str().filter(|r| !r.is_empty() && *r != "+").map(String::from)) {
+                Some(r) => r,
+                None => {
+                    resolved_only.push(name.to_string());
+                    d["version"].as_str().unwrap_or("*").to_string()
+                }
+            };
+            deps.insert(name.to_string(), range.into());
+        }
+        if !deps.is_empty() {
+            pj.insert(field.into(), Value::Object(deps));
         }
     }
-    written
+    std::fs::create_dir_all(path.parent().expect("dir"))?;
+    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(pj))? + "\n")?;
+    let mut missing = vec!["scripts and other fields a tag doesn't carry".to_string()];
+    if !resolved_only.is_empty() {
+        missing.push(format!("the version ranges of {} (their resolved versions written)", resolved_only.join(", ")));
+    }
+    Ok(missing)
 }
 
 /// The last version before a component's deletion on main: its head when that isn't a deletion, else the newest

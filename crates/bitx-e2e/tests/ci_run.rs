@@ -3186,9 +3186,20 @@ fn a_recovery_after_a_released_deletion_is_released_from_the_deleted_head(how: R
     if how == Recovery::FilesFirst {
         git(&h, &["checkout", &before_delete, "--", "packages/b"]);
     }
-    let r = h.run(&format!("recover {R}/b"));
+    // (plain: the scope records no directory - `--path` puts it back where it was, the default directory otherwise)
+    let r = match how {
+        Recovery::Plain => h.run(&format!("recover {R}/b --path packages/b")),
+        Recovery::FilesFirst => h.run(&format!("recover {R}/b")),
+    };
     assert!(r.ok && r.out.contains("recovered") && !r.out.contains("wasn't deleted"), "{}", r.out);
     assert!(h.ws.join("packages/b/index.ts").is_file() && h.ws.join("packages/b/package.json").is_file(), "the files are back:\n{}", r.out);
+    if how == Recovery::Plain {
+        assert!(r.out.contains("restored in packages/b"), "says where:\n{}", r.out);
+        // its package.json, from what its version records
+        let pj: Value = serde_json::from_str(&h.read("packages/b/package.json")).unwrap();
+        assert_eq!(pj["name"], "b", "{pj}");
+        assert!(pj["dependencies"]["a"].is_string(), "{pj}");
+    }
     let b = lock_entry(&h.read("bit.lock"), "packages/b");
     assert_eq!(b["version"].as_str(), Some(b_deleted.as_str()), "on the deleted head: {b}\n{}", r.out);
     assert_eq!(b["config"]["teambit.component/remove"]["removed"], false, "{b}");

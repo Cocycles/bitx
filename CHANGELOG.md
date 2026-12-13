@@ -57,7 +57,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
   scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
-  Without its files in the workspace it writes them back from the scope, as legacy's `bit recover` does. The
+  Without its files in the workspace it writes them back from the scope, as legacy's `bit recover` does: into the
+  workspace's default directory, or the one `--path <dir>` names, and it prints where. In manifest mode, the
+  package.json is made from what the version records (name, version, the manifest fields a tag keeps, the
+  dependencies); fields a tag doesn't keep, like `scripts`, are said to be missing. The
   recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to stay
   on the version before the deletion, and every later tag on the default branch failed with "current version is
   older than the latest".
