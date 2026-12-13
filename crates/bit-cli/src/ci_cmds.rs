@@ -715,7 +715,7 @@ impl Summary {
         if let Some(l) = &self.local_build {
             row("built in ci", &l.line());
             for t in &l.report.tasks {
-                row("", &format!("{} {}", t.label(), st.dim(&l.task_result(t))));
+                row("", &format!("{} {}", report::LocalBuild::task_label(t), st.dim(&l.task_result(t))));
             }
         }
         if let Some(b) = &self.build {
@@ -3123,9 +3123,15 @@ fn commit_and_push(st: &Style, cfg: &Value, default: &str, verbose: bool, skip_p
             println!("{d}");
         }
     }
-    if git(&["add", "-A", "--", ".", ":(exclude).bit", ":(exclude)node_modules"]).is_err() {
+    // everything the run changed (a checkout may touch more than .bitmap and lockfiles), but never the local scope,
+    // the install, or what a build or the job's caches put in the workspace - a workspace's .gitignore may lack them
+    let mut add: Vec<String> = ["add", "-A", "--", "."].map(String::from).to_vec();
+    add.extend(NEVER_COMMITTED.iter().map(|p| format!(":(exclude){p}")));
+    if git(&add.iter().map(String::as_str).collect::<Vec<_>>()).is_err() {
         git(&["add", "-A", "--", "."])?;
-        git(&["reset", "-q", "--", ".bit", "node_modules"])?;
+        let mut reset = vec!["reset", "-q", "--"];
+        reset.extend(NEVER_COMMITTED);
+        git(&reset)?;
     }
     let message = custom_commit_message(st, cfg);
     // what this run released: the commit-back goes on top of it, unless main moved meanwhile (below)
@@ -3165,6 +3171,11 @@ fn commit_and_push(st: &Style, cfg: &Value, default: &str, verbose: bool, skip_p
     println!(" {} pushed to {default}", st.green("✓"));
     Ok(())
 }
+
+/// What the commit-back never stages: the local scope and the install (as legacy excludes them), Bit's preview
+/// bundle (a build's preview task writes it into the workspace), bitx's preview scratch dirs, and the CI caches the
+/// managed GitLab job keeps in the project dir.
+const NEVER_COMMITTED: &[&str] = &[".bit", "node_modules", "public/bit-preview", ".bitx-preview", ".bitx-capsules", ".bitx-store", ".bitx-runtime"];
 
 /// How many times the commit-back is pulled onto the default branch and pushed.
 const PUSH_TRIES: u32 = 3;

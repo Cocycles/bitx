@@ -291,7 +291,7 @@ fn divergence(repo: &Repository, id: &ComponentId, source: Option<&str>, target:
 
 /// The flattened dependencies of a Version (legacy loadFlattenedDependencies): `flattenedDependencies`, else the
 /// object `flattenedDependenciesRef` points to.
-fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(ComponentId, Option<String>)>> {
+pub(crate) fn flattened_deps(repo: &Repository, v: &Version) -> Result<Vec<(ComponentId, Option<String>)>> {
     let mut vals: Vec<Value> = v.value["flattenedDependencies"].as_array().cloned().unwrap_or_default();
     if let Some(r) = v.value["flattenedDependenciesRef"].as_str() {
         if let Some(o) = repo.load(r)? {
