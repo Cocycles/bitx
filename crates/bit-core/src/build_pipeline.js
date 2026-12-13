@@ -719,16 +719,16 @@ function watchDiagnostics(compiler) {
 
 /**
  * A compile task's results with every diagnostic its compiler reported (`reported`, by `watchDiagnostics`) on a
- * component's results - the compiler's own placement kept, as is its leaving out one in a package's file outside
- * every capsule (under node_modules: legacy prints it and fails nothing). One in a capsule of another env's component
- * is left out only when that component's own compile already reported it (`opts.reportedOn`: id -> its reported
- * texts, as `attributeDiagnostics`): that env's compiler may not type-check at all (one that copies its TypeScript
- * sources, for Node's type stripping), and a diagnostic only this compile finds - TS5097 on the dependency's `.ts`
- * imports - is this compile's failure, as it is when the dependency isn't built in the same run (its file is then the
- * workspace's, in no capsule) and in Ripple. Any other diagnostic the compiler left on no component (it
- * couldn't match its file to a capsule) goes to its capsule's component when that has results here, else to the
- * task's first component, saying it wasn't matched - the task fails and it is reported, never dropped: a false
- * failure is better than a false green. With no results at all, the first seeder gets a result for it.
+ * component's results - the compiler's own placement kept, as is its leaving out, as typescript-compiler 5 (Bit
+ * 2.2.164's core envs) leaves out: one in a capsule of another env's component (its seeder filter leaves it to that
+ * component's own env) or in a file outside every capsule (a package's under node_modules, or a workspace component's
+ * copy beside the capsules - "it fails no component"). Legacy prints such a diagnostic (its compiler's
+ * `consoleFailure`) and the build passes; so does this (`opts.print`, else stderr). A compiler pinning diagnostics on
+ * a project of its own (typescript-compiler 2.x: every one on the first project built) has put them on a row
+ * already, and they stay there. A diagnostic in the capsule of one of the task's components that the compiler left
+ * on no row (it couldn't match its file - `C:/…` against `C:\…` on Windows) goes to that component, a seeder without
+ * results getting one; one naming no file goes to the task's first component, saying it wasn't matched - never
+ * dropped. With no results at all, the first seeder gets a result for it.
  */
 function placeReportedDiagnostics(result, network, reported, opts = {}) {
   if (!result || !reported || !reported.length) return result;
@@ -738,7 +738,7 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
   const seederCapsules = [...((network && network.seedersCapsules) || [])];
   const seeders = new Set(seederCapsules.map((c) => bare(c.component.id)));
   const rowOf = new Map(rows.filter((r) => r.component).map((r) => [bare(r.component.id), r]));
-  const reportedOn = (id) => (opts.reportedOn && opts.reportedOn.get(id)) || new Set();
+  const print = opts.print || ((text) => process.stderr.write(text));
   const lost = [];
   const seen = new Set();
   for (const d of reported) {
@@ -747,8 +747,10 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
     const file = d.fileName || fileOfDiagnostic(d.text);
     const capsule = capsuleOf(file, capsules, opts);
     const id = capsule && capsule.id;
-    if (id && !rowOf.has(id) && !seeders.has(id) && reportedOn(id).has(d.text)) continue;
-    if (!capsule && file && /(^|\/)node_modules\//.test(comparablePath(file, opts))) continue;
+    if ((id && !rowOf.has(id) && !seeders.has(id)) || (!capsule && file)) {
+      print(`✖ ${d.text.replace(/\s+$/, '')}\n`);
+      continue;
+    }
     lost.push({ text: d.text, id, file });
   }
   if (!lost.length) return result;
@@ -968,7 +970,7 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
           const raw = await execute.call(this, buildContext);
           const network = (buildContext && buildContext.capsuleNetwork) || context.capsuleNetwork;
           debugCompileTask('compiled', task, entry.env, network, watch, raw);
-          return placeReportedDiagnostics(raw, network, watch && watch.reported, { reportedOn });
+          return placeReportedDiagnostics(raw, network, watch && watch.reported);
         };
         try {
           await executeTask.call(pipe, task, entry.env);

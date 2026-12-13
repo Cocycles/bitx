@@ -1541,11 +1541,10 @@ console.log(JSON.stringify([
     }
 
     /// A diagnostic the compiler reported but put on no component's results (its file matched no capsule path, as on
-    /// Windows) still fails the task: on its capsule's component when that has results, a seeder without results gets
-    /// one, and one whose file is in no capsule goes to the task's first component, saying so. One in a package
-    /// outside every capsule stays out (as legacy), and so does one in another env's component's capsule when that
-    /// component's own compile reported it - else (an env that doesn't type-check, as for Node's type stripping) it's
-    /// this task's failure; one already on a row isn't added again.
+    /// Windows) still fails the task when its file is in the capsule of one of the task's components: on that
+    /// component when it has results, a seeder without results gets one; one naming no file goes to the task's first
+    /// component, saying so. One in another env's component's capsule, or in a file outside every capsule, is printed
+    /// and fails nothing, as typescript-compiler 5 does; one already on a row isn't added again.
     #[test]
     fn a_reported_diagnostic_the_compiler_dropped_is_never_lost() {
         let body = format!(
@@ -1559,24 +1558,32 @@ const extraOwn = d('c:/users/runneradmin/appdata/local/bitx/capsules/k/lib-extra
 const appOwn = d('C:/Users/runneradmin/AppData/Local/bitx/capsules/k/app/index.ts');
 const pkg = d('C:/Users/runneradmin/AppData/Local/bitx/capsules/k/node_modules/@ci/wrapper/index.d.ts');
 const outside = d('D:/a/elsewhere/index.ts');
+const general = {{ text: 'error TS6053: File not found.\r\n' }};
+const printed = [];
+const opts = {{ ...win, print: (t) => printed.push(t.startsWith('✖ ') && t.endsWith('.\n') ? fileOfDiagnostic(t.slice(2)) : t) }};
 const errs = (r) => r.componentsResults.map((row) => [bare(row.component.id), row.errors.length, row.errors.map((e) => e.startsWith('bitx:') ? 'unmatched' : 'own')]);
-const reportedOn = new Map([['s/app', new Set([appOwn.text])]]);
-const one = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [own, extraOwn, appOwn, pkg, outside], {{ ...win, reportedOn }});
-const five = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [appOwn, pkg], win);
-const two = placeReportedDiagnostics({{ componentsResults: [] }}, network, [outside], win);
-const three = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [own.text] }}] }}, network, [own, own], win);
-const four = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [], win);
-console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four), errs(five)]));
+const one = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [own, extraOwn, appOwn, pkg, outside, general], opts);
+const two = placeReportedDiagnostics({{ componentsResults: [] }}, network, [outside], opts);
+const three = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [own.text] }}] }}, network, [own, own], opts);
+const four = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [], opts);
+const five = placeReportedDiagnostics({{ componentsResults: [] }}, network, [general], opts);
+console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four), errs(five), printed]));
 "#
         );
         let Some(out) = run_host_script("placed", &body) else { return };
         let v: Value = serde_json::from_str(&out).unwrap();
         let expected = json!([
             [["s/lib", 2, ["own", "unmatched"]], ["s/lib-extra", 1, ["own"]]],
-            [["s/lib", 1, ["unmatched"]]],
+            [],
             [["s/lib", 1, ["own"]]],
             [["s/lib", 0, []]],
-            [["s/lib", 1, ["own"]]]
+            [["s/lib", 1, ["unmatched"]]],
+            [
+                "C:/Users/runneradmin/AppData/Local/bitx/capsules/k/app/index.ts",
+                "C:/Users/runneradmin/AppData/Local/bitx/capsules/k/node_modules/@ci/wrapper/index.d.ts",
+                "D:/a/elsewhere/index.ts",
+                "D:/a/elsewhere/index.ts"
+            ]
         ]);
         assert_eq!(v, expected);
     }
