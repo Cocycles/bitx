@@ -105,6 +105,22 @@ version this file doesn't describe, and the section becomes the GitHub release's
   only "isn't on the remote"), the merge run's cleanup says what happened to the source branch's lane, status'
   BEHIND section says "newer versions" on main (tags, not snaps), and the peer-conflicts and vulnerable-packages
   notices of an install in CI are information (`◌`), not warnings, since they repeat on every run.
+- `bitx impact --repo` no longer says a repository "doesn't import what changed" while counting files of it that reach
+  the changes. A repository importing a changed package with no API change now reads as safe, with the files that
+  import it counted ("4 files use the packages safely"), in the terminal, the JSON (`filesUsing`, `filesSafe`) and the
+  pull request's markdown. Before, only the packages with a breaking or reviewable change were looked for. TypeScript
+  now reads a changed package's source, also when the workspace's link of the package (a directory in
+  `node_modules`) has compiled JavaScript in `dist` and the package's entry points go there: it had counted no files
+  reaching the changes locally, and some on a fresh clone in CI. When TypeScript reaches more files than import the
+  packages (through the repository's own files), both counts are shown.
+- `bitx impact`'s "within your changes" no longer lists a component as using a change it only reaches through
+  another component: `dough  used by billing, oven · reached by web through menu`. The JSON has the new
+  `withinThrough` (per change, each such component and the one it goes through); `withinChanges` is unchanged.
+- The package `tag --build`, `snap --build` and `ci` builds pack has no top-level `types` field when it has a `main`,
+  as Ripple publishes it and `bitx sign` already packed it. Legacy's RemoveTypesProp task runs before the pack and
+  removes it whatever the component's own `packageJson` config says, unless the env sets a `types` of its own. The
+  `exports` map's `types` conditions are kept. The workspace link and the build capsules keep `types`, as legacy's do.
+
 - A build that covers only some components no longer loads two copies of React in Jest ("Invalid hook call").
   Workspace components outside the build were copied into the build directory with their source files still linked
   into the workspace, or, when reached only through another component, linked there whole. An env's Jest mapping to

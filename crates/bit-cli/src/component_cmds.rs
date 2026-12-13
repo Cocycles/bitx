@@ -1498,7 +1498,7 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             "breaks" => st.red(&format!("breaks · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
             "review" => st.yellow(&format!("review · {} to check, in {}", plural(reviews, "use"), plural(files_of("review"), "file"))),
             "unknown" => st.yellow("unknown"),
-            _ if c.files_using == 0 => st.dim("doesn't import what changed"),
+            _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
         let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} the packages safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" })) } else { String::new() };
@@ -1508,7 +1508,8 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             println!("   {} {e}", st.yellow("⚠"));
         }
         match &c.typescript {
-            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes", t.version, plural(t.checked, "file")))),
+            // (through the repo's own files too: more than import the packages - both said, so neither reads as wrong)
+            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() }))),
             Some(t) => println!("   {}", st.dim(&format!("syntax only: {}", typescript_why(t.skipped.as_deref().unwrap_or_default())))),
             None => {}
         }
@@ -1632,9 +1633,21 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         section("within your changes", within_n.to_string(), "changing together · check them together".into());
         let w = name_w(&mut r.within.keys().take(top).map(|c| in_org(c).len()));
         for (c, users) in r.within.iter().take(top) {
-            let mut names: Vec<String> = users.iter().map(|u| in_org(u)).collect();
-            names.sort();
-            println!("   {} {}", fit(&in_org(c), w), st.dim(&format!("used by {}", names.join(", "))));
+            // those that import it themselves, then those reaching it through another component (not an import of it)
+            let through = r.within_through.get(c);
+            let via = |u: &String| through.and_then(|t| t.get(u));
+            let mut direct: Vec<String> = users.iter().filter(|u| via(u).is_none()).map(|u| in_org(u)).collect();
+            let mut indirect: Vec<String> = users.iter().filter_map(|u| via(u).map(|v| format!("{} through {}", in_org(u), in_org(v)))).collect();
+            direct.sort();
+            indirect.sort();
+            let mut parts = Vec::new();
+            if !direct.is_empty() {
+                parts.push(format!("used by {}", direct.join(", ")));
+            }
+            if !indirect.is_empty() {
+                parts.push(format!("reached by {}", indirect.join(", ")));
+            }
+            println!("   {} {}", fit(&in_org(c), w), st.dim(&parts.join(" · ")));
         }
         if r.within.len() > top {
             println!("   {}", st.dim(&format!("+{} more · {BIT} impact --json", r.within.len() - top)));

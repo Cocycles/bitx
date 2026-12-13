@@ -249,7 +249,7 @@ fn node_ws() -> Helper {
 
 /// A built version as legacy's tag writes it: the schema's JSDoc tags in legacy's shapes (`@param` a
 /// PropertyLikeTagSchema "parameter" with its name, `@returns` a ReturnTagSchema "return"), the packed package.json
-/// without what only the workspace link has (`exported`, `source`), and the package.json only in the pkg task's
+/// without what only the workspace link has (`exported`, `source`) and without `types` (RemoveTypesProp), and the package.json only in the pkg task's
 /// aspectsData - the pkg aspect's own data unchanged by the build.
 #[test]
 fn a_built_version_records_what_legacys_build_does() {
@@ -293,6 +293,8 @@ fn a_built_version_records_what_legacys_build_does() {
     for k in ["exported", "source", "_bit_local"] {
         assert!(pj.get(k).is_none(), "the packed package.json has the workspace link's {k}: {pj}");
     }
+    // legacy's RemoveTypesProp runs before the pack: no `types` (the env's `{main}.ts`), as Ripple publishes it
+    assert!(pj.get("types").is_none() && pj["main"].is_string(), "the packed package.json has `types`: {pj}");
 }
 
 #[test]

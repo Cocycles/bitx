@@ -87,6 +87,11 @@ impl ConsumerReport {
         }
     }
 
+    /// Whether none of the consumer's files imports a changed package: neither syntax nor TypeScript found one
+    pub fn imports_nothing(&self) -> bool {
+        self.files_using == 0 && self.typescript.as_ref().is_none_or(|t| t.checked == 0)
+    }
+
     /// breaks, else review, else safe (or unknown when the consumer couldn't be read)
     pub fn verdict(&self) -> &'static str {
         if self.error.is_some() {
@@ -164,8 +169,14 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
             Err(_) => {}
         }
     }
+    // every changed component's package, whether or not its API changed: a file importing one uses the changes (it's
+    // counted, and safe when it uses nothing that changed) - not a file that "doesn't import what changed"
+    let package_of = |id: &str| names.get(id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
+    for id in seeds.iter().chain(api_changes.keys()) {
+        out.changes.entry(package_of(id)).or_default();
+    }
     for (id, changes) in api_changes {
-        let pkg = names.get(id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
+        let pkg = package_of(id);
         for c in changes.iter().filter(|c| c.verdict == BREAKING || c.verdict == REVIEW || conventional_member(c)) {
             // `./sub:Name`: the subpath's own specifier
             let (spec, name) = match c.name.split_once(':').filter(|(s, _)| s.starts_with("./")) {

@@ -180,16 +180,24 @@ function run(ts, req) {
     const workspacePackage = (name) => packages.find((p) => name === p.name || name.startsWith(p.name + '/'));
     const node10 = ts.ModuleResolutionKind.Node10 || ts.ModuleResolutionKind.NodeJs;
     const BUILD = /[\\/](dist|build|lib|out|esm|cjs|types)[\\/]/;
+    // a file of the package's build output: in its directory, or in a link of it (`node_modules/<name>/dist/…`, a
+    // workspace link that's a directory of its own, its compiled files real ones there)
+    const intoBuildOf = (file, pkg) => {
+      if (under(file, pkg.dir)) return BUILD.test(file.slice(pkg.dir.length));
+      const link = `${path.sep}node_modules${path.sep}${pkg.name.split('/').join(path.sep)}${path.sep}`;
+      const at = file.lastIndexOf(link);
+      return at >= 0 && BUILD.test(file.slice(at + link.length - 1));
+    };
     const resolveOne = (name, containingFile, redirected, mode) => {
       let r = ts.resolveModuleName(name, containingFile, options, resolutionHost, cache, redirected, mode);
       const pkg = name.startsWith('.') ? undefined : workspacePackage(name);
       if (pkg) {
         const got = r.resolvedModule && real(r.resolvedModule.resolvedFileName);
-        const intoBuild = got && under(got, pkg.dir) && BUILD.test(got.slice(pkg.dir.length));
+        const intoBuild = got && intoBuildOf(got, pkg);
         if (!got || !under(got, wsRoot) || intoBuild) {
           let alt = ts.resolveModuleName(name, path.join(wsRoot, '__bitx_consumer__.ts'), options, resolutionHost, undefined, undefined, mode);
           const altFile = alt.resolvedModule && real(alt.resolvedModule.resolvedFileName);
-          if (!altFile || !under(altFile, wsRoot) || (under(altFile, pkg.dir) && BUILD.test(altFile.slice(pkg.dir.length)))) {
+          if (!altFile || !under(altFile, wsRoot) || intoBuildOf(altFile, pkg)) {
             alt = undefined;
             if (name === pkg.name && pkg.main && fileExists(pkg.main)) {
               alt = { resolvedModule: { resolvedFileName: pkg.main, extension: extensionOf(pkg.main), isExternalLibraryImport: false } };

@@ -1002,6 +1002,22 @@ pub(crate) fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignor
     b.build().unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
+/// legacy's RemoveTypesProp, a snap and tag task that runs before the pack (Ripple's published package, `tag --build`'s
+/// and sign's alike): the package.json's `types` is removed when it has a `main` (a declarations-only component keeps
+/// it), whatever the component's own `packageJson` config set it to - unless the env's own package.json props set a
+/// `types` other than the `{main}.ts` legacy's TypeScript adds for the build.
+pub(crate) fn remove_types_prop(pj: &mut Value, env_types: Option<&str>) {
+    if env_types.is_some_and(|t| t != "{main}.ts") {
+        return;
+    }
+    if let Some(o) = pj.as_object_mut() {
+        if o.get("main").is_some_and(|m| !m.is_null()) && o.get("types").is_some_and(|t| !t.is_null()) {
+            // (shift_remove: the other props keep their order)
+            o.shift_remove("types");
+        }
+    }
+}
+
 /// Packs a new Version as its package (its files, the package's dist, the published package.json, without what
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
@@ -1016,7 +1032,12 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .into_iter()
         .map(|f| Ok((f.strip_prefix(&dist_dir)?.to_string_lossy().replace('\\', "/"), std::fs::read(&f)?)))
         .collect::<Result<_>>()?;
-    let pj = package_json(id, &name, &version, &v, &ws.root)?;
+    let mut pj = package_json(id, &name, &version, &v, &ws.root)?;
+    // (the env's own `types`: what decides whether legacy's RemoveTypesProp runs)
+    let env_types = crate::snap::env_of(&v.value)
+        .and_then(|env| crate::env_aspects::env_package_json(&ws.root, &env, false, v.value["mainFile"].as_str().unwrap_or("index.ts")))
+        .and_then(|p| p["types"].as_str().map(String::from));
+    remove_types_prop(&mut pj, env_types.as_deref());
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
         if f.relative_path == "package.json" {
@@ -1028,8 +1049,8 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     entries.extend(dist.iter().map(|(rel, b)| (format!("dist/{rel}"), b.clone())));
     if as_capsule {
         // the package legacy packs from its capsule (sign): the global types its compiler wrote into types/, and
-        // package.json as its pipeline leaves it - no workspace-only props, `types` removed by RemoveTypesProp (the
-        // `{main}.ts` it adds for the build, when there's a main), written without a trailing newline
+        // package.json as its pipeline leaves it - no workspace-only props (`types` is gone already: RemoveTypesProp),
+        // written without a trailing newline
         let entry = ws.bitmap()?.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
         if let Some(root) = entry {
             for e in std::fs::read_dir(ws.root.join(&root).join("types")).into_iter().flatten().flatten() {
@@ -1044,9 +1065,6 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
             // (shift_remove: the other props keep their order)
             o.shift_remove("exported");
             o.shift_remove("source");
-            if o.get("main").is_some() {
-                o.shift_remove("types");
-            }
         }
         entries.push(("package.json".into(), crate::json::stringify_indent(&pj, 2)?.into_bytes()));
     } else {
@@ -1341,6 +1359,24 @@ mod tests {
         let tgz = tarball(&entries).unwrap();
         assert_eq!(tgz, tarball(&entries).unwrap());
         assert_eq!(tarball_manifest(&tgz), Some(json!({})));
+    }
+
+    #[test]
+    fn types_go_unless_the_env_sets_its_own() {
+        let pj = json!({ "name": "a", "main": "dist/index.js", "types": "dist/index.d.ts", "type": "module" });
+        let mut gone = pj.clone();
+        remove_types_prop(&mut gone, Some("{main}.ts"));
+        assert_eq!(gone, json!({ "name": "a", "main": "dist/index.js", "type": "module" }));
+        let mut unknown = pj.clone();
+        remove_types_prop(&mut unknown, None);
+        assert!(unknown.get("types").is_none());
+        // the env's own `types`, or no main (declarations only): kept
+        let mut own = pj.clone();
+        remove_types_prop(&mut own, Some("dist/{main}.d.ts"));
+        assert_eq!(own, pj);
+        let mut dts = json!({ "name": "a", "types": "index.d.ts" });
+        remove_types_prop(&mut dts, Some("{main}.ts"));
+        assert_eq!(dts["types"], "index.d.ts");
     }
 
     #[test]
