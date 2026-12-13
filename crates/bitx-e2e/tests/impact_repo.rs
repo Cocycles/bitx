@@ -58,7 +58,7 @@ fn each_use_of_what_changed_is_found_by_file_and_line() {
     assert!(out.contains("src/pay.ts:4") && out.contains("passes 1 argument"), "{out}");
     // a namespace call passing both arguments, and a require of what didn't change: safe
     assert!(!out.contains("admin.tsx") && !out.contains("misc.js:"), "{out}");
-    assert!(out.contains("2 other files use the packages safely"), "{out}");
+    assert!(out.contains("2 other files use the package safely"), "{out}");
     assert!(!out.contains("node_modules") && !out.contains("dist/"), "{out}");
 }
 
@@ -108,11 +108,11 @@ fn a_repo_importing_a_change_without_an_api_change_uses_it_safely() {
     h.write("packages/checkout-flow/index.ts", "export interface PaymentError { code: string }\nexport function retryPayment(orderId: string): Promise<boolean> { return Promise.resolve(orderId !== ''); }\nexport function other(): number { return 2; }\n");
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
     assert!(!out.contains("doesn't import what changed"), "{out}");
-    assert!(out.contains("safe") && out.contains("3 files use the packages safely"), "{out}");
+    assert!(out.contains("safe") && out.contains("3 files use the package safely"), "{out}");
     let v = h.json("impact --base HEAD --offline --repo ../app");
     assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(3), Some(3)), "{v}");
     let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
-    assert!(md.contains("is safe: 3 files use the packages, none of what changed") && !md.contains("doesn't import"), "{md}");
+    assert!(md.contains("is safe: 3 files use the package, none of what changed") && !md.contains("doesn't import"), "{md}");
 }
 
 /// A repository importing only a subpath of the changed package (`@acme/checkout-flow/sub`), judged by syntax alone:
@@ -130,7 +130,7 @@ fn a_subpath_import_of_a_changed_package_is_an_import() {
     assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(1), Some(1)), "{v}");
     let r = h.run_with("impact --base HEAD --offline --repo ../sub", &[("BITX_IMPACT_TYPESCRIPT", "off")]);
     let out = common::strip_ansi(&r.out);
-    assert!(!out.contains("doesn't import what changed") && out.contains("1 file uses the packages safely"), "{out}");
+    assert!(!out.contains("doesn't import what changed") && out.contains("1 file uses the package safely"), "{out}");
 }
 
 /// Three changed packages, `web` → `menu` → `dough`: within the changes, dough is used by menu and only reached by

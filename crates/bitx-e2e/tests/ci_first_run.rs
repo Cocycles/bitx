@@ -503,12 +503,12 @@ fn a_releases_failed_ripple_build_warns_and_with_wait_fails_after_the_commit_bac
 #[test]
 fn a_release_whose_export_started_no_ripple_job_doesnt_wait() {
     let args: Vec<&str> = ["ci", "run", "--skip-install", "--no-verify", "--wait", "--wait-timeout", "30m", "--wait-interval", "50ms"].into();
-    let started = std::time::Instant::now();
     let (_h, r, _, cloud) = release_with(stored(), RippleJob { phase: "FAILURE", ..RippleJob::default() }, &args);
     assert!(r.ok, "{}", r.out);
     assert!(r.out.contains("nothing for Ripple CI to build: bit.cloud started no Ripple CI job for the export"), "{}", r.out);
     assert!(!cloud.reqs().iter().any(|q| q.path.starts_with("/ripple-ci")) && !r.out.contains("◆ Ripple CI job"), "{}", r.out);
-    assert!(started.elapsed() < std::time::Duration::from_secs(120), "{:?}", started.elapsed());
+    // (no wall clock: nothing waited for - no wait note, no timeout)
+    assert!(!r.out.contains("waiting for Ripple CI") && !r.out.contains("didn't finish"), "{}", r.out);
 }
 
 /// bit.cloud refusing the token's Ripple CI reads: without --wait a warning naming the owner, the run passes; with
@@ -518,11 +518,23 @@ fn a_release_whose_ripple_job_the_token_cant_read_warns_and_with_wait_fails() {
     let denied = RippleJob { denied: true, ..RippleJob::default() };
     let (_h, r, _) = release(denied.clone(), &["ci", "run", "--skip-install", "--no-verify"]);
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI jobs for acme: access denied"), "{}", r.out);
+    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI for acme: set BIT_CLOUD_TOKEN to a token with Ripple access"), "{}", r.out);
     let args: Vec<&str> = ["ci", "run", "--skip-install", "--no-verify"].into_iter().chain(WAIT).collect();
-    let (_h, r, _) = release(denied, &args);
+    let (h, r, _, cloud) = release_with(stored_with_job(), denied, &args);
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for acme: access denied"), "{}", r.out);
+    let refused = "--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI for acme: set BIT_CLOUD_TOKEN to a token with Ripple access";
+    assert!(r.out.contains(refused), "{}", r.out);
+    // rerunning the job on the released commit: nothing new to export, and nothing this commit released found
+    // (no soft tag settled) - no Ripple CI job to prove its own: the rerun passes without asking
+    let mut env = github_push(&h, "main");
+    env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
+    env.push(("BIT_CONFIG_SYMPHONY_URL".into(), cloud.url.clone()));
+    env.push(("GITHUB_RUN_ATTEMPT".into(), "2".into()));
+    let exports = cloud.reqs().iter().filter(|q| q.path.starts_with("/exporter/api/put")).count();
+    let r = ci(&h, &args, &refs(&env));
+    assert_eq!(cloud.reqs().iter().filter(|q| q.path.starts_with("/exporter/api/put")).count(), exports, "the rerun exported:\n{}", r.out);
+    assert!(r.ok, "{}", r.out);
+    assert!(!r.out.contains(refused) && !r.out.contains("Ripple CI not checked"), "{}", r.out);
 }
 
 // ---------------------------------------------------------------- an export bit.cloud queues behind another

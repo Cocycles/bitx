@@ -61,6 +61,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Changed
 
+- `bitx install` no longer prints a line when Bit's runtime update waits because a process is using the runtime.
+  The next install updates it, and the runtime in use keeps working. The deferral, with the process holding the
+  runtime, goes to the diagnostics log (`~/.bitx/logs/bitx.log`).
 - bit.cloud refusing the token's Ripple CI reads ("access denied") is said plainly: "the token can't read Ripple CI
   jobs for <owner>: access denied". Without `--wait` it's a warning annotation (the check run stays neutral); with
   `--wait` the run fails, saying what token it needs. Before, it read as "Ripple CI not checked" and nothing more.
@@ -89,6 +92,23 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- A Ripple CI read bit.cloud refuses now says how to fix it, in the pull request's comment, its check run and the
+  job's warning: "the token can't read Ripple CI for <owner>: set BIT_CLOUD_TOKEN to a token with Ripple access".
+  The reason is no longer double-parenthesised, and the old "the build itself isn't affected" is gone.
+- Rerunning a release run (`GITHUB_RUN_ATTEMPT` above 1) with `--wait`, when an earlier attempt released this commit
+  (its soft tags are found already released), asks Ripple CI again instead of passing without a look. A job proven
+  to be that release's, because it built every released version, is judged as on the first attempt: a failed build
+  fails the rerun. Any other outcome is a warning annotation and never fails or holds the run. That covers another
+  release's job, an older one, and a read bit.cloud refuses. A rerun of a run that released nothing doesn't ask.
+- The errors extracted from a Ripple CI build log (`bitx ripple errors`, and the `--wait` report) keep only the
+  error lines and their context. The build pipeline's success and progress lines (`✔ … Succeeded`,
+  `- (3/12) [Tester: …]`, `⚠ … skipped`) are dropped.
+- A failed workspace verification lists its issues, one component a line (capped at 20), in the run's error and so
+  in the pull request's comment, even when an issue mentions a registry, a network or a 403. It used to say only
+  "Workspace status verification failed".
+- `impact --repo` says "files use the package" when one package changed, not "the packages".
+- A merge whose source branch never got a lane says so ("its lane … was never created, or the branch's deletion
+  archived it already"), instead of saying the lane is archived.
 - A build covering only some components (`snap --build`, `tag --build`, `ci pr --build`, `build <ids>`) takes an
   exported, unmodified dependency it doesn't build as its published package, as legacy's isolator does: its dist and
   declarations as its env built them. Before, it took the workspace's copy, which has no declarations; a dependent

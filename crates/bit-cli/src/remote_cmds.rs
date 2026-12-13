@@ -1213,7 +1213,9 @@ pub fn runtime_for_workspace(st: &Style, ws: &Workspace) {
         Ok(RuntimeStep::Nothing) => {}
         Ok(RuntimeStep::Installed) => println!("   {} {}", st.dim("·"), st.dim("Bit's runtime ready · core aspects linked")),
         Ok(RuntimeStep::Updated) => println!("   {} {}", st.dim("·"), st.dim(&format!("Bit's runtime updated to Bit {ver}'s release"))),
-        Ok(RuntimeStep::Deferred(why)) => println!("   {} {}", st.dim("·"), st.dim(&format!("Bit's runtime will update to Bit {ver}'s release on the next install (in use now by {why})"))),
+        // (nothing to do about it - the next install updates it, the one in use keeps working: the log only, with the
+        // process holding it)
+        Ok(RuntimeStep::Deferred(why)) => bit_core::progress::log(&format!("install: Bit's runtime update to Bit {ver}'s release deferred to the next install: in use now by {why}")),
         // packages its registry didn't serve: one line - what's missing and what helps (each in the log)
         Err(e) if e.chain().any(|c| c.is::<bit_core::ui::runtime::RuntimeFetchFailed>()) => {
             let f = e.chain().find_map(|c| c.downcast_ref::<bit_core::ui::runtime::RuntimeFetchFailed>()).map(ToString::to_string).unwrap_or_default();

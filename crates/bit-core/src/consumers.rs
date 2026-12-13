@@ -57,6 +57,9 @@ pub struct ConsumerReport {
     /// are then syntax's)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typescript: Option<ConsumerTypes>,
+    /// how many changed packages it was checked for (0: not said)
+    #[serde(skip)]
+    pub packages: usize,
 }
 
 /// The TypeScript pass over a consumer's code
@@ -84,6 +87,15 @@ impl ConsumerReport {
             Some(format!("{web}/-/blob/{commit}/{path}#L{line}"))
         } else {
             None
+        }
+    }
+
+    /// The changed packages its files use, in a sentence: `the package` for one, else `the packages`.
+    pub fn the_packages(&self) -> &'static str {
+        if self.packages == 1 {
+            "the package"
+        } else {
+            "the packages"
         }
     }
 
@@ -445,6 +457,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         report.error = Some(format!("{} isn't a directory", dir.display()));
         return report;
     }
+    report.packages = targets.changes.len();
     if targets.is_empty() {
         return report;
     }

@@ -149,7 +149,7 @@ fn a_package_built_into_dist_is_judged_from_its_source_not_its_links_build_outpu
     assert_eq!((c["filesUsing"].as_u64(), c["filesSafe"].as_u64()), (Some(2), Some(2)), "{c}");
     assert!(uses(c).is_empty(), "{c}");
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
-    assert!(!out.contains("doesn't import what changed") && out.contains("2 files use the packages safely") && out.contains("2 files reaching the changes"), "{out}");
+    assert!(!out.contains("doesn't import what changed") && out.contains("2 files use the package safely") && out.contains("2 files reaching the changes"), "{out}");
 }
 
 /// Without TypeScript anywhere, syntax reports the call too, on its line - to review, as the change itself is (a
