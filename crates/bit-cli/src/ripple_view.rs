@@ -156,7 +156,7 @@ pub fn list(f: ListFlags) -> Result<()> {
     let rows: Vec<Vec<String>> = jobs
         .iter()
         .map(|j| {
-            let name = truncate(j.name.as_deref().filter(|n| !n.is_empty()).unwrap_or("-"), 40);
+            let name = truncate(&list_name(j.name.as_deref()), 40);
             vec![
                 j.id().to_string(),
                 if j.simulation == Some(true) { format!("{name}{}", st.dim(" (simulation)")) } else { name },
@@ -489,4 +489,21 @@ pub fn simulate(flags: SimulateFlags, json_out: bool) -> Result<()> {
     };
     println!("{}\n\n{}", lines.join("\n"), st.dim(&hint));
     Ok(())
+}
+
+/// A job's name for `ripple list`'s table: its first line (a commit's subject, not its body - a line break would break
+/// the table), else `-`.
+fn list_name(name: Option<&str>) -> String {
+    name.and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty())).unwrap_or("-").to_string()
+}
+
+#[cfg(test)]
+mod list_tests {
+    #[test]
+    fn a_multi_line_job_name_is_listed_by_its_first_line() {
+        assert_eq!(super::list_name(Some("release: salad 0.0.1\n\nMerge pull request #52\nfrom bitx/release")), "release: salad 0.0.1");
+        assert_eq!(super::list_name(Some("\n  build x  \n")), "build x");
+        assert_eq!(super::list_name(Some("")), "-");
+        assert_eq!(super::list_name(None), "-");
+    }
 }

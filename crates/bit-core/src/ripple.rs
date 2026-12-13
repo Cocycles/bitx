@@ -661,6 +661,25 @@ impl Client {
         Ok(RippleJob::from_value(&self.gql(GET_JOB_BY_SLUG, json!({ "slug": slug }))?["getJob"]))
     }
 
+    /// The job a user named: a job id, a job slug (`<owner>-<scope>-<name>-<hash>`, what bit.cloud's pages and export
+    /// show), or a bit.cloud Ripple CI URL (`…/ripple-ci/job/<slug>`). An id goes to getJob(jobId), a URL's slug to
+    /// getJob(slug); anything else is asked as an id first, then - not a valid id there, or no such job - as a slug.
+    pub fn job_by_ref(&self, arg: &str) -> Result<Option<RippleJob>> {
+        match parse_job_ref(arg) {
+            JobRef::Id(id) => self.get_job(&id),
+            JobRef::Slug(slug) => match self.get_job_by_slug(&slug)? {
+                Some(j) => Ok(Some(j)),
+                None => self.get_job(&slug).or(Ok(None)),
+            },
+            JobRef::Either(x) => match self.get_job(&x) {
+                Ok(Some(j)) => Ok(Some(j)),
+                Ok(None) => self.get_job_by_slug(&x),
+                Err(e) if invalid_id_error(&e) => self.get_job_by_slug(&x),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     /// The latest job of a lane (`scope/name`), optionally in a phase
     pub fn find_latest_job_for_lane(&self, lane_id: &str, phase: Option<&str>) -> Result<Option<RippleJob>> {
         let filters = JobFilters { lanes: Some(vec![lane_id.to_string()]), status: phase.map(String::from), ..Default::default() };
@@ -797,8 +816,15 @@ impl Client {
     /// are main) - it's this user's - else the latest job of the lane (`lane`, else the current one). With
     /// `check`, a job found that way must be in one of its phases.
     pub fn resolve_job_id(&self, ctx: &WorkspaceContext, job_id: Option<&str>, lane: Option<&str>, check: Option<PhaseCheck>) -> Result<Resolution> {
-        if let Some(id) = job_id {
-            return Ok(Ok(ResolvedJob { id: id.to_string(), source: JobSource::Arg, last_export: None, job: None }));
+        if let Some(arg) = job_id {
+            // (a job id as given; a slug or a URL by its job's id - retry and stop take only ids)
+            if let JobRef::Id(id) = parse_job_ref(arg) {
+                return Ok(Ok(ResolvedJob { id, source: JobSource::Arg, last_export: None, job: None }));
+            }
+            return Ok(Ok(match self.job_by_ref(arg)? {
+                Some(job) if job.id.as_deref().is_some_and(|i| !i.is_empty()) => ResolvedJob { id: job.id().to_string(), source: JobSource::Arg, last_export: None, job: Some(job) },
+                _ => ResolvedJob { id: job_ref_text(arg), source: JobSource::Arg, last_export: None, job: None },
+            }));
         }
         let lane_id = lane.map(String::from).or_else(|| ctx.current_lane.clone());
         let last_export = ctx.last_export();
@@ -841,8 +867,8 @@ impl Client {
     /// The full job `ripple errors` reports on (legacy's own lookup there: the lane's latest job is re-fetched
     /// in full; a missing lane job has no message, the caller words it)
     pub fn errors_job(&self, ctx: &WorkspaceContext, job_id: Option<&str>, lane: Option<&str>) -> Result<JobLookup> {
-        if let Some(id) = job_id {
-            return Ok(JobLookup { job: self.get_job(id)?, source: Some(JobSource::Arg), ..Default::default() });
+        if let Some(arg) = job_id {
+            return Ok(JobLookup { job: self.job_by_ref(arg)?, source: Some(JobSource::Arg), ..Default::default() });
         }
         let lane_id = lane.map(String::from).or_else(|| ctx.current_lane.clone());
         if let Some(last) = ctx.last_export().filter(|l| !l.ripple_jobs.is_empty() && l.lane == lane_id) {
@@ -885,6 +911,53 @@ impl Client {
     pub fn job_url(&self, job: &RippleJob) -> String {
         job_url(&self.cloud_domain, job)
     }
+}
+
+/// How a job was named on the command line ([`Client::job_by_ref`]).
+#[derive(Debug, PartialEq, Eq)]
+enum JobRef {
+    /// a UUID: a job id
+    Id(String),
+    /// from a Ripple CI URL: its slug (or an id, for a job without one)
+    Slug(String),
+    /// a slug, or an id that isn't a UUID
+    Either(String),
+}
+
+fn is_uuid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// A Ripple CI URL's job segment (`…/ripple-ci/job/<segment>`, its query and fragment off), else `arg` as given.
+fn job_ref_text(arg: &str) -> String {
+    let arg = arg.trim();
+    if arg.starts_with("http://") || arg.starts_with("https://") {
+        let path = arg.split(['?', '#']).next().unwrap_or(arg).trim_end_matches('/');
+        if let Some((_, rest)) = path.rsplit_once("/job/") {
+            if let Some(seg) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                return seg.to_string();
+            }
+        }
+    }
+    arg.to_string()
+}
+
+fn parse_job_ref(arg: &str) -> JobRef {
+    let text = job_ref_text(arg);
+    if is_uuid(&text) {
+        JobRef::Id(text)
+    } else if text != arg.trim() {
+        JobRef::Slug(text)
+    } else {
+        JobRef::Either(text)
+    }
+}
+
+/// The API's answer to getJob(jobId) with something that isn't a job id ("JobId is not valid").
+fn invalid_id_error(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}").to_lowercase();
+    m.contains("not valid") || m.contains("invalid")
 }
 
 /// The URL `Client::job_url` gives, for a cloud domain
@@ -1441,6 +1514,34 @@ mod tests {
         let m = mock(vec![], json!({ "errors": [{ "message": "lane not found" }] }));
         let e = client(&m, Some("t")).simulate_lane(LANE_ID, &SimulateNetwork::default()).unwrap_err();
         assert!(e.to_string().contains("lane not found"), "{e}");
+    }
+
+    #[test]
+    fn a_job_is_named_by_id_slug_or_url() {
+        let uuid = "27c99f01-1b2c-4d3e-8f90-0123456789ab";
+        assert_eq!(parse_job_ref(uuid), JobRef::Id(uuid.into()));
+        assert_eq!(parse_job_ref("cocycles-main-release-ZYGy-M7aL"), JobRef::Either("cocycles-main-release-ZYGy-M7aL".into()));
+        assert_eq!(parse_job_ref("https://bit.cloud/cocycles/slice/~lane/main/~ripple-ci/job/cocycles-main-release-ZYGy-M7aL?tab=log"), JobRef::Slug("cocycles-main-release-ZYGy-M7aL".into()));
+        assert_eq!(parse_job_ref("https://bit.cloud/ripple-ci/job/x-slug/"), JobRef::Slug("x-slug".into()));
+        assert_eq!(parse_job_ref(&format!("https://bit.cloud/ripple-ci/job/{uuid}")), JobRef::Id(uuid.into()));
+    }
+
+    /// a slug the API rejects as a job id ("JobId is not valid") is looked up as a slug; a URL by its slug alone
+    #[test]
+    fn a_slug_or_url_resolves_through_get_job_by_slug() {
+        let slug = "cocycles-main-release-ZYGy-M7aL";
+        let job = json!({ "id": "27c99f01-1b2c-4d3e-8f90-0123456789ab", "slug": slug, "status": { "phase": "FAILURE" } });
+        let m = mock(vec![json!({ "errors": [{ "message": "JobId is not valid" }] }), json!({ "data": { "getJob": job } })], Value::Null);
+        let r = client(&m, Some("t")).resolve_job_id(&ctx(None, false), Some(slug), None, Some(RETRYABLE)).unwrap().unwrap();
+        assert_eq!(r.id, "27c99f01-1b2c-4d3e-8f90-0123456789ab");
+        let reqs = m.requests.lock().unwrap().clone();
+        assert_eq!(reqs[1].2["variables"], json!({ "slug": slug }), "{reqs:?}");
+        let m = mock(vec![json!({ "data": { "getJob": job } })], Value::Null);
+        let found = client(&m, Some("t")).job_by_ref(&format!("https://bit.cloud/cocycles/slice/~lane/main/~ripple-ci/job/{slug}")).unwrap().unwrap();
+        assert_eq!(found.id(), "27c99f01-1b2c-4d3e-8f90-0123456789ab");
+        let reqs = m.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].2["variables"], json!({ "slug": slug }));
     }
 
     fn ctx(current: Option<&str>, never_exported: bool) -> WorkspaceContext {

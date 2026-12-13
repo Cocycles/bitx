@@ -89,6 +89,30 @@ fn log_one_line() {
     assert!(full.contains("more lines"), "{full}");
 }
 
+/// `log --remote` (`-r`): the history the remote scope has, as legacy prints it - the local scope's versions not
+/// exported yet aren't in it
+#[test]
+fn log_remote_shows_the_remote_scope_history() {
+    let h = Helper::with_remote(R);
+    h.bar_foo();
+    h.bit("tag bar/foo -m first");
+    h.bit("export");
+    h.write("bar/foo.js", "module.exports = () => 'v2';");
+    h.bit("tag bar/foo -m second");
+    let out = strip_ansi(&h.bit(&format!("log {R}/bar/foo --remote")));
+    assert!(out.contains("tag 0.0.1 (") && out.contains("      first") && out.contains("date: "), "{out}");
+    assert!(!out.contains("0.0.2") && !out.contains("second"), "not exported yet:\n{out}");
+    // the id as the workspace knows it, and -r
+    let out = strip_ansi(&h.bit("log bar/foo -r -o"));
+    assert_eq!(out.lines().filter(|l| !l.trim().is_empty()).count(), 1, "{out}");
+    assert!(out.contains(" 0.0.1 ") && out.trim_end().ends_with("first"), "{out}");
+    let j = h.json("log bar/foo --remote");
+    assert_eq!(j.as_array().map(|a| a.len()), Some(1), "{j}");
+    assert_eq!(j[0]["tag"], "0.0.1", "{j}");
+    // locally: both
+    assert!(h.bit("log bar/foo").contains("0.0.2"));
+}
+
 /// `bit lane` without a sub-command lists the lanes, with `lane list`'s flags (legacy)
 #[test]
 fn lane_without_sub_command_lists() {

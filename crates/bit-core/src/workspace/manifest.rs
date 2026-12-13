@@ -1243,7 +1243,10 @@ fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
         }
     }
     let mut config = l["config"].as_object().cloned().unwrap_or_default();
-    config.extend(deleted_config(on_lane).as_object().cloned().unwrap_or_default());
+    // (an entry `bitx delete` marked keeps its own marker: it knows whether main records the removal too)
+    if config.get("teambit.component/remove").is_none_or(|r| r["removed"] != true) {
+        config.extend(deleted_config(on_lane).as_object().cloned().unwrap_or_default());
+    }
     value.insert("config".into(), Value::Object(config));
     Some(BitMapEntry { key: name.to_string(), value: Value::Object(value) })
 }

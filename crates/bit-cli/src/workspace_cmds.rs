@@ -585,6 +585,95 @@ pub fn log(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_li
     Ok(())
 }
 
+/// `log --remote` (legacy's `bit log <id> --remote`): the history the component's scope has, asked of the scope -
+/// its `scope { getLogs(id) }`, or a scope directory read directly. As legacy prints it: the entries as the scope
+/// returns them (the date in epoch ms, the hash and message whole), newest first; `--json` oldest first.
+pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool) -> Result<()> {
+    let ws = workspace().ok();
+    let cid = ws.as_ref().and_then(|w| w.bitmap().ok()).and_then(|b| b.find(id).map(|e| e.id())).filter(|c| !c.scope.is_empty()).unwrap_or_else(|| bit_core::models::ComponentId::parse_scoped(id).0);
+    if cid.scope.is_empty() {
+        anyhow::bail!("{id}: log --remote needs the component's scope (scope/name)");
+    }
+    let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
+    if let Some(n) = limit {
+        // (the newest n)
+        logs.drain(..logs.len().saturating_sub(n));
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&logs)?);
+        return Ok(());
+    }
+    let text = |e: &serde_json::Value, k: &str| e[k].as_str().map(String::from).or_else(|| e[k].as_i64().map(|n| n.to_string())).unwrap_or_default();
+    if parents {
+        for e in logs.iter().rev() {
+            println!("\x1b[33m{}\x1b[0m {} {} {}, <N/A>", text(e, "hash"), text(e, "username"), text(e, "date"), text(e, "message"));
+        }
+        return Ok(());
+    }
+    if one_line {
+        let rows: Vec<[String; 5]> = logs.iter().rev().map(|e| [text(e, "hash"), text(e, "tag"), text(e, "username"), text(e, "date"), text(e, "message")]).collect();
+        let widths: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| r[i].lines().map(|l| l.chars().count()).max().unwrap_or(0)).max().unwrap_or(0)).collect();
+        for r in &rows {
+            let line: Vec<String> = r.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+            println!("{}", line.join(" ").trim_end());
+        }
+        return Ok(());
+    }
+    let painted: Vec<String> = logs.iter().rev().map(|e| paint_remote_log(&text(e, "tag"), &text(e, "hash"), &text(e, "username"), &text(e, "email"), &text(e, "date"), &text(e, "message"))).collect();
+    println!("{}", painted.join("\n"));
+    Ok(())
+}
+
+/// Legacy's paintLog for one entry of a remote log: the title, then the author, the date and the message as given.
+fn paint_remote_log(tag: &str, hash: &str, username: &str, email: &str, date: &str, message: &str) -> String {
+    let title = if tag.is_empty() { format!("snap {hash}") } else { format!("tag {tag} ({hash})") };
+    let author = match (email.is_empty(), username.is_empty()) {
+        (false, false) => format!("author: {username} <{email}>\n"),
+        (false, true) => format!("author: <{email}>\n"),
+        (true, false) => format!("author: {username}\n"),
+        (true, true) => String::new(),
+    };
+    let date = if date.is_empty() { String::new() } else { format!("date: {date}\n") };
+    let message = if message.is_empty() { String::new() } else { format!("\n      {message}\n") };
+    format!("\x1b[33m{title}\x1b[0m\n{author}{date}{message}")
+}
+
+/// A component's log as its scope has it, oldest first: { message, username, email, date (epoch ms), hash, tag }.
+fn remote_logs(remote: &bit_core::remote::Remote, cid: &bit_core::models::ComponentId) -> Result<Vec<serde_json::Value>> {
+    if let Some(dir) = remote.file_remote_dir(&cid.scope) {
+        let repo = Repository::open(&dir)?;
+        let model = ModelComponent::load(&repo, cid)?.with_context(|| format!("component {cid} not found in scope {}", cid.scope))?;
+        let mut versions = Vec::new();
+        let mut seen = HashSet::new();
+        let mut frontier: Vec<String> = model.head().into_iter().collect();
+        while let Some(h) = frontier.pop() {
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            let Some(v) = Version::load(&repo, &h)? else { continue };
+            frontier.extend(v.parents());
+            versions.push(v);
+        }
+        versions.sort_by_key(|v| v.date_ms().unwrap_or(0));
+        return Ok(versions
+            .iter()
+            .map(|v| {
+                let log = &v.value["log"];
+                json!({
+                    "message": v.message(),
+                    "username": log["username"].as_str(),
+                    "email": log["email"].as_str(),
+                    "date": v.date_ms().map(|d| d.to_string()),
+                    "hash": v.hash,
+                    "tag": model.tag_of(&v.hash),
+                })
+            })
+            .collect());
+    }
+    let data = remote.graphql(&cid.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": cid.to_string() }), "read")?;
+    Ok(data["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
+}
+
 /// The versions `log` lists for `id` (None: a new component, no history yet). On a lane, the lane's head (its
 /// snaps, then main's history below them); history the local scope lacks is fetched first.
 pub(crate) fn log_data(ws: &Workspace, id: &str) -> Result<Option<LogData>> {
