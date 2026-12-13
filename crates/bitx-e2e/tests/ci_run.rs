@@ -143,6 +143,8 @@ struct Ripple {
     log_fails: bool,
     /// a remote scope directory whose lane `fix-cart` is archived when the job finishes (a merge run racing it)
     archive: Option<std::path::PathBuf>,
+    /// a release's job on main instead of the lane's: the versions its CI graph built (`id@version`)
+    release_ids: Option<Vec<String>>,
 }
 
 const JOB_SLUG: &str = "job-1-slug";
@@ -169,8 +171,19 @@ fn ripple_answer(ripple: &Mutex<Option<Ripple>>, op: &str, vars: &Value) -> Opti
     if r.phases.first() == Some(&"DENIED") && matches!(op, "listJobs" | "getJob") {
         return Some(json!({ "errors": [{ "message": "access denied" }] }));
     }
+    // a release's job on main: no lane, its graph the release's versions
+    let release = |mut job: Value, r: &Ripple| {
+        if let Some(ids) = &r.release_ids {
+            job["laneId"] = Value::Null;
+            if job.get("ciGraph").is_some() {
+                let p = job["status"]["phase"].clone();
+                job["ciGraph"] = json!({ "nodes": [{ "id": CONTAINER, "attr": { "ids": ids, "status": { "name": CONTAINER, "phase": p } } }] }).to_string().into();
+            }
+        }
+        job
+    };
     Some(match op {
-        "listJobs" => json!({ "data": { op: [ripple_job("job-1", phase(r, 0), false)] } }),
+        "listJobs" => json!({ "data": { op: [release(ripple_job("job-1", phase(r, 0), false), r)] } }),
         "getJob" => {
             let p = phase(r, r.polls);
             r.polls += 1;
@@ -182,7 +195,7 @@ fn ripple_answer(ripple: &Mutex<Option<Ripple>>, op: &str, vars: &Value) -> Opti
                 }
                 fs::write(&file, v.to_string()).unwrap();
             }
-            json!({ "data": { "getJob": ripple_job(vars["jobId"].as_str().unwrap_or("job-1"), p, true) } })
+            json!({ "data": { "getJob": release(ripple_job(vars["jobId"].as_str().unwrap_or("job-1"), p, true), r) } })
         }
         "simulateLane" => json!({ "data": { op: ripple_job("sim-1", "RUNNING", false) } }),
         "getComponentBuildSummary" => json!({ "data": { op: { "id": "ci-scope/comp1@abc", "name": "comp1", "tasks": [{ "name": "TypeScript", "status": { "status": "FAILURE" } }, { "name": "JestTest", "status": { "status": "SUCCESS" } }] } } }),
@@ -324,7 +337,12 @@ impl Cloud {
 
     /// The lane's Ripple CI job from now on: its phases, poll by poll, and its build log.
     fn ripple(&self, phases: Vec<&'static str>, log: Vec<&'static str>) {
-        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log: log.into_iter().map(String::from).collect(), log_fails: false, archive: None });
+        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log: log.into_iter().map(String::from).collect(), log_fails: false, archive: None, release_ids: None });
+    }
+
+    /// A release's Ripple CI job on main from now on: its phases, and the versions its CI graph built.
+    fn ripple_release(&self, phases: Vec<&'static str>, ids: Vec<String>) {
+        *self.ripple.lock().unwrap() = Some(Ripple { phases, polls: 0, log: Vec::new(), log_fails: false, archive: None, release_ids: Some(ids) });
     }
 
     /// The job's build log from now on (`None`: fetching it fails).
@@ -893,8 +911,25 @@ fn a_merge_whose_lane_the_branch_deletion_archived_first_says_nothing_of_it() {
     assert!(r.out.contains("tagged 1 component"), "{}", r.out);
     assert!(!r.out.contains("nothing to archive") && !r.out.contains("attempting to archive"), "{}", r.out);
     assert!(!r.out.contains("error archiving") && !r.out.contains("✖"), "{}", r.out);
-    // the source branch's lane note says what becomes of it
-    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart is archived (unless the branch's deletion did it already)"), "{}", r.out);
+    // the source branch's lane note says what became of it
+    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart was never created, or the branch's deletion archived it already"), "{}", r.out);
+    assert!(!r.out.contains("is archived"), "{}", r.out);
+}
+
+/// A merged branch that never got a lane (no CI run snapped it): the cleanup doesn't say its lane is archived.
+#[test]
+fn a_merge_of_a_branch_that_never_got_a_lane_says_so() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "fix/cart", "-m", "Merge pull request #7 from acme/fix/cart"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    let gh = github(json!([{ "number": 7, "merged_at": "2026-11-01T00:00:00Z", "head": { "ref": "fix/cart" }, "base": { "ref": "main" } }]));
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh), Some(("push", push("main"))), "--no-verify", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("source branch fix/cart: its lane ci-scope/fix-cart was never created"), "{}", r.out);
+    assert!(!r.out.contains("is archived"), "{}", r.out);
 }
 
 #[test]
@@ -1946,10 +1981,11 @@ fn a_ripple_ci_status_bitx_cant_read_says_why_and_links_the_builds() {
     let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
     assert!(body.contains("➖ Ripple CI not checked") && !body.contains("unknown"), "{body}");
     assert!(body.contains("[builds on bit.cloud](") && body.contains("/~lane/fix-cart/~ripple-ci)"), "{body}");
-    assert!(body.contains("the token can't read Ripple CI jobs for ci-scope: access denied"), "{body}");
+    assert!(body.contains("(the token can't read Ripple CI for ci-scope: set BIT\\_CLOUD\\_TOKEN to a token with Ripple access)"), "{body}");
+    assert!(!body.contains("((") && !body.contains("))") && !body.contains("isn't affected"), "{body}");
     assert!(body.contains("**Lane** `ci-scope/fix-cart` created"), "{body}");
     // the job's log says it, as a warning annotation: the check stays neutral, the run passes
-    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI jobs for ci-scope: access denied"), "{}", r.out);
+    assert!(r.out.contains("::warning title=Ripple CI not checked::the token can't read Ripple CI for ci-scope: set BIT_CLOUD_TOKEN to a token with Ripple access"), "{}", r.out);
     assert_eq!(gh.checks()[0]["conclusion"], "neutral");
     // nothing new to export: no new build is expected
     let r = run("synchronize");
@@ -1967,9 +2003,44 @@ fn wait_fails_when_the_token_cant_read_ripple_ci() {
     let gh = GitHubApi::start();
     let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
     assert!(!r.ok, "{}", r.out);
-    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for ci-scope: access denied"), "{}", r.out);
+    assert!(r.out.contains("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI for ci-scope: set BIT_CLOUD_TOKEN to a token with Ripple access"), "{}", r.out);
     // the pull request got its report first
     assert!(gh.comments()[0]["body"].as_str().unwrap().contains("Ripple CI not checked"), "{:?}", gh.comments());
+}
+
+/// A failed verification's pull request comment lists the issues that failed it, not only that it failed.
+#[test]
+fn a_failed_verification_lists_its_issues_in_the_pull_request() {
+    let h = on_branch();
+    let mut s = h.read("comp1/index.js");
+    s.push_str("\nrequire('definitely-not-installed-pkg-xyz');\n");
+    h.write("comp1/index.js", &s);
+    git(&h, &["commit", "-q", "-am", "use a missing package"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--plain", &[]);
+    assert!(!r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("Workspace status verification failed"), "{body}");
+    assert!(body.contains("comp1: missing packages") && body.contains("definitely-not-installed-pkg-xyz"), "{body}");
+}
+
+/// A verification issue whose words sound like the run's setup (a registry, a network, a 403) is still the
+/// workspace's: the comment lists it, not a registry or permission failure.
+#[test]
+fn a_verification_issue_naming_a_registry_is_listed_not_read_as_a_setup_failure() {
+    let h = on_branch();
+    let mut s = h.read("comp1/index.js");
+    s.push_str("\nrequire('registry-network-403-forbidden-client');\n");
+    h.write("comp1/index.js", &s);
+    git(&h, &["commit", "-q", "-am", "use a missing package"]);
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("pull_request", pull_request(&h, "opened", false, "Cart fix"))), "--plain", &[]);
+    assert!(!r.ok, "{}", r.out);
+    let body = gh.comments()[0]["body"].as_str().unwrap().to_string();
+    assert!(body.contains("Workspace status verification failed") && body.contains("registry-network-403-forbidden-client"), "{body}");
+    assert!(!body.contains("a package registry couldn't provide") && !body.contains("have permission for this") && !body.contains("A network request failed"), "{body}");
 }
 
 #[test]
@@ -2634,6 +2705,54 @@ fn release_mode_pr_run(h: &Helper, cloud: &Cloud, gh: &GitHubApi, title: &str) -
     assert!(r.ok, "{}", r.out);
     eprintln!("==== the pull request {title}\n{}", r.out);
     r.out
+}
+
+/// The release pull request's merge released `a` and `b`; then its run is rerun (`GITHUB_RUN_ATTEMPT` 2) with
+/// `--wait`, nothing left to export, against a failed release job on main whose CI graph built `job_ids(released)`
+/// (`released`: the merge's versions, `id@version`).
+fn rerun_of_a_release(job_ids: impl Fn(&[String]) -> Vec<String>) -> (Run, Cloud) {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport function sub(x: number, y: number): number { return x - y; }\n");
+    git(&h, &["commit", "-q", "-am", "feat: sub"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "the feature's merge");
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the release pull request's merge");
+    assert!(out.contains("tagged 2 components"), "{out}");
+    let lock = h.read("bit.lock");
+    let released: Vec<String> = ["packages/a", "packages/b"]
+        .iter()
+        .map(|d| {
+            let e = lock_entry(&lock, d);
+            format!("{}@{}", e["id"].as_str().unwrap(), e["nextVersion"]["version"].as_str().unwrap())
+        })
+        .collect();
+    cloud.ripple_release(vec!["FAILURE"], job_ids(&released));
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode pr --wait --wait-timeout 20s --wait-interval 50ms", &[("GITHUB_SHA", sha.as_str()), ("GITHUB_RUN_ATTEMPT", "2")]);
+    assert!(r.out.contains("2 soft tag(s) already released") && !r.out.contains("tagged 2"), "{}", r.out);
+    (r, cloud)
+}
+
+/// A rerun of a release whose Ripple CI job is proven to be that release's (it built every released version): a
+/// failed build fails the rerun under `--wait`, as it did the first attempt.
+#[test]
+fn a_releases_rerun_fails_on_its_own_failed_ripple_build() {
+    let (r, _) = rerun_of_a_release(|released| released.to_vec());
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("the Ripple CI build of the release failed"), "{}", r.out);
+}
+
+/// A rerun whose latest release job on main built other versions (another release's, an older one): a warning only,
+/// never the run's failure nor a wait.
+#[test]
+fn a_releases_rerun_only_warns_on_an_unrelated_failed_ripple_build() {
+    let (r, _) = rerun_of_a_release(|released| released.iter().map(|v| format!("{}@9.9.9", v.split('@').next().unwrap())).collect());
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("::warning title=Ripple CI not checked for the rerun::this rerun released nothing new, and the latest Ripple CI release build of ci-scope failed"), "{}", r.out);
+    assert!(!r.out.contains("the Ripple CI build of the release failed") && !r.out.contains("⏳"), "{}", r.out);
 }
 
 /// After a release pull request's merge released its versions (bit.lock keeps their soft tags: nothing is committed
@@ -4007,10 +4126,10 @@ fn a_delete_only_pull_request_waits_for_no_ripple_job() {
     // (the lane's latest job, were it asked for: running for ever)
     cloud.ripple(vec!["RUNNING"], vec![]);
     let gh = GitHubApi::start();
-    let started = std::time::Instant::now();
     let r = pr_run(&h, &cloud, &gh, "opened", "--wait --wait-timeout 20s");
     assert!(r.ok, "{}", r.out);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "waited: {:?}\n{}", started.elapsed(), r.out);
+    // (no wall clock: the run asks Ripple CI nothing and says no wait - below)
+    assert!(!r.out.contains("didn't finish") && !r.out.contains("timed out"), "{}", r.out);
     assert!(r.out.contains("nothing for Ripple CI to build: the export only deletes components"), "{}", r.out);
     assert!(!r.out.contains("waiting for Ripple CI"), "{}", r.out);
     assert_eq!(cloud.count("listJobs") + cloud.count("getJob"), 0, "Ripple CI isn't asked:\n{}", r.out);

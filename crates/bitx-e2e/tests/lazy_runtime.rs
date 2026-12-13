@@ -474,7 +474,10 @@ fn an_outdated_runtime_is_updated_in_place() {
     let _ = user.kill();
     let _ = user.wait();
     assert!(r.ok, "{}", r.out);
-    assert!(r.out.contains(&format!("Bit's runtime will update to Bit {BIT}'s release on the next install (in use now by sleep 60 in ")), "{}", r.out);
+    // (nothing to act on: not in the output - the log has it, with the process holding the runtime)
+    assert!(!r.out.contains("Bit's runtime will update") && !r.out.contains("in use now by"), "{}", r.out);
+    let log = fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default();
+    assert!(log.contains(&format!("install: Bit's runtime update to Bit {BIT}'s release deferred to the next install: in use now by sleep 60 in ")), "{log}");
     assert_eq!(version(rt.join("node_modules/@teambit/component")), "1.0.1");
 
     // a fetch that fails midway (the lockfile names a version the registry doesn't have): the runtime is the one it was

@@ -95,6 +95,7 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     // (a dry run writes nothing, bit.lock included)
     let settled = if opts.dry_run { Vec::new() } else { bit_core::snap::settle_soft_tags(&w, Some(&Remote::new()))? };
     if !settled.is_empty() {
+        super::record_settled(&settled);
         note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
     }
 

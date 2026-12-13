@@ -600,18 +600,18 @@ fn supersede(j: &mut Job, lane: &str) {
 }
 
 /// Why Ripple CI couldn't be read, for the pull request: bit.cloud refusing the token is said plainly, naming the
-/// owner whose jobs it can't read ([`DENIED`]); anything else is the error's first line.
+/// owner whose jobs it can't read, with the fix ([`DENIED`]); anything else is the error's first line.
 fn ripple_unreadable_reason(e: &str, owner: &str) -> String {
     let l = e.to_ascii_lowercase();
     if l.contains("access denied") || l.contains("unauthorized") || l.contains("forbidden") {
-        format!("the token can't read Ripple CI jobs for {owner}{DENIED} (the build itself isn't affected: see it on bit.cloud)")
+        format!("the token can't read Ripple CI for {owner}{DENIED}")
     } else {
         e.to_string()
     }
 }
 
-/// How a refused Ripple CI read ends its reason.
-const DENIED: &str = ": access denied";
+/// How a refused Ripple CI read ends its reason: the fix.
+const DENIED: &str = ": set BIT_CLOUD_TOKEN to a token with Ripple access";
 
 /// Whether bit.cloud refused the token reading the job.
 fn is_denied(j: &Job) -> bool {
@@ -625,7 +625,7 @@ fn owner_of(lane_or_scope: &str) -> String {
 
 /// Why `--wait` fails when bit.cloud refuses the token reading Ripple CI.
 fn denied_for_wait(owner: &str) -> String {
-    format!("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for {owner}{DENIED}. Set the BIT_CLOUD_TOKEN environment variable to a bit.cloud access token that can read {owner}'s Ripple CI jobs. Without --wait the run warns instead")
+    format!("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI for {owner}{DENIED}. Without --wait the run warns instead")
 }
 
 /// A warning annotation (and its line in the log): the job couldn't be read.
@@ -645,31 +645,54 @@ const RELEASE_PEEK: Duration = Duration::from_secs(20);
 /// failed build, or one that can't be read, is a warning (annotation and summary, with the job's link and errors),
 /// never the run's failure. With `--wait` the job is waited for, and a failed build fails the run - after the
 /// commit-back, so the repository is never behind the scope. Nothing exported, or bit.cloud naming no job: nothing
-/// to check.
+/// to check - except a rerun with `--wait` whose commit an earlier attempt released (its soft tags found already
+/// released, [`super::SETTLED`]): Ripple CI is asked again. A job proven to be that release's (it built every
+/// released version) is judged as the export's would be; anything else - another release's job, an older one, a read
+/// bit.cloud refuses - is a warning, never the run's failure nor a wait.
 pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: &ReportOptions) -> Result<()> {
-    if r.is_err() || opts.dry_run || sum.pull.is_some() || sum.lane.as_deref() != Some("main") || sum.exported.is_empty() {
+    if r.is_err() || opts.dry_run || sum.pull.is_some() || sum.lane.as_deref() != Some("main") {
         return r;
     }
-    if let Some(why) = nothing_to_build(sum) {
-        note(st, why);
+    let settled: Vec<String> = super::SETTLED.lock().map(|s| s.clone()).unwrap_or_default();
+    let rerun_scope = (sum.exported.is_empty() && opts.wait && is_rerun() && !settled.is_empty()).then(|| ws().ok().and_then(|w| w.default_scope().ok().flatten()).map(|s| s.to_string())).flatten();
+    if sum.exported.is_empty() && rerun_scope.is_none() {
         return r;
     }
-    // (an export bit.cloud didn't answer - another remote - names no job: no Ripple CI build to look for)
-    if sum.ripple_jobs.is_empty() {
-        return r;
+    if rerun_scope.is_none() {
+        if let Some(why) = nothing_to_build(sum) {
+            note(st, why);
+            return r;
+        }
+        // (an export bit.cloud didn't answer - another remote - names no job: no Ripple CI build to look for)
+        if sum.ripple_jobs.is_empty() {
+            return r;
+        }
     }
     sum.phase("ripple ci");
     section(st, "🌊 Ripple CI");
     let started = Instant::now();
     let budget = if opts.wait { opts.timeout } else { RELEASE_PEEK };
-    let owner = owner_of(sum.exported.first().map(|(s, _)| s.as_str()).unwrap_or_default());
+    let owner = owner_of(rerun_scope.as_deref().or(sum.exported.first().map(|(s, _)| s.as_str())).unwrap_or_default());
     let client = ripple::Client::new().map(|c| c.with_deadline(started + budget)).map_err(|e| format!("{e:#}"));
     let no_login = client.as_ref().is_ok_and(|c| !c.logged_in());
+    let mut proven = rerun_scope.is_none();
     let mut job = match &client {
-        Ok(c) if c.logged_in() => find_release_job(st, c, sum, opts, started, &owner),
+        Ok(c) if c.logged_in() => match &rerun_scope {
+            Some(scope) => {
+                let (j, p) = find_rerun_job(st, c, scope, &owner, &settled);
+                proven = p;
+                j
+            }
+            None => find_release_job(st, c, sum, opts, started, &owner),
+        },
         Ok(_) => Job::none(BuildState::Unknown, "not logged in to bit.cloud"),
         Err(why) => Job::none(BuildState::Unknown, why.clone()),
     };
+    // a rerun's job not proven to be this release's: said, as a warning - never a wait, nor the run's failure
+    if !proven {
+        rerun_unproven_warning(st, &job, rerun_scope.as_deref().unwrap_or_default());
+        return r;
+    }
     if let (Ok(c), true) = (&client, opts.wait && job.state == BuildState::Running) {
         job = wait(st, c, job, opts, started, "build", &owner);
     }
@@ -738,6 +761,71 @@ fn find_release_job(st: &Style, client: &ripple::Client, sum: &Summary, opts: &R
             }
         }
     }
+}
+
+/// Whether this run is a rerun of an earlier one (GitHub Actions' `GITHUB_RUN_ATTEMPT` above 1).
+fn is_rerun() -> bool {
+    std::env::var("GITHUB_RUN_ATTEMPT").ok().and_then(|a| a.trim().parse::<u32>().ok()).is_some_and(|n| n > 1)
+}
+
+/// A rerun's release build: among the scope's latest Ripple CI jobs on main (no simulation, no lane's), the one that
+/// built every version `settled` names - proven to be this commit's release (`true`). Else the latest, unproven
+/// (`false`); a read that fails is unproven too.
+fn find_rerun_job(st: &Style, client: &ripple::Client, scope: &str, owner: &str, settled: &[String]) -> (Job, bool) {
+    note(st, "a rerun with nothing new to export: looking for the release's Ripple CI build");
+    let filters = ripple::JobFilters { scopes: Some(vec![scope.to_string()]), ..Default::default() };
+    let jobs = match client.list_jobs(&filters, 20, None) {
+        Ok(jobs) => jobs,
+        Err(e) => return (Job::none(BuildState::Unknown, ripple_unreadable_reason(&format!("{e:#}"), owner)), false),
+    };
+    let on_main = |j: &ripple::RippleJob| !j.simulation.unwrap_or(false) && j.lane_id.as_deref().is_none_or(|l| l.is_empty() || l == "main" || l.ends_with("/main"));
+    let mut latest: Option<ripple::RippleJob> = None;
+    for job in jobs.into_iter().filter(on_main).take(5) {
+        let job = client.get_job(job.id()).ok().flatten().unwrap_or(job);
+        if builds_release(&job, settled) {
+            let mut j = Job::found(client, job);
+            println!(" {} Ripple CI job {}  {}", st.cyan("◆"), j.slug(), st.dim(j.url.as_deref().unwrap_or("")));
+            if j.state != BuildState::Running {
+                read_results(client, &mut j);
+            }
+            return (j, true);
+        }
+        latest.get_or_insert(job);
+    }
+    match latest {
+        Some(job) => (Job::found(client, job), false),
+        None => (Job::none(BuildState::NoJob, format!("Ripple CI shows no release build of {scope}")), false),
+    }
+}
+
+/// Whether a job built every one of the release's versions (`id@version`): its CI graph lists them all.
+fn builds_release(job: &ripple::RippleJob, settled: &[String]) -> bool {
+    let built: Vec<String> = ripple::ci_graph_nodes(job).into_iter().flat_map(|n| n.versioned_ids).collect();
+    !settled.is_empty() && settled.iter().all(|v| built.contains(v))
+}
+
+/// A rerun's Ripple CI job that can't be proven to be this release's: a warning annotation when it failed, can't be
+/// read or isn't done (it may be another release's or an older one), a note otherwise. Never the run's failure.
+fn rerun_unproven_warning(st: &Style, j: &Job, scope: &str) {
+    let what = match j.state {
+        BuildState::Failed => "failed",
+        BuildState::Running => "is still running",
+        BuildState::TimedOut | BuildState::Stopped => "didn't finish",
+        BuildState::Unknown => "couldn't be read",
+        _ => {
+            note(st, &format!("no Ripple CI build of {scope} is proven to be this release's: not checked"));
+            return;
+        }
+    };
+    let mut message = format!("this rerun released nothing new, and the latest Ripple CI release build of {scope} {what}; it can't be matched to this commit's release, so the run doesn't fail for it");
+    if let Some(n) = &j.note {
+        message.push_str(&format!(": {n}"));
+    }
+    if let Some(u) = &j.url {
+        message.push_str(&format!("\n{u}"));
+    }
+    println!(" {} {}", st.yellow("⚠"), message.lines().next().unwrap_or_default());
+    bit_core::ci_format::annotate(&bit_core::ci_format::Annotation { level: bit_core::ci_format::Level::Warning, file: None, line: None, col: None, code: None, title: "Ripple CI not checked for the rerun".into(), message: redact(&message) });
 }
 
 /// The lane's Ripple CI page on bit.cloud (its builds), for a status bitx couldn't read itself.
@@ -1106,7 +1194,8 @@ fn failure(sum: &Summary, e: &str, links: &RunLinks) -> String {
         return format!("The build in this job failed: its failed tasks are below.{see}\n\n");
     }
     // (a build's or the tests' failure is the code's, whatever words its errors have)
-    let code_failure = e.starts_with("tests failed") || e.contains("errors were found while running the build pipeline");
+    // (and a failed verification's: its issues may name a registry, a network or a 403 - the workspace's, not the run's)
+    let code_failure = e.starts_with("tests failed") || e.starts_with(VERIFY_FAILED) || e.contains("errors were found while running the build pipeline");
     match setup_error(e).filter(|_| !code_failure) {
         Some(sentence) => format!("{sentence}{see}\n\n"),
         None => {

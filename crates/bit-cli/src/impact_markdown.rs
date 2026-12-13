@@ -452,7 +452,7 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
         } else {
             // (TypeScript's files when syntax saw no import: a package reached under another name)
             let n = if c.files_safe > 0 { c.files_safe } else { c.typescript.as_ref().map_or(0, |t| t.checked) };
-            format!("✅ **{name}** is safe: {} the packages, none of what changed\n\n", if n == 1 { "1 file uses".to_string() } else { format!("{n} files use") })
+            format!("✅ **{name}** is safe: {} {}, none of what changed\n\n", if n == 1 { "1 file uses".to_string() } else { format!("{n} files use") }, c.the_packages())
         };
     }
     // the repository once, with its worst verdict and every use; then one line per reason, what breaks first
@@ -710,6 +710,16 @@ mod tests {
             ConsumerReport { target: "git@example.com:acme/private.git".into(), kind: "repo".into(), error: Some("couldn't clone git@example.com:acme/private.git".into()), ..Default::default() },
         ];
         golden("repo-uses", &render(&r));
+    }
+
+    #[test]
+    fn one_changed_package_is_said_in_the_singular() {
+        let mut r = base(vec![("acme.shop/price", vec![ch("total", "added", FEATURE, None, None, None)])]);
+        let safe = |packages: usize| ConsumerReport { target: "../drone".into(), kind: "repo".into(), files_using: 3, files_safe: 3, packages, ..Default::default() };
+        r.consumers = vec![safe(1)];
+        assert!(render(&r).contains("is safe: 3 files use the package, none of what changed"), "{}", render(&r));
+        r.consumers = vec![safe(2)];
+        assert!(render(&r).contains("is safe: 3 files use the packages, none of what changed"), "{}", render(&r));
     }
 
     #[test]
