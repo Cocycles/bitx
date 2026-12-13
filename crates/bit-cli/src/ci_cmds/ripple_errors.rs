@@ -81,13 +81,13 @@ pub(super) fn collect(failed: &[FailedContainer], failed_tasks: &[(String, Vec<S
             failure.note = Some(NO_LOG.into());
             left -= 1;
         } else if let Some(u) = f.uncaptured_failure() {
-            let last = if u.last_step.is_empty() { String::new() } else { format!(" Last logged: {}", clip(&super::report::redact(&u.last_step), caps.line_chars)) };
+            let last = if u.last_step.is_empty() { String::new() } else { format!(" Last logged: {}", clip(&super::report::redact_log(&u.last_step), caps.line_chars)) };
             failure.note = Some(format!("{}{last}", u.reason()));
             left -= 1;
         } else {
             let mut budget = caps.per_component.min(left);
             for g in f.task_errors() {
-                let shown: Vec<String> = g.lines.iter().take(budget).map(|l| clip(&super::report::redact(l), caps.line_chars)).collect();
+                let shown: Vec<String> = g.lines.iter().take(budget).map(|l| clip(&super::report::redact_log(l), caps.line_chars)).collect();
                 budget -= shown.len();
                 left -= shown.len();
                 failure.hidden += g.lines.len() - shown.len();

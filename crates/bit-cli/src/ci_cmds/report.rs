@@ -1126,7 +1126,7 @@ fn error_details(e: &str) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    let shown: Vec<String> = lines.iter().take(MAX_FAILURE_LINES).map(|l| redact(l)).collect();
+    let shown: Vec<String> = lines.iter().take(MAX_FAILURE_LINES).map(|l| redact_log(l)).collect();
     let mut md = imd::fenced("", &shown.join("\n"));
     if lines.len() > MAX_FAILURE_LINES {
         md.push_str(&format!("… {} more lines in the job log\n", lines.len() - MAX_FAILURE_LINES));
@@ -1390,7 +1390,7 @@ fn job_failures(j: &Job) -> String {
 
 /// A failure folded: its first `MAX_ERROR_LINES` lines, and where the whole log is.
 fn excerpt(summary: &str, lines: &[String], full: Option<(&str, &str)>) -> String {
-    let shown: Vec<String> = lines.iter().take(MAX_ERROR_LINES).map(|l| redact(l)).collect();
+    let shown: Vec<String> = lines.iter().take(MAX_ERROR_LINES).map(|l| redact_log(l)).collect();
     let mut body = if shown.is_empty() { "No error output.\n".to_string() } else { imd::fenced("", &shown.join("\n")) };
     if lines.len() > MAX_ERROR_LINES {
         body.push_str(&format!("… {} more lines\n", lines.len() - MAX_ERROR_LINES));
@@ -1433,11 +1433,7 @@ fn truncate(md: String, full: Option<&str>) -> String {
 /// `text` without the environment's secrets: the values of variables named like a token, secret, password or key,
 /// and the credentials of a URL (`https://user:secret@host`).
 pub(super) fn redact(text: &str) -> String {
-    // token shapes, `_authToken=`, `Authorization: Bearer`, ... (the diagnostics log's own masking)
-    let mut out = text.split_inclusive('\n').map(|l| match l.strip_suffix('\n') {
-        Some(body) => format!("{}\n", bit_core::diag::redact::text(body)),
-        None => bit_core::diag::redact::text(l),
-    }).collect::<String>();
+    let mut out = text.to_string();
     for (k, v) in std::env::vars() {
         let k = k.to_uppercase();
         let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "ACCESS_KEY"].iter().any(|w| k.contains(w)) || (k.contains("AUTH") && !k.contains("AUTHOR"));
@@ -1463,6 +1459,20 @@ pub(super) fn redact(text: &str) -> String {
     }
     s.push_str(rest);
     s
+}
+
+/// A build log's text without secrets: [`redact`], then token shapes, `_authToken=` values and `Authorization`
+/// credentials (the diagnostics log's own masking - for log lines only: it also drops a URL's query and fragment,
+/// which the report's own links need).
+pub(super) fn redact_log(text: &str) -> String {
+    let masked = text
+        .split_inclusive('\n')
+        .map(|l| match l.strip_suffix('\n') {
+            Some(body) => format!("{}\n", bit_core::diag::redact::text(body)),
+            None => bit_core::diag::redact::text(l),
+        })
+        .collect::<String>();
+    redact(&masked)
 }
 
 /// Where a reader goes from the report: the CI job's log (and summary), and a commit's page.
@@ -2142,7 +2152,7 @@ mod tests {
         assert_eq!(redact("cloning https://x-access-token:s3cret@github.com/acme/drone"), "cloning https://***@github.com/acme/drone");
         // token shapes in a build log: never on the pull request
         let log = "//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789\nAuthorization: Bearer abcdef0123456789xyz\npushing with ghp_abcdefghijklmnopqrstuvwxyz0123456789 now\n";
-        let r = redact(log);
+        let r = redact_log(log);
         assert!(!r.contains("npm_abcdef") && !r.contains("abcdef0123456789xyz") && !r.contains("ghp_abcdef"), "{r}");
         assert!(r.contains("_authToken=***") && r.contains("pushing with *** now") && r.ends_with('\n'), "{r}");
     }
