@@ -259,8 +259,21 @@ impl LocalBuild {
         self.report.failed.is_empty()
     }
 
+    /// The components the build covered: distinct across its tasks (a task runs per env, each on that env's
+    /// components) and what it built or failed.
     fn components(&self) -> usize {
-        self.report.tasks.iter().map(|t| t.components.len()).max().unwrap_or(0)
+        let r = &self.report;
+        let ids: std::collections::BTreeSet<String> =
+            r.tasks.iter().flat_map(|t| t.components.iter().map(|(id, _)| id.to_string())).chain(r.built.iter().chain(&r.failed).map(|(id, _)| id.to_string())).collect();
+        ids.len()
+    }
+
+    /// A task's row label: legacy's `[Aspect: Task]`, and the env when it ran for one (a task runs once per env).
+    pub fn task_label(t: &bit_core::local_build::TaskRun) -> String {
+        match t.env.as_deref() {
+            Some(env) => format!("{} ({env})", t.label()),
+            None => t.label(),
+        }
     }
 
     /// `success · 2/2 built · tests skipped · took 12.3s`
@@ -408,7 +421,10 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     section(st, "🌊 Ripple CI");
     let started = Instant::now();
     // (its reads aren't asked again past --wait-timeout)
-    let client = ripple::Client::new().map(|c| c.with_deadline(started + opts.timeout)).map_err(|e| format!("{e:#}")).and_then(|c| if c.logged_in() { Ok(c) } else { Err("not logged in to bit.cloud".into()) });
+    let client = ripple::Client::new().map(|c| c.with_deadline(started + opts.timeout)).map_err(|e| format!("{e:#}"));
+    // `--wait` gates the run on Ripple CI: without a bit.cloud login it can't, and the run fails (after the report)
+    let no_login = client.as_ref().is_ok_and(|c| !c.logged_in());
+    let client = client.and_then(|c| if c.logged_in() { Ok(c) } else { Err("not logged in to bit.cloud".into()) });
     let build = match &client {
         Ok(c) => find_build(st, c, sum, opts, started),
         Err(why) => {
@@ -446,12 +462,16 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     let state = b.state();
     sum.build = Some(b);
     match state {
+        _ if opts.wait && no_login => Err(anyhow!("{}", NO_LOGIN_FOR_WAIT)),
         BuildState::Failed => Err(anyhow!("the Ripple CI build failed: {}", failed_list(sum))),
         BuildState::TimedOut => Err(anyhow!("the Ripple CI build didn't finish within --wait-timeout {}", crate::progress_view::duration(opts.timeout))),
         BuildState::Stopped if opts.wait => Err(anyhow!("the Ripple CI build was stopped")),
         _ => Ok(()),
     }
 }
+
+/// Why `--wait` fails without a bit.cloud login.
+pub(super) const NO_LOGIN_FOR_WAIT: &str = "--wait needs a bit.cloud login to read the Ripple CI build, and there's none: set the BIT_CLOUD_TOKEN environment variable (a bit.cloud access token; BIT_CONFIG_USER_TOKEN works too) in the CI job, or run `bitx login`. Without --wait the run doesn't check the build";
 
 /// The failed components of the build and the simulation, for the run's error.
 fn failed_list(sum: &Summary) -> String {
@@ -1881,6 +1901,31 @@ mod tests {
         let md = markdown(&s, &b, Some("The following errors were found while running the build pipeline"));
         assert!(md.contains("The build in this job failed: its failed tasks are below."), "{md}");
         assert!(md.contains("| ❌ failed: JestTest |") && md.contains("<details><summary>❌ `acme.shop/cart` · `teambit.defender/tester:JestTest`</summary>"), "{md}");
+    }
+
+    /// a task runs per env, each on its env's components: the count is the distinct components across them (never
+    /// one env's), and each row names its env
+    #[test]
+    fn a_build_over_several_envs_counts_each_component_once_and_labels_the_rows() {
+        use bit_core::local_build::{BuildReport, TaskRun};
+        let id = |n: &str| bit_core::models::ComponentId::new("acme.shop", n);
+        let task = |name: &str, env: &str, ids: &[&str]| TaskRun { aspect: "teambit.compilation/compiler".into(), name: name.into(), description: String::new(), env: Some(env.into()), start: 0, end: 1000, components: ids.iter().map(|n| (id(n), vec![])).collect(), skipped: None, native: false };
+        let built: Vec<_> = ["cart", "tag", "card", "price", "util"].iter().map(|n| (id(n), format!("@acme/shop.{n}@1.0.0"))).collect();
+        let report = BuildReport {
+            built,
+            tasks: vec![task("TSCompiler", "acme.envs/react", &["cart", "tag", "card"]), task("TSCompiler", "acme.envs/node", &["price", "util"]), task("PackComponents", "acme.envs/react", &["cart", "tag", "card"])],
+            ms: 1000,
+            ..Default::default()
+        };
+        let l = LocalBuild { report, loose: false, tests: true };
+        assert!(l.line().contains("5/5 built"), "{}", l.line());
+        let labels: Vec<String> = l.report.tasks.iter().map(LocalBuild::task_label).collect();
+        assert_eq!(labels, ["[Compiler: TSCompiler] (acme.envs/react)", "[Compiler: TSCompiler] (acme.envs/node)", "[Compiler: PackComponents] (acme.envs/react)"]);
+        // a failed component counts too
+        let mut l = l;
+        l.report.built.pop();
+        l.report.failed.push((id("util"), "TSCompiler".into()));
+        assert!(l.line().contains("4/5 built"), "{}", l.line());
     }
 
     #[test]

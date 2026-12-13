@@ -681,8 +681,11 @@ pub fn refresh_heads() -> Result<()> {
 /// processes never rewrite the scope's files (index.json, remote refs, objects) at once.
 pub fn wait_for_background_refresh() {
     let Ok(cwd) = std::env::current_dir() else { return };
-    let Ok(ws) = Workspace::find(&cwd) else { return };
-    crate::background::wait(&ws.scope_path);
+    // read-only: a workspace whose local scope is missing has no background work, and a command that doesn't load
+    // the workspace (`cat-object --scope <dir>`, the account commands) mustn't rebuild its scope (Workspace::find
+    // does, for the commands that load it)
+    let Some(peek) = Workspace::peek(&cwd) else { return };
+    crate::background::wait(&bit_core::workspace::scope_path_for(&peek.root));
 }
 
 /// Starts `bitx refresh-heads` detached: the switch returns now, the remote heads land in the local scope a moment

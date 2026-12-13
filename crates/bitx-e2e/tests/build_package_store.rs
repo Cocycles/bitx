@@ -53,6 +53,42 @@ fn build_names_an_inferred_type_from_a_package_reached_through_another() {
     assert_eq!(fs::read_to_string(h.path("build/comp1/dist/index.d.ts")).unwrap(), dts);
 }
 
+/// A workspace component the build doesn't cover (`build comp1`: its dependency comp2 isn't built) resolves inside
+/// the build root what it resolves in the workspace, as legacy's capsule of it would: its package's files - which
+/// bitx links to the component's sources - are copies there, and it gets its component's own versions (a pin in its
+/// dir's node_modules) from the build's store. A link into the workspace had a test that loads the dependency's
+/// source (`@remote-scope/comp2/index.js`, what an env's `^@scope/(.*)$ → @scope/$1/index.ts` Jest mapping resolves
+/// to) take it, and its imports, from the workspace: a second copy of a package the build's own code loads (two
+/// Reacts: "Invalid hook call"); a copy without its own versions loads the root's version instead of its pin (React
+/// 18 beside the capsule's 19). The spec checks one instance, of the pinned version.
+#[test]
+fn a_dependency_outside_the_build_loads_its_packages_from_the_build_root() {
+    let h = Helper::new_with_scope(R);
+    let reg = h.npm_registry(&["@ci"]);
+    for v in ["1.0.0", "2.0.0"] {
+        reg.publish(&h, &Package::new("@ci/single", v).file("index.js", &format!("module.exports = {{ version: '{v}', instance: Symbol('single') }};\n")));
+    }
+    h.write("comp2/index.js", "const single = require('@ci/single');\nmodule.exports = { single };\n");
+    h.write("comp1/index.js", "const { single } = require('@remote-scope/comp2');\nmodule.exports = { single };\n");
+    h.write(
+        "comp1/comp1.spec.js",
+        "const single = require('@ci/single');\nconst fromSource = require('@remote-scope/comp2/index.js');\nconst { single: fromDist } = require('./index');\n\ndescribe('comp1', () => {\n  it('loads one instance of a package', () => {\n    expect(single.version).toBe('2.0.0');\n    expect(fromDist).toBe(single);\n    expect(fromSource.single).toBe(single);\n  });\n});\n",
+    );
+    h.bit("add comp1");
+    h.bit("add comp2");
+    // the root's version is 1.0.0; both components pin 2.0.0
+    h.bit("install @ci/single@1.0.0");
+    h.bit("deps set comp1 @ci/single@2.0.0");
+    h.bit("deps set comp2 @ci/single@2.0.0");
+    h.bit("install");
+    h.bit("compile");
+    let out = h.run("build comp1");
+    assert!(out.ok, "{}", out.out);
+    assert!(jest_has(&out.out, "✓ loads one instance of a package"), "{}", out.out);
+    // the workspace's own package dir keeps its links to the sources
+    assert!(fs::symlink_metadata(h.path("node_modules/@remote-scope/comp2/index.js")).unwrap().file_type().is_symlink());
+}
+
 /// legacy's `excluded-fixtures/extensions/node-env`: an env composing Bit's node env.
 const NODE_ENV_INDEX: &str = "import { NodeEnv } from './node-env.extension';\n\nexport default NodeEnv;\nexport { NodeEnv };";
 const NODE_ENV_EXT: &str = "import { EnvsMain, EnvsAspect } from '@teambit/envs';

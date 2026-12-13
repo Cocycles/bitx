@@ -1455,6 +1455,27 @@ fn without_wait_the_pull_request_gets_the_links_and_a_running_build() {
     assert_eq!(cloud.count("getJob"), 0);
 }
 
+/// `--wait` with no bit.cloud login can't check the Ripple CI build: the run fails and says how to log in (the token
+/// variable by name) - the pull request still gets its report. Without --wait the same run passes, the build
+/// unchecked.
+#[test]
+fn wait_without_a_bit_cloud_login_fails_and_says_how_to_log_in() {
+    let h = on_branch();
+    let cloud = Cloud::start();
+    cloud.ripple(vec!["SUCCESS"], vec![]);
+    let gh = GitHubApi::start();
+    let no_login = [("BIT_CONFIG_USER_TOKEN", ""), ("BIT_CLOUD_TOKEN", "")];
+    let event = |action: &str| Some(("pull_request", pull_request(&h, action, false, "Cart fix")));
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), event("opened"), "--no-verify --wait-interval 50ms --wait", &no_login);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("--wait needs a bit.cloud login") && r.out.contains("BIT_CLOUD_TOKEN") && r.out.contains("bitx login"), "{}", r.out);
+    assert_eq!(remote_lanes(&h), vec!["fix-cart"], "the export ran before the wait: {}", r.out);
+    assert!(gh.comments()[0]["body"].as_str().unwrap().contains("Ripple CI not checked"), "{}", r.out);
+    // without --wait: not a failure
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), event("synchronize"), "--no-verify", &no_login);
+    assert!(r.ok, "{}", r.out);
+}
+
 #[test]
 fn wait_reports_success_and_updates_the_one_comment_in_place() {
     let h = on_branch();
@@ -1657,6 +1678,26 @@ fn ci_pr_build_exports_the_built_versions_with_their_artifacts() {
     let tar = data["artifacts"].as_array().unwrap().iter().find(|a| a["name"] == "package tar file").unwrap_or_else(|| panic!("{data}"))["files"][0]["file"].as_str().unwrap().to_string();
     assert!(h.root.join(R).join("objects").join(&tar[..2]).join(&tar[2..]).is_file(), "the remote lacks the tarball {tar}");
     assert!(data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "schema") && data["artifacts"].as_array().unwrap().iter().any(|a| a["name"] == "preview-component"), "{data}");
+}
+
+/// `ci merge --build`'s commit-back has the release (.bitmap), never build output: Bit's preview bundle (a build's
+/// preview task writes `public/bit-preview` into the workspace) or the caches a managed CI job keeps in the project
+/// dir - though the workspace's .gitignore lacks them. A bundle the workspace had stays where it was.
+#[test]
+fn ci_merge_build_commits_the_release_without_build_output() {
+    let h = built_branch(PASSING_SPEC);
+    git(&h, &["checkout", "-q", "main"]);
+    git(&h, &["merge", "-q", "--no-ff", "feature/built", "-m", "Merge pull request #3 from acme/feature/built"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    h.write("public/bit-preview/preview.js", "/* a preview bundle */\n");
+    h.write(".bitx-runtime/marker", "");
+    let r = h.run("ci merge --build");
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("[Tester: JestTest]"), "the build ran: {}", r.out);
+    let files = git(&h, &["show", "--name-only", "--format=", "origin/main"]);
+    assert!(files.lines().any(|f| f == ".bitmap"), "{files}");
+    assert!(!files.contains("public/") && !files.contains(".bitx-"), "build output committed: {files}");
+    assert!(h.path("public/bit-preview/preview.js").is_file(), "{}", r.out);
 }
 
 #[test]

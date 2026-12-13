@@ -75,8 +75,46 @@ impl StoreMap {
         if fs::symlink_metadata(&nm).is_ok_and(|m| m.is_dir()) {
             relink_level(&nm, &package_dir.join("node_modules"), "", true, self)?;
         }
+        // its own files (bitx links them to the component's sources) copied in: a link into the workspace has a tool
+        // that resolves real paths (Jest, through an env's `<package>/index.ts` mapping; a bundler) load the source
+        // from the workspace and its imports from the workspace's node_modules - a second React beside the build's.
+        // Legacy's capsule of a component holds its files themselves.
+        own_files_copied(at, at)?;
         Ok(())
     }
+}
+
+/// The links among a materialized package's own files (all but its `node_modules`) that lead out of it replaced by
+/// copies of what they point at (a dir's tree, followed). A dangling link is dropped.
+fn own_files_copied(dir: &Path, top: &Path) -> Result<()> {
+    for e in fs::read_dir(dir)?.flatten() {
+        let path = e.path();
+        let kind = e.file_type()?;
+        if dir == top && e.file_name() == "node_modules" {
+            continue;
+        }
+        if kind.is_dir() {
+            own_files_copied(&path, top)?;
+            continue;
+        }
+        if !kind.is_symlink() {
+            continue;
+        }
+        let Ok(real) = path.canonical() else {
+            crate::platform::remove_link(&path);
+            continue;
+        };
+        if real.starts_with(top) {
+            continue;
+        }
+        crate::platform::remove_link(&path);
+        if real.is_dir() {
+            crate::preview_build::copy_deref(&real, &path).with_context(|| format!("copying {} into the build root", real.display()))?;
+        } else {
+            fs::copy(&real, &path).with_context(|| format!("copying {} into the build root", real.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// `<root_nm>/.pnpm`, made current with the workspace's `<ws_nm>/.pnpm`: kept when it was cloned from the same
@@ -500,7 +538,9 @@ mod tests {
         fs::create_dir_all(comp.join("node_modules")).unwrap();
         fs::write(comp.join("package.json"), "{\"name\":\"@s/theme\",\"_bit_local\":true}").unwrap();
         fs::write(comp.join("dist/index.js"), "require('b')").unwrap();
-        std::os::unix::fs::symlink(ws.join("comps/w"), comp.join("index.ts")).unwrap();
+        fs::write(ws.join("comps/w/index.ts"), "export const w = 1;").unwrap();
+        std::os::unix::fs::symlink(ws.join("comps/w/index.ts"), comp.join("index.ts")).unwrap();
+        std::os::unix::fs::symlink(ws.join("comps/w"), comp.join("assets")).unwrap();
         std::os::unix::fs::symlink("../../../.pnpm/b@1.0.0/node_modules/b", comp.join("node_modules/b")).unwrap();
         std::os::unix::fs::symlink("../../../w", comp.join("node_modules/w")).unwrap();
         let root_nm = root.join("node_modules");
@@ -514,8 +554,13 @@ mod tests {
         assert!(at.join("node_modules/b/package.json").canonical().unwrap().starts_with(&store));
         // another workspace component: through the build root's own top-level link
         assert_eq!(fs::read_link(at.join("node_modules/w")).unwrap(), PathBuf::from("../../../w"));
-        // its sources stay links to the workspace's files; the workspace's own dir is untouched
-        assert_eq!(fs::read_link(at.join("index.ts")).unwrap(), ws.join("comps/w"));
+        // its sources are copies (as a capsule's files are), never links back into the workspace - a source loaded
+        // from there would resolve its imports from the workspace's node_modules; the workspace's own dir is untouched
+        let root_real = root.canonical().unwrap();
+        assert!(!fs::symlink_metadata(at.join("index.ts")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(at.join("index.ts")).unwrap(), "export const w = 1;");
+        assert!(at.join("assets/index.ts").canonical().unwrap().starts_with(&root_real));
+        assert_eq!(fs::read_link(comp.join("index.ts")).unwrap(), ws.join("comps/w/index.ts"));
         assert_eq!(fs::read_link(comp.join("node_modules/b")).unwrap(), PathBuf::from("../../../.pnpm/b@1.0.0/node_modules/b"));
         // made again over the previous copy
         map.materialize(&comp, &at).unwrap();

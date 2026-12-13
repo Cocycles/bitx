@@ -321,36 +321,53 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
     }
     if let Some(store) = &store {
         link_capsule_versions(ws, capsules, store, &at_root)?;
-        for (pkg, dir) in components_reached(&ws_nm, capsules, &own) {
-            store.materialize(&dir, &nm.join(&pkg))?;
+        let bitmap = ws.bitmap()?;
+        let outside = components_outside(&ws_nm, &own);
+        // beside the capsules, outside node_modules, as legacy's capsule of a dependency is: tools treat what's in
+        // node_modules as a library - TypeScript doesn't type-check a `.ts` entry there (TS7016: no declarations),
+        // Jest doesn't transform it - and a workspace component is resolved as source
+        {
+            use rayon::prelude::*;
+            outside.par_iter().try_for_each(|(pkg, dir)| store.materialize(dir, &root.join(DEPS_DIR).join(pkg)))?;
+        }
+        for (pkg, dir) in &outside {
+            let at = root.join(DEPS_DIR).join(pkg);
+            crate::platform::link_dir(&at, &nm.join(pkg))?;
+            let root_dir = component_of_package(dir).and_then(|id| bitmap.entries.iter().find(|e| e.id() == id).map(|e| e.root_dir().to_string()));
+            link_own_versions(ws, pkg, root_dir.as_deref(), &at.join("node_modules"), store, &at_root)?;
         }
     }
     crate::progress::log(&format!("capsules root node_modules linked in {} ms", started.elapsed().as_millis()));
     Ok(())
 }
 
-/// The workspace components outside the build that its capsules reach (by package name: their dependencies, and
-/// those components' own, transitively) and their package dirs in the workspace's node_modules (bitx's component
-/// links, real dirs): what the build root gets a copy of ([`crate::build_store::StoreMap::materialize`]) rather
-/// than a link. Only those reached: a workspace has hundreds of components, a build needs few of them.
-fn components_reached(ws_nm: &Path, capsules: &[Capsule], own: &HashMap<&str, &Path>) -> Vec<(String, PathBuf)> {
-    let names = |pj: &Path| -> Vec<String> {
-        let Some(v) = std::fs::read(pj).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
-        ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().flat_map(|k| v[*k].as_object().into_iter().flat_map(|o| o.keys().cloned())).collect()
-    };
-    let mut queue: Vec<String> = capsules.iter().flat_map(|c| names(&c.dir.join("package.json"))).collect();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    while let Some(name) = queue.pop() {
-        if own.contains_key(name.as_str()) || !seen.insert(name.clone()) || !crate::compile::is_component_link_dir(ws_nm, &name) {
-            continue;
-        }
-        let dir = ws_nm.join(&name);
-        queue.extend(names(&dir.join("package.json")));
-        out.push((name, dir));
-    }
+/// The workspace components outside the build (bitx's component links at the top of the workspace's node_modules,
+/// real dirs) and their package dirs: what the build root gets a copy of
+/// ([`crate::build_store::StoreMap::materialize`]) rather than a link into the workspace - every one, as legacy's
+/// capsules hold the whole graph: a link left to the workspace has a component reached only through another (the
+/// workspace's package.json of a component doesn't list its component dependencies) load its source, and its
+/// React, from the workspace. Copy-on-write clones and a component's few source files: cheap even by the hundred.
+fn components_outside(ws_nm: &Path, own: &HashMap<&str, &Path>) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = crate::build_store::top_level_packages(ws_nm)
+        .into_iter()
+        .filter(|(name, _)| !own.contains_key(name.as_str()) && crate::compile::is_component_link_dir(ws_nm, name))
+        .map(|(name, _)| {
+            let dir = ws_nm.join(&name);
+            (name, dir)
+        })
+        .collect();
     out.sort();
     out
+}
+
+/// Where the build root holds the workspace components outside the build
+/// (`<root>/.bitx-deps/<package>`), each linked from the root's node_modules.
+const DEPS_DIR: &str = ".bitx-deps";
+
+/// The component a workspace package dir is (its package.json's `componentId`).
+fn component_of_package(dir: &Path) -> Option<ComponentId> {
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+    Some(ComponentId::new(v["componentId"]["scope"].as_str()?, v["componentId"]["name"].as_str()?))
 }
 
 /// The packages the workspace's install put at its root (bitx records them with the install); None when it doesn't
@@ -366,23 +383,34 @@ fn planned_roots(ws_nm: &Path) -> Option<std::collections::HashSet<String>> {
 /// would resolve the root's version (another component's), not the one its component was built and snapped with.
 fn link_capsule_versions(ws: &Workspace, capsules: &[Capsule], store: &crate::build_store::StoreMap, at_root: &HashMap<String, PathBuf>) -> Result<()> {
     let bitmap = ws.bitmap()?;
-    let ws_nm = ws.root.join("node_modules");
     for c in capsules {
-        let mut sources = vec![ws_nm.join(&c.package).join("node_modules")];
-        if let Some(entry) = bitmap.entries.iter().find(|e| e.id() == c.id) {
-            sources.push(ws.root.join(entry.root_dir()).join("node_modules"));
+        let root_dir = bitmap.entries.iter().find(|e| e.id() == c.id).map(|e| e.root_dir().to_string());
+        link_own_versions(ws, &c.package, root_dir.as_deref(), &c.dir.join("node_modules"), store, at_root)?;
+    }
+    Ok(())
+}
+
+/// A component's own versions (the links in its workspace package's `node_modules` and in its dir's, where the
+/// install puts the versions its component gets that the root's aren't) linked into `nm`, at the build store's
+/// copies: for a capsule, and for a workspace component outside the build that a capsule reaches - in the workspace
+/// its sources resolve those versions from its dir, and legacy's capsule of it gets them installed (a React 19
+/// component beside a root React 18 loads 19 there, as its dependent's capsule does).
+fn link_own_versions(ws: &Workspace, package: &str, root_dir: Option<&str>, nm: &Path, store: &crate::build_store::StoreMap, at_root: &HashMap<String, PathBuf>) -> Result<()> {
+    let ws_nm = ws.root.join("node_modules");
+    let mut sources = vec![ws_nm.join(package).join("node_modules")];
+    if let Some(dir) = root_dir {
+        sources.push(ws.root.join(dir).join("node_modules"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    // (the package's own links first: the install's current plan)
+    for (name, real) in sources.iter().flat_map(|nm| crate::build_store::top_level_packages(nm)) {
+        // (and never Bit's own @teambit/harmony and @teambit/legacy: the core aspects' copies)
+        if !seen.insert(name.clone()) || at_root.get(&name) == Some(&real) || crate::install::bit_owns_package(ws, &name) {
+            continue;
         }
-        let mut seen = std::collections::HashSet::new();
-        // (the package's own links first: the install's current plan)
-        for (name, real) in sources.iter().flat_map(|nm| crate::build_store::top_level_packages(nm)) {
-            // (and never Bit's own @teambit/harmony and @teambit/legacy: the core aspects' copies)
-            if !seen.insert(name.clone()) || at_root.get(&name) == Some(&real) || crate::install::bit_owns_package(ws, &name) {
-                continue;
-            }
-            // a workspace component or Bit's runtime: the root's link (a built component's is its capsule)
-            let Some(copy) = store.locate(&real) else { continue };
-            crate::platform::link_dir(&copy, &c.dir.join("node_modules").join(&name))?;
-        }
+        // a workspace component or Bit's runtime: the root's link (a built component's is its capsule)
+        let Some(copy) = store.locate(&real) else { continue };
+        crate::platform::link_dir(&copy, &nm.join(&name))?;
     }
     Ok(())
 }
@@ -629,6 +657,57 @@ impl Drop for LegacyBitmap {
     }
 }
 
+/// Bit's preview runtime bundle: its preview task writes it into `<workspace>/public/bit-preview` (legacy's
+/// PUBLIC_DIR under the workspace, its UI root) when the pre-bundle doesn't fit the workspace's aspects, and reuses
+/// it from there. A build keeps it beside its capsules root instead (`<root>.preview-bundle`): moved into the
+/// workspace for the run, and out again after - a build leaves no output in the workspace (a CI job's commit-back
+/// would stage it). A bundle the workspace had before the build (`bit start`'s) stays where it is.
+struct PreviewBundle {
+    dir: PathBuf,
+    stash: PathBuf,
+    /// whether `public` was made for the bundle (removed with it, when it's left empty)
+    made_public: bool,
+    /// false: the workspace's own bundle, left alone
+    ours: bool,
+}
+
+impl PreviewBundle {
+    fn bring(ws_root: &Path, root: &Path) -> Self {
+        let public = ws_root.join("public");
+        let dir = public.join("bit-preview");
+        let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let stash = root.with_file_name(format!("{name}.preview-bundle"));
+        let made_public = public.symlink_metadata().is_err();
+        if dir.symlink_metadata().is_ok() {
+            return PreviewBundle { dir, stash, made_public, ours: false };
+        }
+        if stash.is_dir() && std::fs::create_dir_all(&public).is_ok() && std::fs::rename(&stash, &dir).is_err() {
+            // (another filesystem: the preview task builds it again)
+            let _ = std::fs::remove_dir_all(&stash);
+        }
+        PreviewBundle { dir, stash, made_public, ours: true }
+    }
+}
+
+impl Drop for PreviewBundle {
+    fn drop(&mut self) {
+        if !self.ours {
+            return;
+        }
+        if self.dir.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_dir_all(&self.stash);
+            if std::fs::rename(&self.dir, &self.stash).is_err() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        if self.made_public {
+            if let Some(public) = self.dir.parent() {
+                let _ = std::fs::remove_dir(public);
+            }
+        }
+    }
+}
+
 /// Whether bitx runs a task natively. `BITX_BUILD_RUNTIME_ONLY=1` runs every task's own code (the parity check
 /// compares the two).
 fn is_native(aspect: &str, name: &str) -> bool {
@@ -642,6 +721,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     // components only in its manifests, so their .bitmap is written for the run (the same components bitx sees) and
     // removed after it - the workspace stays manifest-only
     let _bitmap = LegacyBitmap::write(ws)?;
+    let _preview_bundle = PreviewBundle::bring(&ws.root, root);
     let bit = bit_package(ws)?;
     let script = std::env::temp_dir().join(format!("bitx-build-pipeline-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, HOST).context("writing the build pipeline host")?;
@@ -1194,6 +1274,38 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::time::Duration;
+
+    /// the preview bundle a build's preview task writes into the workspace (`public/bit-preview`) leaves it with the
+    /// build, kept beside the capsules root for the next build; a bundle the workspace had stays
+    #[test]
+    fn the_preview_bundle_a_build_writes_leaves_the_workspace() {
+        let base = std::env::temp_dir().join(format!("bitx-preview-bundle-{}", uuid::Uuid::new_v4().simple()));
+        let (ws, root) = (base.join("ws"), base.join("capsules").join("abc"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let bundle = ws.join("public/bit-preview");
+        {
+            let _guard = PreviewBundle::bring(&ws, &root);
+            // (the preview task's write)
+            std::fs::create_dir_all(&bundle).unwrap();
+            std::fs::write(bundle.join("preview.js"), "bundle").unwrap();
+        }
+        assert!(!ws.join("public").exists(), "the workspace is left as it was");
+        let stash = base.join("capsules").join("abc.preview-bundle");
+        assert_eq!(std::fs::read_to_string(stash.join("preview.js")).unwrap(), "bundle");
+        // the next build finds it where the preview task looks, and it leaves again
+        {
+            let _guard = PreviewBundle::bring(&ws, &root);
+            assert_eq!(std::fs::read_to_string(bundle.join("preview.js")).unwrap(), "bundle");
+        }
+        assert!(!ws.join("public").exists() && stash.join("preview.js").is_file());
+        // a workspace's own bundle (and its public dir) stays
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("own.js"), "own").unwrap();
+        drop(PreviewBundle::bring(&ws, &root));
+        assert!(bundle.join("own.js").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn a_dependencys_error_filed_under_another_component_goes_to_its_owner() {
