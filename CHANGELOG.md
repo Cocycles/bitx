@@ -89,6 +89,19 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Manifest mode: a package put where a deleted package was, while its deletion waits for its release (a different
+  name), is a new package. It used to be adopted as the deleted one, read as a breaking change to it, and a tag
+  would release its code under the deleted id. The deletion stays pending and its tag removes none of the new
+  package's files.
+- A recovery is at least a minor in every mode that bumps by API change: `bitx tag`, `ci merge` and the release pull
+  request, as the pull request's report says.
+- `bitx recover` whose install fails afterwards succeeds: the recovery is done, and it says to run `bitx install`.
+- Status in a fresh clone no longer looks up the version of a released deletion's record in bit.lock.
+- On a pull request's lane, a package is recovered only when `bitx recover` marked it so, not when an old bit.lock
+  entry was checked out with its directory.
+- Release-PR mode: main's recovery merged into a branch, when the branch's lane snaps it anyway (its files differ),
+  is listed in the report as what the lane has.
+
 - `bitx recover` of a component that isn't in the workspace puts it back where it was. In manifest mode bit.lock now
   keeps a record of a released deletion (its path, id and the version that recorded the deletion, marked
   `deleted`) instead of dropping the entry, and recover writes the package there. With no record, the package goes

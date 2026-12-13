@@ -114,6 +114,22 @@ impl TagOpts {
     }
 }
 
+/// A tag that bumps by API change (`releases`): each pending recovery on main (`removed: false`, `bitx recover`'s
+/// marker) bumped at least a minor - a recovery re-adds its API, a feature, as the pull request's report and `bitx
+/// impact` say (below 1.0 the tag reads that as a patch).
+pub fn floor_recoveries(ws: &Workspace, releases: &mut std::collections::HashMap<String, String>) {
+    let Ok(bitmap) = ws.bitmap() else { return };
+    if bitmap.lane_id().is_some() {
+        return;
+    }
+    for e in bitmap.entries.iter().filter(|e| !e.is_new() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false)) {
+        let r = releases.entry(e.id().to_string()).or_insert_with(|| "minor".into());
+        if r == "patch" {
+            *r = "minor".into();
+        }
+    }
+}
+
 /// The release type an API verdict (`api::bump`: major, minor, review or patch) asks for: breaking → major, new API
 /// → minor, a type change syntax couldn't judge → minor (a feature until someone says it breaks), else patch. What
 /// `bitx tag` and `ci merge` bump by when no release type is given.
@@ -806,6 +822,20 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     }
     if candidates.is_empty() {
         return Ok(SnapReport { snapped: vec![], lane: lane_id, skipped, manifests: vec![], notes: vec![] });
+    }
+    // a package in a directory bit.lock tracks another component in (a deleted package's, its deletion maybe pending
+    // its release; or a package renamed in place): never versioned silently as either - said, with the ways out
+    for c in &candidates {
+        let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
+        if let Some((_, l)) = bitmap.displaced.iter().find(|(p, _)| p == e.root_dir()) {
+            bail!(
+                "{} holds the package of {}, while bit.lock tracks {} there (deleted, its deletion maybe not released yet; or renamed in place).\nmove the new package to a directory of its own - or, if it's {} renamed, put its old name back and run \"{BIT} rename\"",
+                e.root_dir(),
+                c.id,
+                l["id"].as_str().unwrap_or("another component"),
+                l["id"].as_str().unwrap_or("that component")
+            );
+        }
     }
     // auto-snap: workspace components that depend (transitively) on what's snapped get new versions
     // pointing at the new snaps (legacy auto-tag), snapped after their dependencies

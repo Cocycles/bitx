@@ -2721,6 +2721,10 @@ fn a_deletion_alone_is_released_through_the_release_pull_request() {
     assert_eq!(st["locallySoftRemoved"], json!([]), "{st}");
     let b = lock_entry(&h.read("bit.lock"), "packages/b");
     assert_eq!((b["deleted"].as_bool(), b["id"].as_str(), b["version"].as_str()), (Some(true), Some(format!("{R}/b").as_str()), Some(b_patch.as_str())), "{}", h.read("bit.lock"));
+    // (a fresh clone's status doesn't fetch the record's version: it's no component - only a's)
+    fresh_scope(&h);
+    let st = h.run("status");
+    assert!(st.ok && !st.out.contains("fetching 2"), "{}", st.out);
     git(&h, &["reset", "-q", "--hard"]);
     // a rerun from a fresh checkout (bit.lock still has the pending deletion) releases nothing twice
     fresh_scope(&h);
@@ -3607,6 +3611,111 @@ fn mains_pending_recovery_merged_into_a_branch_isnt_the_branchs() {
     assert!(out.contains(&format!("◆ {R}/a")), "{out}");
     assert!(!body.contains("♻️ 1 recovered") && !body.contains("**♻️ Recovered**"), "main's recovery isn't the branch's:\n{body}");
     assert!(!out.contains(&format!("◆ {R}/b")), "main's recovery isn't snapped on the branch's lane:\n{out}");
+}
+
+/// A directory bit.lock tracks a component in, holding another package now: put where a deleted package was (its
+/// deletion merged, its release pending), or a package renamed in place. That package is new - not the tracked one
+/// changed - bit.lock's entry stays as it was, and a tag of it is refused with the ways out, never releasing its code
+/// under the tracked id.
+fn another_package_in_a_tracked_directory(pending_deletion: bool) {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    if pending_deletion {
+        git(&h, &["rm", "-rq", "packages/b"]);
+        git(&h, &["commit", "-q", "-m", "chore: b removed"]);
+        git(&h, &["push", "-q", "origin", "main"]);
+        release_run(&h, &cloud, &gh, "the deletion's merge");
+        merge_release_pull_request(&h);
+    }
+    let before = lock_entry(&h.read("bit.lock"), "packages/b");
+    // zed, where b is (was)
+    let pretty = |v: Value| serde_json::to_string_pretty(&v).unwrap() + "\n";
+    h.write("packages/b/package.json", &pretty(json!({ "name": "zed", "version": "0.0.0", "main": "index.ts" })));
+    h.write("packages/b/index.ts", "export const zed = (): string => 'zed';\n");
+    let st = h.json("status");
+    let ids = |k: &str| st[k].as_array().cloned().unwrap_or_default().iter().map(|c| c.as_str().map(String::from).unwrap_or_else(|| c["id"].as_str().unwrap_or_default().to_string())).collect::<Vec<_>>();
+    assert!(ids("newComponents").iter().any(|i| i.ends_with("zed")), "zed is new: {st}");
+    assert!(!ids("modifiedComponents").iter().any(|i| i.ends_with("/b")), "b isn't modified by zed's files: {st}");
+    assert_eq!(lock_entry(&h.read("bit.lock"), "packages/b"), before, "bit.lock's entry stays as it was");
+    let r = h.run("tag -m release");
+    assert!(!r.ok && r.out.contains(&format!("bit.lock tracks {R}/b there")) && !r.out.contains(&format!("{R}/b@")), "{}", r.out);
+    assert!(h.read("packages/b/index.ts").contains("zed"), "zed's files stay");
+    assert_eq!(lock_entry(&h.read("bit.lock"), "packages/b"), before);
+}
+
+#[test]
+fn a_package_put_where_a_pending_deletion_was_is_a_new_package() {
+    another_package_in_a_tracked_directory(true);
+}
+
+#[test]
+fn a_package_renamed_in_its_tracked_directory_is_a_new_package() {
+    another_package_in_a_tracked_directory(false);
+}
+
+/// A recovery is at least a minor in every mode that bumps by API: a local `bitx tag`, and a merge's `ci merge`.
+#[test]
+fn a_recovery_is_tagged_at_least_a_minor_by_a_local_tag_and_on_merge() {
+    // a local tag
+    let (h, _cloud, _gh, _, b_deleted) = released_deletion_of_b(false);
+    let r = h.run(&format!("recover {R}/b"));
+    assert!(r.ok, "{}", r.out);
+    let out = h.bit("tag -m back");
+    assert!(out.contains(&format!("{R}/b")) && out.contains(&format!("→ {}", next_minor(&b_deleted))), "{out}");
+    // on merge
+    let (h, cloud, gh, _, b_deleted) = released_deletion_of_b(false);
+    let r = h.run(&format!("recover {R}/b"));
+    assert!(r.ok, "{}", r.out);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "revert: b back"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    fresh_scope(&h);
+    let sha = git(&h, &["rev-parse", "HEAD"]);
+    let r = ci_run_with(&h, &cloud, Some(&gh.url), Some(("push", push("main"))), "--skip-install --release-mode on-merge", &[("GITHUB_SHA", sha.as_str())]);
+    assert!(r.ok && r.out.contains(&format!("{R}/b@{}", next_minor(&b_deleted))), "{}", r.out);
+}
+
+/// `bitx recover` whose install fails afterwards: the recovery is done - said, with what to run - and the command
+/// succeeds.
+#[test]
+fn a_recovery_whose_install_fails_is_still_a_recovery() {
+    let (h, _cloud, _gh, _, b_deleted) = released_deletion_of_b(false);
+    // (an install that can't reach its registry: a dependency of the workspace's on an unreachable one)
+    let mut root: Value = serde_json::from_str(&h.read("package.json")).unwrap();
+    root["devDependencies"] = json!({ "left-pad": "^1.3.0" });
+    h.write("package.json", &(serde_json::to_string_pretty(&root).unwrap() + "\n"));
+    h.write(".npmrc", "registry=http://127.0.0.1:9/\n");
+    // (the released deletion settled: b isn't in the workspace - recover imports it, then installs)
+    h.json("status");
+    let r = h.run(&format!("recover {R}/b"));
+    assert!(r.ok, "the recovery stands:\n{}", r.out);
+    assert!(r.out.contains("recovered; the install failed") && r.out.contains("install"), "{}", r.out);
+    let b = lock_entry(&h.read("bit.lock"), "packages/b");
+    assert_eq!((b["version"].as_str(), &b["config"]["teambit.component/remove"]["removed"]), (Some(b_deleted.as_str()), &json!(false)), "{b}");
+}
+
+/// A pull request whose bit.lock has a deleted package's entry at its deleted version, with its directory (an old
+/// entry checked out with it, never `bitx recover`ed): its lane doesn't snap a recovery the developer didn't make.
+#[test]
+fn an_old_entry_checked_out_with_its_directory_isnt_recovered_on_the_lane() {
+    let (h, cloud, gh, before_delete, b_deleted) = released_deletion_of_b(false);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    git(&h, &["checkout", &before_delete, "--", "packages/b"]);
+    let entry = lock_entry(&git(&h, &["show", &format!("{before_delete}:bit.lock")]), "packages/b");
+    let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
+    let mut e = entry.clone();
+    e["version"] = b_deleted.clone().into();
+    e.as_object_mut().unwrap().shift_remove("nextVersion");
+    e.as_object_mut().unwrap().shift_remove("config");
+    lock["components"]["packages/b"] = e;
+    h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport function sub(x: number, y: number): number { return x - y; }\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "a: sub, and an old b"]);
+    fresh_scope(&h);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "sub");
+    assert!(out.contains(&format!("◆ {R}/a")) && !out.contains(&format!("◆ {R}/b")), "b isn't recovered without bitx recover:\n{out}");
 }
 
 /// The release pull request's mode, a pull request behind main: forked before main's release pull request merged

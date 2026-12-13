@@ -330,6 +330,9 @@ struct MergePreview {
     /// deleted on the remote and recovered (`bitx recover`): the merge releases them again, bumped from their last
     /// version (the deletion's)
     recovered: std::collections::BTreeSet<String>,
+    /// main's recoveries merged into the branch (not the branch's own, left out of `recovered` and `changed`) - listed
+    /// again when the lane snaps one anyway (its files differ from main's version)
+    mains_recovered: std::collections::BTreeSet<String>,
 }
 
 /// A bump keyword the merge may read, and where it is. The merge reads its merged commit's message (first-parent
@@ -380,7 +383,7 @@ impl MergePreview {
         };
         let remote_deleted = st.components.iter().filter(|c| c.remotely_removed && !c.pending_delete && !c.locally_removed).map(|c| c.id.to_string()).collect();
         let recovered = st.components.iter().filter(|c| c.recovered && !c.pending_delete).map(|c| c.id.to_string()).collect();
-        MergePreview { changed, deleted, keyword, release_pr, remote_deleted, recovered }
+        MergePreview { changed, deleted, keyword, release_pr, remote_deleted, recovered, mains_recovered: Default::default() }
     }
 }
 
@@ -1628,6 +1631,7 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
                     let mains: Vec<String> = preview.recovered.iter().filter(|id| sc.unchanged.iter().any(|u| u.to_string() == **id)).cloned().collect();
                     preview.recovered.retain(|id| !mains.contains(id));
                     preview.changed.retain(|id| !mains.contains(id));
+                    preview.mains_recovered.extend(mains);
                 }
                 sum.merge_preview = Some(preview);
             }
@@ -1679,6 +1683,16 @@ fn snap_all(st: &Style, message: &str, sum: &mut Summary, guard: &mut Rollback) 
     };
     prog.finish();
     let (r, left_out) = r?;
+    // main's recovery snapped on the lane anyway (its files aren't main's version): the report says what the lane has
+    if let Some(p) = sum.merge_preview.as_mut() {
+        for s in r.snapped.iter().filter(|s| !s.auto) {
+            let id = s.id.to_string();
+            if p.mains_recovered.remove(&id) {
+                p.recovered.insert(id.clone());
+                p.changed.insert(id);
+            }
+        }
+    }
     if !left_out.is_empty() {
         let ids: Vec<String> = left_out.iter().map(|i| i.to_string()).collect();
         let shown = if ids.len() > 10 { format!("{} and {} more", ids[..10].join(", "), ids.len() - 10) } else { ids.join(", ") };
@@ -3010,6 +3024,15 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
             }
             if let Some(why) = pass.api_error.as_deref().or(pass.skipped.as_deref()).filter(|_| !pass.ran) {
                 note(&st, &format!("dependents' API not compared through their dependencies ({}): bumped as patches", crate::component_cmds::typescript_why(why)));
+            }
+        }
+        // (a recovery re-adds its API: at least a minor, as the pull request's report promised - unless a keyword's
+        // release says otherwise)
+        let mut floored = releases.clone();
+        bit_core::snap::floor_recoveries(&w, &mut floored);
+        for (id, r) in floored {
+            if !keyword_bumps.contains_key(&id) {
+                releases.insert(id, r);
             }
         }
         tag_opts.releases = Some(releases);

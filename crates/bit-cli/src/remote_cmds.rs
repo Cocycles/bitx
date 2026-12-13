@@ -2594,6 +2594,8 @@ pub fn tag(ids: &[String], message: &str, opts: &bit_core::snap::TagOpts, api_bu
             }
             m.insert(id.to_string(), bit_core::snap::api_release(bump).to_string());
         }
+        // (a recovery re-adds its API: at least a minor)
+        bit_core::snap::floor_recoveries(&ws, &mut m);
         opts.releases = Some(m);
     }
     let r = bit_core::snap::tag(&ws, message, ids, &opts);

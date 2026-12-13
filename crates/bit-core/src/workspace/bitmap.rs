@@ -108,6 +108,9 @@ pub struct BitMap {
     /// manifest mode: released deletions' records bit.lock keeps (path, record) - not components; a recovery puts the
     /// package back at its path
     pub released_deletions: Vec<(String, Value)>,
+    /// manifest mode: bit.lock entries whose directory another package holds now (path, entry) - kept as they are,
+    /// not components; a tag of the package there is refused while one is
+    pub displaced: Vec<(String, Value)>,
 }
 
 impl BitMap {

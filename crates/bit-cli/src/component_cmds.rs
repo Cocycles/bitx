@@ -532,7 +532,7 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
         }
         if !skip_install {
             println!();
-            crate::remote_cmds::install(false, false, false, false, false, false)?;
+            recover_install(&st);
         }
         // a pnpm-lock.yaml bitx doesn't keep (not pnpm mode) that doesn't list the package: pnpm's frozen installs fail
         // until it does - said (in pnpm mode the install above updated it)
@@ -548,7 +548,7 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
     // as install keeps it (pnpm mode; otherwise install says the lockfile isn't bitx's)
     if r.to_import.is_empty() && (!r.undeleted.is_empty() || !r.restored.is_empty()) && !skip_install && workspace()?.root.join("pnpm-lock.yaml").is_file() {
         println!();
-        crate::remote_cmds::install(false, false, false, false, false, false)?;
+        recover_install(&st);
         let ws = workspace()?;
         let lock = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")).unwrap_or_default();
         let bitmap = ws.bitmap()?;
@@ -561,6 +561,15 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
         println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} snap (or {BIT} tag), then {BIT} export")));
     }
     Ok(())
+}
+
+/// recover's install of the recovered components' dependencies: a failure doesn't undo the recovery (it's done) -
+/// said, with what to run.
+fn recover_install(st: &Style) {
+    if let Err(e) = crate::remote_cmds::install(false, false, false, false, false, false) {
+        bit_core::ci_format::end_group();
+        println!(" {} recovered; the install failed ({}): run {}", st.yellow("⚠"), format!("{e:#}").lines().next().unwrap_or_default(), bit_core::cmds!("{BIT} install"));
+    }
 }
 
 pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOptions) -> Result<()> {

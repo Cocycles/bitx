@@ -1247,6 +1247,22 @@ fn deleted_config(on_lane: bool) -> Value {
 
 /// A bit.lock entry git shows deleted from the repo ([`super::gone`]), as a deleted component: only an exported one,
 /// with a version, that isn't a lane-only entry (whose files aren't expected here) or the package root.
+/// Whether the package `package` (a directory's package.json name) is another component's than bit.lock's entry `l`
+/// (id `id`) there: not the package name its version records, nor the one Bit derives from its id. Unsure (no version,
+/// or its Version isn't in the local scope): not another.
+fn another_package(scope_path: &Path, id: &str, l: &Value, package: &str) -> bool {
+    let cid = crate::models::ComponentId::parse_scoped(id).0;
+    if cid.scope.is_empty() || package == crate::deps::detect::default_package_name(&cid) {
+        return false;
+    }
+    let Some(version) = l["version"].as_str().filter(|v| !v.is_empty()) else { return false };
+    let Ok(repo) = crate::repo::Repository::open(scope_path) else { return false };
+    let Some(v) = crate::models::ModelComponent::load(&repo, &cid).ok().flatten().and_then(|m| m.resolve(version)).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return false };
+    let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
+    let recorded = ext("teambit.pkg/pkg")["config"]["packageJson"]["name"].as_str().map(String::from).or_else(|| ext("teambit.dependencies/dependency-resolver")["data"]["packageName"].as_str().map(String::from));
+    recorded.is_some_and(|r| r != package)
+}
+
 fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
     let version = l["version"].as_str().filter(|v| !v.is_empty())?;
     if l["exported"].as_bool() != Some(true) || l["isAvailableOnCurrentLane"] == false || l["packageRoot"] == true || path == crate::workspace::files::WORKSPACE_ROOT_DIR {
@@ -1329,9 +1345,11 @@ fn restored(scope_path: &Path, lock: &BTreeMap<String, Value>, absent: &HashSet<
         let Some(id) = l["id"].as_str() else { continue };
         let cid = crate::models::ComponentId::parse_scoped(id).0;
         // (the lane's head; a package the lane doesn't have is on main's version - bit.lock's: a recovery of a
-        // deletion released on main, which the lane snaps)
+        // deletion released on main, which the lane snaps - when `bitx recover` marked it so (`removed: false`),
+        // not an old entry checked out with its directory)
+        let marked = l["config"]["teambit.component/remove"]["removed"] == false;
         let at = lane.head_of(&cid).cloned().or_else(|| {
-            let v = l["version"].as_str().filter(|v| !v.is_empty())?;
+            let v = l["version"].as_str().filter(|v| !v.is_empty() && marked)?;
             crate::models::ModelComponent::load(&repo, &cid).ok().flatten()?.resolve(v)
         });
         if at.is_some_and(|h| crate::import::head_is_deleted(&repo, &h)) {
@@ -1385,6 +1403,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         *lock_ids.entry(l["id"].as_str().unwrap_or_default()).or_default() += 1;
     }
     let on_lane = gone.values().any(|g| *g == super::gone::Gone::Deleted) && read_state(scope_path)?["lane"]["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main");
+    let mut displaced: Vec<(String, Value)> = Vec::new();
     for (path, l) in &lock {
         if absent.contains(path) {
             if gone.get(path) == Some(&super::gone::Gone::Deleted) {
@@ -1397,6 +1416,14 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         }
         let id = l["id"].as_str().unwrap_or_default();
         let (scope, name) = id.split_once('/').unwrap_or((default_scope, id));
+        // its directory now holds another package (a different name: one put where a deleted package was, or a
+        // package renamed in place): that one is new, and bit.lock's entry stays as it was - not adopted, so neither a
+        // deletion waiting for its release is undone nor another package's code released under this id. A tag of the
+        // new package is refused while the entry is there (make_versions)
+        if discovered.iter().any(|d| d.path == *path && d.path != crate::workspace::files::WORKSPACE_ROOT_DIR && d.package.as_deref().is_some_and(|p| another_package(scope_path, id, l, p))) {
+            displaced.push((path.clone(), l.clone()));
+            continue;
+        }
         // a shared id on a path never versioned takes the one discovery gives it now
         let unversioned = l["version"].as_str().is_none_or(str::is_empty) && l["exported"].as_bool() != Some(true);
         let rediscovered = (lock_ids[id] > 1 && unversioned).then(|| discovered.iter().find(|d| d.path == *path)).flatten();
@@ -1488,11 +1515,20 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
     let entries: Vec<BitMapEntry> = entries.into_values().collect();
     // released deletions' records whose path no package took again
     let released_deletions = read_released_deletions(root).into_iter().filter(|(p, _)| !lock.contains_key(p) && !entries.iter().any(|e| e.root_dir() == p)).collect();
-    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries, released_deletions })
+    Ok(BitMap { schema: String::new(), lane: (!lane.is_null()).then_some(lane), entries, released_deletions, displaced })
 }
 
 /// The files that persist a `BitMap` in manifest mode: `bit.lock` and the local lane state.
 pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Option<&Value>) -> Result<Vec<(PathBuf, String)>> {
+    // the current lane's components (none on main)
+    let lane_components: HashSet<crate::models::ComponentId> = bitmap
+        .lane
+        .as_ref()
+        .and_then(|l| Some(crate::heads::LaneId { scope: l["id"]["scope"].as_str()?.to_string(), name: l["id"]["name"].as_str()?.to_string() }))
+        .and_then(|l| crate::heads::Lane::load(&crate::repo::Repository::open(scope_path).ok()?, &l).ok().flatten())
+        .map(|l| l.components.into_keys().collect())
+        .unwrap_or_default();
+    let lane_has = |id: &crate::models::ComponentId| lane_components.contains(id);
     let discovered = discover(root, ws_config)?;
     let lock = read_lock(root)?;
     let mut paths: Vec<&String> = lock.keys().collect();
@@ -1539,7 +1575,8 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
                     // (a package restored while its version records its deletion: derived on every load on a lane,
                     // as is a deletion; on main it's one added back after its deletion was released - status synced
                     // it with its scope's head, the deletion - and bit.lock keeps it until a tag records it)
-                    if !absent.contains(e.root_dir()) && bitmap.lane.as_ref().is_some_and(|l| l["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main")) {
+                    // (one the lane doesn't have keeps it: `bitx recover`'s, of a deletion released on main)
+                    if !absent.contains(e.root_dir()) && bitmap.lane.as_ref().is_some_and(|l| l["id"]["name"].as_str().is_some_and(|n| !n.is_empty() && n != "main")) && lane_has(&e.id()) {
                         for (dk, dv) in recovered_config().as_object().into_iter().flatten() {
                             if m.get(dk) == Some(dv) {
                                 m.shift_remove(dk);
@@ -1581,6 +1618,14 @@ pub fn persist(root: &Path, scope_path: &Path, bitmap: &BitMap, ws_config: Optio
         }
         components.sort_keys();
     }
+    // an entry whose directory another package holds now (synthesize): kept as it was, over that package's entry
+    // while it's new (discovery finds it again) - not over a versioned one
+    for (p, l) in &bitmap.displaced {
+        if !components.get(p.as_str()).is_some_and(|c| c["version"].as_str().is_some_and(|v| !v.is_empty())) {
+            components.insert(p.clone(), l.clone());
+        }
+    }
+    components.sort_keys();
     // a released deletion's record (its path and id, `deleted`): kept while its directory stays gone and no package
     // took the path - where a recovery puts it back
     let ids: HashSet<String> = bitmap.entries.iter().map(|e| e.id().to_string()).collect();
