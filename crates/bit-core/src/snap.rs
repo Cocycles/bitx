@@ -355,15 +355,40 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
         let Some(model) = ModelComponent::load(repo, &e.id()).ok().flatten() else { continue };
         let Some(at) = model.resolve(e.version()).filter(|h| repo.has(h)) else { continue };
         let head = model.head().or_else(|| model.latest_tag().map(|(_, h)| h));
-        // a recovery behind the head that records the deletion (an older recover left it on the last version before
-        // it): it goes onto that head, where a recovery belongs - else every tag fails, the scope having a newer
-        // version than the one it's on - and stays pending
         // (not one whose release this settle just found: a deletion past it came after the recovery was released)
         let released_now = settled.iter().any(|(id, _)| *id == e.id());
-        if let Some(h) = head.as_ref().filter(|h| !released_now && **h != at && crate::import::deleted_state(repo, h) == Some(true)) {
-            e.value["version"] = model.display_version(h).into();
-            cleared = true;
-            continue;
+        if let Some(h) = head.as_ref().filter(|h| !released_now && **h != at) {
+            // what lies between: the first-parent history from the head back to the version the entry is on - None
+            // when it doesn't reach it (unsure: left as it is)
+            let live_between = live_between(repo, &e.id(), h, &at);
+            match (crate::import::deleted_state(repo, h), live_between) {
+                // a recovery behind the head that records the deletion, nothing live in between (an older recover
+                // left it on the last version before it): onto that head, where a recovery belongs - else every tag
+                // fails, the scope having a newer version than the one it's on - still pending
+                (Some(true), Some(false)) => {
+                    e.value["version"] = model.display_version(h).into();
+                    cleared = true;
+                    continue;
+                }
+                // a live version past the one it's on (the recovery was released since - deleted again after it,
+                // or not), or a live head: it's done. Its marker goes; on a live head past a deletion it's on, the
+                // entry follows it (a recovery put on a deleted head with a stale scope, its release fetched since -
+                // else every tag fails on the newer version)
+                (Some(true), Some(true)) | (Some(false), Some(_)) => {
+                    if crate::import::deleted_state(repo, h) == Some(false) && crate::import::deleted_state(repo, &at) == Some(true) {
+                        e.value["version"] = model.display_version(h).into();
+                    }
+                    if let Some(c) = e.value.get_mut("config").and_then(|c| c.as_object_mut()) {
+                        c.shift_remove("teambit.component/remove");
+                        if c.is_empty() {
+                            e.value.as_object_mut().map(|o| o.shift_remove("config"));
+                        }
+                    }
+                    cleared = true;
+                    continue;
+                }
+                _ => {}
+            }
         }
         if crate::import::deleted_state(repo, &at) != Some(false) {
             continue;
@@ -382,8 +407,64 @@ pub(crate) fn settle_in(root: &std::path::Path, bitmap: &mut crate::workspace::B
     (settled, dropped, cleared)
 }
 
+/// Each pending recovery on main (`removed: false`) behind its head: the Versions of the first-parent history from
+/// the head back to the version it's on that the local scope doesn't have, as `id@hash`.
+fn recovery_history_missing(ws: &Workspace, repo: &Repository) -> Vec<String> {
+    let Ok(bitmap) = ws.bitmap() else { return Vec::new() };
+    if bitmap.lane_id().is_some() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for e in bitmap.entries.iter().filter(|e| !e.is_new() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false)) {
+        let id = e.id();
+        let Some(model) = ModelComponent::load(repo, &id).ok().flatten() else { continue };
+        let (Some(at), Some(head)) = (model.resolve(e.version()), model.head().or_else(|| model.latest_tag().map(|(_, h)| h))) else { continue };
+        let Ok(graph) = crate::heads::VersionGraph::load(repo, &id) else { continue };
+        let mut h = head;
+        for _ in 0..10_000 {
+            if h == at {
+                break;
+            }
+            if !repo.has(&h) {
+                out.push(format!("{id}@{h}"));
+            }
+            match graph.parents_of(&h).ok().and_then(|p| p.into_iter().next()) {
+                Some(p) => h = p,
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// Whether a live version (not a deletion) is in the first-parent history strictly between `head` and `at`: None
+/// when that history doesn't reach `at` (or can't be read).
+fn live_between(repo: &Repository, id: &ComponentId, head: &str, at: &str) -> Option<bool> {
+    let graph = crate::heads::VersionGraph::load(repo, id).ok()?;
+    let mut live = false;
+    let mut h = graph.parents_of(head).ok()?.into_iter().next()?;
+    for _ in 0..10_000 {
+        if h == at {
+            return Some(live);
+        }
+        // (a Version the local scope doesn't have: unsure)
+        live |= !crate::import::deleted_state(repo, &h)?;
+        h = graph.parents_of(&h).ok()?.into_iter().next()?;
+    }
+    None
+}
+
 /// Whether the Version `hash` has the files of the package at `root_dir`: as they are now, or as one of the last
 /// commits touching it had them (changed since its release). Each of the Version's files, by its Source hash.
+/// Whether the package at `root_dir` has exactly the files of the Version `hash` as they are now (none missing,
+/// none changed - by each file's Source hash).
+pub fn files_match_version(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
+    let Some(files) = Version::load(repo, hash).ok().flatten().map(|v| v.files()) else { return false };
+    let source = |raw: Vec<u8>, rel: &str| RawObject::source(crate::workspace::files::contents_for_versioning(root_dir, rel, normalize_eol(raw))).hash;
+    let dir = |rel: &str| if root_dir.is_empty() || root_dir == "." { rel.to_string() } else { format!("{root_dir}/{rel}") };
+    !files.is_empty() && files.iter().all(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash))
+}
+
 pub(crate) fn released_files_match(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
     let Some(files) = Version::load(repo, hash).ok().flatten().map(|v| v.files()) else { return false };
     if files.is_empty() {
@@ -438,10 +519,11 @@ thread_local! {
 }
 
 /// A pull request's snap (`ci pr`, the release pull request's mode): the components in `leave_out` - the branch
-/// doesn't change them since it forked from its base - aren't snapped for their own changes (main's, which its
-/// release takes care of), only as dependents of what the branch changes. `keep_dependency_updates`: the branch
-/// changed the workspace's dependencies (a root manifest or lockfile), so one of them whose only change is its
-/// dependencies is still snapped. Returns the report and the components it left out.
+/// doesn't change them since it forked from its base - aren't snapped for a change of their dependencies or config
+/// alone (main's, which its release takes care of), only as dependents of what the branch changes. One whose files
+/// differ from the version it's on, a new one, a deletion or a recovery is snapped anyway. `keep_dependency_updates`:
+/// the branch changed the workspace's dependencies (a root manifest or lockfile): nothing is left out. Returns the
+/// report and the components it left out.
 pub fn snap_leaving_out(ws: &Workspace, message: &str, leave_out: &std::collections::HashSet<ComponentId>, keep_dependency_updates: bool) -> Result<(SnapReport, Vec<ComponentId>)> {
     LEAVE_OUT.with(|l| *l.borrow_mut() = Some((leave_out.clone(), keep_dependency_updates, Vec::new())));
     let r = make_versions(ws, message, &[], None, None, false);
@@ -519,7 +601,15 @@ pub fn settle_soft_tags_checked(ws: &Workspace, remote: Option<&crate::remote::R
         let opts = || crate::import::ImportOptions { objects_only: true, missing: Some(Default::default()), ..Default::default() };
         // the models without the tag (it may be released since), then the Version objects of the released ones
         let repo = Repository::open(&ws.scope_path)?;
-        let models: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| !local(&repo, id, v).0).map(|(id, _)| id.to_string()).collect();
+        let mut models: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| !local(&repo, id, v).0).map(|(id, _)| id.to_string()).collect();
+        // (and pending recoveries': their scope's head says whether they were released since)
+        if let Some(b) = ws.bitmap().ok().filter(|b| b.lane_id().is_none()) {
+            for e in b.entries.iter().filter(|e| !e.is_new() && !e.id().scope.is_empty() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false)) {
+                if !models.contains(&e.id().to_string()) {
+                    models.push(e.id().to_string());
+                }
+            }
+        }
         if !models.is_empty() {
             if let Err(e) = crate::import::import(ws, remote, &models, &opts()) {
                 answered = false;
@@ -527,7 +617,10 @@ pub fn settle_soft_tags_checked(ws: &Workspace, remote: Option<&crate::remote::R
             }
         }
         let repo = Repository::open(&ws.scope_path)?;
-        let versions: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| local(&repo, id, v) == (true, false)).map(|(id, v)| format!("{id}@{v}")).collect();
+        let mut versions: Vec<String> = soft(ws)?.into_iter().filter(|(id, v)| local(&repo, id, v) == (true, false)).map(|(id, v)| format!("{id}@{v}")).collect();
+        // a pending recovery behind its head: the Versions between them, which say whether it was released since
+        // (the settle doesn't guess from Versions it doesn't have)
+        versions.extend(recovery_history_missing(ws, &repo));
         if !versions.is_empty() {
             if let Err(e) = crate::import::import(ws, remote, &versions, &opts()) {
                 answered = false;
@@ -668,7 +761,9 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
     LEAVE_OUT.with(|l| {
         if let Some((leave, keep_deps, left)) = l.borrow_mut().as_mut() {
             candidates.retain(|c| {
-                let out = leave.contains(&c.id) && !c.pending_delete && !c.recovered && !(*keep_deps && !c.files_modified());
+                // (whenever unsure, snapped: files that differ from the version it's on - main's released head, or
+                // the lane's - are snapped whatever git says, so no lane keeps files that aren't the branch's)
+                let out = leave.contains(&c.id) && !c.pending_delete && !c.recovered && !c.is_new && !c.files_modified() && !*keep_deps;
                 if out {
                     left.push(c.id.clone());
                 }

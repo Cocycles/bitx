@@ -3288,14 +3288,35 @@ fn next_patch(v: &str) -> String {
 /// `b` deleted and the deletion released through the release pull request (pnpm mode or not): the repository, its
 /// mocks, the commit before the deletion and the version the deletion was released as.
 fn released_deletion_of_b(pnpm: bool) -> (Helper, Cloud, GitHubApi, String, String) {
+    released_deletion_of_b_with(pnpm, false)
+}
+
+/// [`released_deletion_of_b`]; `two_files`: b has a second file, released before the deletion.
+fn released_deletion_of_b_with(pnpm: bool, two_files: bool) -> (Helper, Cloud, GitHubApi, String, String) {
     let h = manifest_repo();
     if pnpm {
         pnpm_mode(&h);
     }
     let cloud = Cloud::start();
     let gh = GitHubApi::start();
-    let before_delete = git(&h, &["rev-parse", "HEAD"]);
+    if two_files {
+        h.write("packages/b/util.ts", "export const util = (): number => 7;\n");
+        git(&h, &["add", "-A"]);
+        git(&h, &["commit", "-q", "-m", "feat: b util"]);
+        git(&h, &["push", "-q", "origin", "main"]);
+        release_run(&h, &cloud, &gh, "b util's merge");
+        merge_release_pull_request(&h);
+        fresh_scope(&h);
+        release_run(&h, &cloud, &gh, "b util's release");
+        git(&h, &["reset", "-q", "--hard"]);
+    }
+    // (b's version as released: bit.lock may still have it as a soft tag, which a status settles)
+    fresh_scope(&h);
+    h.bit("import");
+    h.json("status");
     let (_, b_deleted, _, _) = lock_versions(&h, "packages/b");
+    git(&h, &["reset", "-q", "--hard"]);
+    let before_delete = git(&h, &["rev-parse", "HEAD"]);
     git(&h, &["rm", "-rq", "packages/b"]);
     if pnpm {
         h.bit("install");
@@ -3338,6 +3359,19 @@ fn a_recovery_after_a_released_deletion_is_released_from_the_deleted_head(how: R
     h.bit("install");
     if how == Recovery::FilesFirst {
         git(&h, &["checkout", &before_delete, "--", "packages/b"]);
+    }
+    if how == Recovery::Plain {
+        // `--path` outside the workspace, through `..`, into a component's directory or a non-empty one: refused,
+        // nothing written
+        h.write("other/keep.txt", "x\n");
+        let lock = h.read("bit.lock");
+        for bad in ["/private/tmp/elsewhere", "../elsewhere", "packages/a", "packages/a/sub", "other", "*"] {
+            let r = if bad == "*" { h.run(&format!("recover {R}/* --path packages/b")) } else { h.run(&format!("recover {R}/b --path {bad}")) };
+            assert!(!r.ok, "--path {bad} is refused:\n{}", r.out);
+            assert_eq!(h.read("bit.lock"), lock, "nothing written for --path {bad}");
+        }
+        assert!(!h.ws.join("packages/b").exists());
+        fs::remove_dir_all(h.ws.join("other")).unwrap();
     }
     // (plain: the scope records no directory - `--path` puts it back where it was, the default directory otherwise)
     let r = match how {
@@ -3395,6 +3429,17 @@ fn a_recovery_after_a_released_deletion_is_released_from_the_deleted_head(how: R
     fresh_scope(&h);
     let out = release_run(&h, &cloud, &gh, "a rerun");
     assert!(!out.contains("tagged"), "{out}");
+    // the branch as it was (bit.lock: the recovery pending on the deleted head) after the recovery's release: its
+    // recovery is done - onto the released version, the marker gone
+    git(&h, &["checkout", "-q", "fix/cart"]);
+    fresh_scope(&h);
+    h.bit("import");
+    h.json("status");
+    let b = lock_entry(&h.read("bit.lock"), "packages/b");
+    assert_eq!(b["version"].as_str(), Some(promised.as_str()), "the released recovery's version: {b}");
+    assert!(b["config"]["teambit.component/remove"].is_null(), "{b}");
+    git(&h, &["reset", "-q", "--hard"]);
+    git(&h, &["checkout", "-q", "main"]);
 
     // deleted again: released once, as the version after the recovery's
     let again = next_patch(&promised);
@@ -3417,6 +3462,22 @@ fn a_recovery_after_a_released_deletion_is_released_from_the_deleted_head(how: R
     fresh_scope(&h);
     let out = release_run(&h, &cloud, &gh, "the rerun of the second deletion's release");
     assert!(!out.contains("tagged"), "{out}");
+    // a stale branch still recovering b (from before the recovery's release): its recovery was released, and b
+    // deleted again since - it isn't moved onto the new deletion and recovered again
+    git(&h, &["checkout", "-q", "fix/cart"]);
+    fresh_scope(&h);
+    h.bit("import");
+    h.json("status");
+    let b = lock_entry(&h.read("bit.lock"), "packages/b");
+    assert_ne!(b["version"].as_str(), Some(again.as_str()), "not onto the second deletion: {b}");
+    assert!(b["config"]["teambit.component/remove"].is_null(), "the released recovery is done: {b}");
+    git(&h, &["reset", "-q", "--hard"]);
+    fresh_scope(&h);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "Bring b back");
+    let body = gh.comments().last().map(|c| c["body"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+    assert!(!body.contains(&format!("the branch recovers {R}/b")) && !body.contains("♻️ 1 recovered"), "{body}\n{out}");
+    git(&h, &["reset", "-q", "--hard"]);
+    git(&h, &["checkout", "-q", "main"]);
     if pnpm {
         git(&h, &["reset", "-q", "--hard"]);
         h.bit("install --frozen");
@@ -3448,11 +3509,16 @@ fn a_recovery_of_files_checked_out_in_pnpm_mode_is_released_from_the_deleted_hea
 /// the deleted head - and the release tags the version after the deletion's. `checkout head` finds it too.
 #[test]
 fn a_recovery_left_behind_its_deleted_head_never_stops_main() {
-    let (h, cloud, gh, before_delete, b_deleted) = released_deletion_of_b(false);
+    let (h, cloud, gh, before_delete, b_deleted) = released_deletion_of_b_with(false, true);
     git(&h, &["checkout", &before_delete, "--", "packages/b"]);
     let entry = lock_entry(&git(&h, &["show", &format!("{before_delete}:bit.lock")]), "packages/b");
     let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
     let mut e = entry.clone();
+    // (on the last version before the deletion, as an older recover left it: a soft tag of it already released)
+    if let Some(next) = entry["nextVersion"]["version"].as_str() {
+        e["version"] = next.into();
+        e.as_object_mut().unwrap().shift_remove("nextVersion");
+    }
     e["config"] = json!({ "teambit.component/remove": { "removed": false } });
     lock["components"]["packages/b"] = e;
     h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
@@ -3461,7 +3527,10 @@ fn a_recovery_left_behind_its_deleted_head_never_stops_main() {
     assert!(r.ok && !r.out.contains("no workspace component matches"), "{}", r.out);
     let b = lock_entry(&h.read("bit.lock"), "packages/b");
     assert_eq!((b["version"].as_str(), &b["config"]["teambit.component/remove"]["removed"]), (Some(b_deleted.as_str()), &json!(false)), "{b}");
-    assert!(h.ws.join("packages/b/index.ts").is_file());
+    // every file of b's last version before the deletion is still there
+    for f in ["packages/b/index.ts", "packages/b/util.ts", "packages/b/package.json"] {
+        assert!(h.ws.join(f).is_file(), "{f} kept:\n{}", r.out);
+    }
     // main gets the entry as the older bitx left it
     git(&h, &["checkout", "-q", "--", "bit.lock"]);
     h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
@@ -3485,9 +3554,10 @@ fn a_recovery_left_behind_its_deleted_head_never_stops_main() {
 }
 
 /// The release pull request's mode, a pull request behind main: forked before main's release pull request merged
-/// (its bit.lock names the versions before that release), then with main merged in while main has changes not
-/// released yet. Its lane gets only what the branch changes since it forked - never main's components, released or
-/// not - and its report lists only those.
+/// (its bit.lock names the versions before that release), its lane gets only what the branch changes since it forked
+/// - not main's released components - and its report lists only those. With main merged in while main has changes
+/// not released yet, those components' files aren't main's released versions: snapped, so the lane builds what the
+/// branch has. And a change the branch reverts is snapped again: the lane never keeps files the branch doesn't have.
 fn a_pull_request_behind_main_snaps_only_its_own_changes(pnpm: bool) {
     let h = manifest_repo();
     if pnpm {
@@ -3533,10 +3603,58 @@ fn a_pull_request_behind_main_snaps_only_its_own_changes(pnpm: bool) {
     git(&h, &["merge", "-q", "--no-edit", "origin/main"]);
     fresh_scope(&h);
     let out = release_mode_pr_run(&h, &cloud, &gh, "b2");
-    assert!(!out.contains(&format!("◆ {R}/a")), "a's change is main's, not released yet: not snapped\n{out}");
-    let body = comment(&gh);
-    assert!(!body.contains(&format!("| `{R}/a` |")), "{body}");
+    assert!(out.contains(&format!("◆ {R}/a")), "a's files aren't its released version's: snapped, whatever git says\n{out}");
     git(&h, &["reset", "-q", "--hard"]);
+
+    // the branch reverts its change to b: b's snap on the lane is the change - b is snapped again, as the branch has it
+    git(&h, &["checkout", "origin/main", "--", "packages/b/index.ts"]);
+    git(&h, &["commit", "-q", "-am", "revert: b2"]);
+    fresh_scope(&h);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "b2");
+    assert!(out.contains(&format!("◆ {R}/b")), "the lane's b isn't the branch's any more: snapped\n{out}");
+    git(&h, &["reset", "-q", "--hard"]);
+}
+
+/// The release pull request's mode: a branch whose only change to a component is a file moved out of it, or a file
+/// with a name git quotes (non-ASCII): the component is changed by the branch, and snapped.
+fn a_branch_changing_a_component_by_a_move_or_an_odd_name_snaps_it(kind: &str) {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let util: String = (0..30).map(|i| format!("export const v{i} = {i} * 2 + 1; // a long enough line to keep similarity\n")).collect();
+    h.write("packages/a/util.ts", &util);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "feat: util"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "util's merge");
+    merge_release_pull_request(&h);
+    fresh_scope(&h);
+    release_run(&h, &cloud, &gh, "util's release");
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    match kind {
+        "move" => {
+            git(&h, &["mv", "packages/a/util.ts", "packages/b/util.ts"]);
+        }
+        _ => {
+            h.write("packages/a/caf\u{e9}.ts", "export const c = 1;\n");
+            h.write("packages/b/index.ts", "import { add } from 'a';\nexport const b = (): number => add(1, 3);\n");
+        }
+    }
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "change"]);
+    fresh_scope(&h);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "change");
+    assert!(out.contains(&format!("◆ {R}/a")), "a changed on the branch: snapped\n{out}");
+}
+
+#[test]
+fn a_file_moved_out_of_a_component_snaps_it_in_release_pr_mode() {
+    a_branch_changing_a_component_by_a_move_or_an_odd_name_snaps_it("move");
+}
+
+#[test]
+fn a_file_with_a_non_ascii_name_snaps_its_component_in_release_pr_mode() {
+    a_branch_changing_a_component_by_a_move_or_an_odd_name_snaps_it("non-ascii");
 }
 
 #[test]

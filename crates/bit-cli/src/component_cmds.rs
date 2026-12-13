@@ -472,6 +472,13 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
 
 pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Result<()> {
     let st = Style::detect();
+    // `--path`: one component, into a directory of the workspace that's free - checked before anything is written
+    if let Some(p) = &path {
+        if pattern.contains(['*', '?', '{', '[']) {
+            anyhow::bail!("--path takes one component: \"{pattern}\" is a pattern - recover them one by one");
+        }
+        bit_core::remove::check_recover_path(&workspace()?, p)?;
+    }
     let r = bit_core::remove::recover_with(&workspace()?, Some(&bit_core::remote::Remote::new()), pattern)?;
     if !r.restored.is_empty() {
         println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&r.restored))), st.dim("files written back from the local scope"));
@@ -481,9 +488,6 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
     }
     if !r.not_deleted.is_empty() {
         println!(" {} {}", st.dim("·"), st.dim(&format!("{} wasn't deleted", which(&r.not_deleted))));
-    }
-    if path.is_some() && r.to_import.len() > 1 {
-        anyhow::bail!("--path takes one component, and {} match: recover them one by one", r.to_import.join(", "));
     }
     if !r.to_import.is_empty() {
         let ws = workspace()?;
@@ -496,7 +500,8 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
                 Some(v) => format!("{id}@{v}"),
                 None => id.clone(),
             };
-            crate::remote_cmds::import_with(vec![at], path.clone(), false, true, false, true, true)?;
+            // (with --path, nothing in the workspace is written over: the directory was checked free)
+            crate::remote_cmds::import_with(vec![at], path.clone(), false, true, false, true, path.is_none())?;
             let ws = workspace()?;
             let dir = ws.bitmap()?.entries.iter().find(|e| e.id() == bit_core::models::ComponentId::parse_scoped(id).0).map(|e| e.root_dir().to_string());
             if let Some(dir) = dir {
@@ -519,7 +524,7 @@ pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Resul
         for (id, dir, missing) in &written {
             println!("   {} {}", st.dim(&format!("{id} restored in")), dir);
             if !missing.is_empty() {
-                println!("   {} {}", st.yellow("!"), st.dim(&format!("its package.json is made from what its version records: {} not recorded there - check them", missing.join(", "))));
+                println!("   {} {}", st.yellow("!"), st.dim(&format!("its package.json is made from what its version records - check: {}", missing.join("; "))));
             }
         }
         if !skip_install {

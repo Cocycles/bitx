@@ -550,10 +550,35 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
     for (k, val) in recorded.iter().filter(|(k, _)| k.as_str() != "name") {
         pj.insert(k.clone(), val.clone());
     }
+    let mut notes = Vec::new();
+    // (a source file is no package's `main`: the recorded one, else said)
     if !pj.contains_key("main") {
-        if let Some(m) = v.main_file() {
-            pj.insert("main".into(), m.into());
+        match v.main_file() {
+            Some(m) if !is_source_file(m) => {
+                pj.insert("main".into(), m.into());
+            }
+            Some(m) => notes.push(format!("\"main\" (none recorded; its main file is the source {m})")),
+            None => notes.push("\"main\" (none recorded)".into()),
         }
+    }
+    // paths a tag recorded in the env's layout: the package's own build (a tsconfig `outDir`) had them elsewhere
+    let path_fields = ["main", "module", "types", "typings", "exports", "imports", "bin", "browser", "files"];
+    let in_dist = |v: &Value| -> bool {
+        fn any(v: &Value, f: &dyn Fn(&str) -> bool) -> bool {
+            match v {
+                Value::String(s) => f(s),
+                Value::Array(a) => a.iter().any(|x| any(x, f)),
+                Value::Object(m) => m.values().any(|x| any(x, f)),
+                _ => false,
+            }
+        }
+        any(v, &|s| s.trim_start_matches("./").starts_with("dist/"))
+    };
+    let out_dir = std::fs::read_to_string(ws.root.join(dir).join("tsconfig.json")).ok().and_then(|t| crate::workspace::jsonc::parse(&t).ok()).is_some_and(|t| t["compilerOptions"]["outDir"].is_string());
+    let recorded_dist: Vec<&str> = path_fields.iter().copied().filter(|f| recorded.get(*f).is_some_and(in_dist)).collect();
+    if out_dir || !recorded_dist.is_empty() {
+        let which = if recorded_dist.is_empty() { "its path fields".to_string() } else { recorded_dist.join(", ") };
+        notes.push(format!("{which} as the env's build layout records them (dist/...) - its own build (tsconfig outDir) may put them elsewhere"));
     }
     let mut resolved_only = Vec::new();
     // the ranges its package.json declared: the dependency policy the Version records (`source: config`)
@@ -592,10 +617,38 @@ pub fn write_package_json_from_scope(ws: &Workspace, id: &str, dir: &str) -> Res
     std::fs::create_dir_all(path.parent().expect("dir"))?;
     std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(pj))? + "\n")?;
     let mut missing = vec!["scripts and other fields a tag doesn't carry".to_string()];
+    missing.extend(notes);
     if !resolved_only.is_empty() {
         missing.push(format!("the version ranges of {} (their resolved versions written)", resolved_only.join(", ")));
     }
     Ok(missing)
+}
+
+/// A source file (TypeScript, JSX): not what a package.json's `main` names.
+fn is_source_file(f: &str) -> bool {
+    [".ts", ".tsx", ".mts", ".cts", ".jsx"].iter().any(|x| f.ends_with(x)) && !f.ends_with(".d.ts")
+}
+
+/// `recover --path <dir>`: a relative directory inside the workspace (no `..`), empty or missing, that no tracked
+/// component is in, or contains.
+pub fn check_recover_path(ws: &Workspace, dir: &str) -> Result<()> {
+    let p = std::path::Path::new(dir);
+    if p.is_absolute() || dir.starts_with('/') || dir.starts_with('\\') || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        bail!("--path \"{dir}\" must be a directory inside the workspace, relative to its root (no \"..\")");
+    }
+    let rel = p.components().filter_map(|c| match c { std::path::Component::Normal(n) => n.to_str(), _ => None }).collect::<Vec<_>>().join("/");
+    if rel.is_empty() {
+        bail!("--path \"{dir}\" is the workspace's root: name a directory for the component");
+    }
+    let abs = ws.root.join(&rel);
+    if abs.exists() && !(abs.is_dir() && std::fs::read_dir(&abs).is_ok_and(|mut e| e.next().is_none())) {
+        bail!("--path \"{rel}\" isn't empty: recover writes the component into an empty or new directory");
+    }
+    let inside = |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+    if let Some(e) = ws.bitmap()?.entries.iter().find(|e| { let d = e.root_dir(); d == "." || d.is_empty() || inside(&rel, d) || inside(d, &rel) }) {
+        bail!("--path \"{rel}\" is in the directory of {} ({}): pick a directory no component uses", e.id(), e.root_dir());
+    }
+    Ok(())
 }
 
 /// The last version before a component's deletion on main: its head when that isn't a deletion, else the newest

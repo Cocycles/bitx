@@ -260,14 +260,22 @@ impl BranchScope {
     /// are as they were at `base` is unchanged. None when git can't tell.
     fn read(ws: &Workspace, base: &str) -> Option<BranchScope> {
         let git = |args: &[&str]| Command::new("git").arg("-C").arg(&ws.root).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
-        let paths: Vec<String> = git(&["diff", "--name-only", "--relative", base, "HEAD", "--"])?.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        // every path the branch changed, from the repository's root (a lockfile above a workspace in a subdirectory
+        // counts too): NUL-separated, never quoted, and a move is its two paths (a file moved out of a component
+        // changes it)
+        let prefix = git(&["rev-parse", "--show-prefix"])?.trim().to_string();
+        let changed = git(&["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"])?;
+        let repo_paths: Vec<&str> = changed.split('\0').filter(|p| !p.is_empty()).collect();
+        // (the ones in the workspace, relative to it)
+        let paths: Vec<String> = repo_paths.iter().filter_map(|p| p.strip_prefix(prefix.as_str())).map(String::from).collect();
         let lock_at = |rev: &str| bit_core::workspace::manifest::parse_lock_components(&git(&["show", &format!("{rev}:./{}", bit_core::workspace::manifest::LOCK)]).unwrap_or_default());
         let (before, now) = (lock_at(base), lock_at("HEAD"));
         let bitmap = ws.bitmap().ok()?;
         let dirs: Vec<String> = bitmap.entries.iter().map(|e| e.root_dir().to_string()).filter(|d| !d.is_empty() && d != ".").collect();
         let under = |p: &str, d: &str| p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
-        const DEPENDENCY_FILES: &[&str] = &["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", ".npmrc", "workspace.jsonc", "Cargo.toml", "Cargo.lock"];
-        let dependencies_changed = paths.iter().filter(|p| !dirs.iter().any(|d| under(p, d))).any(|p| DEPENDENCY_FILES.contains(&p.rsplit('/').next().unwrap_or(p)));
+        const DEPENDENCY_FILES: &[&str] = &["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb", ".npmrc", ".yarnrc.yml", "workspace.jsonc", "Cargo.toml", "Cargo.lock"];
+        let in_a_component = |p: &str| p.strip_prefix(prefix.as_str()).is_some_and(|w| dirs.iter().any(|d| under(w, d)));
+        let dependencies_changed = repo_paths.iter().filter(|p| !in_a_component(p)).any(|p| DEPENDENCY_FILES.contains(&p.rsplit('/').next().unwrap_or(p)));
         let unchanged = bitmap
             .entries
             .iter()
@@ -1580,8 +1588,17 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
         match report {
             Some(r) => {
                 let mut preview = MergePreview::read(&w, r, base_commit.as_deref(), opts.pull_title.as_deref(), release_pr);
+                // (one whose files are main's released head's: main's change, released - else it's snapped, and listed)
                 if let Some(sc) = sum.branch_scope.as_ref().filter(|sc| !sc.dependencies_changed) {
-                    preview.changed.retain(|id| !sc.unchanged.iter().any(|u| u.to_string() == *id));
+                    let repo = bit_core::repo::Repository::open(&w.scope_path).ok();
+                    let bitmap = w.bitmap().ok();
+                    let at_released = |id: &bit_core::models::ComponentId| -> bool {
+                        let (Some(repo), Some(bitmap)) = (repo.as_ref(), bitmap.as_ref()) else { return false };
+                        let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { return false };
+                        let Some(head) = bit_core::models::ModelComponent::load(repo, id).ok().flatten().and_then(|m| m.head().or_else(|| m.latest_tag().map(|(_, h)| h))) else { return false };
+                        bit_core::import::deleted_state(repo, &head) == Some(false) && bit_core::snap::files_match_version(&w.root, e.root_dir(), repo, &head)
+                    };
+                    preview.changed.retain(|id| !sc.unchanged.iter().any(|u| u.to_string() == *id && at_released(u)));
                 }
                 sum.merge_preview = Some(preview);
             }
