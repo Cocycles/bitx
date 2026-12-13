@@ -498,7 +498,7 @@ fn fails_without_login(wait: bool, no_login: bool, sum: &Summary) -> bool {
 }
 
 /// Why `--wait` fails without a bit.cloud login.
-pub(super) const NO_LOGIN_FOR_WAIT: &str = "--wait needs a bit.cloud login to read the Ripple CI build, and there's none: set the BIT_CLOUD_TOKEN environment variable (a bit.cloud access token; BIT_CONFIG_USER_TOKEN works too) in the CI job, or run `bitx login`. Without --wait the run doesn't check the build";
+pub(super) const NO_LOGIN_FOR_WAIT: &str = "--wait needs a bit.cloud login to read the Ripple CI build, and there's none: set the BIT_CLOUD_TOKEN environment variable (a bit.cloud access token; BIT_CONFIG_USER_TOKEN works too) in the CI job, or run `bitx login`. Without --wait the run doesn't fail for want of a login";
 
 /// The failed components of the build and the simulation, for the run's error.
 fn failed_list(sum: &Summary) -> String {

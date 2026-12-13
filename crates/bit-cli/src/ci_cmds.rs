@@ -72,6 +72,10 @@ fn ws() -> Result<Workspace> {
         let _ = std::fs::create_dir_all(&d);
         let _ = std::fs::write(d.join("workspace.jsonc"), r#"{ "teambit.workspace/workspace": { "name": "test", "defaultScope": "acme.shop" } }"#);
         let _ = std::fs::write(d.join(".bitmap"), "{}");
+        // its local scope made here, once: `Workspace::find` creates a missing one, and tests running in parallel
+        // racing to - one seeing the scope's directory before its objects were in it - read no scope (a report's tag
+        // preview then fell back to its plain bumps)
+        let _ = Workspace::find(&d);
         d
     });
     Workspace::find(dir)
