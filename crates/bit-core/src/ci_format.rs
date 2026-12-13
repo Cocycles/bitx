@@ -1214,7 +1214,9 @@ fn map_paths(text: &str, paths: &PathMap, root: Option<&str>) -> String {
     text.split(' ')
         .map(|w| {
             let (lead, rest) = w.split_at(w.find('/').unwrap_or(w.len()));
-            if !rest.starts_with('/') || rest.len() < 2 {
+            // (a path's own word, maybe quoted or in parentheses - not a component id, `acme.shop/button`, nor the
+            // end of a relative path: as map_word)
+            if !rest.starts_with('/') || rest.len() < 2 || lead.chars().any(char::is_alphanumeric) {
                 return w.to_string();
             }
             let end = rest.find(['(', ':', '\'', '"', ',']).unwrap_or(rest.len());
@@ -1488,6 +1490,14 @@ mod tests {
         assert_eq!(map_paths("failed (from ./node_modules/x/index.js):", &m, None), "failed (from ./node_modules/x/index.js):");
         assert_eq!(map_text("moduleName: ../../cache/capsules/abc/ui.button/a.mdx", &m), "moduleName: components/button/a.mdx");
         assert_eq!(map_text("see ./src/a.ts", &m), "see ./src/a.ts");
+    }
+
+    #[test]
+    fn a_component_id_is_not_read_as_a_path() {
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/oven"), "packages/oven");
+        let text = "not compiled: its dependency cocycles.slice/oven failed to compile, so there are no declarations to type-check it with";
+        assert_eq!(map_paths(text, &m, None), text);
+        assert_eq!(map_paths("see bitdev.node/node-env@6.0.29 (/cache/capsules/abc/oven/x.ts:3:1)", &m, None), "see bitdev.node/node-env@6.0.29 (packages/oven/x.ts:3:1)");
     }
 
     #[test]

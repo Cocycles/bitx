@@ -496,6 +496,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     // graphs, declared/missing packages, saved resolutions, runtime pin, flags) → no planning at all
     crate::progress::phase("checking components' dependencies", 0);
     let status_report = crate::status::status_for_install(ws)?;
+    // components whose versions couldn't be fetched (pending import) are planned from their files, as new ones: what
+    // their recorded versions add - their envs' policy packages - is kept from bit.lock (`write_lock_if_changed`)
+    set_pending_env_packages(ws, &status_report);
     let nm_dir = ws.root.join("node_modules");
     if let Some(path) = std::env::var_os("BITX_LEGACY_MANIFESTS") {
         let integrity = lock_integrity(ws);
@@ -4175,6 +4178,74 @@ pub fn add_to_policy(ws: &Workspace, specs: &[String], peer: bool, prefix: &str)
     Ok(added)
 }
 
+/// The package names the envs of this install's pending-import components (their versions couldn't be fetched) bring
+/// - their policy's dependencies, dev dependencies and peers, and a component env's own package - when there are such
+/// components. Their recorded versions aren't there to say which of those they use, so bit.lock's entries for them
+/// stay ([`keep_pending_env_entries`]); everything else - an upgrade, a removed dependency - is written as planned.
+static PENDING_ENV_PACKAGES: std::sync::Mutex<Option<BTreeSet<String>>> = std::sync::Mutex::new(None);
+
+fn set_pending_env_packages(ws: &Workspace, status: &crate::status::StatusReport) {
+    // (no env configured: Bit's default, which the version recorded - as the install's own fallback)
+    let envs: BTreeSet<String> = status.components.iter().filter(|st| st.import_pending).map(|st| st.issues.env.clone().unwrap_or_else(|| "teambit.harmony/node".to_string())).collect();
+    let mut names = BTreeSet::new();
+    if !envs.is_empty() {
+        let integrity = lock_integrity(ws);
+        let nm = ws.root.join("node_modules");
+        for env in &envs {
+            let (id, ver) = match env.rsplit_once('@').filter(|(i, v)| !i.is_empty() && !v.contains('/')) {
+                Some((i, v)) => (i.to_string(), v.to_string()),
+                None => (env.clone(), String::new()),
+            };
+            if crate::env_policy::core_env_policy(&id).is_none() {
+                names.insert(component_package_name(&ComponentId::parse_scoped(&id).0));
+            }
+            if let Some(p) = env_peer_policy(ws, &nm, &id, &ver, &integrity) {
+                for k in ["dependencies", "devDependencies", "peerDependencies"] {
+                    names.extend(p[k].as_object().into_iter().flatten().map(|(n, _)| n.clone()));
+                }
+                names.extend(p["peers"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str().map(String::from)));
+            }
+        }
+    }
+    *PENDING_ENV_PACKAGES.lock().unwrap_or_else(|e| e.into_inner()) = (!envs.is_empty()).then_some(names);
+}
+
+/// `new` (a packages section) with `old`'s roots named in `names` that it left out put back, each with the resolved
+/// entries it reaches in `old` (and their integrities): what the pending components' envs had. A root `new` has (an
+/// upgrade) and anything not named stay as planned.
+fn keep_pending_env_entries(old: &Value, mut new: Value, names: &BTreeSet<String>) -> Value {
+    let kept: Vec<(String, Value)> = old["roots"].as_object().into_iter().flatten().filter(|(n, _)| names.contains(n.as_str()) && new["roots"].get(n.as_str()).is_none()).map(|(n, v)| (n.clone(), v.clone())).collect();
+    if kept.is_empty() {
+        return new;
+    }
+    let mut queue: Vec<String> = kept.iter().filter_map(|(_, v)| v.as_str().map(String::from)).collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = queue.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(entry) = old["resolved"].get(&id) else { continue };
+        if new["resolved"].get(&id).is_none() {
+            if let Some(o) = new["resolved"].as_object_mut() {
+                o.insert(id.clone(), entry.clone());
+            } else {
+                new["resolved"] = json!({ id.clone(): entry.clone() });
+            }
+            if let Some(i) = old["integrity"].get(&id) {
+                if let Some(o) = new["integrity"].as_object_mut() {
+                    o.insert(id.clone(), i.clone());
+                }
+            }
+        }
+        queue.extend(entry["deps"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)));
+    }
+    crate::progress::log(&format!("install: bit.lock keeps {} package(s) of the envs of components whose versions couldn't be fetched: {}", kept.len(), kept.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
+    if let Some(o) = new["roots"].as_object_mut() {
+        o.extend(kept);
+    }
+    new
+}
+
 /// bit.lock's packages, written when they differ from what's there (or it's missing, or an older version):
 /// an install that changes nothing leaves it alone. Returns whether it was written.
 /// A packages section's non-empty sections (what a lock records).
@@ -4184,6 +4255,10 @@ fn lock_sections(v: &Value) -> BTreeMap<String, Value> {
 
 fn write_lock_if_changed(root: &Path, packages: Value) -> Result<bool> {
     let lock = crate::workspace::manifest::read_lock_value(root)?;
+    let packages = match PENDING_ENV_PACKAGES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(names) => keep_pending_env_entries(&lock["packages"], packages, names),
+        None => packages,
+    };
     if lock["lockfileVersion"].as_u64() == Some(2) && lock_sections(&lock["packages"]) == lock_sections(&packages) {
         return Ok(false);
     }
@@ -7068,6 +7143,16 @@ fn fill_placeholders(v: &Value, main: &str, name: &str, scope: &str, owner: &str
 #[cfg(test)]
 mod tests {
     /// npm's `os` / `cpu` / `libc` fields against a platform (`BITX_PLATFORM`'s, or this machine's).
+    #[test]
+    fn a_pending_components_env_packages_stay_and_the_rest_is_as_planned() {
+        let old = json!({ "roots": { "heat": "heat@1.0.0", "smoke": "smoke@1.0.0", "@types/node": "@types/node@22.10.5" }, "resolved": { "heat@1.0.0": {}, "smoke@1.0.0": {}, "@types/node@22.10.5": { "deps": ["undici-types@6.20.0"] }, "undici-types@6.20.0": { "deps": [] } }, "integrity": {} });
+        let planned = json!({ "roots": { "heat": "heat@1.1.0" }, "resolved": { "heat@1.1.0": {} }, "integrity": {} });
+        let names: BTreeSet<String> = ["@types/node", "@types/jest"].into_iter().map(String::from).collect();
+        let out = keep_pending_env_entries(&old, planned, &names);
+        assert_eq!(out["roots"], json!({ "heat": "heat@1.1.0", "@types/node": "@types/node@22.10.5" }));
+        assert!(out["resolved"].get("undici-types@6.20.0").is_some() && out["resolved"].get("smoke@1.0.0").is_none() && out["resolved"].get("heat@1.0.0").is_none());
+    }
+
     #[test]
     fn a_package_matches_its_platforms_only() {
         use serde_json::json;
