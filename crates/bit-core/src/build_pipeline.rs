@@ -1454,7 +1454,7 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences", "importsTsExtensions", "versionAtLeast", "entryIsTsSource", "allowTsExtensionSources"];
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences"];
         let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\n");
         for n in names {
             out.push_str(&host_function(n));
@@ -1541,10 +1541,10 @@ console.log(JSON.stringify([
     }
 
     /// A diagnostic the compiler reported but put on no component's results (its file matched no capsule path, as on
-    /// Windows) still fails the task: on its capsule's component when that has results, a seeder without results gets
-    /// one, and one whose file is in no capsule goes to the task's first component, saying so. One in another env's
-    /// component's capsule, or in a package outside every capsule, stays out (as legacy); one already on a row isn't
-    /// added again.
+    /// Windows) still fails the task when its file is in the capsule of one of the task's components: on that
+    /// component when it has results, a seeder without results gets one; one naming no file goes to the task's first
+    /// component, saying so. One in another env's component's capsule, or in a file outside every capsule, is printed
+    /// and fails nothing, as typescript-compiler 5 does; one already on a row isn't added again.
     #[test]
     fn a_reported_diagnostic_the_compiler_dropped_is_never_lost() {
         let body = format!(
@@ -1558,21 +1558,32 @@ const extraOwn = d('c:/users/runneradmin/appdata/local/bitx/capsules/k/lib-extra
 const appOwn = d('C:/Users/runneradmin/AppData/Local/bitx/capsules/k/app/index.ts');
 const pkg = d('C:/Users/runneradmin/AppData/Local/bitx/capsules/k/node_modules/@ci/wrapper/index.d.ts');
 const outside = d('D:/a/elsewhere/index.ts');
+const general = {{ text: 'error TS6053: File not found.\r\n' }};
+const printed = [];
+const opts = {{ ...win, print: (t) => printed.push(t.startsWith('✖ ') && t.endsWith('.\n') ? fileOfDiagnostic(t.slice(2)) : t) }};
 const errs = (r) => r.componentsResults.map((row) => [bare(row.component.id), row.errors.length, row.errors.map((e) => e.startsWith('bitx:') ? 'unmatched' : 'own')]);
-const one = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [own, extraOwn, appOwn, pkg, outside], win);
-const two = placeReportedDiagnostics({{ componentsResults: [] }}, network, [outside], win);
-const three = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [own.text] }}] }}, network, [own, own], win);
-const four = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [], win);
-console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four)]));
+const one = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [own, extraOwn, appOwn, pkg, outside, general], opts);
+const two = placeReportedDiagnostics({{ componentsResults: [] }}, network, [outside], opts);
+const three = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [own.text] }}] }}, network, [own, own], opts);
+const four = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [], opts);
+const five = placeReportedDiagnostics({{ componentsResults: [] }}, network, [general], opts);
+console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four), errs(five), printed]));
 "#
         );
         let Some(out) = run_host_script("placed", &body) else { return };
         let v: Value = serde_json::from_str(&out).unwrap();
         let expected = json!([
             [["s/lib", 2, ["own", "unmatched"]], ["s/lib-extra", 1, ["own"]]],
-            [["s/lib", 1, ["unmatched"]]],
+            [],
             [["s/lib", 1, ["own"]]],
-            [["s/lib", 0, []]]
+            [["s/lib", 0, []]],
+            [["s/lib", 1, ["unmatched"]]],
+            [
+                "C:/Users/runneradmin/AppData/Local/bitx/capsules/k/app/index.ts",
+                "C:/Users/runneradmin/AppData/Local/bitx/capsules/k/node_modules/@ci/wrapper/index.d.ts",
+                "D:/a/elsewhere/index.ts",
+                "D:/a/elsewhere/index.ts"
+            ]
         ]);
         assert_eq!(v, expected);
     }
@@ -1695,63 +1706,6 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         let _ = std::fs::remove_dir_all(&root);
         let Some(out) = out else { return };
         assert_eq!(out, r#"[["app/tsconfig.json"],["ts-lib","esm-lib/tsconfig.esm.json"],{"composite":true}]"#);
-    }
-
-    /// A TypeScript compile whose program reads a dependency's TypeScript source importing by `.ts` paths (a package
-    /// for Node's type stripping, not referenced as a project) gets `rewriteRelativeImportExtensions` - from
-    /// TypeScript 5.7, and only where the tsconfig sets neither it nor `allowImportingTsExtensions`; a dependency
-    /// importing by `.js` paths, a referenced one, one TypeScript resolves to declarations (shipped or compiled), or an
-    /// older TypeScript leave the tsconfig as it is.
-    #[test]
-    fn a_dependency_importing_by_ts_paths_gets_the_dependent_rewrite_relative_import_extensions() {
-        let root = std::env::temp_dir().join(format!("bitx-tsext-{}", uuid::Uuid::new_v4().simple()));
-        let write = |rel: &str, body: &str| {
-            let p = root.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, body).unwrap();
-        };
-        write("dough/src/index.ts", "export type { Dough } from \"./dough.ts\";\nexport { knead } from './knead.ts';\n");
-        write("dough/package.json", r#"{"name":"@s/dough","main":"src/index.ts","exports":"./src/index.ts"}"#);
-        // the same source, but the package resolves to declarations it ships: its source isn't in the program
-        write("typed/src/index.ts", "export { knead } from './knead.ts';\n");
-        write("typed/package.json", r#"{"name":"@s/typed","main":"dist/index.js","exports":{".":{"types":"./dist/index.d.ts","default":"./dist/index.js"}}}"#);
-        write("typed/dist/index.d.ts", "export declare const knead: number;\n");
-        // a compiled entry with its declarations beside it
-        write("built/src/index.ts", "export { knead } from './knead.ts';\n");
-        write("built/package.json", r#"{"name":"@s/built","main":"dist/index.js"}"#);
-        write("built/dist/index.d.ts", "export declare const knead: number;\n");
-        write("money/src/index.ts", "export { add } from './add.js';\n");
-        write("money/package.json", r#"{"name":"@s/money","types":"src/index.ts","main":"src/index.ts"}"#);
-        write("money/dist/index.ts", "export { add } from './add.ts';\n");
-        write("money/types/x.d.ts", "import './y.ts';\n");
-        write("oven/src/index.ts", "import { knead } from '@s/dough';\n");
-        for app in ["menu", "set", "old", "refd", "plain", "decl"] {
-            write(&format!("{app}/src/index.ts", ), "export const a = 1;\n");
-        }
-        let tsconfig = |extra: serde_json::Value| serde_json::json!({ "compilerOptions": extra, "references": [] }).to_string();
-        write("menu/tsconfig.json", &tsconfig(serde_json::json!({ "outDir": "dist" })));
-        write("set/tsconfig.json", &tsconfig(serde_json::json!({ "allowImportingTsExtensions": true, "noEmit": true })));
-        write("old/tsconfig.json", &tsconfig(serde_json::json!({})));
-        write("plain/tsconfig.json", &tsconfig(serde_json::json!({})));
-        write("decl/tsconfig.json", &tsconfig(serde_json::json!({})));
-        write("refd/tsconfig.json", &serde_json::json!({ "compilerOptions": {}, "references": [{ "path": root.join("dough").to_string_lossy() }, { "path": root.join("oven").to_string_lossy() }] }).to_string());
-        let body = format!(
-            "const root = {root:?};\n\
-             const deps = {{ menu: ['oven'], oven: ['dough'], set: ['dough'], old: ['dough'], plain: ['money'], refd: ['oven'], decl: ['typed', 'built'] }};\n\
-             const reaches = (id) => {{ const seen = new Set([id]); const stack = [id]; while (stack.length) for (const d of deps[stack.pop()] || []) if (!seen.has(d)) seen.add(d), stack.push(d); return [...seen]; }};\n\
-             const dirOf = (id) => path.join(root, id);\n\
-             const seeders = (ids) => ids.map((id) => ({{ id, dir: dirOf(id) }}));\n\
-             const changed = allowTsExtensionSources(seeders(['menu', 'set', 'plain', 'refd', 'decl']), reaches, dirOf, '5.9.3');\n\
-             const older = allowTsExtensionSources(seeders(['old']), reaches, dirOf, '5.6.2');\n\
-             const menu = JSON.parse(fs.readFileSync(path.join(root, 'menu/tsconfig.json'), 'utf8')).compilerOptions;\n\
-             const entries = ['dough', 'money', 'typed', 'built'].map((id) => entryIsTsSource(dirOf(id)));\n\
-             console.log(JSON.stringify([changed.map((f) => path.basename(path.dirname(f))), older.length, menu, importsTsExtensions(dirOf('money')), entries]));\n",
-            root = root.to_string_lossy(),
-        );
-        let out = run_host_script("tsext", &body);
-        let _ = std::fs::remove_dir_all(&root);
-        let Some(out) = out else { return };
-        assert_eq!(out, r#"[["menu"],0,{"outDir":"dist","rewriteRelativeImportExtensions":true},false,[true,true,false,false]]"#);
     }
 
     /// The end of a pipeline in which a task failed or threw says it failed (legacy's builder says "Succeeded"
