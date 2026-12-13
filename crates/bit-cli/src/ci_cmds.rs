@@ -34,6 +34,7 @@ mod hosts;
 mod init;
 mod release;
 mod report;
+mod ripple_errors;
 mod run;
 mod token;
 pub use init::{init, InitOptions, Provider as CiProvider};
@@ -71,6 +72,10 @@ fn ws() -> Result<Workspace> {
         let _ = std::fs::create_dir_all(&d);
         let _ = std::fs::write(d.join("workspace.jsonc"), r#"{ "teambit.workspace/workspace": { "name": "test", "defaultScope": "acme.shop" } }"#);
         let _ = std::fs::write(d.join(".bitmap"), "{}");
+        // its local scope made here, once: `Workspace::find` creates a missing one, and tests running in parallel
+        // racing to - one seeing the scope's directory before its objects were in it - read no scope (a report's tag
+        // preview then fell back to its plain bumps)
+        let _ = Workspace::find(&d);
         d
     });
     Workspace::find(dir)
@@ -169,7 +174,7 @@ impl Released {
     }
 
     fn label(&self) -> String {
-        format!("{}@{}", self.id, self.version)
+        format!("{}@{}{}", self.id, self.version, if self.removed { " (deleted)" } else { "" })
     }
 }
 
@@ -2300,6 +2305,11 @@ pub struct MergeOptions {
     pub json: bool,
     /// `ci run`: the merged lane's bit.cloud change request marked done before the lane is archived
     pub change_request: bool,
+    /// wait for the Ripple CI build of the release's export and fail when it fails (else one bounded look, a
+    /// failure a warning)
+    pub wait: bool,
+    pub wait_timeout: std::time::Duration,
+    pub wait_interval: std::time::Duration,
 }
 
 /// workspace.jsonc's `teambit.git/ci` config
@@ -2716,7 +2726,11 @@ pub fn merge(opts: MergeOptions) -> Result<()> {
     let mut sum = Summary::new("merge");
     let mut guard = None;
     let r = run_merge(&st, &opts, &mut sum, &mut guard);
-    finish_run(&st, r, &mut sum, guard.as_ref(), redirect, opts.json)
+    // after the export and its commit-back: a failed Ripple CI build has nothing to roll back
+    let ran = r.is_ok();
+    let report_opts = ReportOptions { wait: opts.wait, timeout: opts.wait_timeout, interval: opts.wait_interval, simulate: false, dry_run: false, no_export: false };
+    let r = report::check_release(&st, r, &mut sum, &report_opts);
+    finish_run(&st, r, &mut sum, guard.as_ref().filter(|_| !ran), redirect, opts.json)
 }
 
 fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Option<Rollback>) -> Result<()> {
@@ -2840,7 +2854,7 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
     // their last released versions, for the tag to compare the API with and continue from
     let released = bit_core::impact::import_untagged_releases(&ws()?, &Remote::new());
     if !released.is_empty() {
-        note(st, &format!("{} package(s) continue the versions released to their scope", released.len()));
+        note(st, &continued_note(&released));
     }
 
     sum.phase("status");
@@ -3331,7 +3345,7 @@ fn merged_lane(st: &Style, current: Option<&LaneId>, explicit: Option<&str>, ini
             Some(b) => {
                 let id = branch_lane(st, &b);
                 if let Some(id) = &id {
-                    note(st, &format!("source branch {b}'s lane: {id}"));
+                    note(st, &format!("source branch {b}: its lane {id} is archived (unless the branch's deletion did it already)"));
                 }
                 id
             }
@@ -3388,6 +3402,12 @@ fn lane_cleanup(st: &Style, lane: Option<LaneId>, released: &std::collections::H
     }
 }
 
+/// A pull request's lane the remote doesn't have, at cleanup: never snapped (the branch changed no component), or
+/// archived already (the branch's deletion run did it).
+pub(super) fn no_remote_lane(lane: &LaneId) -> String {
+    format!("no lane '{lane}' on the remote (the branch never snapped one, or it's archived already): nothing to archive")
+}
+
 /// A remote's answer that `lane` itself isn't there (bit.cloud: "lane with id: <lane> was not found").
 fn is_lane_not_found(msg: &str, lane: &LaneId) -> bool {
     msg.contains(&format!("{lane} was not found"))
@@ -3425,9 +3445,34 @@ fn lane_releasable(lane: &LaneId, released: &std::collections::HashMap<String, S
     Ok(Some(format!("{} component(s) of other scopes aren't on their main yet ({})", pending.len(), pending.join(", "))))
 }
 
+/// The note for the packages `import_untagged_releases` put at their released versions: how many, and which.
+pub(super) fn continued_note(ids: &[bit_core::models::ComponentId]) -> String {
+    let names: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+    let (shown, more) = if names.len() > 10 { (&names[..10], format!(" +{} more", names.len() - 10)) } else { (&names[..], String::new()) };
+    format!("{} package{} continue{} the versions released to {} scope: {}{more}", names.len(), if names.len() == 1 { "" } else { "s" }, if names.len() == 1 { "s" } else { "" }, if names.len() == 1 { "its" } else { "their" }, shown.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_released_deletion_is_labelled_deleted() {
+        let id = bit_core::models::ComponentId::parse_scoped("acme.kitchen/salad").0;
+        let mut r = Released::new(&id, Some("0.0.2"), "abcdef0123");
+        assert_eq!(r.label(), "acme.kitchen/salad@0.0.2");
+        r.removed = true;
+        assert_eq!(r.label(), "acme.kitchen/salad@0.0.2 (deleted)");
+        let lane = LaneId::parse("acme.kitchen/fix-x").unwrap();
+        assert!(no_remote_lane(&lane).contains("never snapped one, or it's archived already"));
+    }
+
+    #[test]
+    fn the_continued_versions_note_names_its_packages() {
+        let ids: Vec<bit_core::models::ComponentId> = ["acme.kitchen/salad", "acme.kitchen/oven"].iter().map(|i| bit_core::models::ComponentId::parse_scoped(i).0).collect();
+        assert_eq!(continued_note(&ids[..1]), "1 package continues the versions released to its scope: acme.kitchen/salad");
+        assert_eq!(continued_note(&ids), "2 packages continue the versions released to their scope: acme.kitchen/salad, acme.kitchen/oven");
+    }
 
     #[test]
     fn skip_tasks_token() {

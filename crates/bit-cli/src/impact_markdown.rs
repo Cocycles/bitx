@@ -60,11 +60,14 @@ pub struct Options<'a> {
     /// "N components changed …, with no public API change" when nothing's API changed: off where what changed isn't
     /// released (a pull request whose merge tags nothing says that instead)
     pub changed_line: bool,
+    /// the seeds merging records as deletions: not counted as changed "with no public API change" (their whole API
+    /// is removed; the caller says so)
+    pub deleted: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Options { component_url: None, top: 5, rows: 10, heading: "####", dependents: true, next: None, changed_line: true }
+        Options { component_url: None, top: 5, rows: 10, heading: "####", dependents: true, next: None, changed_line: true, deleted: None }
     }
 }
 
@@ -356,9 +359,10 @@ fn api_section(r: &Impact, o: &Options) -> String {
     let mut md = String::new();
     if r.api_changes.is_empty() {
         // (not when the API couldn't be checked: that's said instead)
-        if !r.seeds.is_empty() && api_error(r).is_none() && o.changed_line {
+        let changed = r.seeds.iter().filter(|id| o.deleted.is_none_or(|d| !d.contains(*id))).count();
+        if changed > 0 && api_error(r).is_none() && o.changed_line {
             let since = r.base.as_deref().map(|b| format!(" since {}", code(b))).unwrap_or_default();
-            md.push_str(&format!("{} changed{since}, with no public API change.\n\n", plural(r.seeds.len(), "component")));
+            md.push_str(&format!("{} changed{since}, with no public API change.\n\n", plural(changed, "component")));
         }
     } else {
         md.push_str(&format!("{} API changes{since}\n\n", o.heading));
