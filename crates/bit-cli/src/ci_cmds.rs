@@ -1276,6 +1276,21 @@ pub(crate) static INSTALL_FIRST: std::sync::atomic::AtomicBool = std::sync::atom
 /// A dry run writes nothing, bit.lock included: the status blocks don't settle bit.lock's released soft tags first.
 pub(crate) static DRY_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The soft tags this run found already released (`id@version`): the release of this commit, made by an earlier
+/// attempt of the run (a rerun) - what a rerun's Ripple CI check matches a job against.
+pub(crate) static SETTLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn record_settled(settled: &[(bit_core::models::ComponentId, String)]) {
+    if let Ok(mut s) = SETTLED.lock() {
+        for (id, v) in settled {
+            let x = format!("{id}@{v}");
+            if !s.contains(&x) {
+                s.push(x);
+            }
+        }
+    }
+}
+
 /// The exported components whose .bitmap version the local scope doesn't have, as `id@version`.
 pub(crate) fn missing_bitmap_objects() -> Result<Vec<String>> {
     let ws = ws()?;
@@ -1295,6 +1310,9 @@ pub(crate) fn missing_bitmap_objects() -> Result<Vec<String>> {
     }
     Ok(out)
 }
+
+/// How a failed verification's error starts (its issues follow, a line each).
+pub(crate) const VERIFY_FAILED: &str = "Workspace status verification failed";
 
 /// At most this many components' issues in a failed verification's error (the pull request's comment shows it).
 const MAX_VERIFY_ISSUES: usize = 20;
@@ -1342,6 +1360,7 @@ fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusRep
     if ws()?.is_manifest_mode() && !DRY_RUN.load(std::sync::atomic::Ordering::Relaxed) {
         let settled = bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
         if !settled.is_empty() {
+            record_settled(&settled);
             note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
         }
     }
@@ -1354,7 +1373,7 @@ fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusRep
     print!("{}", crate::pretty::render(&report, &name, started.elapsed(), &opts, st));
     let issues = verify_issues(&report, strict);
     if !issues.is_empty() {
-        bail!("Workspace status verification failed\n{}", issues.join("\n"));
+        bail!("{VERIFY_FAILED}\n{}", issues.join("\n"));
     }
     println!(" {} {}", st.green("✓"), "workspace status is correct");
     Ok(report)
@@ -1610,6 +1629,7 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
         let settled = bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
         stale |= !settled.is_empty();
         if !settled.is_empty() {
+            record_settled(&settled);
             note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
         }
     }

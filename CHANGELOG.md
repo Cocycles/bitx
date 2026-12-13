@@ -95,14 +95,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - A Ripple CI read bit.cloud refuses now says how to fix it, in the pull request's comment, its check run and the
   job's warning: "the token can't read Ripple CI for <owner>: set BIT_CLOUD_TOKEN to a token with Ripple access".
   The reason is no longer double-parenthesised, and the old "the build itself isn't affected" is gone.
-- Rerunning a release run (`GITHUB_RUN_ATTEMPT` above 1) with `--wait` that has nothing new to export checks the
-  scope's latest release build on Ripple CI again. A rerun of a run that failed on the Ripple CI read now fails the
-  same way. It used to pass, since it exported nothing and so read nothing.
+- Rerunning a release run (`GITHUB_RUN_ATTEMPT` above 1) with `--wait`, when an earlier attempt released this commit
+  (its soft tags are found already released), asks Ripple CI again instead of passing without a look. A job proven
+  to be that release's, because it built every released version, is judged as on the first attempt: a failed build
+  fails the rerun. Any other outcome is a warning annotation and never fails or holds the run. That covers another
+  release's job, an older one, and a read bit.cloud refuses. A rerun of a run that released nothing doesn't ask.
 - The errors extracted from a Ripple CI build log (`bitx ripple errors`, and the `--wait` report) keep only the
   error lines and their context. The build pipeline's success and progress lines (`✔ … Succeeded`,
   `- (3/12) [Tester: …]`, `⚠ … skipped`) are dropped.
 - A failed workspace verification lists its issues, one component a line (capped at 20), in the run's error and so
-  in the pull request's comment. It used to say only "Workspace status verification failed".
+  in the pull request's comment, even when an issue mentions a registry, a network or a 403. It used to say only
+  "Workspace status verification failed".
 - `impact --repo` says "files use the package" when one package changed, not "the packages".
 - A merge whose source branch never got a lane says so ("its lane … was never created, or the branch's deletion
   archived it already"), instead of saying the lane is archived.
