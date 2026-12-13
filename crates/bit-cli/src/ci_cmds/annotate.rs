@@ -265,6 +265,11 @@ pub(crate) fn ripple_annotations(ws: &bit_core::workspace::Workspace, ripple: &[
         }
     }
     found.retain(|a| a.line.is_some() && a.file.as_ref().is_some_and(|f| ws.root.join(f).is_file()));
+    // (the build log's text: never a secret on the pull request)
+    for a in &mut found {
+        a.message = super::report::redact(&a.message);
+        a.title = super::report::redact(&a.title);
+    }
     found
 }
 

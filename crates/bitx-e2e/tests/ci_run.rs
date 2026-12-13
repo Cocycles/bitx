@@ -1542,10 +1542,22 @@ fn a_failed_builds_errors_reach_the_log_the_annotations_and_the_comment() {
     let h = on_branch();
     let cloud = Cloud::start();
     cloud.ripple(vec!["RUNNING", "FAILURE"], vec![]);
-    cloud.ripple_log(Some(pipeline_log(vec!["index.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.".into()])));
+    let secret = "npm_abcdefghijklmnopqrstuvwxyz0123456789";
+    cloud.ripple_log(Some(pipeline_log(vec![
+        "index.js(1,7): error TS2322: Type 'string' is not assignable to type 'number'.".into(),
+        // a build log's line that would be a workflow command, and a token: neither does anything
+        "::warning title=injected::from the build log".into(),
+        format!("//registry.npmjs.org/:_authToken={secret}"),
+    ])));
     let gh = GitHubApi::start();
     let r = pr_run(&h, &cloud, &gh, "opened", "--wait");
     assert!(!r.ok, "{}", r.out);
+    let stop = r.out.find("::stop-commands::bitx-").unwrap_or_else(|| panic!("{}", r.out));
+    let token = r.out[stop + "::stop-commands::".len()..].lines().next().unwrap().to_string();
+    let injected = r.out.find("::warning title=injected::").unwrap_or_else(|| panic!("{}", r.out));
+    let resumed = r.out.find(&format!("\n::{token}::")).unwrap_or_else(|| panic!("commands resumed:\n{}", r.out));
+    assert!(stop < injected && injected < resumed, "{}", r.out);
+    assert!(!r.out.contains(secret), "{}", r.out);
     let url = format!("https://bit.cloud/ci-scope/~lane/fix-cart/~ripple-ci/job/{JOB_SLUG}");
     // the job log
     let at = r.out.find("✖ ci-scope/comp1 · TypeScript").unwrap_or_else(|| panic!("{}", r.out));
@@ -1566,6 +1578,8 @@ fn a_failed_builds_errors_reach_the_log_the_annotations_and_the_comment() {
     assert!(body.contains("| ❌ failed: TypeScript |"), "{body}");
     assert!(body.contains("<details><summary>❌ `ci-scope/comp1` · TypeScript</summary>\n\n`teambit.typescript/typescript:TypescriptCompile`\n\n```\nindex.js(1,7): error TS2322"), "{body}");
     assert!(body.contains("`teambit.defender/tester:JestTest`") && body.contains(&format!("The full log: [the Ripple CI job]({url})")), "{body}");
+    assert!(!body.contains(secret) && body.contains("_authToken=***"), "{body}");
+    assert!(!sent.iter().any(|a| a.to_string().contains(secret)), "{sent:?}");
 }
 
 /// A build log that can't be fetched: the report is what it was without it - the component, its failed task, the

@@ -29,7 +29,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   The output is bounded: 25 lines per component and 150 in all in the job log, 20 and 100 in the comment, long lines
   clipped, the rest counted with a pointer to the full log. A build log that can't be fetched is said, and the
   report stays as before (the components, their failed tasks, the job's link); the run fails for the build, never
-  for its log.
+  for its log. The build log's lines can't run CI commands in the job log (GitHub's are printed between
+  `::stop-commands::` markers; Azure's `##vso[` and TeamCity's `##teamcity[` are broken up), and token-shaped
+  strings, `_authToken=` values and `Authorization` credentials are masked wherever its errors go.
 - Release runs check Ripple CI: `ci merge`, and `ci run` on a push to the default branch (the release pull
   request's merge too), look at the Ripple CI job their export started, after the export and its `.bitmap`
   commit-back. Without `--wait`, one bounded look (about 20 s): a failed build, or a job that can't be read, is a
@@ -37,6 +39,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
   the run passes. With `--wait` (new on `ci merge`, with `--wait-timeout`) the run waits for the build and fails when
   it fails, its errors shown; the commit-back has landed by then, so a Ripple CI failure never leaves the repository
   behind the scope. Before, these runs didn't look at Ripple CI at all, and a release failing there stayed green.
+  **This changes every repository set up with `bitx ci init`:** its CI file runs `bitx ci run --wait` on pushes to
+  the default branch too, so the release job now waits for Ripple CI (up to `--wait-timeout`, 30 minutes by default)
+  and fails when the build fails, when the token can't read Ripple CI, or when Ripple CI never shows the job
+  bit.cloud named (given up on after 5 minutes). An export bit.cloud started no job for is never waited for. To keep
+  release jobs from waiting, drop `--wait` from the push trigger's `bitx ci run` (the run then only warns), or set a
+  shorter `--wait-timeout`.
 - `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
   (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
   the running bitx processes and what they started (and the workspace's Node processes) with their ages, bitx's lock

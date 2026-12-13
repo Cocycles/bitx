@@ -444,9 +444,14 @@ fn sign_failure_log() -> Vec<String> {
 /// The repository's main with comp1 and comp2 new, released by `args` (`ci run` on the push, or `ci merge`) against
 /// a bit.cloud whose Ripple CI job is `ripple`.
 fn release(ripple: RippleJob, args: &[&str]) -> (Helper, Run, String) {
+    let (h, r, md, _) = release_with(stored_with_job(), ripple, args);
+    (h, r, md)
+}
+
+fn release_with(export_end: Value, ripple: RippleJob, args: &[&str]) -> (Helper, Run, String, Cloud) {
     let h = repo();
     git(&h.ws, &["checkout", "-q", "main"]);
-    let cloud = Cloud::start_with(vec![stored_with_job()], ripple);
+    let cloud = Cloud::start_with(vec![export_end], ripple);
     let summary = h.root.join("summary.md");
     let mut env = github_push(&h, "main");
     env.push(("BIT_CLOUD_TOKEN".into(), "tok-secret-1234".into()));
@@ -459,7 +464,7 @@ fn release(ripple: RippleJob, args: &[&str]) -> (Helper, Run, String) {
     let last = git(&h.root, &["--git-dir", origin.to_str().unwrap(), "log", "-1", "--format=%s", "main"]);
     assert!(last.contains("[skip ci]"), "no commit-back on origin ({last}):\n{}", r.out);
     let md = fs::read_to_string(&summary).unwrap_or_default();
-    (h, r, md)
+    (h, r, md, cloud)
 }
 
 const WAIT: [&str; 5] = ["--wait", "--wait-timeout", "20s", "--wait-interval", "50ms"];
@@ -491,6 +496,19 @@ fn a_releases_failed_ripple_build_warns_and_with_wait_fails_after_the_commit_bac
     // a passing build: said, no warning
     let (_h, r, _) = release(RippleJob::default(), &["ci", "run", "--skip-install", "--no-verify"]);
     assert!(r.ok && r.out.contains("Ripple CI success") && !r.out.contains("::warning title=Ripple CI"), "{}", r.out);
+}
+
+/// bit.cloud's answer to a release's export naming no Ripple CI job: nothing to wait for - the run doesn't ask Ripple
+/// CI, and --wait doesn't hold the release job.
+#[test]
+fn a_release_whose_export_started_no_ripple_job_doesnt_wait() {
+    let args: Vec<&str> = ["ci", "run", "--skip-install", "--no-verify", "--wait", "--wait-timeout", "30m", "--wait-interval", "50ms"].into();
+    let started = std::time::Instant::now();
+    let (_h, r, _, cloud) = release_with(stored(), RippleJob { phase: "FAILURE", ..RippleJob::default() }, &args);
+    assert!(r.ok, "{}", r.out);
+    assert!(r.out.contains("nothing for Ripple CI to build: bit.cloud started no Ripple CI job for the export"), "{}", r.out);
+    assert!(!cloud.reqs().iter().any(|q| q.path.starts_with("/ripple-ci")) && !r.out.contains("◆ Ripple CI job"), "{}", r.out);
+    assert!(started.elapsed() < std::time::Duration::from_secs(120), "{:?}", started.elapsed());
 }
 
 /// bit.cloud refusing the token's Ripple CI reads: without --wait a warning naming the owner, the run passes; with

@@ -668,12 +668,14 @@ pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: 
             _ => {}
         }
     }
+    let no_job = b.build.job.is_none().then(|| b.build.note.clone().unwrap_or_default());
     sum.build = Some(b);
     if !opts.wait {
         return Ok(());
     }
     match state {
         BuildState::Failed => Err(anyhow!("the Ripple CI build of the release failed: {}", failed_list(sum))),
+        BuildState::TimedOut if no_job.is_some() => Err(anyhow!("{}", no_job.unwrap_or_default())),
         BuildState::TimedOut => Err(anyhow!("the Ripple CI build of the release didn't finish within --wait-timeout {}", crate::progress_view::duration(opts.timeout))),
         BuildState::Stopped => Err(anyhow!("the Ripple CI build of the release was stopped")),
         BuildState::Unknown if denied => Err(anyhow!("{}", denied_for_wait(&owner))),
@@ -682,8 +684,13 @@ pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: 
     }
 }
 
+/// How long a release's `--wait` looks for the job bit.cloud named before giving up on it (whatever --wait-timeout):
+/// Ripple CI shows a job it started within seconds.
+const RELEASE_JOB_APPEARS: Duration = Duration::from_secs(300);
+
 /// The Ripple CI job a release's export started (by the slug bit.cloud answered with): with `--wait`, one not there
-/// yet is looked for again until the timeout.
+/// yet is looked for again, until the timeout or `RELEASE_JOB_APPEARS`. (An export bit.cloud named no job for never
+/// gets here: nothing is waited for.)
 fn find_release_job(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportOptions, started: Instant, owner: &str) -> Job {
     loop {
         match client.find_job_for_export(&sum.ripple_jobs) {
@@ -696,11 +703,11 @@ fn find_release_job(st: &Style, client: &ripple::Client, sum: &Summary, opts: &R
                 }
                 return j;
             }
-            Ok(None) if opts.wait && started.elapsed() + opts.interval < opts.timeout => {
-                note(st, "waiting for Ripple CI to start the export's job");
+            Ok(None) if opts.wait && started.elapsed() + opts.interval < opts.timeout.min(RELEASE_JOB_APPEARS) => {
+                note(st, "waiting for Ripple CI to show the export's job");
                 std::thread::sleep(opts.interval);
             }
-            Ok(None) => return Job::none(if opts.wait { BuildState::TimedOut } else { BuildState::NoJob }, "Ripple CI has no job for the export yet"),
+            Ok(None) => return Job::none(if opts.wait { BuildState::TimedOut } else { BuildState::NoJob }, format!("Ripple CI doesn't show the job bit.cloud named for the export ({})", sum.ripple_jobs.join(", "))),
             Err(e) => {
                 println!(" {} couldn't read the Ripple CI job: {e:#}", st.yellow("⚠"));
                 return Job::none(BuildState::Unknown, ripple_unreadable_reason(&format!("{e:#}"), owner));
@@ -816,18 +823,24 @@ fn print_build(st: &Style, b: &Build, gate: bool) {
     }
     // (the errors are what the reader came for: outside the collapsed Ripple CI group)
     bit_core::ci_format::end_group();
+    // (the build log's lines can't run CI commands: see `guarded`)
+    let token = (bit_core::ci_format::format() == Some(bit_core::ci_format::Format::GitHub)).then(ripple_errors::stop_token);
+    let mut lines = Vec::new();
     for (what, _, e) in &failed {
         if *what == "simulation" {
-            println!(" {} the Ripple CI simulation's dependents that break:", st.red("✖"));
+            lines.push(format!(" {} the Ripple CI simulation's dependents that break:", st.red("✖")));
         }
         for (kind, l) in ripple_errors::log_lines(e) {
-            match kind {
-                Kind::Component => println!("   {}", st.red(&l)),
-                Kind::Task => println!("   {}", st.bold(&l)),
-                Kind::Error => println!("   {l}"),
-                Kind::Note => println!("   {}", st.dim(&l)),
-            }
+            lines.push(match kind {
+                Kind::Component => format!("   {}", st.red(&l)),
+                Kind::Task => format!("   {}", st.bold(&l)),
+                Kind::Error => format!("   {l}"),
+                Kind::Note => format!("   {}", st.dim(&l)),
+            });
         }
+    }
+    for l in ripple_errors::guarded(lines, token.as_deref()) {
+        println!("{l}");
     }
     // the CI's annotations: the errors with a file and line on it (in this workspace), then one per failed component
     let level = if gate { bit_core::ci_format::Level::Error } else { bit_core::ci_format::Level::Warning };
@@ -1396,7 +1409,11 @@ fn truncate(md: String, full: Option<&str>) -> String {
 /// `text` without the environment's secrets: the values of variables named like a token, secret, password or key,
 /// and the credentials of a URL (`https://user:secret@host`).
 pub(super) fn redact(text: &str) -> String {
-    let mut out = text.to_string();
+    // token shapes, `_authToken=`, `Authorization: Bearer`, ... (the diagnostics log's own masking)
+    let mut out = text.split_inclusive('\n').map(|l| match l.strip_suffix('\n') {
+        Some(body) => format!("{}\n", bit_core::diag::redact::text(body)),
+        None => bit_core::diag::redact::text(l),
+    }).collect::<String>();
     for (k, v) in std::env::vars() {
         let k = k.to_uppercase();
         let secret = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "PRIVATE_KEY", "API_KEY", "ACCESS_KEY"].iter().any(|w| k.contains(w)) || (k.contains("AUTH") && !k.contains("AUTHOR"));
@@ -2057,6 +2074,11 @@ mod tests {
         let md = markdown(&s, &b, Some("acme.shop/cart: a <T> issue\nmore"));
         assert!(md.contains("The run failed: acme.shop/cart: a &lt;T&gt; issue See the job log."), "{md}");
         assert_eq!(redact("cloning https://x-access-token:s3cret@github.com/acme/drone"), "cloning https://***@github.com/acme/drone");
+        // token shapes in a build log: never on the pull request
+        let log = "//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789\nAuthorization: Bearer abcdef0123456789xyz\npushing with ghp_abcdefghijklmnopqrstuvwxyz0123456789 now\n";
+        let r = redact(log);
+        assert!(!r.contains("npm_abcdef") && !r.contains("abcdef0123456789xyz") && !r.contains("ghp_abcdef"), "{r}");
+        assert!(r.contains("_authToken=***") && r.contains("pushing with *** now") && r.ends_with('\n'), "{r}");
     }
 
     #[test]

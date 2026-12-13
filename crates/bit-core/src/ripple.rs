@@ -555,8 +555,10 @@ pub struct TaskErrors {
 }
 
 /// Error lines grouped by the build pipeline's `Failed task N: "<task>"` headers (legacy's build error, as
-/// `local_build` writes it too). The preamble (`The following errors were found ...`) and the closing `Found N errors
-/// in M components` go when there are tasks; lines without any header are one group without a task.
+/// `local_build` writes it too). When there are tasks, whatever comes before the first one goes - the preamble
+/// (`The following errors were found ...`), and the progress an earlier error-looking line pulled into the error
+/// section - and so does the closing `Found N errors in M components`: noise never pushes the tasks' errors past a
+/// report's caps. Lines without any header are one group without a task.
 pub fn split_by_task(lines: &[String]) -> Vec<TaskErrors> {
     let mut out: Vec<TaskErrors> = Vec::new();
     for l in lines {
@@ -569,7 +571,7 @@ pub fn split_by_task(lines: &[String]) -> Vec<TaskErrors> {
         }
     }
     if out.iter().any(|g| g.task.is_some()) {
-        if out.first().is_some_and(|g| g.task.is_none() && g.lines.iter().all(|l| l.to_lowercase().contains("errors were found"))) {
+        if out.first().is_some_and(|g| g.task.is_none()) {
             out.remove(0);
         }
         for g in out.iter_mut().filter(|g| g.task.is_some()) {
@@ -1676,6 +1678,12 @@ mod tests {
         // no task headers: one group, nothing dropped
         assert_eq!(split_by_task(&lines(&["Error: boom", "Found 1 errors in 1 components"])), vec![TaskErrors { task: None, lines: lines(&["Error: boom", "Found 1 errors in 1 components"]) }]);
         assert!(split_by_task(&[]).is_empty());
+        // an inline tsc line starts the error section early: its progress lines don't push the task's error out
+        let mut log = lines(&["installing", "index.ts(1,1): error TS2304: Cannot find name 'x'."]);
+        log.extend((0..30).map(|i| format!("  - ({i}/30) [Pkg: pack] done")));
+        log.extend(lines(&["Failed task 1: \"compiler:TypescriptCompile\"", "a.tsx(3,7): error TS2322: the real one"]));
+        let f = FailedContainer { container_name: "c".into(), component_ids: vec!["s/a".into()], log: Some(log) };
+        assert_eq!(f.task_errors(), vec![TaskErrors { task: Some("compiler:TypescriptCompile".into()), lines: lines(&["a.tsx(3,7): error TS2322: the real one"]) }]);
         assert_eq!(failed_task_header("Failed task x: \"y\""), None);
         assert_eq!(failed_task_header("  Failed task 12: \"a:b\""), Some("a:b".into()));
     }

@@ -105,10 +105,16 @@ pub(super) fn collect(failed: &[FailedContainer], failed_tasks: &[(String, Vec<S
 
 impl Failure {
     /// `ci-scope/comp1 · TypeScript`
+    /// `code`: markdown (the ids in code spans, the task names escaped: they come from the log)
     fn title(&self, code: bool) -> String {
         let ids = self.ids.iter().map(|c| if code { imd::code(c) } else { c.clone() }).collect::<Vec<_>>().join(", ");
         let what = if !self.tasks.is_empty() {
-            self.tasks.join(", ")
+            let tasks = self.tasks.join(", ");
+            if code {
+                imd::text(&tasks)
+            } else {
+                tasks
+            }
         } else if self.note.as_deref() == Some(NO_LOG) {
             "no error log".into()
         } else {
@@ -163,6 +169,27 @@ pub(super) fn log_lines(e: &Errors) -> Vec<(Kind, String)> {
         out.push((Kind::Note, format!("full log: {u}")));
     }
     out
+}
+
+/// The job log's lines as printed: on GitHub between `::stop-commands::<token>` and `::<token>::`, so a line of the
+/// build log can't run a workflow command; Azure's `##vso[` and TeamCity's `##teamcity[` service messages anywhere
+/// in a line are broken up, whatever the CI.
+pub(super) fn guarded(lines: Vec<String>, github_token: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = lines.into_iter().map(|l| l.replace("##vso[", "##vso [").replace("##teamcity[", "##teamcity [")).collect();
+    if let Some(t) = github_token {
+        out.insert(0, format!("::stop-commands::{t}"));
+        out.push(format!("::{t}::"));
+    }
+    out
+}
+
+/// A token for `::stop-commands::` no log can guess (the std hasher's per-process random keys).
+pub(super) fn stop_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u32(std::process::id());
+    format!("bitx-{:016x}", h.finish())
 }
 
 /// The pull request's: each failed component folded, its errors per failed task, where the whole log is.
@@ -325,6 +352,25 @@ mod tests {
         // a log without an error: why, not a tail that reads like a passing build
         let e = collect(&[container(&["s/a"], Some(vec!["  - (6/11) [Application: build_application]".into()]))], &[], Some(URL), &COMMENT);
         assert!(e.failures[0].note.as_deref().unwrap().contains("Last logged: - (6/11) [Application: build_application]"), "{e:?}");
+    }
+
+    #[test]
+    fn a_log_cant_run_ci_commands() {
+        let lines = vec!["::error::injected".to_string(), "x ##vso[task.setvariable variable=a]b".into(), "##teamcity[buildStatus status='SUCCESS']".into()];
+        let out = guarded(lines.clone(), Some("bitx-0123"));
+        assert_eq!(out.first().unwrap(), "::stop-commands::bitx-0123");
+        assert_eq!(out.last().unwrap(), "::bitx-0123::");
+        assert_eq!(out[1], "::error::injected");
+        assert!(out.iter().all(|l| !l.contains("##vso[") && !l.contains("##teamcity[")), "{out:?}");
+        assert_eq!(guarded(lines, None).len(), 3);
+        assert_ne!(stop_token(), stop_token());
+    }
+
+    #[test]
+    fn task_names_from_the_log_are_escaped_in_the_summary() {
+        let f = Failure { ids: vec!["s/a".into()], tasks: vec!["<img src=x> *bold*".into()], groups: vec![], hidden: 0, note: None };
+        let md = markdown(&Errors { failures: vec![f], omitted: vec![], url: None });
+        assert!(!md.contains("<img") && !md.contains(" *bold*"), "{md}");
     }
 
     #[test]
