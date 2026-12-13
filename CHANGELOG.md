@@ -120,6 +120,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
   manifest or lockfile, and as a dependent of the branch's changes. Git's diff counts a file moved out of a
   component and file names it would quote. In manifest mode, a lane whose base moved with new versions in bit.lock
   is now reset as in a `.bitmap` workspace, rather than getting its stale snaps on top.
+- `build` no longer patches a dependent's tsconfig to accept `.ts`-extension imports, which legacy and Ripple CI
+  don't do. Since 0.1.0-alpha.19, a TypeScript compile reading a dependency's `.ts` source that imports by `.ts`
+  paths got `rewriteRelativeImportExtensions`, but only when the dependency was built in the same run. A PR check
+  could pass while Ripple failed with "TS5097: An import path can only end with a '.ts' extension". The env's
+  compiler now runs with its own config, and its diagnostics count as they do in legacy. With typescript-compiler 2.x
+  (bitdev.react/react-env 6.0.36), every diagnostic lands on the dependent, and the build fails with TS5097, as
+  Ripple's does. With typescript-compiler 5 (the core envs, such as teambit.harmony/node), a diagnostic in another
+  env's component or in a file outside every capsule fails no component: it's printed, and the build passes, as
+  legacy's does. Before, `bitx build <dependent>` failed there, reporting the diagnostic as matching no capsule.
+  Project references to a dependency's capsule without a tsconfig are still dropped, as upstream Bit does, so a
+  failing build reports Ripple's TS5097 rather than "TS5083: Cannot read file".
 - Manifest mode: the default `bitx status` shows a unit whose dependencies (or env version) changed since its last
   tag - `◌ dependencies` and what changed - and counts it among the changed units, as legacy's status and `--classic`
   do. It was listed with no marker, though the next tag releases it.
