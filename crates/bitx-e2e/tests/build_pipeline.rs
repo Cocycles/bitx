@@ -297,6 +297,29 @@ fn a_built_version_records_what_legacys_build_does() {
     assert!(pj.get("types").is_none() && pj["main"].is_string(), "the packed package.json has `types`: {pj}");
 }
 
+/// A snap to a directory scope without `--build` is still built and packed (bitx's own compile and pack, nothing else
+/// builds it): its package has no top-level `types` either - legacy's RemoveTypesProp runs before every snap and tag
+/// pack, whatever the component's own `packageJson` config sets `types` to - and keeps the `exports` map's.
+#[test]
+fn a_package_packed_without_the_pipeline_has_no_types_as_ripples() {
+    let h = Helper::with_remote(R);
+    h.write("trim/index.ts", "export function trim(text: string): string {\n  return text.trim();\n}\n");
+    h.bit("add trim");
+    let exports = json!({ ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } });
+    let text = h.read(".bitmap");
+    let header = text[..text.find('{').unwrap()].to_string();
+    let mut bitmap = h.bitmap();
+    bitmap["trim"]["config"] = json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/index.d.ts", "exports": exports } } });
+    h.write(".bitmap", &format!("{header}{}", serde_json::to_string_pretty(&bitmap).unwrap()));
+    h.bit("install");
+    let out = run_with(&h, "snap -m packed", &[]);
+    let id = format!("{R}/trim");
+    let data = builder_data(&h, &id);
+    let pj = data["aspectsData"].as_array().unwrap().iter().find(|a| a["aspectId"] == "teambit.pkg/pkg").map(|a| a["data"]["pkgJson"].clone()).unwrap_or_else(|| panic!("not packed: {out}\n{data}"));
+    assert!(pj.get("types").is_none() && pj["main"].is_string(), "the packed package.json has `types`: {pj}");
+    assert_eq!(pj["exports"], exports, "{pj}");
+}
+
 #[test]
 fn parity_with_legacys_builder_on_a_core_env() {
     assert_parity(node_ws, &[&format!("{R}/comp1"), &format!("{R}/comp2")]);

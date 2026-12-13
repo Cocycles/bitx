@@ -1002,8 +1002,8 @@ pub(crate) fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignor
     b.build().unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
-/// legacy's RemoveTypesProp, a snap and tag task that runs before the pack (Ripple's published package, `tag --build`'s
-/// and sign's alike): the package.json's `types` is removed when it has a `main` (a declarations-only component keeps
+/// legacy's RemoveTypesProp, a snap and tag task that runs before the pack (Ripple's published package; `--build` runs
+/// legacy's own task, sign and the build without a pipeline this): the package.json's `types` is removed when it has a `main` (a declarations-only component keeps
 /// it), whatever the component's own `packageJson` config set it to - unless the env's own package.json props set a
 /// `types` other than the `{main}.ts` legacy's TypeScript adds for the build.
 pub(crate) fn remove_types_prop(pj: &mut Value, env_types: Option<&str>) {

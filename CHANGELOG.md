@@ -116,10 +116,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `bitx impact`'s "within your changes" no longer lists a component as using a change it only reaches through
   another component: `dough  used by billing, oven · reached by web through menu`. The JSON has the new
   `withinThrough` (per change, each such component and the one it goes through); `withinChanges` is unchanged.
-- The package `tag --build`, `snap --build` and `ci` builds pack has no top-level `types` field when it has a `main`,
-  as Ripple publishes it and `bitx sign` already packed it. Legacy's RemoveTypesProp task runs before the pack and
-  removes it whatever the component's own `packageJson` config says, unless the env sets a `types` of its own. The
-  `exports` map's `types` conditions are kept. The workspace link and the build capsules keep `types`, as legacy's do.
+- A snap or tag to a directory scope without `--build` (bitx's own compile and pack) packs no top-level `types` field
+  when the package has a `main`, as Ripple publishes it. Legacy's RemoveTypesProp runs before every snap and tag pack
+  and removes it whatever the component's own `packageJson` config says, unless the env sets a `types` of its own.
+  `--build`, `ci --build` (legacy's snap and tag pipelines) and `sign` already dropped it. The `exports` map's `types`
+  conditions are kept. `bitx build`'s capsules and the workspace link keep `types`, as legacy's `bit build` does.
 
 - A build that covers only some components no longer loads two copies of React in Jest ("Invalid hook call").
   Workspace components outside the build were copied into the build directory with their source files still linked
