@@ -1248,9 +1248,10 @@ fn deleted_config(on_lane: bool) -> Value {
 /// A bit.lock entry git shows deleted from the repo ([`super::gone`]), as a deleted component: only an exported one,
 /// with a version, that isn't a lane-only entry (whose files aren't expected here) or the package root.
 /// Whether the package `package` (a directory's package.json name) is another component's than bit.lock's entry `l`
-/// (id `id`) there: not the package name its version records, nor the one Bit derives from its id. Unsure (no version,
-/// or its Version isn't in the local scope): not another.
-fn another_package(scope_path: &Path, id: &str, l: &Value, package: &str) -> bool {
+/// (id `id`) at `path`: not the package name its version records, nor the one Bit derives from its id, and none of
+/// its version's files there as it has them (a package renamed in place keeps its files: the same component, its id
+/// kept). Unsure (no version, or its Version isn't in the local scope): not another.
+fn another_package(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, package: &str) -> bool {
     let cid = crate::models::ComponentId::parse_scoped(id).0;
     if cid.scope.is_empty() || package == crate::deps::detect::default_package_name(&cid) {
         return false;
@@ -1258,6 +1259,9 @@ fn another_package(scope_path: &Path, id: &str, l: &Value, package: &str) -> boo
     let Some(version) = l["version"].as_str().filter(|v| !v.is_empty()) else { return false };
     let Ok(repo) = crate::repo::Repository::open(scope_path) else { return false };
     let Some(v) = crate::models::ModelComponent::load(&repo, &cid).ok().flatten().and_then(|m| m.resolve(version)).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return false };
+    if crate::snap::any_file_matches_version(root, path, &repo, &v.hash) {
+        return false;
+    }
     let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
     let recorded = ext("teambit.pkg/pkg")["config"]["packageJson"]["name"].as_str().map(String::from).or_else(|| ext("teambit.dependencies/dependency-resolver")["data"]["packageName"].as_str().map(String::from));
     recorded.is_some_and(|r| r != package)
@@ -1420,7 +1424,7 @@ pub fn synthesize(root: &Path, scope_path: &Path, default_scope: &str, ws_config
         // package renamed in place): that one is new, and bit.lock's entry stays as it was - not adopted, so neither a
         // deletion waiting for its release is undone nor another package's code released under this id. A tag of the
         // new package is refused while the entry is there (make_versions)
-        if discovered.iter().any(|d| d.path == *path && d.path != crate::workspace::files::WORKSPACE_ROOT_DIR && d.package.as_deref().is_some_and(|p| another_package(scope_path, id, l, p))) {
+        if discovered.iter().any(|d| d.path == *path && d.path != crate::workspace::files::WORKSPACE_ROOT_DIR && d.package.as_deref().is_some_and(|p| another_package(root, scope_path, path, id, l, p))) {
             displaced.push((path.clone(), l.clone()));
             continue;
         }

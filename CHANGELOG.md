@@ -92,10 +92,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
-- Manifest mode: a package put where a deleted package was, while its deletion waits for its release (a different
-  name), is a new package. It used to be adopted as the deleted one, read as a breaking change to it, and a tag
-  would release its code under the deleted id. The deletion stays pending and its tag removes none of the new
-  package's files.
+- Manifest mode: another package in a directory bit.lock tracks a component in (another name, and none of the
+  tracked component's files) is a new package: one put where a deleted package was, its deletion waiting for its
+  release, or one replacing a package. It used to be adopted as the tracked component, read as a breaking change to
+  it, and a tag would release its code under that id, undoing a pending deletion. bit.lock's entry stays as it was,
+  and tagging the new package is refused with what to do. A package renamed in place keeps its files and its id.
 - A recovery is at least a minor in every mode that bumps by API change: `bitx tag`, `ci merge` and the release pull
   request, as the pull request's report says.
 - `bitx recover` whose install fails afterwards succeeds: the recovery is done, and it says to run `bitx install`.

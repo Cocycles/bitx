@@ -490,6 +490,14 @@ pub fn files_match_version(root: &std::path::Path, root_dir: &str, repo: &Reposi
     !files.is_empty() && files.iter().all(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash))
 }
 
+/// Whether any file of the Version `hash` is at the package at `root_dir`, as the Version has it (by its Source hash).
+pub fn any_file_matches_version(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
+    let Some(files) = Version::load(repo, hash).ok().flatten().map(|v| v.files()) else { return false };
+    let source = |raw: Vec<u8>, rel: &str| RawObject::source(crate::workspace::files::contents_for_versioning(root_dir, rel, normalize_eol(raw))).hash;
+    let dir = |rel: &str| if root_dir.is_empty() || root_dir == "." { rel.to_string() } else { format!("{root_dir}/{rel}") };
+    files.iter().any(|f| std::fs::read(root.join(dir(&f.relative_path))).is_ok_and(|raw| source(raw, &f.relative_path) == f.hash))
+}
+
 pub(crate) fn released_files_match(root: &std::path::Path, root_dir: &str, repo: &Repository, hash: &str) -> bool {
     let Some(files) = Version::load(repo, hash).ok().flatten().map(|v| v.files()) else { return false };
     if files.is_empty() {
@@ -829,7 +837,7 @@ fn make_versions(ws: &Workspace, message: &str, only: &[String], tagging: Option
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == c.id) else { continue };
         if let Some((_, l)) = bitmap.displaced.iter().find(|(p, _)| p == e.root_dir()) {
             bail!(
-                "{} holds the package of {}, while bit.lock tracks {} there (deleted, its deletion maybe not released yet; or renamed in place).\nmove the new package to a directory of its own - or, if it's {} renamed, put its old name back and run \"{BIT} rename\"",
+                "{} holds the package of {}, while bit.lock tracks {} there (deleted, its deletion maybe not released yet; or replaced).\nmove the new package to a directory of its own - or, if it's {} renamed, put its old name back and run \"{BIT} rename\"",
                 e.root_dir(),
                 c.id,
                 l["id"].as_str().unwrap_or("another component"),

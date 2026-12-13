@@ -3732,10 +3732,11 @@ fn mains_pending_recovery_merged_into_a_branch_isnt_the_branchs() {
     assert!(!out.contains(&format!("◆ {R}/b")), "main's recovery isn't snapped on the branch's lane:\n{out}");
 }
 
-/// A directory bit.lock tracks a component in, holding another package now: put where a deleted package was (its
-/// deletion merged, its release pending), or a package renamed in place. That package is new - not the tracked one
-/// changed - bit.lock's entry stays as it was, and a tag of it is refused with the ways out, never releasing its code
-/// under the tracked id.
+/// A directory bit.lock tracks a component in, holding another package now (another name, none of the tracked one's
+/// files): put where a deleted package was (its deletion merged, its release pending), or replacing a live one. That
+/// package is new - not the tracked one changed - bit.lock's entry stays as it was, and a tag of it is refused with
+/// the ways out, never releasing its code under the tracked id. (A package renamed in place keeps its files: the same
+/// component - manifest_release_cycle.)
 fn another_package_in_a_tracked_directory(pending_deletion: bool) {
     let h = manifest_repo();
     let cloud = Cloud::start();
@@ -3769,7 +3770,7 @@ fn a_package_put_where_a_pending_deletion_was_is_a_new_package() {
 }
 
 #[test]
-fn a_package_renamed_in_its_tracked_directory_is_a_new_package() {
+fn another_package_replacing_a_tracked_one_in_its_directory_is_a_new_package() {
     another_package_in_a_tracked_directory(false);
 }
 
