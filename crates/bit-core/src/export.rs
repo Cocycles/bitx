@@ -215,6 +215,32 @@ fn wait_for_remote_heads(remote: &crate::remote::Remote, scope: &str, lane: Opti
     }
 }
 
+/// legacy's export-validate on the receiving scope (throwForMissingLocalDependencies), for a scope directory: each
+/// head being sent, its flattened dependencies in this scope must be there after the export - the scope has the
+/// dependency's version, or the export sends it. Else nothing is exported (a scope server checks this itself).
+fn throw_for_missing_in_scope_dir(dir: &Path, repo: &Repository, scope: &str, comps: &[&Plan], sent: &BTreeSet<String>) -> Result<()> {
+    let target = Repository::open(dir).ok();
+    for p in comps.iter().filter(|p| p.versions.contains(&p.head)) {
+        let Some(v) = crate::models::Version::load(repo, &p.head)? else { continue };
+        for (dep, ver) in crate::merge_lane_scope::flattened_deps(repo, &v)? {
+            if dep.scope != scope {
+                continue;
+            }
+            let theirs = target.as_ref().and_then(|t| ModelComponent::load(t, &dep).ok().flatten());
+            let ours = comps.iter().find(|c| c.id == dep).map(|c| &c.model);
+            let ver = ver.unwrap_or_default();
+            let hash = theirs.as_ref().and_then(|m| m.resolve(&ver)).or_else(|| ours.and_then(|m| m.resolve(&ver)));
+            let there = (theirs.is_some() || ours.is_some()) && hash.is_some_and(|h| sent.contains(&h) || target.as_ref().is_some_and(|t| t.has(&h)));
+            if !there {
+                let dependent = format!("{}@{}", p.id, p.model.display_version(&p.head));
+                let dep = if ver.is_empty() { dep.to_string() } else { format!("{dep}@{ver}") };
+                bail!("the component dependency \"{dep}\" required by \"{dependent}\" was not found in the scope {scope} ({}): export it too, or export it first. nothing was exported", dir.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A version exported on its own whose dependency (a component or an aspect, in the same scope) only exists in a
 /// version left out of the export can't land: the remote would miss it (legacy's remote throws ComponentNotFound).
 fn throw_for_unexported_dependencies(repo: &Repository, plans: &[Plan], left_out: &[(ComponentId, BTreeSet<String>)]) -> Result<()> {
@@ -668,7 +694,8 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         // nothing reaches the remote unverified: the versions sent against their scopes' copies, what they reference
         // complete (from their scopes when not local), and every object as it claims to be
         match &target {
-            Target::File(_) => {
+            Target::File(dir) => {
+                throw_for_missing_in_scope_dir(dir, &repo, scope, comps, &seen)?;
                 let required: BTreeSet<String> = comps.iter().flat_map(|p| p.versions.iter()).filter(|v| !remote_has.contains(*v)).filter_map(|v| repo.load(v).ok().flatten()).filter_map(|o| o.json_value().ok()).flat_map(|v| required_refs(&v)).collect();
                 if let Some((_, r)) = missing.iter().find(|(_, r)| required.contains(r)) {
                     bail!("object {r} a version being exported references is missing locally: nothing was exported");
