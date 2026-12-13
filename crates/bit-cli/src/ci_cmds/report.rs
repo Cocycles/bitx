@@ -15,6 +15,11 @@
 //! (`ripple::Client::build_report`) and the comment and check updated in place; a failed build fails the run, after
 //! posting. `--simulate` also starts a Ripple simulation of the lane's dependents (a heavy, billed job: opt in).
 //!
+//! A failed build's errors - each failed component's, per failed task, bounded - go to the job log, the CI's
+//! annotations and the comment (`ripple_errors.rs`). A release run (the default branch's) has no pull request: after
+//! its export and commit-back it looks at its export's Ripple CI job ([`check_release`]), a failure a warning
+//! without `--wait` and the run's failure with it.
+//!
 //! The comment is found again by its hidden marker, so every run of the pull request edits the same one. Nothing is
 //! posted on `--dry-run`, without the host's token or outside CI; the run's summary and `$GITHUB_STEP_SUMMARY` show
 //! the report either way. A failure to post is a warning, never the run's failure. Nothing posted carries the
@@ -27,6 +32,7 @@ use bit_core::ripple::{self, JobBuildReport, RippleJob};
 use serde_json::{json, Value};
 
 use super::annotate;
+use super::ripple_errors::{self, Kind};
 use super::hosts::{PrHost, StatusPost};
 use super::*;
 use crate::impact_markdown::{self as imd, Level};
@@ -149,6 +155,12 @@ impl Job {
         Job { state: BuildState::of(&job), url: Some(client.job_url(&job)), job: Some(job), report: None, failed_tasks: Vec::new(), note: None }
     }
 
+    /// Its failed components' errors within `caps` (none for a superseded build: nothing in the change failed).
+    pub(super) fn errors(&self, caps: &ripple_errors::Caps) -> ripple_errors::Errors {
+        let failed = self.report.as_ref().filter(|_| self.state != BuildState::Superseded).map(|r| r.failed.as_slice()).unwrap_or_default();
+        ripple_errors::collect(failed, &self.failed_tasks, self.url.as_deref(), caps)
+    }
+
     pub(super) fn slug(&self) -> String {
         self.job.as_ref().map(|j| j.slug.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| j.id().to_string())).unwrap_or_default()
     }
@@ -239,6 +251,7 @@ impl Build {
                 "jobUrl": j.url,
                 "jobId": j.job.as_ref().map(|x| x.id().to_string()),
                 "failed": j.report.as_ref().map(|r| r.failed_components()).unwrap_or_default(),
+                "errors": ripple_errors::to_json(&j.errors(&ripple_errors::JOB_LOG)),
                 "note": j.note,
             })
         };
@@ -372,7 +385,8 @@ fn overall(sum: &Summary, b: &Build) -> BuildState {
 /// After the run: the pull request's report, when the run is a pull request's (`sum.pull`). The run's result, or
 /// the build's failure when the run itself succeeded.
 pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &ReportOptions) -> Result<()> {
-    let Some(target) = sum.pull.clone() else { return r };
+    // a release run (the default branch's): its export's Ripple CI build is looked at, or waited for
+    let Some(target) = sum.pull.clone() else { return check_release(st, r, sum, opts) };
     if opts.dry_run {
         if r.is_ok() {
             note(st, "dry-run: nothing posted to the pull request");
@@ -426,8 +440,9 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
     // when the export went to bit.cloud
     let no_login = client.as_ref().is_ok_and(|c| !c.logged_in());
     let client = client.and_then(|c| if c.logged_in() { Ok(c) } else { Err("not logged in to bit.cloud".into()) });
+    let owner = owner_of(sum.lane.as_deref().unwrap_or_default());
     let build = match &client {
-        Ok(c) => find_build(st, c, sum, opts, started),
+        Ok(c) => find_build(st, c, sum, opts, started, &owner),
         Err(why) => {
             println!(" {} can't read Ripple CI: {why}", st.yellow("⚠"));
             Job::none(BuildState::Unknown, why.clone())
@@ -448,23 +463,28 @@ pub(super) fn report(st: &Style, r: Result<()>, sum: &mut Summary, opts: &Report
         }
     }
     if let (Ok(c), true) = (&client, waiting) {
-        b.build = wait(st, c, b.build, opts, started, "build");
+        b.build = wait(st, c, b.build, opts, started, "build", &owner);
         if let Some(lane) = &sum.lane {
             supersede(&mut b.build, lane);
         }
         if let Some(s) = b.simulation.take() {
-            b.simulation = Some(wait(st, c, s, opts, started, "simulation"));
+            b.simulation = Some(wait(st, c, s, opts, started, "simulation", &owner));
         }
         if let Ok(gh) = &gh {
             post(st, gh.as_ref(), sum, &target, &mut b, &mut posted, None);
         }
     }
-    print_build(st, &b);
+    print_build(st, &b, true);
     let state = b.state();
+    let denied = is_denied(&b.build);
+    if denied && !opts.wait {
+        unreadable_warning(&b.build);
+    }
     sum.build = Some(b);
     match state {
         _ if fails_without_login(opts.wait, no_login, sum) => Err(anyhow!("{}", NO_LOGIN_FOR_WAIT)),
         BuildState::Failed => Err(anyhow!("the Ripple CI build failed: {}", failed_list(sum))),
+        BuildState::Unknown if denied && opts.wait => Err(anyhow!("{}", denied_for_wait(&owner))),
         BuildState::TimedOut => Err(anyhow!("the Ripple CI build didn't finish within --wait-timeout {}", crate::progress_view::duration(opts.timeout))),
         BuildState::Stopped if opts.wait => Err(anyhow!("the Ripple CI build was stopped")),
         _ => Ok(()),
@@ -478,11 +498,14 @@ fn fails_without_login(wait: bool, no_login: bool, sum: &Summary) -> bool {
 }
 
 /// Why `--wait` fails without a bit.cloud login.
-pub(super) const NO_LOGIN_FOR_WAIT: &str = "--wait needs a bit.cloud login to read the Ripple CI build, and there's none: set the BIT_CLOUD_TOKEN environment variable (a bit.cloud access token; BIT_CONFIG_USER_TOKEN works too) in the CI job, or run `bitx login`. Without --wait the run doesn't check the build";
+pub(super) const NO_LOGIN_FOR_WAIT: &str = "--wait needs a bit.cloud login to read the Ripple CI build, and there's none: set the BIT_CLOUD_TOKEN environment variable (a bit.cloud access token; BIT_CONFIG_USER_TOKEN works too) in the CI job, or run `bitx login`. Without --wait the run doesn't fail for want of a login";
 
 /// The failed components of the build and the simulation, for the run's error.
 fn failed_list(sum: &Summary) -> String {
-    let Some(b) = &sum.build else { return String::new() };
+    sum.build.as_ref().map(failed_list_of).unwrap_or_default()
+}
+
+fn failed_list_of(b: &Build) -> String {
     let ids: Vec<String> = [Some(&b.build), b.simulation.as_ref()].into_iter().flatten().filter_map(|j| j.report.as_ref()).flat_map(|r| r.failed_components()).collect();
     if ids.is_empty() {
         "see the job's page".into()
@@ -493,7 +516,7 @@ fn failed_list(sum: &Summary) -> String {
 
 /// The Ripple CI job of the run's export: the export's own (by slug), else the lane's latest. When waiting for an
 /// export that just happened, a job not there yet is looked for again until the timeout.
-fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportOptions, started: Instant) -> Job {
+fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportOptions, started: Instant, owner: &str) -> Job {
     let Some(lane) = sum.lane.clone() else { return Job::none(BuildState::NoJob, "no lane") };
     let exported = !sum.exported.is_empty();
     // nothing in the export for Ripple CI to build: no job to wait for (nor an older one of the lane to report)
@@ -532,7 +555,7 @@ fn find_build(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportO
                     return Job::none(BuildState::NoJob, "nothing exported");
                 }
                 println!(" {} couldn't find the Ripple CI job: {e:#}", st.yellow("⚠"));
-                let why = ripple_unreadable_reason(&format!("{e:#}"));
+                let why = ripple_unreadable_reason(&format!("{e:#}"), owner);
                 return Job { url: Some(lane_ripple_url(client, &lane)), ..Job::none(BuildState::Unknown, why) };
             }
         }
@@ -576,14 +599,144 @@ fn supersede(j: &mut Job, lane: &str) {
     }
 }
 
-/// Why Ripple CI couldn't be read, for the pull request: bit.cloud refusing the token is said plainly, with what fixes
-/// it; anything else is the error's first line.
-fn ripple_unreadable_reason(e: &str) -> String {
+/// Why Ripple CI couldn't be read, for the pull request: bit.cloud refusing the token is said plainly, naming the
+/// owner whose jobs it can't read ([`DENIED`]); anything else is the error's first line.
+fn ripple_unreadable_reason(e: &str, owner: &str) -> String {
     let l = e.to_ascii_lowercase();
     if l.contains("access denied") || l.contains("unauthorized") || l.contains("forbidden") {
-        "bit.cloud didn't allow this token to read Ripple CI builds: the build itself isn't affected; see it on bit.cloud".into()
+        format!("the token can't read Ripple CI jobs for {owner}{DENIED} (the build itself isn't affected: see it on bit.cloud)")
     } else {
         e.to_string()
+    }
+}
+
+/// How a refused Ripple CI read ends its reason.
+const DENIED: &str = ": access denied";
+
+/// Whether bit.cloud refused the token reading the job.
+fn is_denied(j: &Job) -> bool {
+    j.state == BuildState::Unknown && j.note.as_deref().is_some_and(|n| n.contains(DENIED))
+}
+
+/// The bit.cloud owner of a lane or scope (`acme.shop/fix` -> `acme`).
+fn owner_of(lane_or_scope: &str) -> String {
+    lane_or_scope.split('/').next().unwrap_or_default().split('.').next().unwrap_or_default().to_string()
+}
+
+/// Why `--wait` fails when bit.cloud refuses the token reading Ripple CI.
+fn denied_for_wait(owner: &str) -> String {
+    format!("--wait needs to read the Ripple CI build, and bit.cloud refused: the token can't read Ripple CI jobs for {owner}{DENIED}. Set the BIT_CLOUD_TOKEN environment variable to a bit.cloud access token that can read {owner}'s Ripple CI jobs. Without --wait the run warns instead")
+}
+
+/// A warning annotation (and its line in the log): the job couldn't be read.
+fn unreadable_warning(j: &Job) {
+    let mut message = j.note.clone().unwrap_or_else(|| "Ripple CI couldn't be read".into());
+    if let Some(u) = &j.url {
+        message.push_str(&format!("\n{u}"));
+    }
+    bit_core::ci_format::annotate(&bit_core::ci_format::Annotation { level: bit_core::ci_format::Level::Warning, file: None, line: None, col: None, code: None, title: "Ripple CI not checked".into(), message: redact(&message) });
+}
+
+/// How long a release run without `--wait` looks at its Ripple CI job (its read, and a failed one's logs).
+const RELEASE_PEEK: Duration = Duration::from_secs(20);
+
+/// A release run (the default branch's `ci merge`, `ci run` on a push to it, the release pull request's merge),
+/// after its export and commit-back: the Ripple CI job its export started. Without `--wait`, one bounded look - a
+/// failed build, or one that can't be read, is a warning (annotation and summary, with the job's link and errors),
+/// never the run's failure. With `--wait` the job is waited for, and a failed build fails the run - after the
+/// commit-back, so the repository is never behind the scope. Nothing exported, or bit.cloud naming no job: nothing
+/// to check.
+pub(super) fn check_release(st: &Style, r: Result<()>, sum: &mut Summary, opts: &ReportOptions) -> Result<()> {
+    if r.is_err() || opts.dry_run || sum.pull.is_some() || sum.lane.as_deref() != Some("main") || sum.exported.is_empty() {
+        return r;
+    }
+    if let Some(why) = nothing_to_build(sum) {
+        note(st, why);
+        return r;
+    }
+    // (an export bit.cloud didn't answer - another remote - names no job: no Ripple CI build to look for)
+    if sum.ripple_jobs.is_empty() {
+        return r;
+    }
+    sum.phase("ripple ci");
+    section(st, "🌊 Ripple CI");
+    let started = Instant::now();
+    let budget = if opts.wait { opts.timeout } else { RELEASE_PEEK };
+    let owner = owner_of(sum.exported.first().map(|(s, _)| s.as_str()).unwrap_or_default());
+    let client = ripple::Client::new().map(|c| c.with_deadline(started + budget)).map_err(|e| format!("{e:#}"));
+    let no_login = client.as_ref().is_ok_and(|c| !c.logged_in());
+    let mut job = match &client {
+        Ok(c) if c.logged_in() => find_release_job(st, c, sum, opts, started, &owner),
+        Ok(_) => Job::none(BuildState::Unknown, "not logged in to bit.cloud"),
+        Err(why) => Job::none(BuildState::Unknown, why.clone()),
+    };
+    if let (Ok(c), true) = (&client, opts.wait && job.state == BuildState::Running) {
+        job = wait(st, c, job, opts, started, "build", &owner);
+    }
+    let b = Build { build: job, simulation: None, comment: None, check: None };
+    print_build(st, &b, opts.wait);
+    let state = b.build.state;
+    let denied = is_denied(&b.build);
+    let url = b.build.url.clone().unwrap_or_default();
+    if !opts.wait {
+        match state {
+            BuildState::Failed => {
+                let message = format!("the release's export built with errors on Ripple CI (the run passes without --wait): {}\n{url}", failed_list_of(&b));
+                bit_core::ci_format::annotate(&bit_core::ci_format::Annotation { level: bit_core::ci_format::Level::Warning, file: None, line: None, col: None, code: None, title: "Ripple CI failed for the release".into(), message });
+            }
+            BuildState::Unknown => {
+                println!(" {} Ripple CI not checked: {}", st.yellow("⚠"), b.build.note.as_deref().unwrap_or_default());
+                unreadable_warning(&b.build);
+            }
+            BuildState::Running => note(st, &format!("Ripple CI is still building the release (--wait waits for it): {url}")),
+            _ => {}
+        }
+    }
+    let no_job = b.build.job.is_none().then(|| b.build.note.clone().unwrap_or_default());
+    sum.build = Some(b);
+    if !opts.wait {
+        return Ok(());
+    }
+    match state {
+        BuildState::Failed => Err(anyhow!("the Ripple CI build of the release failed: {}", failed_list(sum))),
+        BuildState::TimedOut if no_job.is_some() => Err(anyhow!("{}", no_job.unwrap_or_default())),
+        BuildState::TimedOut => Err(anyhow!("the Ripple CI build of the release didn't finish within --wait-timeout {}", crate::progress_view::duration(opts.timeout))),
+        BuildState::Stopped => Err(anyhow!("the Ripple CI build of the release was stopped")),
+        BuildState::Unknown if denied => Err(anyhow!("{}", denied_for_wait(&owner))),
+        _ if fails_without_login(true, no_login, sum) => Err(anyhow!("{NO_LOGIN_FOR_WAIT}")),
+        _ => Ok(()),
+    }
+}
+
+/// How long a release's `--wait` looks for the job bit.cloud named before giving up on it (whatever --wait-timeout):
+/// Ripple CI shows a job it started within seconds.
+const RELEASE_JOB_APPEARS: Duration = Duration::from_secs(300);
+
+/// The Ripple CI job a release's export started (by the slug bit.cloud answered with): with `--wait`, one not there
+/// yet is looked for again, until the timeout or `RELEASE_JOB_APPEARS`. (An export bit.cloud named no job for never
+/// gets here: nothing is waited for.)
+fn find_release_job(st: &Style, client: &ripple::Client, sum: &Summary, opts: &ReportOptions, started: Instant, owner: &str) -> Job {
+    loop {
+        match client.find_job_for_export(&sum.ripple_jobs) {
+            Ok(Some(job)) => {
+                let job = if job.is_finished() && job.ci_graph.is_none() { client.get_job(job.id()).ok().flatten().unwrap_or(job) } else { job };
+                let mut j = Job::found(client, job);
+                println!(" {} Ripple CI job {}  {}", st.cyan("◆"), j.slug(), st.dim(j.url.as_deref().unwrap_or("")));
+                if j.state != BuildState::Running {
+                    read_results(client, &mut j);
+                }
+                return j;
+            }
+            Ok(None) if opts.wait && started.elapsed() + opts.interval < opts.timeout.min(RELEASE_JOB_APPEARS) => {
+                note(st, "waiting for Ripple CI to show the export's job");
+                std::thread::sleep(opts.interval);
+            }
+            Ok(None) => return Job::none(if opts.wait { BuildState::TimedOut } else { BuildState::NoJob }, format!("Ripple CI doesn't show the job bit.cloud named for the export ({})", sum.ripple_jobs.join(", "))),
+            Err(e) => {
+                println!(" {} couldn't read the Ripple CI job: {e:#}", st.yellow("⚠"));
+                return Job::none(BuildState::Unknown, ripple_unreadable_reason(&format!("{e:#}"), owner));
+            }
+        }
     }
 }
 
@@ -621,7 +774,8 @@ fn start_simulation(st: &Style, client: &ripple::Client, sum: &Summary) -> Job {
 
 /// Wait for a running job until the run's `--wait-timeout`, a line per phase change (and every minute); then its
 /// results.
-fn wait(st: &Style, client: &ripple::Client, mut j: Job, opts: &ReportOptions, started: Instant, what: &str) -> Job {
+#[allow(clippy::too_many_arguments)]
+fn wait(st: &Style, client: &ripple::Client, mut j: Job, opts: &ReportOptions, started: Instant, what: &str, owner: &str) -> Job {
     let Some(id) = j.job.as_ref().map(|x| x.id().to_string()).filter(|_| j.state == BuildState::Running) else { return j };
     let left = opts.timeout.saturating_sub(started.elapsed());
     let mut last: Option<(String, Instant)> = None;
@@ -654,7 +808,7 @@ fn wait(st: &Style, client: &ripple::Client, mut j: Job, opts: &ReportOptions, s
         Err(e) => {
             println!(" {} lost track of the Ripple CI {what}: {e:#}", st.yellow("⚠"));
             j.state = BuildState::Unknown;
-            j.note = Some(format!("{e:#}"));
+            j.note = Some(ripple_unreadable_reason(&format!("{e:#}"), owner));
         }
     }
     j
@@ -676,7 +830,9 @@ fn read_results(client: &ripple::Client, j: &mut Job) {
     j.report = Some(report);
 }
 
-fn print_build(st: &Style, b: &Build) {
+/// The build's line and its failures' errors in the job log, and the CI's annotations of them: errors when the
+/// build gates the run (`gate`), else warnings.
+fn print_build(st: &Style, b: &Build, gate: bool) {
     let state = b.state();
     let line = format!("Ripple CI {}", b.line());
     match state {
@@ -684,11 +840,37 @@ fn print_build(st: &Style, b: &Build) {
         BuildState::Failed | BuildState::TimedOut => println!(" {} {}", st.red("✖"), st.bold(&line)),
         _ => println!(" {} {line}", st.dim("·")),
     }
-    for f in b.build.report.iter().filter(|_| b.build.state != BuildState::Superseded).flat_map(|r| &r.failed) {
-        println!("   {} {}", st.red("✖"), f.component_ids.join(", "));
-        for l in f.error_lines(false).iter().take(12) {
-            println!("     {}", st.dim(l));
+    let jobs: Vec<(&str, &Job)> = [("build", Some(&b.build)), ("simulation", b.simulation.as_ref())].into_iter().filter_map(|(w, j)| Some((w, j?))).collect();
+    let failed: Vec<(&str, &Job, ripple_errors::Errors)> = jobs.iter().map(|(w, j)| (*w, *j, j.errors(&ripple_errors::JOB_LOG))).filter(|(_, _, e)| !e.is_empty()).collect();
+    if failed.is_empty() {
+        return;
+    }
+    // (the errors are what the reader came for: outside the collapsed Ripple CI group)
+    bit_core::ci_format::end_group();
+    // (the build log's lines can't run CI commands: see `guarded`)
+    let token = (bit_core::ci_format::format() == Some(bit_core::ci_format::Format::GitHub)).then(ripple_errors::stop_token);
+    let mut lines = Vec::new();
+    for (what, _, e) in &failed {
+        if *what == "simulation" {
+            lines.push(format!(" {} the Ripple CI simulation's dependents that break:", st.red("✖")));
         }
+        for (kind, l) in ripple_errors::log_lines(e) {
+            lines.push(match kind {
+                Kind::Component => format!("   {}", st.red(&l)),
+                Kind::Task => format!("   {}", st.bold(&l)),
+                Kind::Error => format!("   {l}"),
+                Kind::Note => format!("   {}", st.dim(&l)),
+            });
+        }
+    }
+    for l in ripple_errors::guarded(lines, token.as_deref()) {
+        println!("{l}");
+    }
+    // the CI's annotations: the errors with a file and line on it (in this workspace), then one per failed component
+    let level = if gate { bit_core::ci_format::Level::Error } else { bit_core::ci_format::Level::Warning };
+    let located = ws().map(|w| annotate::ripple_annotations(&w, &failed.iter().map(|(_, j, _)| *j).collect::<Vec<_>>())).unwrap_or_default();
+    for a in located.into_iter().chain(failed.iter().flat_map(|(_, _, e)| ripple_errors::annotations(e))) {
+        bit_core::ci_format::annotate(&bit_core::ci_format::Annotation { level, ..a });
     }
 }
 
@@ -944,7 +1126,7 @@ fn error_details(e: &str) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    let shown: Vec<String> = lines.iter().take(MAX_FAILURE_LINES).map(|l| redact(l)).collect();
+    let shown: Vec<String> = lines.iter().take(MAX_FAILURE_LINES).map(|l| redact_log(l)).collect();
     let mut md = imd::fenced("", &shown.join("\n"));
     if lines.len() > MAX_FAILURE_LINES {
         md.push_str(&format!("… {} more lines in the job log\n", lines.len() - MAX_FAILURE_LINES));
@@ -985,7 +1167,7 @@ fn impact_section(sum: &Summary) -> String {
     // (a pull request whose merge tags no component - a move, a re-add of what's released - says so in its build
     // section: not also that a component changed)
     let tags_nothing = sum.merge_preview.as_ref().is_some_and(|p| p.changed.is_empty() && p.deleted.is_empty());
-    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), changed_line: !tags_nothing, ..Default::default() };
+    let o = imd::Options { component_url: links.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>), dependents: sum.impact_dependents, next: next.as_ref(), changed_line: !tags_nothing, deleted: sum.merge_preview.as_ref().map(|p| &p.deleted), ..Default::default() };
     let mut md = imd::body(i, &o);
     // the deletions merging records: a patch each, its scope marking it deleted
     let deleted: Vec<String> = next.iter().flatten().filter(|(_, p)| p.deleted).map(|(id, p)| {
@@ -997,7 +1179,9 @@ fn impact_section(sum: &Summary) -> String {
     }).collect();
     if !deleted.is_empty() {
         let how = if sum.merge_preview.as_ref().is_some_and(|p| p.release_pr) { "the next release pull request records the deletion as a patch; its scope then marks it deleted" } else { "merging records the deletion as a patch; its scope marks it deleted" };
-        md.push_str(&format!("**🗑️ Deleted** ({how}): {}\n\n", deleted.join(", ")));
+        // (its whole public API is removed: what `bitx impact` calls breaking, said here too - the release is a patch)
+        let api = if deleted.len() == 1 { "its public API is removed, breaking anything still using it" } else { "their public APIs are removed, breaking anything still using them" };
+        md.push_str(&format!("**🗑️ Deleted** ({api}; {how}): {}\n\n", deleted.join(", ")));
     }
     // the changes are since the pull request's base; the merge bumps each component from its last version (said
     // under the API changes' Bump column: without one, the keyword's line says what it bumps)
@@ -1203,24 +1387,12 @@ pub(super) fn failure_details(b: &Build) -> String {
 }
 
 fn job_failures(j: &Job) -> String {
-    let mut md = String::new();
-    // (the lane archived under the build: nothing in the change failed)
-    if j.state == BuildState::Superseded {
-        return md;
-    }
-    for f in j.report.iter().flat_map(|r| &r.failed) {
-        let lines = f.error_lines(false);
-        let ids = f.component_ids.iter().map(|c| imd::code(c)).collect::<Vec<_>>().join(", ");
-        let tasks = f.component_ids.iter().find_map(|c| j.failed_tasks.iter().find(|(id, _)| ripple::strip_component_version(id) == ripple::strip_component_version(c)).map(|(_, t)| t.clone())).filter(|t| !t.is_empty());
-        let title = format!("❌ {ids} · {}", tasks.map(|t| t.join(", ")).unwrap_or_else(|| if lines.is_empty() { "no error log".into() } else { "error log".into() }));
-        md.push_str(&excerpt(&title, &lines, j.url.as_deref().map(|u| ("the Ripple CI job", u))));
-    }
-    md
+    ripple_errors::markdown(&j.errors(&ripple_errors::COMMENT))
 }
 
 /// A failure folded: its first `MAX_ERROR_LINES` lines, and where the whole log is.
 fn excerpt(summary: &str, lines: &[String], full: Option<(&str, &str)>) -> String {
-    let shown: Vec<String> = lines.iter().take(MAX_ERROR_LINES).map(|l| redact(l)).collect();
+    let shown: Vec<String> = lines.iter().take(MAX_ERROR_LINES).map(|l| redact_log(l)).collect();
     let mut body = if shown.is_empty() { "No error output.\n".to_string() } else { imd::fenced("", &shown.join("\n")) };
     if lines.len() > MAX_ERROR_LINES {
         body.push_str(&format!("… {} more lines\n", lines.len() - MAX_ERROR_LINES));
@@ -1289,6 +1461,20 @@ pub(super) fn redact(text: &str) -> String {
     }
     s.push_str(rest);
     s
+}
+
+/// A build log's text without secrets: [`redact`], then token shapes, `_authToken=` values and `Authorization`
+/// credentials (the diagnostics log's own masking - for log lines only: it also drops a URL's query and fragment,
+/// which the report's own links need).
+pub(super) fn redact_log(text: &str) -> String {
+    let masked = text
+        .split_inclusive('\n')
+        .map(|l| match l.strip_suffix('\n') {
+            Some(body) => format!("{}\n", bit_core::diag::redact::text(body)),
+            None => bit_core::diag::redact::text(l),
+        })
+        .collect::<String>();
+    redact(&masked)
 }
 
 /// Where a reader goes from the report: the CI job's log (and summary), and a commit's page.
@@ -1880,11 +2066,11 @@ mod tests {
         let md = markdown(&summary(), &with_job(job("SUCCESS", "SUCCESS"), None), None);
         assert!(md.contains("✅ Ripple CI passed") && md.contains("| ✅ built |") && md.contains("1/1 built"), "{md}");
         assert!(!md.contains("<details>"), "{md}");
-        let log: Vec<String> = (1..=15).map(|i| format!("error TS2322: line {i}")).collect();
+        let log: Vec<String> = (1..=25).map(|i| format!("error TS2322: line {i}")).collect();
         let md = markdown(&summary(), &with_job(job("FAILURE", "FAILURE"), Some(log)), None);
         assert!(md.contains("❌ Ripple CI failed") && md.contains("| ❌ failed: TypeScript |"), "{md}");
-        assert!(md.contains("<details><summary>❌ `acme.shop/cart` · TypeScript</summary>") && md.contains("error TS2322: line 10\n```"), "{md}");
-        assert!(!md.contains("line 11") && md.contains("… 5 more lines") && md.contains("The full log: [the Ripple CI job](https://bit.cloud/"), "{md}");
+        assert!(md.contains("<details><summary>❌ `acme.shop/cart` · TypeScript</summary>") && md.contains("error TS2322: line 20\n```"), "{md}");
+        assert!(!md.contains("line 21") && md.contains("… 5 more lines") && md.contains("The full log: [the Ripple CI job](https://bit.cloud/"), "{md}");
     }
 
     #[test]
@@ -1966,6 +2152,11 @@ mod tests {
         let md = markdown(&s, &b, Some("acme.shop/cart: a <T> issue\nmore"));
         assert!(md.contains("The run failed: acme.shop/cart: a &lt;T&gt; issue See the job log."), "{md}");
         assert_eq!(redact("cloning https://x-access-token:s3cret@github.com/acme/drone"), "cloning https://***@github.com/acme/drone");
+        // token shapes in a build log: never on the pull request
+        let log = "//registry.npmjs.org/:_authToken=npm_abcdefghijklmnopqrstuvwxyz0123456789\nAuthorization: Bearer abcdef0123456789xyz\npushing with ghp_abcdefghijklmnopqrstuvwxyz0123456789 now\n";
+        let r = redact_log(log);
+        assert!(!r.contains("npm_abcdef") && !r.contains("abcdef0123456789xyz") && !r.contains("ghp_abcdef"), "{r}");
+        assert!(r.contains("_authToken=***") && r.contains("pushing with *** now") && r.ends_with('\n'), "{r}");
     }
 
     #[test]

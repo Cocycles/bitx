@@ -240,6 +240,9 @@ pub struct Unit {
     pub deleted: bool,
     /// back in the repo while its version records its deletion: the next snap or tag recovers it
     pub restored: bool,
+    /// not modified itself, but its dependencies (or its env's version) differ from its last tag: the next tag
+    /// releases it (legacy status lists it as modified)
+    pub dependencies_changed: bool,
 }
 
 /// The units view: every unit, and the git branch.
@@ -336,7 +339,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 let deleted = e.is_soft_removed();
                 let version = if deleted { Some(e.version().to_string()).filter(|v| !v.is_empty()) } else { version };
                 let restored = dir.is_dir() && e.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|r| r["removed"] == false);
-                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted, restored }
+                Unit { id, path: e.root_dir().to_string(), kind, version, exports, dependents, modified: false, api_bump: None, custom_package, deleted, restored, dependencies_changed: false }
             })
             .collect();
         let git = git.join().ok().flatten();
@@ -358,6 +361,7 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                 Some(s) if !s.is_new => s.has_own_changes(),
                 _ => git_dirty.contains(&u.path),
             };
+            u.dependencies_changed = !u.modified && !u.deleted && !u.restored && by_id.get(&u.id).is_some_and(|s| !s.is_new && s.is_dependency_update_only());
             u.api_bump = report.api.as_ref().and_then(|a| a.get(&u.id)).filter(|_| u.modified).map(|c| crate::api::bump(c));
         }
         units.sort_by(|a, b| a.id.to_string().cmp(&b.id.to_string()));
