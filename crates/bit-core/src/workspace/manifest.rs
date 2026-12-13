@@ -1243,8 +1243,9 @@ fn deleted_entry(path: &str, l: &Value, on_lane: bool) -> Option<BitMapEntry> {
         }
     }
     let mut config = l["config"].as_object().cloned().unwrap_or_default();
-    // (an entry `bitx delete` marked keeps its own marker: it knows whether main records the removal too)
-    if config.get("teambit.component/remove").is_none_or(|r| r["removed"] != true) {
+    // (on a lane, an entry `bitx delete` marked keeps its own marker - it knows whether main records the removal too;
+    // on main it's `{removed: true}`, a lane's `removeOnMain` dropped, as snap and settle expect there)
+    if !on_lane || config.get("teambit.component/remove").is_none_or(|r| r["removed"] != true) {
         config.extend(deleted_config(on_lane).as_object().cloned().unwrap_or_default());
     }
     value.insert("config".into(), Value::Object(config));
@@ -1569,6 +1570,22 @@ fn read_state(scope_path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// `bitx delete --update-main` on a lane marks `{removed, removeOnMain}`: kept on a lane, `{removed: true}` once the
+    /// entry reaches main with its files gone (snap and settle drop only that)
+    #[test]
+    fn a_lane_deletion_marker_is_plain_removed_on_main() {
+        let l = serde_json::json!({ "id": "acme/sauce", "version": "0.0.2", "exported": true, "mainFile": "index.js",
+            "config": { "teambit.component/remove": { "removed": true, "removeOnMain": true }, "teambit.react/react": {} } });
+        let main = super::deleted_entry("packages/sauce", &l, false).unwrap();
+        assert_eq!(main.value["config"]["teambit.component/remove"], serde_json::json!({ "removed": true }));
+        assert!(main.value["config"].get("teambit.react/react").is_some());
+        let lane = super::deleted_entry("packages/sauce", &l, true).unwrap();
+        assert_eq!(lane.value["config"]["teambit.component/remove"], serde_json::json!({ "removed": true, "removeOnMain": true }));
+        // a lane entry without a marker gets the lane's
+        let plain = serde_json::json!({ "id": "acme/sauce", "version": "0.0.2", "exported": true });
+        assert_eq!(super::deleted_entry("packages/sauce", &plain, true).unwrap().value["config"]["teambit.component/remove"]["removeOnMain"], true);
+    }
+
     #[test]
     fn build_output_under_the_packages_own_folder_maps_to_its_source() {
         // ts-utils: `lib/dist/es5/main/ts-utils.js`, built by rollup from `lib/src/index.ts`

@@ -588,13 +588,16 @@ pub fn log(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_li
 /// `log --remote` (legacy's `bit log <id> --remote`): the history the component's scope has, asked of the scope -
 /// its `scope { getLogs(id) }`, or a scope directory read directly. As legacy prints it: the entries as the scope
 /// returns them (the date in epoch ms, the hash and message whole), newest first; `--json` oldest first.
-pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool) -> Result<()> {
+pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool, full_hash: bool, full_message: bool) -> Result<()> {
     let ws = workspace().ok();
     let cid = ws.as_ref().and_then(|w| w.bitmap().ok()).and_then(|b| b.find(id).map(|e| e.id())).filter(|c| !c.scope.is_empty()).unwrap_or_else(|| bit_core::models::ComponentId::parse_scoped(id).0);
     if cid.scope.is_empty() {
         anyhow::bail!("{id}: log --remote needs the component's scope (scope/name)");
     }
     let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
+    if logs.is_empty() {
+        anyhow::bail!("no history on {} for {cid}", cid.scope);
+    }
     if let Some(n) = limit {
         // (the newest n)
         logs.drain(..logs.len().saturating_sub(n));
@@ -603,15 +606,20 @@ pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool,
         println!("{}", serde_json::to_string_pretty(&logs)?);
         return Ok(());
     }
+    let st = crate::pretty::Style::detect();
     let text = |e: &serde_json::Value, k: &str| e[k].as_str().map(String::from).or_else(|| e[k].as_i64().map(|n| n.to_string())).unwrap_or_default();
+    // --one-line / --parents: the hash cut to 9 characters and the message to its first line, unless --full-hash /
+    // --full-message (as the local log; the default view shows both whole)
+    let hash = |e: &serde_json::Value| if full_hash { text(e, "hash") } else { text(e, "hash").chars().take(9).collect() };
+    let message = |e: &serde_json::Value| if full_message { text(e, "message") } else { text(e, "message").lines().next().unwrap_or("").to_string() };
     if parents {
         for e in logs.iter().rev() {
-            println!("\x1b[33m{}\x1b[0m {} {} {}, <N/A>", text(e, "hash"), text(e, "username"), text(e, "date"), text(e, "message"));
+            println!("{} {} {} {}, <N/A>", st.yellow(&hash(e)), text(e, "username"), text(e, "date"), message(e));
         }
         return Ok(());
     }
     if one_line {
-        let rows: Vec<[String; 5]> = logs.iter().rev().map(|e| [text(e, "hash"), text(e, "tag"), text(e, "username"), text(e, "date"), text(e, "message")]).collect();
+        let rows: Vec<[String; 5]> = logs.iter().rev().map(|e| [hash(e), text(e, "tag"), text(e, "username"), text(e, "date"), message(e)]).collect();
         let widths: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| r[i].lines().map(|l| l.chars().count()).max().unwrap_or(0)).max().unwrap_or(0)).collect();
         for r in &rows {
             let line: Vec<String> = r.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
@@ -619,13 +627,13 @@ pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool,
         }
         return Ok(());
     }
-    let painted: Vec<String> = logs.iter().rev().map(|e| paint_remote_log(&text(e, "tag"), &text(e, "hash"), &text(e, "username"), &text(e, "email"), &text(e, "date"), &text(e, "message"))).collect();
+    let painted: Vec<String> = logs.iter().rev().map(|e| paint_remote_log(&st, &text(e, "tag"), &text(e, "hash"), &text(e, "username"), &text(e, "email"), &text(e, "date"), &text(e, "message"))).collect();
     println!("{}", painted.join("\n"));
     Ok(())
 }
 
 /// Legacy's paintLog for one entry of a remote log: the title, then the author, the date and the message as given.
-fn paint_remote_log(tag: &str, hash: &str, username: &str, email: &str, date: &str, message: &str) -> String {
+fn paint_remote_log(st: &crate::pretty::Style, tag: &str, hash: &str, username: &str, email: &str, date: &str, message: &str) -> String {
     let title = if tag.is_empty() { format!("snap {hash}") } else { format!("tag {tag} ({hash})") };
     let author = match (email.is_empty(), username.is_empty()) {
         (false, false) => format!("author: {username} <{email}>\n"),
@@ -635,14 +643,14 @@ fn paint_remote_log(tag: &str, hash: &str, username: &str, email: &str, date: &s
     };
     let date = if date.is_empty() { String::new() } else { format!("date: {date}\n") };
     let message = if message.is_empty() { String::new() } else { format!("\n      {message}\n") };
-    format!("\x1b[33m{title}\x1b[0m\n{author}{date}{message}")
+    format!("{}\n{author}{date}{message}", st.yellow(&title))
 }
 
 /// A component's log as its scope has it, oldest first: { message, username, email, date (epoch ms), hash, tag }.
 fn remote_logs(remote: &bit_core::remote::Remote, cid: &bit_core::models::ComponentId) -> Result<Vec<serde_json::Value>> {
     if let Some(dir) = remote.file_remote_dir(&cid.scope) {
         let repo = Repository::open(&dir)?;
-        let model = ModelComponent::load(&repo, cid)?.with_context(|| format!("component {cid} not found in scope {}", cid.scope))?;
+        let Some(model) = ModelComponent::load(&repo, cid)? else { return Ok(Vec::new()) };
         let mut versions = Vec::new();
         let mut seen = HashSet::new();
         let mut frontier: Vec<String> = model.head().into_iter().collect();

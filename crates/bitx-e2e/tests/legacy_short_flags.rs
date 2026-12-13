@@ -111,6 +111,16 @@ fn log_remote_shows_the_remote_scope_history() {
     assert_eq!(j[0]["tag"], "0.0.1", "{j}");
     // locally: both
     assert!(h.bit("log bar/foo").contains("0.0.2"));
+    // piped: no colour; --one-line cuts the hash unless --full-hash (and --show-hidden is accepted)
+    let raw = h.bit("log bar/foo -r");
+    assert!(!raw.contains('\x1b'), "{raw:?}");
+    let short = h.bit("log bar/foo -r -o");
+    assert_eq!(short.split_whitespace().next().unwrap().len(), 9, "{short}");
+    let full = h.bit("log bar/foo -r -o -f -m --show-hidden");
+    assert_eq!(full.split_whitespace().next().unwrap().len(), 40, "{full}");
+    // a component the remote doesn't have: said, and a failure
+    let out = h.fails(&format!("log {R}/bar/nope --remote"));
+    assert!(out.contains(&format!("no history on {R} for {R}/bar/nope")), "{out}");
 }
 
 /// `bit lane` without a sub-command lists the lanes, with `lane list`'s flags (legacy)

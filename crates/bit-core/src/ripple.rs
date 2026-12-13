@@ -954,10 +954,10 @@ fn parse_job_ref(arg: &str) -> JobRef {
     }
 }
 
-/// The API's answer to getJob(jobId) with something that isn't a job id ("JobId is not valid").
+/// The API's answer to getJob(jobId) with something that isn't a job id ("JobId is not valid") - only that one: an
+/// invalid token or any other error is the answer itself.
 fn invalid_id_error(e: &anyhow::Error) -> bool {
-    let m = format!("{e:#}").to_lowercase();
-    m.contains("not valid") || m.contains("invalid")
+    format!("{e:#}").to_lowercase().contains("jobid is not valid")
 }
 
 /// The URL `Client::job_url` gives, for a cloud domain
@@ -1514,6 +1514,13 @@ mod tests {
         let m = mock(vec![], json!({ "errors": [{ "message": "lane not found" }] }));
         let e = client(&m, Some("t")).simulate_lane(LANE_ID, &SimulateNetwork::default()).unwrap_err();
         assert!(e.to_string().contains("lane not found"), "{e}");
+    }
+
+    #[test]
+    fn only_the_apis_invalid_job_id_answer_falls_back_to_a_slug() {
+        assert!(invalid_id_error(&anyhow!("Ripple CI API error: JobId is not valid")));
+        assert!(!invalid_id_error(&anyhow!("Ripple CI API error: Invalid token")));
+        assert!(!invalid_id_error(&anyhow!("Ripple CI API error: access denied")));
     }
 
     #[test]

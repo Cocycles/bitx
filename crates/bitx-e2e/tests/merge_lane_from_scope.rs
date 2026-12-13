@@ -446,7 +446,7 @@ fn main_to_lane_diverged_build() {
     assert_ne!(v["buildStatus"], "pending", "{v}");
     let builder = v["extensions"].as_array().unwrap().iter().find(|e| e["name"] == "teambit.pipelines/builder").unwrap();
     assert!(builder["data"]["pipeline"].is_array(), "{builder}");
-    let content = String::from_utf8(Command::new(bin()).args(["cat-object", v["files"][0]["file"].as_str().unwrap(), "--scope", &b.display().to_string()]).env("HOME", h.root.join("home")).output().unwrap().stdout).unwrap();
+    let content = String::from_utf8(Command::new(bin()).args(["cat-object", v["files"][0]["file"].as_str().unwrap(), "--scope", &b.display().to_string()]).current_dir(&b).env("HOME", h.root.join("home")).output().unwrap().stdout).unwrap();
     assert_eq!(content, "export const one: number = 1; // on-lane\nexport const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const extra = 'base'; // on-main\n");
     // without --partial, the env's pipeline isn't fully native here: the build fails, the merge snap isn't kept
     let b2 = bare(&h, "bare-merge-2");
