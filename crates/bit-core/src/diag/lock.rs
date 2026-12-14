@@ -157,6 +157,11 @@ mod tests {
         let p = d.join("x.lock");
         let f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&p).unwrap();
         assert!(flock(&f, &p, "x", None, || panic!("no wait")).unwrap());
+        // (Windows locks the file's bytes: its pid is read once it's let go)
+        if cfg!(windows) {
+            assert_eq!(holder(&p), None);
+            drop(f);
+        }
         assert_eq!(holder(&p), Some(std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
     }

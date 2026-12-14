@@ -57,12 +57,14 @@ async function main() {
     process.stdout.write(`\n ${id}\n`);
     const mocha = new Mocha({ reporter: 'spec', ...options });
     specs.forEach((f) => mocha.addFile(f));
-    const byFile = new Map(specs.map((f) => [f, []]));
+    // (by the resolved path: Mocha names a test's file path.resolve()d - backslashes on Windows, where bitx passes C:/…)
+    const fileKey = (f) => (f ? path.resolve(f) : f);
+    const byFile = new Map(specs.map((f) => [fileKey(f), []]));
     const record = (test) => {
-      if (!test.state || !byFile.has(test.file)) return;
+      if (!test.state || !byFile.has(fileKey(test.file))) return;
       const r = { ancestor: test.titlePath(), name: test.title, status: test.state, duration: test.duration, error: undefined, failureErrOrStr: plain(test.err) };
       if (test.err) rawErrors.set(r, test.err);
-      byFile.get(test.file).push(r);
+      byFile.get(fileKey(test.file)).push(r);
     };
     try {
       const { failures, duration } = await new Promise((resolve) => {
@@ -73,14 +75,14 @@ async function main() {
       });
       failed += failures;
       const testFiles = specs.map((f) => {
-        const results = byFile.get(f) || [];
+        const results = byFile.get(fileKey(f)) || [];
         const count = (s) => results.filter((r) => r.status === s).length;
         return { file: path.relative(componentDir || path.dirname(f), f), tests: results, pass: count('passed'), failed: count('failed'), pending: count('pending'), duration };
       });
       const errors = testFiles.flatMap((f) => f.error || f.tests.map((t) => t.failureErrOrStr)).filter(Boolean);
       legacy.push({ componentId: id, results: { testFiles }, errors });
       for (const f of specs) {
-        const tests = (byFile.get(f) || []).map((r) => ({ name: r.name, status: r.status, duration: r.duration || 0, failure: r.status === 'failed' ? errorText(rawErrors.get(r) || r.failureErrOrStr || 'failed') : undefined }));
+        const tests = (byFile.get(fileKey(f)) || []).map((r) => ({ name: r.name, status: r.status, duration: r.duration || 0, failure: r.status === 'failed' ? errorText(rawErrors.get(r) || r.failureErrOrStr || 'failed') : undefined }));
         files.push({ path: f, start: started, tests });
       }
     } catch (err) {

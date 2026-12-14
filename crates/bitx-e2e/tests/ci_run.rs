@@ -771,11 +771,11 @@ fn racing_merges_release_each_bump_keyword_once() {
     let marker = h.root.join("late-merge.done");
     fs::write(&script, format!(
         "#!/bin/sh\nif [ ! -f '{m}' ]; then\n  touch '{m}'\n  cd '{o}' && git pull -q origin main >/dev/null 2>&1 && printf '\\n// late\\n' >> comp1/index.js && git -c user.name=dev -c user.email=dev@example.com commit -q -am 'Merge pull request #29 from acme/late' -m 'BIT-BUMP-MINOR' >/dev/null 2>&1 && git push -q origin main >/dev/null 2>&1\nfi\necho 'chore: update .bitmap and lockfiles as needed [skip ci]'\n",
-        m = marker.display(), o = other.display()
+        m = shell_path(&marker), o = shell_path(&other)
     )).unwrap();
     git(&h, &["pull", "-q", "--rebase", "origin", "main"]);
     let ws = h.read("workspace.jsonc");
-    h.write("workspace.jsonc", &ws.replacen("{", &format!("{{\n  \"teambit.git/ci\": {{ \"commitMessageScript\": \"sh {}\" }},", script.display()), 1));
+    h.write("workspace.jsonc", &ws.replacen("{", &format!("{{\n  \"teambit.git/ci\": {{ \"commitMessageScript\": \"sh {}\" }},", shell_path(&script)), 1));
     append(&h.ws, "comp2/index.js", "#28");
     git(&h, &["commit", "-q", "-am", "Merge pull request #28 from acme/d"]);
     git(&h, &["push", "-q", "origin", "main"]);

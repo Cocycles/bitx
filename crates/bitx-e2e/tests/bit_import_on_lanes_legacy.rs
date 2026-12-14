@@ -62,7 +62,7 @@ fn snapshot(h: &Helper, name: &str) -> PathBuf {
 /// Put back a workspace copy taken by `snapshot` (`getClonedWorkspace`).
 fn restore(h: &Helper, snap: &Path) {
     settle();
-    fs::remove_dir_all(&h.ws).unwrap();
+    remove_dir_all_retrying(&h.ws).unwrap();
     copy_dir(snap, &h.ws);
 }
 

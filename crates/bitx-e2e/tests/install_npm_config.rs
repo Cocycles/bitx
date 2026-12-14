@@ -215,6 +215,7 @@ fn a_lockfile_recorded_with_npms_urls_installs_from_the_configured_registry() {
     let art = h.extra_npm_registry("art", &[]);
     art.publish(&h, &Package::new("lock-dep", "1.0.0"));
     art.publish(&h, &Package::new("lock-pkg", "1.0.0").manifest(json!({ "dependencies": { "lock-dep": "^1.0.0" } })));
+    art.publish_default_env_types(&h);
     let front = Front::start(&art.url);
     let jsonc = h.read("workspace.jsonc");
     assert!(jsonc.contains(DR), "{jsonc}");

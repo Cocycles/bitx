@@ -1412,8 +1412,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let project = dir.join("some-runtime");
         let held = super::lock_project(&project, "a test runtime").unwrap();
-        // (the holder's pid, for whoever waits)
-        assert_eq!(std::fs::read_to_string(dir.join("some-runtime.lock")).unwrap().trim(), std::process::id().to_string());
+        // (the holder's pid, for whoever waits - but Windows locks the file's bytes: no one reads it there)
+        if !cfg!(windows) {
+            assert_eq!(std::fs::read_to_string(dir.join("some-runtime.lock")).unwrap().trim(), std::process::id().to_string());
+        }
         // (the limit as a parameter: an environment variable would reach every other test of this process)
         let started = std::time::Instant::now();
         let e = super::lock_project_within(&project, "a test runtime", std::time::Duration::from_secs(1)).unwrap_err();
