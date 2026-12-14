@@ -219,6 +219,10 @@ impl NpmRegistry {
     /// (each with an index.d.ts, as a type library TypeScript loads from node_modules/@types)
     pub fn publish_default_env_types(&self, h: &Helper) {
         for (name, version) in DEFAULT_ENV_TYPES {
+            // (once: a case may set its registry up more than once)
+            if self.packument(name).is_some_and(|p| p["versions"].get(version).is_some()) {
+                continue;
+            }
             self.publish(h, &Package::new(name, version).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "export {};\n"));
         }
     }
