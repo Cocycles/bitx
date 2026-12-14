@@ -22,7 +22,8 @@ pub const DOCS_ASPECT: &str = "teambit.docs/docs";
 
 /// `(aspect, data)` in legacy's extension order, for a new component on `env` (`id` or `id@version`).
 /// Sources, best first: a component on the same env version, the env itself (asked through the installed
-/// Bit runtime, cached per env version), a component on another version of the env, Bit's core envs, and
+/// Bit runtime, cached per env version; for a workspace env, per build, and before the sibling), a component on
+/// another version of the env, Bit's core envs, and
 /// when the env can't be asked, what legacy records whatever the env ([`env_unreachable`]).
 pub fn for_new_component(
     root: &Path,
@@ -37,8 +38,12 @@ pub fn for_new_component(
         return readme;
     }
     let (same, other) = from_sibling(repo, components, own, env, bare);
-    let mut data = same
-        .or_else(|| from_runtime(root, env, main_file, Some(components)))
+    // a workspace env's code can change without a new version (and a new env has none), so a sibling's data on the
+    // same version may be another build's: the env's answer for its current build comes first, as legacy loads the env
+    // as it is; a sibling only when the env can't be asked
+    let workspace_env = components.contains_key(&ComponentId::parse_scoped(bare).0);
+    let first = if workspace_env { from_runtime(root, env, main_file, Some(components)).or(same) } else { same.or_else(|| from_runtime(root, env, main_file, Some(components))) };
+    let mut data = first
         .or(other)
         .or_else(|| core_defaults(bare))
         .or_else(|| from_env_host(root, env, main_file))
@@ -85,13 +90,20 @@ fn native_preview_data(root: &Path, repo: &Repository, components: &std::collect
     let _ = main_file;
     let config = env_host_answer_any(root, env)?.get("previewConfig").filter(|c| c.is_object()).cloned()?;
     let cid = ComponentId::parse_scoped(bare).0;
-    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty())?;
-    let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
-    let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+    let version = env.split_once('@').map(|(_, v)| v.to_string()).or_else(|| components.get(&cid).map(|(v, _)| v.clone())).filter(|v| !v.is_empty());
     // what the env component's Version records it supports; a Version without it (bitx records no preview data on a
-    // component of a core env without a preview, the core empty env among them) gets what legacy computes for any env
-    // component (calculateDataForEnvComponent: isScaling by its preview config, true by default; the rest true)
-    let recorded = env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some());
+    // component of a core env without a preview, the core empty env among them) - or a new workspace env, with no
+    // Version yet - gets what legacy computes for any env component (calculateDataForEnvComponent: isScaling by its
+    // preview config, true by default; the rest true)
+    let recorded = match version {
+        Some(version) => {
+            let model = crate::models::ModelComponent::load(repo, &cid).ok()??;
+            let env_version = Version::load(repo, &model.resolve(&version)?).ok()??;
+            env_version.value["extensions"].as_array()?.iter().find(|e| ext_id(e).as_deref() == Some(PREVIEW_ASPECT)).map(|e| e["data"].clone()).filter(|d| d.get("supportsOnlyOverview").is_some())
+        }
+        None if components.contains_key(&cid) => None,
+        None => return None,
+    };
     let env_preview = recorded.unwrap_or_else(|| json!({ "isScaling": true, "supportsOnlyOverview": true, "supportsUseNameParam": true }));
     let strategy = config.get("strategyName").filter(|s| !s.is_null()).cloned();
     let does_scaling = strategy.as_ref().and_then(|s| s.as_str()) != Some("component") || env_preview["isScaling"] == true;
@@ -130,6 +142,37 @@ pub fn env_package_json(root: &Path, env: &str, workspace: bool, main_file: &str
     }
     let _ = main_file;
     env_host_answer_any(root, env)?.get("packageJson").filter(|m| m.is_object()).cloned()
+}
+
+/// What legacy's RemoveTypesTask reads of an env: whether it has package.json props at all (`getPackageJsonProps`,
+/// a `package()` generator's), and their `types`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvPackageTypes {
+    /// the env couldn't be asked (or answered `{}` from a cache that doesn't say which case it is)
+    Unknown,
+    /// the env has no package.json props (no `package()`, no `getPackageJsonProps`)
+    NoProps,
+    /// the env's props, with their `types` if they set one
+    Props(Option<String>),
+}
+
+/// [`EnvPackageTypes`] of `env`: Bit's core envs' values, the env's cached props when they say something, else the
+/// env loaded in the env host, which says whether the env defines package.json props at all.
+pub fn env_package_types(root: &Path, env: &str, main_file: &str) -> EnvPackageTypes {
+    let types = |m: &Value| m["types"].as_str().map(String::from);
+    let bare = env.split('@').next().unwrap_or(env);
+    if let Some(d) = readme_defaults(bare, main_file).or_else(|| core_defaults(bare)) {
+        return d.into_iter().find(|(n, _)| *n == PKG_ASPECT).map(|(_, d)| EnvPackageTypes::Props(types(&d["packageJsonModification"]))).unwrap_or(EnvPackageTypes::Unknown);
+    }
+    // (cached props that set something come from props the env has; `{}` may be an env with none)
+    if let Some(m) = env_pkg_modification(root, env, false).or_else(|| env_pkg_modification(root, env, true)).filter(|m| m.as_object().is_some_and(|o| !o.is_empty())) {
+        return EnvPackageTypes::Props(types(&m));
+    }
+    match env_host_answer_any(root, env) {
+        Some(a) if a["packageJsonDefined"] == Value::Bool(false) => EnvPackageTypes::NoProps,
+        Some(a) if a["packageJsonDefined"] == Value::Bool(true) && a["packageJson"].is_object() => EnvPackageTypes::Props(types(&a["packageJson"])),
+        _ => EnvPackageTypes::Unknown,
+    }
 }
 
 /// The package.json props of a Version's env, for a Version that recorded none (an older bitx's, whose env data
@@ -405,7 +448,7 @@ fn bit_package(root: &Path, env: &str, workspace_ids: Option<&std::collections::
         return Some(bit);
     }
     let id = ComponentId::parse_scoped(env.split('@').next().unwrap_or(env)).0;
-    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
+    if crate::remote::bit_cloud_off() || workspace_ids.is_none_or(|ids| ids.contains_key(&id)) || !nm.join(crate::deps::detect::component_package_name(&id)).join("package.json").exists() {
         return None;
     }
     let bit = crate::ui::runtime::installed_bit_core()?.join(crate::install::BIT_RUNTIME);
@@ -508,20 +551,115 @@ fn scope_objects(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// A workspace env as Bit would load it: the version installed in node_modules (its compiled package), and that
-/// build's content, so an edited env is asked again.
+/// build's content, so an edited env is asked again. Kept for the process for each (workspace, env) while none of the
+/// files and directories it was computed from changed (their modification times, a stat each): a command asks for
+/// it several times per component (the env's plan, package.json props, preview, descriptor, whether it's cached),
+/// and a long-running one (`start`) sees the env rebuilt.
 fn installed_env(root: &Path, env: &str) -> Option<(String, String)> {
+    type Installed = std::collections::HashMap<(std::path::PathBuf, String), ((String, String), Stamp)>;
+    static INSTALLED: std::sync::Mutex<Option<Installed>> = std::sync::Mutex::new(None);
     let id = env.split('@').next().unwrap_or(env);
+    let key = (root.to_path_buf(), id.to_string());
+    let known = INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+    if let Some((out, stamp)) = known {
+        if stamp.iter().all(|(p, t)| modified(p) == *t) {
+            return Some(out);
+        }
+    }
     let pkg = crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0);
     let dir = root.join("node_modules").join(&pkg);
     let pj: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
     let ver = pj["componentId"]["version"].as_str().or(pj["version"].as_str())?.to_string();
-    // the compiled entry's content: changes when the env's code does (a timestamp would change on every copy)
-    let main = pj["main"].as_str().unwrap_or("dist/index.js");
-    let built = std::fs::read(dir.join(main)).map(|b| crate::hash::sha1_hex(&b)[..12].to_string()).unwrap_or_default();
+    // the env's build: changes when its code does - the env class, its preview config, an env it extends - not only
+    // the entry file, which typically just re-exports the class (a timestamp would change on every copy)
+    let nm = root.join("node_modules");
+    let envs = workspace_env_packages(root);
+    let mut stamp: Stamp = vec![(dir.join("package.json"), modified(&dir.join("package.json")))];
+    let built = crate::hash::sha1_hex(build_fingerprint(&nm, &pkg, &envs, &mut Default::default(), &mut stamp).as_bytes())[..12].to_string();
     // asked at a version Bit can load: a local snap that isn't exported yet is unknown outside this workspace,
-    // so the env is asked at its exported head (the key keeps the build, which is what the answer depends on)
+    // so the env is asked at its exported head. The key is what the probe loads - that version and the build - not
+    // the installed version: each snap of the env writes a new local version into its package.json, and the answer
+    // for the same build at the same exported head is the same
     let probe = exported_version(root, id, &ver).unwrap_or_else(|| ver.clone());
-    Some((format!("{id}@{probe}"), format!("{id}@{ver}#{built}")))
+    let out = (format!("{id}@{probe}"), format!("{id}@{probe}#{built}"));
+    INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key, (out.clone(), stamp));
+    Some(out)
+}
+
+/// The files and directories an env's key was computed from, with their modification times then.
+type Stamp = Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>;
+
+fn modified(p: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// The workspace's components that are envs, by package name: those whose installed build has an env file
+/// (`*.bit-env.js`, `*.env.js`). An env's key follows only these among the packages it imports - the envs it extends -
+/// never every workspace component it mentions. (Asked only when an env's key is computed, which [`installed_env`]
+/// keeps.)
+fn workspace_env_packages(root: &Path) -> std::collections::HashSet<String> {
+    let nm = root.join("node_modules");
+    crate::workspace::Workspace::find(root)
+        .ok()
+        .and_then(|ws| ws.bitmap().ok())
+        .map(|b| b.entries.iter().map(|e| crate::deps::detect::component_package_name(&e.id())).filter(|p| crate::compile::env_main_file(&nm.join(p)).is_some()).collect())
+        .unwrap_or_default()
+}
+
+/// What a workspace env's build is, for its cache key: its compiled files (`dist/`, source maps left out; a plain-JS
+/// env without one: its own files outside node_modules, package.json left out - a snap rewrites its version), each as
+/// path and content hash, then the same for the workspace envs it extends (`envs`: among the packages its package.json
+/// lists or its scripts require), each once. Cheap next to the probe it saves: an env's build is small.
+fn build_fingerprint(nm: &Path, pkg: &str, envs: &std::collections::HashSet<String>, seen: &mut std::collections::HashSet<String>, stamp: &mut Stamp) -> String {
+    if !seen.insert(pkg.to_string()) {
+        return String::new();
+    }
+    let dir = nm.join(pkg);
+    let Ok(pj_bytes) = std::fs::read(dir.join("package.json")) else { return String::new() };
+    let mut out = format!("{pkg}\n");
+    let built = if dir.join("dist").is_dir() { dir.join("dist") } else { dir.clone() };
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut stack = vec![built.clone()];
+    while let Some(d) = stack.pop() {
+        stamp.push((d.clone(), modified(&d)));
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && name != "node_modules" => stack.push(p),
+                Ok(t) if !t.is_dir() && !name.ends_with(".map") && !(d == dir && name == "package.json") => {
+                    stamp.push((p.clone(), modified(&p)));
+                    let rel = p.strip_prefix(&built).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                    files.push((rel, p));
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    let pj: Value = serde_json::from_slice(&pj_bytes).unwrap_or(Value::Null);
+    // the envs it extends: workspace envs its package.json lists, or its scripts require (a new component's
+    // package.json doesn't list its component dependencies yet)
+    let others: Vec<&String> = envs.iter().filter(|e| e.as_str() != pkg).collect();
+    let mut deps: Vec<String> = ["dependencies", "peerDependencies", "devDependencies"]
+        .iter()
+        .flat_map(|k| pj[*k].as_object().into_iter().flat_map(|m| m.keys().cloned()))
+        .filter(|d| d != pkg && envs.contains(d))
+        .collect();
+    for (rel, p) in files {
+        let bytes = std::fs::read(&p).unwrap_or_default();
+        out.push_str(&format!("{rel} {}\n", crate::hash::sha1_hex(&bytes)));
+        if !others.is_empty() && [".js", ".cjs", ".mjs"].iter().any(|x| rel.ends_with(x)) {
+            let text = String::from_utf8_lossy(&bytes);
+            deps.extend(others.iter().filter(|w| text.contains(&format!("\"{w}")) || text.contains(&format!("'{w}"))).map(|w| (*w).clone()));
+        }
+    }
+    deps.sort();
+    deps.dedup();
+    for d in deps {
+        out.push_str(&build_fingerprint(nm, &d, envs, seen, stamp));
+    }
+    out
 }
 
 /// The version to load a workspace env at when `ver` isn't exported (a local snap, or one a reset undid): its
@@ -833,7 +971,7 @@ pub(crate) fn parse_timeout(v: Option<&str>, default: std::time::Duration) -> Op
 
 /// CPU time the watchdog counts as progress: any (a probe booting Bit on a busy machine can go minutes without a word
 /// at a sliver of a core; one waiting on the network uses none)
-const CPU_PROGRESS_MS: u64 = 50;
+pub(crate) const CPU_PROGRESS_MS: u64 = 50;
 
 /// Runs a probe with a watchdog: its output collected (as `Command::output`), and the probe stopped - with every
 /// process it started (its process group; on Windows its process tree), so a child holding its pipes can't keep bitx
@@ -850,7 +988,8 @@ fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
+    let mut child = crate::diag::proc::spawn(cmd)?;
+    let tracked = crate::diag::proc::track(cmd, child.id());
     // (its own process group, out of the terminal's: bitx's signal handlers stop the group)
     crate::children::register_group(child.id());
     let started = std::time::Instant::now();
@@ -922,6 +1061,11 @@ fn run_probe(cmd: &mut std::process::Command, answers: &Path, idle: Option<std::
     };
     crate::children::unregister_group(child.id());
     let out = std::process::Output { status, stdout: out_thread.join().unwrap_or_default(), stderr: err_thread.join().unwrap_or_default() };
+    if stopped.is_some() {
+        tracked.stopped();
+    } else {
+        tracked.finish_output(&out.status, &out.stderr);
+    }
     // stopped from outside: SIGTERM or SIGKILL (a user, a CI step's timeout - and Linux's OOM killer). Any other signal
     // is a crash (SIGSEGV, SIGABRT): the envs it hadn't answered are asked again
     #[cfg(unix)]
@@ -956,7 +1100,7 @@ fn leader_exited(pid: u32) -> bool {
 
 /// Whether the probes' CPU can be read here ([`group_cpu_ms`]): not on Windows, nor on a Unix with neither /proc nor
 /// `ps`.
-fn cpu_liveness() -> bool {
+pub(crate) fn cpu_liveness() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| cfg!(unix) && ((cfg!(target_os = "linux") && Path::new("/proc/self/stat").exists()) || ps_group_cpu_ms(0).is_some()))
 }
@@ -1036,6 +1180,76 @@ fn ps_group_cpu_ms(pgid: u32) -> Option<u64> {
         }
     }
     found.then_some(total)
+}
+
+/// The CPU time (ms) of process `pid` and each of its descendants, by pid: from /proc on Linux, else as `ps` reports
+/// it. None: not known (Windows, or neither source, or `pid` isn't running).
+pub(crate) fn tree_cpu_ms(pid: u32) -> Option<std::collections::HashMap<u32, u64>> {
+    if !cfg!(unix) {
+        return None;
+    }
+    proc_table().or_else(ps_table).and_then(|table| tree_of(pid, &table))
+}
+
+/// `pid` and its descendants' CPU, from a process table of (pid, ppid, CPU ms).
+fn tree_of(pid: u32, table: &[(u32, u32, u64)]) -> Option<std::collections::HashMap<u32, u64>> {
+    let mut tree: std::collections::HashMap<u32, u64> = table.iter().filter(|(p, ..)| *p == pid).map(|(p, _, c)| (*p, *c)).collect();
+    if tree.is_empty() {
+        return None;
+    }
+    // (parents may be listed after their children: grown until nothing joins)
+    loop {
+        let before = tree.len();
+        for (p, parent, cpu) in table {
+            if !tree.contains_key(p) && tree.contains_key(parent) {
+                tree.insert(*p, *cpu);
+            }
+        }
+        if tree.len() == before {
+            return Some(tree);
+        }
+    }
+}
+
+/// Every process's (pid, ppid, CPU ms) from /proc (Linux). None elsewhere.
+fn proc_table() -> Option<Vec<(u32, u32, u64)>> {
+    #[cfg(target_os = "linux")]
+    {
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let ticks = if ticks > 0 { ticks as u64 } else { 100 };
+        let mut table = Vec::new();
+        for e in std::fs::read_dir("/proc").ok()?.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+            let Some((_, cpu)) = parse_proc_stat(&stat) else { continue };
+            // (the field after the state: parse_proc_stat has checked there is one)
+            let Some(ppid) = stat[stat.rfind(')').unwrap_or(0) + 1..].split_whitespace().nth(1).and_then(|p| p.parse().ok()) else { continue };
+            table.push((pid, ppid, cpu * 1000 / ticks));
+        }
+        (!table.is_empty()).then_some(table)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Every process's (pid, ppid, CPU ms) as `ps` reports it.
+fn ps_table() -> Option<Vec<(u32, u32, u64)>> {
+    let out = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid=,time="]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ps_table(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_ps_table(out: &str) -> Vec<(u32, u32, u64)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parse_cpu_time(parts.next()?)?))
+        })
+        .collect()
 }
 
 /// `ps`'s cumulative CPU time - `[[dd-]hh:]mm:ss[.ss]` (Linux: `hh:mm:ss`, macOS: `mm:ss.ss`) - in ms.
@@ -1138,6 +1352,15 @@ pub fn env_descriptor(root: &Path, env: &str, workspace: bool) -> Option<Value> 
     (out.contains_key("type") && out.contains_key("id")).then_some(Value::Object(out))
 }
 
+/// The preview settings a component on `env` records (legacy's calcPreviewData), from the warmed env cache.
+pub fn env_preview(root: &Path, env: &str, workspace: bool) -> Option<Value> {
+    if crate::env_policy::is_core_env(env.split('@').next().unwrap_or(env)) {
+        return None;
+    }
+    let data = cached(root, &env_key(root, env, workspace)?)?;
+    data["aspects"][PREVIEW_ASPECT].is_object().then(|| preview_settings(&data["aspects"][PREVIEW_ASPECT]))
+}
+
 pub fn env_self(root: &Path, env: &str, workspace: bool) -> Option<Value> {
     let data = cached(root, &env_key(root, env, workspace)?)?;
     data.get("self").filter(|s| s.is_object()).cloned()
@@ -1153,11 +1376,28 @@ pub fn pkg_modification(root: &Path, env: &str, main_file: &str) -> Option<Value
 }
 
 /// Asks the env (env_data.js in the installed runtime, see [`bit_package`]) what it records on a snap. `None`
-/// for core envs, unversioned envs, no runtime to ask through, or a probe that failed (tried once per command;
-/// a failure isn't cached, so a later command asks again).
+/// for core envs, unversioned envs outside the workspace, no runtime to ask through, or a probe that failed (tried
+/// once per command; a failure isn't cached, so a later command asks again).
 fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&std::collections::HashMap<ComponentId, (String, String)>>) -> Option<Vec<(&'static str, Value)>> {
-    if crate::env_policy::is_core_env(env) || !env.contains('@') {
+    // a workspace env (a new one has no version yet) is asked as the workspace installed it: the batch probe, keyed by
+    // its build, loads it from its link - the single-env probe below loads an env by id@version, which a new env
+    // doesn't have and a local snap's isn't loadable at (Bit falls back to its default env there)
+    let bare = env.split('@').next().unwrap_or(env);
+    let workspace = workspace_ids.is_some_and(|ids| ids.contains_key(&ComponentId::parse_scoped(bare).0));
+    if crate::env_policy::is_core_env(env) || (!workspace && !env.contains('@')) {
         return None;
+    }
+    if workspace {
+        let key = env_key(root, env, true)?;
+        // one probe at a time: the snap builds its new components in parallel, and every component on a new env would
+        // otherwise start its own Bit runtime for the same env; the ones waiting find its answer cached
+        static ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if cached(root, &key).is_none() && failed(&key).is_none() {
+            let _ = prewarm(root, &[(env.to_string(), true, main_file.to_string())]);
+        }
+        let data = cached(root, &key).filter(|d| d["aspects"].is_object())?;
+        return Some(runtime_aspects(&data));
     }
     // v2: with preview settings
     let cache = crate::platform::bitx_dir().join("env-data").join(format!("{}.v2.json", env.replace(['/', '@'], "_")));
@@ -1212,6 +1452,11 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
             d
         }
     };
+    Some(runtime_aspects(&data))
+}
+
+/// The env aspects in an answer of Bit's runtime (the batch or the single-env probe), in legacy's order.
+fn runtime_aspects(data: &Value) -> Vec<(&'static str, Value)> {
     let a = &data["aspects"];
     let mut out = Vec::new();
     if a[ENVS_ASPECT].is_object() {
@@ -1234,7 +1479,7 @@ fn from_runtime(root: &Path, env: &str, main_file: &str, workspace_ids: Option<&
     if data["plannedTasks"].as_array().is_some_and(|t| !t.is_empty()) {
         out.push((BUILDER_ASPECT, json!({ "plannedTasks": data["plannedTasks"] })));
     }
-    (!out.is_empty()).then_some(out)
+    out
 }
 
 type EnvData = Vec<(&'static str, Value)>;
@@ -1851,8 +2096,9 @@ mod probe_watchdog_tests {
         let _ = std::fs::remove_file(&answers);
         let mut cmd = std::process::Command::new("sh");
         let a = answers.display();
-        cmd.args(["-c", &format!("for i in 1 2 3 4; do sleep 0.6; echo '{{}}' >> '{a}'; done; echo done")]);
-        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(1))).unwrap();
+        // (answers every 0.4s against a 2s watchdog, 3.2s in all: wide enough for a loaded machine)
+        cmd.args(["-c", &format!("for i in 1 2 3 4 5 6 7 8; do sleep 0.4; echo '{{}}' >> '{a}'; done; echo done")]);
+        let end = run_probe(&mut cmd, &answers, Some(Duration::from_secs(2))).unwrap();
         let _ = std::fs::remove_file(&answers);
         match end {
             ProbeEnd::Exited(out) => {
@@ -1881,6 +2127,16 @@ mod probe_watchdog_tests {
         assert_eq!(parse_cpu_time("01:02:03"), Some(3_723_000));
         assert_eq!(parse_cpu_time("1-00:00:01"), Some(86_401_000));
         assert_eq!(parse_cpu_time("x"), None);
+    }
+
+    /// A process tree from `ps`: the root and its descendants (parents listed after their children too), nobody else.
+    #[test]
+    fn a_process_tree_from_the_table() {
+        let table = parse_ps_table("  1     0   1:00.00\n 40    30   0:02.00\n 30    10   0:01.00\n 10     1   0:00.50\n 99     1   9:00.00\nbad line\n");
+        assert_eq!(table.len(), 5);
+        let tree = tree_of(10, &table).unwrap();
+        assert_eq!(tree, std::collections::HashMap::from([(10, 500), (30, 1000), (40, 2000)]));
+        assert_eq!(tree_of(12345, &table), None);
     }
 
     #[test]

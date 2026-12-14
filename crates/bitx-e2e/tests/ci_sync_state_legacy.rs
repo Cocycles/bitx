@@ -8,9 +8,8 @@
 //! each cell is a test that builds the fixture and replays the cells before it (with their assertions), then asserts
 //! its own. legacy's `bit fetch --lanes` (in `laneTipFile` / `laneSideEdit`) is `lane fetch` (see the driver).
 
-mod common;
-#[path = "common/ci_sync.rs"]
-mod ci_sync;
+use crate::common;
+use crate::ci_sync;
 
 use ci_sync::*;
 use common::*;

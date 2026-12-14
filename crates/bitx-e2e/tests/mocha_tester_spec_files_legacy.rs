@@ -14,7 +14,7 @@
 //!   tester at all (`not run: …`), so the case also checks that the spec ran (`1 passing`).
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 

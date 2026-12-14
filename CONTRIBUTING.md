@@ -42,7 +42,7 @@ cargo test --release --workspace --exclude bitx-e2e   # everything CI runs as un
 
 ### The end-to-end suite
 
-`crates/bitx-e2e` holds about 250 test files that run a built bitx binary against real workspaces, local scopes
+`crates/bitx-e2e` holds about 300 test files (compiled into one test binary, `tests/main.rs`) that run a built bitx binary against real workspaces, local scopes
 and local registries. Many are ported from legacy Bit's own e2e tests (`*_legacy.rs`), and they assert on
 behavior (state read back as JSON, files, exit codes), not on output wording.
 
@@ -79,7 +79,7 @@ the variables include `HOME`:
 ```sh
 (
   source target/e2e-home/env.sh
-  cargo test --release -p bitx-e2e --test fork_legacy    # one test file
+  cargo test --release -p bitx-e2e --test e2e fork_legacy::   # one test file (cases are named <file>::<case>)
   ./scripts/e2e.sh fork templates                        # files whose names contain "fork" or "templates"
 )
 ```

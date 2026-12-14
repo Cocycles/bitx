@@ -169,15 +169,19 @@ function redirectAspectCapsules(nm) {
 const logLine = (() => {
   const file = process.env.BITX_LOG_FILE;
   const origin = Number(process.env.BITX_LOG_ORIGIN_MS);
+  const pid = process.env.BITX_LOG_PID || String(process.ppid);
   delete process.env.BITX_LOG_FILE;
   delete process.env.BITX_LOG_ORIGIN_MS;
+  delete process.env.BITX_LOG_PID;
   return (line) => {
     if (!file || !origin) return;
     try {
-      require('fs').appendFileSync(file, `${String(Date.now() - origin).padStart(8)} ms  ${line}\n`);
+      require('fs').appendFileSync(file, `${String(Date.now() - origin).padStart(8)} ms [${pid}]  ${line}\n`);
     } catch {}
   };
 })();
+// (Node's version in bitx's log, from a process bitx runs anyway: bitx never starts one just to ask)
+logLine(`node ${process.version} (${process.execPath})`);
 
 /** A failed aspect load makes Bit recompile the aspect and its env's whole graph with its own compiler,
  * overwriting bitx's output: bitx compiled the workspace already. */

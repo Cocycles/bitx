@@ -8,7 +8,7 @@
 //! included, are what the script compares (bitx's `BITX_DEBUG_API_LOG` records). Here a case only asserts the tag
 //! runs: what each verdict should be is the script's comparison and the other api suites' business.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 

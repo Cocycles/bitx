@@ -38,7 +38,7 @@ impl Git {
                 .env("GIT_COMMITTER_NAME", DEFAULT_USER_NAME)
                 .env("GIT_COMMITTER_EMAIL", DEFAULT_USER_EMAIL);
         }
-        let o = cmd.output()?;
+        let o = crate::diag::proc::output(&mut cmd)?;
         Ok(Out { ok: o.status.success(), stdout: String::from_utf8_lossy(&o.stdout).to_string(), stderr: String::from_utf8_lossy(&o.stderr).to_string() })
     }
 

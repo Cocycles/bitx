@@ -13,7 +13,7 @@
 //!   package manager / package names; bitx has its own installer.
 //! - "should build" is `generated-by-preinstall.js` in the installed package, as in legacy.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

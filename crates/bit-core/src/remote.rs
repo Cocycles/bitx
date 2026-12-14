@@ -77,10 +77,17 @@ impl GlobalConfig {
 
     /// `token`, with where it came from (for messages: never the token itself).
     pub fn token_with_source(&self) -> Option<(String, TokenSource)> {
-        if let Some(t) = env_token() {
-            return Some(t);
+        let t = env_token().or_else(|| self.login_token().map(|t| (t, TokenSource::Login)));
+        // (never in the log, wherever it came from)
+        if let Some((t, _)) = &t {
+            crate::diag::redact::register(t);
         }
-        self.login_token().map(|t| (t, TokenSource::Login))
+        t
+    }
+
+    /// The token in the config file itself (`user.token`), not the environment's or the OS store's: for masking it.
+    pub fn file_token(&self) -> Option<String> {
+        self.values[TOKEN_KEY].as_str().filter(|t| !t.is_empty()).map(String::from)
     }
 
     /// The token `bitx login` saved (the config file's `user.token`, the OS store), else the legacy CLI's login -
@@ -141,6 +148,65 @@ impl GlobalConfig {
             None | Some("bit.cloud") => "https://api.v2.bit.cloud".into(),
             Some(d) => format!("https://api.{d}"),
         }
+    }
+}
+
+/// `BITX_BIT_CLOUD=off` (sandboxed runs, the test suite): bit.cloud's registry is never asked, nor its API for
+/// anything a command can do without (account and search queries, impact, Ripple, scope settings, add's collision
+/// check) - only a loopback stand-in. Components a command needs from a scope (an env to import, a remote to export
+/// to) are still fetched from it.
+pub fn bit_cloud_off() -> bool {
+    std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+}
+
+/// Whether a request to bit.cloud's `url` (its API, its registry) may be sent: always, but with `BITX_BIT_CLOUD=off`
+/// only to a loopback stand-in.
+pub fn cloud_url_allowed(url: &str) -> bool {
+    !bit_cloud_off() || crate::ripple::is_loopback(url)
+}
+
+/// bit.cloud's own registry hosts: `node-registry.bit.cloud` and `node-registry.<cloud_domain>` - read once. Never
+/// what Bit's `registry` setting points at (a company's Artifactory, often the npmrc's registry too), nor npm's.
+fn cloud_registry_hosts() -> &'static [String] {
+    static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| {
+        let cfg = GlobalConfig::load();
+        let mut hosts = vec![bare_host(crate::install::registry::BIT_REGISTRY), format!("node-registry.{}", cfg.cloud_domain().to_ascii_lowercase())];
+        hosts.retain(|h| !h.is_empty() && h != "registry.npmjs.org");
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    })
+}
+
+/// A URL's host name alone (no credentials or port), lower-cased.
+fn bare_host(url: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    host.split(':').next().unwrap_or_default().to_ascii_lowercase()
+}
+
+/// Whether `url` is bit.cloud's registry.
+pub fn is_cloud_registry_url(url: &str) -> bool {
+    cloud_registry_hosts().contains(&bare_host(url))
+}
+
+/// Every ureq agent's last guard for `BITX_BIT_CLOUD=off` ([`crate::platform::http_config`], the registry's agents):
+/// a request to bit.cloud's registry - an npmrc route to it, any path that builds one - is refused before it's sent,
+/// and logged.
+pub struct CloudGate;
+
+impl ureq::middleware::Middleware for CloudGate {
+    fn handle(&self, request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        if bit_cloud_off() {
+            let uri = request.uri().to_string();
+            if is_cloud_registry_url(&uri) && !crate::ripple::is_loopback(&uri) {
+                let shown = uri.split(['?', '#']).next().unwrap_or(&uri).to_string();
+                crate::progress::log(&format!("bit.cloud is off (BITX_BIT_CLOUD=off): refused {} {shown}", request.method()));
+                return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("bit.cloud is off (BITX_BIT_CLOUD=off): {shown} isn't asked"))));
+            }
+        }
+        next.handle(request)
     }
 }
 
@@ -270,13 +336,13 @@ fn import_legacy_config(config_dir: &std::path::Path) -> Result<()> {
 }
 
 pub struct Remote {
-    agent: ureq::Agent,
+    agent: crate::platform::HttpAgent,
     token: Option<String>,
     symphony: String,
     scope_urls: Mutex<HashMap<String, String>>,
     /// bit.cloud's central importer (`<symphony>/importer/api/fetch/<scope>`), when enabled: opt-in
     /// (BITX_IMPORTER=1, `bitx.importer` in the config, or legacy's `features: cloud-importer`)
-    importer: Option<(String, ureq::Agent)>,
+    importer: Option<(String, crate::platform::HttpAgent)>,
     /// BITX_IMPORTER=shadow: ask both, use the scope's answer, log any difference (evidence before opting in)
     importer_shadow: bool,
     /// the importer failed once in this process: the rest of it fetches from the scopes directly
@@ -302,23 +368,19 @@ pub struct Remote {
 impl Remote {
     pub fn new() -> Self {
         let cfg = GlobalConfig::load();
-        let agent: ureq::Agent = crate::platform::http_config()
+        let agent: crate::platform::HttpAgent = crate::platform::http_agent("scope", |c| c
             .timeout_global(Some(Duration::from_secs(300)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false));
         let symphony = cfg.symphony_url();
         let importer_shadow = std::env::var("BITX_IMPORTER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("shadow"))
             || cfg.get("bitx.importer").is_some_and(|v| v.trim().eq_ignore_ascii_case("shadow"));
         let importer = (importer_shadow || importer_enabled(&cfg)).then(|| {
             // a stuck importer must not stall a command: quick to connect and to start answering, else the scope
-            let agent: ureq::Agent = crate::platform::http_config()
+            let agent: crate::platform::HttpAgent = crate::platform::http_agent("importer", |c| c
                 .timeout_connect(Some(Duration::from_secs(10)))
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 .timeout_global(Some(Duration::from_secs(300)))
-                .http_status_as_error(false)
-                .build()
-                .into();
+                .http_status_as_error(false));
             // BITX_IMPORTER_URL: another importer (self-hosted, or a test double)
             (std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{symphony}/importer/api/fetch")), agent)
         });
@@ -331,16 +393,20 @@ impl Remote {
     /// reached failing at once - no retried scope lookup, no second try at a cached scope URL (it's forgotten, so the
     /// next command looks it up again). A blackholed remote costs the connect timeout, once.
     pub fn quick() -> Self {
-        let connect = std::env::var("BITX_REMOTE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).map_or(Duration::from_secs(4), Duration::from_secs_f64);
+        Self::quick_with(Duration::from_secs(4))
+    }
+
+    /// [`Remote::quick`] connecting within `connect` (`BITX_REMOTE_CONNECT_TIMEOUT` still wins): a lookup a command
+    /// that runs often makes on the side (status's soft tags), where a blackholed remote must cost a few seconds.
+    pub fn quick_with(connect: Duration) -> Self {
+        let connect = std::env::var("BITX_REMOTE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).map_or(connect, Duration::from_secs_f64);
         let mut r = Self::new();
-        r.agent = crate::platform::http_config()
+        r.agent = crate::platform::http_agent("scope", |c| c
             .timeout_resolve(Some(connect))
             .timeout_connect(Some(connect))
             .timeout_recv_response(Some(Duration::from_secs(60)))
             .timeout_global(Some(Duration::from_secs(300)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+            .http_status_as_error(false));
         r.quick = true;
         r
     }
@@ -448,13 +514,11 @@ impl Remote {
     pub fn with_importer() -> Self {
         let mut r = Self::new();
         if r.importer.is_none() {
-            let agent: ureq::Agent = crate::platform::http_config()
+            let agent: crate::platform::HttpAgent = crate::platform::http_agent("importer", |c| c
                 .timeout_connect(Some(Duration::from_secs(10)))
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 .timeout_global(Some(Duration::from_secs(300)))
-                .http_status_as_error(false)
-                .build()
-                .into();
+                .http_status_as_error(false));
             r.importer = Some((std::env::var("BITX_IMPORTER_URL").unwrap_or_else(|_| format!("{}/importer/api/fetch", r.symphony)), agent));
         }
         r
@@ -527,11 +591,14 @@ impl Remote {
 
     /// bit.cloud's API (`symphony_url`): `BITX_BIT_CLOUD=off` lets only a loopback one be asked.
     pub fn cloud_api_allowed(&self) -> bool {
-        std::env::var("BITX_BIT_CLOUD").map_or(true, |v| v != "off") || crate::ripple::is_loopback(&self.symphony)
+        cloud_url_allowed(&self.symphony)
     }
 
     /// A query or mutation on bit.cloud's central GraphQL: its `data`, or the first error's message.
     fn cloud_graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        if !self.cloud_api_allowed() {
+            bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
+        }
         let url = format!("{}/graphql", self.symphony);
         let req = self.agent.post(&url).header("content-type", "application/json");
         let req = match &self.token {
@@ -634,7 +701,10 @@ impl Remote {
     /// (`url`: the POST's, for the request signature that binds the token to this machine - device.rs)
     fn with_common_headers<T>(&self, mut req: ureq::RequestBuilder<T>, url: &str, verb: &str) -> ureq::RequestBuilder<T> {
         // the bit.cloud token goes to bit.cloud, never to a scope server the workspace names
-        let to_scope_server = self.http_remotes.values().any(|r| url.starts_with(r.as_str()));
+        // (a URL at or under one, compared by scheme, host, port and path - and anything that isn't a plain URL, with
+        // userinfo or a backslash, counts as one: it gets no token either)
+        let to_scope_server = crate::install::npm_config::credential_origin(url).is_none()
+            || self.http_remotes.values().any(|r| crate::install::npm_config::under(url, r) || url.starts_with(r.as_str()));
         if let Some(t) = self.token.as_ref().filter(|_| !to_scope_server) {
             req = crate::device::authorize(req, "POST", url, t);
         }
@@ -659,12 +729,26 @@ impl Remote {
             self.scope_urls.lock().unwrap().insert(scope.to_string(), u.clone());
             return Ok(u);
         }
+        // bit.cloud's lookup host refused a connection earlier in this command (no DNS, no route, refused, not
+        // permitted): every scope's lookup goes there, so it fails now, as that one did, not after three tries of its own
+        let lookup = format!("lookup:{}", url_host(&self.symphony));
+        if let Some(down) = down_lookup(&lookup) {
+            return Err(down.error(scope, &lookup));
+        }
         let body = json!({
             "query": "query GET_SCOPE($id: String!) { getScope(id: $id) { isLegacy apis { url } } }",
             "variables": { "id": scope },
         });
-        let mut last_err = None;
-        for attempt in 0..3 {
+        // tries: a connection failure 3 times, as before; an answer that isn't one (a 5xx, an empty or garbled body)
+        // up to LOOKUP_TRIES times, waiting 0.5s, 1s, 2s, 4s - then the host counts as down, as a refused one does; no
+        // scope in a 200 (bit.cloud under load answers so for a moment) twice. "Not found" only when bit.cloud says
+        // so - in an error, or with no scope on both tries - else the lookup says bit.cloud couldn't be reached.
+        let mut last_err: Option<ureq::Error>;
+        // (the last answer that wasn't one, and how many tries said "no such scope")
+        let mut bad_answer: Option<String> = None;
+        let mut no_scope = 0u32;
+        let mut attempt = 0u32;
+        loop {
             let url = format!("{}/graphql", self.symphony);
             let req = self.agent.post(&url).header("content-type", "application/json");
             let req = match &self.token {
@@ -673,45 +757,74 @@ impl Remote {
             };
             match req.send_json(&body) {
                 Ok(mut resp) => {
-                    let v: Value = resp.body_mut().read_json().context("reading getScope response")?;
-                    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
-                        let msg = errs[0]["message"].as_str().unwrap_or("unknown error");
-                        if msg.contains("access denied") {
-                            bail!("scope \"{scope}\" was not found or you don't have access to it (are you logged in?)");
+                    // (the host answers: not down, whatever an earlier refusal said)
+                    clear_down_lookup(&lookup);
+                    last_err = None;
+                    let status = resp.status().as_u16();
+                    let text = resp.body_mut().read_to_string().unwrap_or_default();
+                    match lookup_answer(status, &text) {
+                        LookupAnswer::Url(url) => {
+                            self.scope_urls.lock().unwrap().insert(scope.to_string(), url.clone());
+                            save_scope_url(scope, Some(&url));
+                            return Ok(url);
                         }
-                        bail!("resolving scope \"{scope}\": {msg}");
+                        LookupAnswer::Error(msg) => {
+                            if msg.contains("access denied") {
+                                bail!("scope \"{scope}\" was not found or you don't have access to it (are you logged in?)");
+                            }
+                            bail!("resolving scope \"{scope}\": {msg}");
+                        }
+                        // (a quick lookup takes one "no such scope" for an answer: it must never stall)
+                        LookupAnswer::NoScope if self.quick || no_scope + 1 >= LOOKUP_NO_SCOPE_TRIES => {
+                            bail!("scope \"{scope}\" was not found on bit.cloud");
+                        }
+                        LookupAnswer::NoScope => {
+                            no_scope += 1;
+                            bad_answer = Some("no scope in bit.cloud's answer".into());
+                        }
+                        LookupAnswer::Transient(why) => bad_answer = Some(why),
                     }
-                    let url = v["data"]["getScope"]["apis"]["url"]
-                        .as_str()
-                        .ok_or_else(|| anyhow!("scope \"{scope}\" was not found on bit.cloud"))?
-                        .to_string();
-                    self.scope_urls.lock().unwrap().insert(scope.to_string(), url.clone());
-                    save_scope_url(scope, Some(&url));
-                    return Ok(url);
+                    // (a quick lookup asks twice at most: it must never stall)
+                    if attempt + 1 >= if self.quick { 2 } else { LOOKUP_TRIES } {
+                        break;
+                    }
+                    let wait = lookup_retry_wait() * 2u32.pow(attempt);
+                    crate::progress::log(&format!("scope lookup: {scope}: {} (try {}/{LOOKUP_TRIES}), asking again in {}ms", bad_answer.as_deref().unwrap_or(""), attempt + 1, wait.as_millis()));
+                    std::thread::sleep(wait);
                 }
                 Err(e) => {
                     // (quick: a network failure isn't retried - offline, three tries only triple the wait)
                     // (but a first connect timeout is tried once more: it may be a single dropped packet)
-                    let give_up = self.quick && network_error(&e) && !(attempt == 0 && matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect)));
+                    // (a connection refused outright isn't retried either: a second later it's refused the same way -
+                    // a timeout or an error answer is)
+                    let give_up = refused_outright(&e) || (self.quick && network_error(&e) && !(attempt == 0 && matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect))));
                     last_err = Some(e);
-                    if give_up {
+                    if give_up || attempt + 1 >= 3 {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(500 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(500 * (u64::from(attempt) + 1)));
                 }
             }
+            attempt += 1;
         }
-        let e = last_err.unwrap();
+        let Some(e) = last_err else {
+            // bit.cloud answered every try, never with the scope or an error: it couldn't be asked, not "not found" -
+            // and the other scopes' lookups in this command fail at once (for DOWN_LOOKUP_TTL), not after as many tries
+            let why = bad_answer.unwrap_or_default();
+            let msg = format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({}) after {} tries - {why}; try again", url_host(&self.symphony), attempt + 1);
+            let down = DownLookup { cause: format!("{NO_ANSWER}{why}"), connect: false, since: std::time::Instant::now() };
+            DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(lookup.clone(), down);
+            return Err(anyhow::Error::new(Unreachable(msg)));
+        };
         // (typed, so a caller can tell bit.cloud unreachable from an answer: see is_unreachable) - said in words: a
         // sandbox or firewall blocking the connection reads "io: Operation not permitted (os error 1)" alone
         if network_error(&e) {
-            let host = url_host(&self.symphony);
-            let msg = format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({e})");
-            // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
-            if connect_failure(&e) {
-                return Err(anyhow::Error::new(HostUnreachable { host: format!("lookup:{host}"), msg }));
+            let down = DownLookup { cause: e.to_string(), connect: connect_failure(&e), since: std::time::Instant::now() };
+            // (refused outright: the other scopes' lookups in this command fail at once)
+            if refused_outright(&e) {
+                DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(lookup.clone(), down.clone());
             }
-            return Err(anyhow::Error::new(Unreachable(msg)));
+            return Err(down.error(scope, &lookup));
         }
         Err(anyhow!("resolving scope \"{scope}\": {e}"))
     }
@@ -932,7 +1045,7 @@ impl Remote {
     }
 
     /// POST a fetch request (`{ids, fetchOptions}`, the scope's and the importer's shared protocol) → its objects
-    fn fetch_from(&self, agent: &ureq::Agent, url: &str, scope: &str, ids: &[String], options: Value, require_framing: bool) -> Result<Vec<RawFetched>> {
+    fn fetch_from(&self, agent: &crate::platform::HttpAgent, url: &str, scope: &str, ids: &[String], options: Value, require_framing: bool) -> Result<Vec<RawFetched>> {
         let mut fetch_options = options;
         fetch_options["fetchSchema"] = FETCH_SCHEMA.into();
         let body = json!({ "ids": ids, "fetchOptions": fetch_options });
@@ -1087,14 +1200,10 @@ impl Remote {
             // exporting again only joins the queue
             let all_text = format!("{} {}", end["message"].as_str().unwrap_or_default(), errors.join(" "));
             if all_text.contains("server is busy by other exports") {
-                let current = all_text.split("current export-id in queue is \"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("another export");
+                let current = all_text.split("current export-id in queue is \"").nth(1).and_then(|s| s.split('"').next()).unwrap_or("another export").to_string();
                 // the scope: the failed one, else the message's `scope "<name>". error: …`
                 let scope = failed.first().cloned().or_else(|| all_text.split("scope \"").nth(1).and_then(|s| s.split('"').next()).map(String::from)).unwrap_or_else(|| "the scope".into());
-                bail!(
-                    "bit.cloud queued this export: {scope} is busy with export {current}, and bit.cloud will complete yours after it, in a few minutes.\n  \
-                     Don't export again (it would only join the queue). In a few minutes: on a lane, `{BIT} lane fetch` brings bit.cloud's state here\n  \
-                     (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run {BIT} export again or contact support."
-                );
+                return Err(anyhow::Error::new(ExportQueued { scope, current, waited: None, ci: false, pending: Vec::new() }));
             }
             // refused for the token (bit.cloud's "please make sure that your logged in to bit.cloud"): which token
             // was sent and what to do about it, bit.cloud's own words kept
@@ -1236,6 +1345,86 @@ impl Read for SentTracker<'_> {
     }
 }
 
+/// An export bit.cloud queued behind another export of the same scope (legacy's ServerIsBusy, after its exporter
+/// waited a minute for the scope): its objects are pending on bit.cloud, which completes it once the scope is free -
+/// not refused. `current` is the export holding the scope (`<epoch ms>-<random>`).
+#[derive(Debug, Clone)]
+pub struct ExportQueued {
+    pub scope: String,
+    pub current: String,
+    /// how long bitx waited for the queue to clear, sending the export again (`ExportOptions::busy_wait`), and how
+    /// many times it was sent
+    pub waited: Option<(Duration, u32)>,
+    /// said for a CI job (its advice: re-run the job), not a terminal's user
+    pub ci: bool,
+    /// what bit.cloud shows once it completed the queued export (`org.s/comp@1.2.3`, or `lane org.s/name`): a CI job
+    /// re-run before that would make new versions (their hashes aren't the queued ones') that conflict with it
+    pub pending: Vec<String>,
+}
+
+/// How long an export may hold a scope before bit.cloud's queue counts as stuck (a normal export takes a minute or
+/// two; bit.cloud completes a queued one "in a few minutes").
+const QUEUE_STUCK_AFTER: Duration = Duration::from_secs(15 * 60);
+
+impl ExportQueued {
+    /// How long the export holding the scope has held it: its id starts with the time it began (ms since the epoch).
+    pub fn holding_for(&self) -> Option<Duration> {
+        let ms: u64 = self.current.split('-').next()?.parse().ok()?;
+        let began = std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        std::time::SystemTime::now().duration_since(began).ok()
+    }
+
+    /// Whether the export holding the scope has held it so long that bit.cloud's queue looks stuck.
+    pub fn stuck(&self) -> bool {
+        self.holding_for().is_some_and(|d| d >= QUEUE_STUCK_AFTER)
+    }
+}
+
+/// `73m`, `2h 05m`, `45s`: a wait or an age in words.
+fn rough_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=89 => format!("{s}s"),
+        90..=5399 => format!("{}m", (s + 30) / 60),
+        _ => format!("{}h {:02}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+impl std::fmt::Display for ExportQueued {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (scope, current) = (&self.scope, &self.current);
+        let age = self.holding_for().map(|d| format!(", started {} ago", rough_duration(d))).unwrap_or_default();
+        let waited = self.waited.map(|(d, n)| format!("bitx waited {} for it to clear, sending the export {n} time{}.", rough_duration(d), if n == 1 { "" } else { "s" }));
+        if self.ci {
+            // (the first line is the pull request's one-line reason: the wait and the advice on the next)
+            writeln!(f, "bit.cloud is busy with another export of {scope} (export {current}{age}): this export is queued behind it.")?;
+            // (a re-run makes new versions, whose hashes aren't the queued ones': before bit.cloud completed the queued
+            // export they'd conflict with it - after, the re-run takes bit.cloud's)
+            let shows = match self.pending.len() {
+                0 => format!("bit.cloud has completed the queued export to {scope}"),
+                n if n <= 4 => format!("bit.cloud shows {}", self.pending.join(", ")),
+                n => format!("bit.cloud shows {} and {} more", self.pending[..3].join(", "), n - 3),
+            };
+            let rerun = format!("Re-run this job once {shows}: a run before that makes new versions that conflict with the queued ones.");
+            let advice = if self.stuck() {
+                format!("Export {current} has held {scope} for over 15 minutes: bit.cloud's export queue for {scope} looks stuck, and no export to it completes until it's released. Ask bit.cloud support to release export {current}. {rerun}")
+            } else {
+                format!("bit.cloud completes a queued export once {scope} is free (usually within minutes). {rerun}")
+            };
+            write!(f, "  {}", waited.into_iter().chain([advice]).collect::<Vec<_>>().join(" "))
+        } else {
+            writeln!(f, "bit.cloud queued this export: {scope} is busy with export {current}{age}, and bit.cloud will complete yours after it.{}", waited.map(|w| format!(" {w}")).unwrap_or_default())?;
+            if self.stuck() {
+                write!(f, "  Export {current} has held {scope} for over 15 minutes: bit.cloud's export queue for {scope} looks stuck, and no export to it completes until it's released.\n  Ask bit.cloud support to release export {current}; then `{BIT} export` again (it sends only what bit.cloud doesn't have).")
+            } else {
+                write!(f, "  Don't export again (it would only join the queue). In a few minutes: on a lane, `{BIT} lane fetch` brings bit.cloud's state here\n  (nothing left to export once it completed); if it still shows as not exported after ~15 minutes, run {BIT} export again or contact support.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportQueued {}
+
 /// An export's answer lost after its objects were sent (the connection dropped): bit.cloud may have stored
 /// it, or be storing it still - not a failed export.
 #[derive(Debug)]
@@ -1253,8 +1442,8 @@ impl std::error::Error for AnswerLost {}
 /// the server stores it (the shared 5-minute cap counted the upload too: 76 MB took 3m42s, then bit.cloud
 /// needed more than the 1m20s left to store 3,131 objects - it stored them, bitx had given up). Only
 /// connecting is bounded.
-fn export_agent() -> ureq::Agent {
-    crate::platform::http_config().timeout_global(None).timeout_connect(Some(Duration::from_secs(30))).http_status_as_error(false).build().into()
+fn export_agent() -> crate::platform::HttpAgent {
+    crate::platform::http_agent("scope", |c| c.timeout_global(None).timeout_connect(Some(Duration::from_secs(30))).http_status_as_error(false))
 }
 
 /// A scope server export (export-scope-components): put (tar of `<hash>` entries) with a clientId, then
@@ -1486,6 +1675,129 @@ fn connect_failure(e: &ureq::Error) -> bool {
         ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
         ureq::Error::Io(io) => matches!(io.kind(), ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown),
         _ => false,
+    }
+}
+
+/// A connection the network refused outright - the name doesn't resolve, no route, refused, or not permitted (a
+/// firewall, a sandbox): tried again a second later, it's refused the same way. A timeout (a dropped packet, a slow
+/// host) or an error answer (a 5xx) isn't one: those are retried.
+fn refused_outright(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => matches!(io.kind(), ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown | PermissionDenied),
+        _ => false,
+    }
+}
+
+/// bit.cloud lookup hosts (`lookup:<host>`) that refused a connection in this process, with how: a scope lookup
+/// through one fails at once - an offline or firewalled machine pays one refused connection per command, not three
+/// tries per scope. For [`DOWN_LOOKUP_TTL`] only: a long-running process (`start`, an IDE's) tries the host again
+/// after it, as after a laptop's sleep or a VPN reconnect; an answer from the host clears it at once.
+static DOWN_LOOKUPS: Mutex<Option<HashMap<String, DownLookup>>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct DownLookup {
+    /// the refused connection's error
+    cause: String,
+    /// connecting failed (no DNS, no route, refused), as opposed to a refusal by the machine (not permitted)
+    connect: bool,
+    /// when the connection was refused
+    since: std::time::Instant,
+}
+
+/// A down lookup host's cause when it answered, never usably (5xx, garbled), rather than refused the connection.
+const NO_ANSWER: &str = "no usable answer: ";
+
+/// How long a refused lookup host counts as down: a one-shot command's lookups all fall inside it.
+const DOWN_LOOKUP_TTL: Duration = Duration::from_secs(45);
+
+impl DownLookup {
+    /// The error a lookup of `scope` through the down host fails with: the same as the refused one's.
+    fn error(&self, scope: &str, lookup: &str) -> anyhow::Error {
+        let host = lookup.strip_prefix("lookup:").unwrap_or(lookup);
+        let msg = match self.cause.strip_prefix(NO_ANSWER) {
+            // (it answered, never usably: not the network)
+            Some(why) => format!("resolving scope \"{scope}\": couldn't get an answer from bit.cloud ({host}) - {why}; try again"),
+            None => format!("resolving scope \"{scope}\": couldn't reach bit.cloud ({host}) - check the network connection ({})", self.cause),
+        };
+        // (connecting failed - no DNS, no route, refused: the lookup host itself is down, said so)
+        if self.connect {
+            return anyhow::Error::new(HostUnreachable { host: lookup.to_string(), msg });
+        }
+        anyhow::Error::new(Unreachable(msg))
+    }
+}
+
+/// The lookup host's refusal, while it still counts (an expired one is dropped: the host is tried again).
+fn down_lookup(lookup: &str) -> Option<DownLookup> {
+    let mut g = DOWN_LOOKUPS.lock().unwrap();
+    let d = g.as_mut()?;
+    match d.get(lookup) {
+        Some(down) if down.since.elapsed() < DOWN_LOOKUP_TTL => Some(down.clone()),
+        Some(_) => {
+            d.remove(lookup);
+            None
+        }
+        None => None,
+    }
+}
+
+fn clear_down_lookup(lookup: &str) {
+    if let Some(d) = DOWN_LOOKUPS.lock().unwrap().as_mut() {
+        d.remove(lookup);
+    }
+}
+
+/// How many times a scope lookup is asked when bit.cloud's answer isn't one (a 5xx, a garbled body, no scope).
+const LOOKUP_TRIES: u32 = 5;
+/// How many answers without the scope make it "not found" (bit.cloud under load answers so for a moment): asked once
+/// more, half a second later - a scope that really isn't there costs that much.
+const LOOKUP_NO_SCOPE_TRIES: u32 = 2;
+
+/// The first wait before a lookup is asked again (doubled after each): 0.5s, else `BITX_LOOKUP_RETRY_MS` (tests).
+fn lookup_retry_wait() -> Duration {
+    Duration::from_millis(std::env::var("BITX_LOOKUP_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500))
+}
+
+/// What bit.cloud's answer to a scope lookup (`getScope`) says.
+#[derive(Debug, PartialEq)]
+enum LookupAnswer {
+    /// the scope's URL
+    Url(String),
+    /// an error bit.cloud gave: its message (access denied, not found) - asking again says the same
+    Error(String),
+    /// a 200 with no scope in it: "not found" when it says so every time, else a moment's glitch
+    NoScope,
+    /// not an answer: a 5xx, a 408/429, an empty or garbled body (why) - asked again
+    Transient(String),
+}
+
+fn lookup_answer(status: u16, text: &str) -> LookupAnswer {
+    let v: Option<Value> = serde_json::from_str(text).ok();
+    if status >= 500 || status == 408 || status == 429 {
+        return LookupAnswer::Transient(format!("HTTP {status}"));
+    }
+    let Some(v) = v.filter(Value::is_object) else {
+        let why = if text.trim().is_empty() { "an empty answer".to_string() } else { "an answer that isn't JSON".to_string() };
+        // (a 4xx with a body that isn't GraphQL's: an answer, said with its status)
+        if status >= 400 {
+            return LookupAnswer::Error(format!("HTTP {status}"));
+        }
+        return LookupAnswer::Transient(why);
+    };
+    if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+        return LookupAnswer::Error(errs[0]["message"].as_str().unwrap_or("unknown error").to_string());
+    }
+    if status >= 400 {
+        return LookupAnswer::Error(format!("HTTP {status}"));
+    }
+    if v.get("data").is_none_or(|d| !d.is_object()) {
+        return LookupAnswer::Transient("an answer without data".into());
+    }
+    match v["data"]["getScope"]["apis"]["url"].as_str() {
+        Some(u) if !u.is_empty() => LookupAnswer::Url(u.to_string()),
+        _ => LookupAnswer::NoScope,
     }
 }
 
@@ -1735,7 +2047,7 @@ mod push_retry_tests {
 
     fn remote_at(symphony: String) -> Remote {
         Remote {
-            agent: crate::platform::http_config().build().into(),
+            agent: crate::platform::http_agent("scope", |c| c),
             token: None,
             symphony,
             scope_urls: Mutex::new(HashMap::new()),
@@ -1767,6 +2079,78 @@ mod push_retry_tests {
         assert!(r.scope_urls.lock().unwrap().get("org.dead").is_none());
         // another, uncached scope still goes to the lookup, which isn't down
         assert_eq!(r.endpoint_of("org.other").as_deref(), Some("lookup:127.0.0.1:1"));
+    }
+
+    /// A lookup host that refuses the connection isn't tried three times (with a second and a half of waits), and the
+    /// other scopes' lookups in the same process fail at once, with the same kind of error.
+    #[test]
+    fn a_refused_lookup_host_fails_once_for_every_scope() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let r = remote_at(format!("http://127.0.0.1:{port}"));
+        let t = std::time::Instant::now();
+        let Err(first) = r.scope_url("org.one") else { panic!("a closed port answered") };
+        // (Windows takes ~2s to give up on one refused connection: it sends the SYN again twice)
+        let limit = if cfg!(windows) { 3500 } else { 1000 };
+        assert!(t.elapsed() < Duration::from_millis(limit), "retried: {:?}", t.elapsed());
+        let lookup = format!("lookup:127.0.0.1:{port}");
+        assert_eq!(r.unreachable_host("org.one", &first).as_deref(), Some(lookup.as_str()), "{first:#}");
+        // another scope, another Remote of the same command: no connection tried, the same answer
+        let t = std::time::Instant::now();
+        let Err(second) = remote_at(format!("http://127.0.0.1:{port}")).scope_url("org.two") else { panic!("a down lookup answered") };
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        assert!(is_unreachable(&second), "{second:#}");
+        assert_eq!(r.unreachable_host("org.two", &second).as_deref(), Some(lookup.as_str()));
+        assert!(format!("{second:#}").contains("resolving scope \"org.two\": couldn't reach bit.cloud"), "{second:#}");
+    }
+
+    /// A refused lookup host counts as down for a while only: a long-running process tries it again after that, and
+    /// an answer from it clears the mark at once.
+    #[test]
+    fn a_down_lookup_host_is_tried_again_after_a_while_or_once_it_answers() {
+        let mark = |host: &str, ago: Duration| {
+            let down = DownLookup { cause: "io: Connection refused".into(), connect: true, since: std::time::Instant::now() - ago };
+            DOWN_LOOKUPS.lock().unwrap().get_or_insert_with(Default::default).insert(host.into(), down);
+        };
+        mark("lookup:recent.test", Duration::from_secs(1));
+        assert!(down_lookup("lookup:recent.test").is_some());
+        mark("lookup:stale.test", DOWN_LOOKUP_TTL + Duration::from_secs(1));
+        assert!(down_lookup("lookup:stale.test").is_none(), "an expired mark still counts");
+        assert!(DOWN_LOOKUPS.lock().unwrap().as_ref().unwrap().get("lookup:stale.test").is_none(), "an expired mark stays");
+        clear_down_lookup("lookup:recent.test");
+        assert!(down_lookup("lookup:recent.test").is_none());
+        // a host answering a lookup clears its mark: an HTTP server standing in for bit.cloud's lookup (its answer an
+        // error, so no scope URL is cached on disk)
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let lookup = format!("lookup:127.0.0.1:{port}");
+        mark(&lookup, Duration::from_secs(1));
+        let e = remote_at(format!("http://127.0.0.1:{port}")).scope_url("org.any").unwrap_err();
+        assert!(format!("{e:#}").contains("couldn't reach bit.cloud"), "a down host was asked: {e:#}");
+        let t = std::thread::spawn(move || {
+            let body = r#"{"errors":[{"message":"no such scope"}]}"#;
+            let (mut s, _) = server.accept().unwrap();
+            answer(&mut s, &format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()));
+        });
+        mark(&lookup, DOWN_LOOKUP_TTL + Duration::from_secs(1));
+        let e = remote_at(format!("http://127.0.0.1:{port}")).scope_url("org.any").unwrap_err();
+        assert!(format!("{e:#}").contains("no such scope"), "the host wasn't asked again: {e:#}");
+        t.join().unwrap();
+        mark(&lookup, Duration::ZERO);
+        clear_down_lookup(&lookup);
+        assert!(down_lookup(&lookup).is_none());
+    }
+
+    /// A timeout isn't a refusal: it may be one dropped packet, and is retried.
+    #[test]
+    fn only_a_refused_connection_is_not_retried() {
+        let refused = ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+        let denied = ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Operation not permitted"));
+        assert!(refused_outright(&refused) && refused_outright(&denied) && refused_outright(&ureq::Error::HostNotFound));
+        assert!(!refused_outright(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(!refused_outright(&ureq::Error::Timeout(ureq::Timeout::Global)));
+        assert!(!refused_outright(&ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))));
     }
 
     /// reads one request (headers + content-length body) and answers it
@@ -1864,5 +2248,118 @@ mod push_retry_tests {
         let err = remote.push_hub(&[("org.s/abc".into(), b"obj".to_vec())], None).unwrap_err().to_string();
         assert!(err.contains("failed scopes: org.s") && err.contains("org.s: unable to save Version object: the policy version is not a valid semver"), "{err}");
         server.join().unwrap();
+    }
+
+    /// A lookup server on 127.0.0.1 answering each request with the next raw reply (then the last one again);
+    /// counts the requests.
+    fn lookup_server(replies: Vec<String>) -> (String, std::sync::Arc<Mutex<usize>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = std::sync::Arc::new(Mutex::new(0usize));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let n = {
+                    let mut c = seen.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                answer(&mut s, &replies[(n - 1).min(replies.len() - 1)]);
+            }
+        });
+        (format!("http://{addr}"), count)
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    /// (as `Remote::new`'s agent: an error status is an answer, not a transport error)
+    fn lookup_remote(url: String) -> Remote {
+        let mut r = remote_at(url);
+        r.agent = crate::platform::http_agent("scope", |c| c.http_status_as_error(false));
+        r
+    }
+
+    /// bit.cloud's lookup glitching for a moment - a 502, an empty body, garbled JSON, a 200 without the scope - is
+    /// asked again until it answers with the scope.
+    #[test]
+    fn a_glitching_scope_lookup_is_asked_again() {
+        std::env::set_var("BITX_LOOKUP_RETRY_MS", "1");
+        let scope = format!("acme.glitch-{}", rand_u32());
+        let found = http("200 OK", r#"{"data":{"getScope":{"isLegacy":false,"apis":{"url":"https://scope.test"}}}}"#);
+        let (url, count) = lookup_server(vec![http("502 Bad Gateway", "<html>bad gateway</html>"), http("200 OK", ""), http("200 OK", "{\"da"), http("200 OK", r#"{"data":{"getScope":null}}"#), found]);
+        assert_eq!(lookup_remote(url).scope_url(&scope).unwrap(), "https://scope.test");
+        assert_eq!(*count.lock().unwrap(), 5);
+    }
+
+    /// "Not found" only when bit.cloud says so: in an error at once, or with no scope on every try. Answers that
+    /// aren't one, on every try: bit.cloud couldn't be asked - never "not found".
+    #[test]
+    fn a_scope_is_not_found_only_when_bit_cloud_says_so() {
+        std::env::set_var("BITX_LOOKUP_RETRY_MS", "1");
+        let scope = format!("acme.missing-{}", rand_u32());
+        let (url, count) = lookup_server(vec![http("200 OK", r#"{"data":{"getScope":null}}"#)]);
+        let e = lookup_remote(url).scope_url(&scope).unwrap_err();
+        assert_eq!(e.to_string(), format!("scope \"{scope}\" was not found on bit.cloud"));
+        assert!(!is_unreachable(&e));
+        assert_eq!(*count.lock().unwrap(), LOOKUP_NO_SCOPE_TRIES as usize);
+        let (url, count) = lookup_server(vec![http("200 OK", r#"{"errors":[{"message":"scope not found"}]}"#)]);
+        let e = lookup_remote(url).scope_url(&scope).unwrap_err();
+        assert!(e.to_string().contains("scope not found"), "{e:#}");
+        assert_eq!(*count.lock().unwrap(), 1);
+        let (url, count) = lookup_server(vec![http("503 Service Unavailable", "busy")]);
+        let e = lookup_remote(url.clone()).scope_url(&scope).unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("couldn't get an answer from bit.cloud") && msg.contains("HTTP 503") && !msg.contains("not found"), "{msg}");
+        assert!(is_unreachable(&e), "{msg}");
+        assert_eq!(*count.lock().unwrap(), LOOKUP_TRIES as usize);
+        // (exhausted: the host counts as down, as a refused one does - the next scope's lookup fails at once)
+        assert!(down_lookup(&format!("lookup:{}", url_host(&url))).is_some());
+        let t = std::time::Instant::now();
+        let e = lookup_remote(url.clone()).scope_url(&format!("{scope}-other")).unwrap_err();
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+        let msg = format!("{e:#}");
+        assert!(msg.contains("couldn't get an answer from bit.cloud") && msg.contains("HTTP 503") && !msg.contains("network") && is_unreachable(&e), "{msg}");
+        assert_eq!(*count.lock().unwrap(), LOOKUP_TRIES as usize, "the down host was asked again");
+    }
+
+    #[test]
+    fn lookup_answers() {
+        assert_eq!(lookup_answer(200, r#"{"data":{"getScope":{"apis":{"url":"u"}}}}"#), LookupAnswer::Url("u".into()));
+        assert_eq!(lookup_answer(200, r#"{"data":{"getScope":null}}"#), LookupAnswer::NoScope);
+        assert_eq!(lookup_answer(200, r#"{"data":{"getScope":{"apis":null}}}"#), LookupAnswer::NoScope);
+        assert_eq!(lookup_answer(200, r#"{"errors":[{"message":"access denied"}]}"#), LookupAnswer::Error("access denied".into()));
+        assert!(matches!(lookup_answer(200, ""), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(200, "<html>"), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(200, "{}"), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(502, r#"{"errors":[{"message":"bad gateway"}]}"#), LookupAnswer::Transient(_)));
+        assert!(matches!(lookup_answer(429, ""), LookupAnswer::Transient(_)));
+        assert_eq!(lookup_answer(401, "nope"), LookupAnswer::Error("HTTP 401".into()));
+    }
+
+    /// A queued export says how long the export holding the scope has held it, and - for a CI job or a terminal -
+    /// what to do: wait, or (held over 15 minutes) ask support to release it.
+    #[test]
+    fn a_queued_export_says_how_long_the_scope_is_held_and_what_to_do() {
+        let id = |ago: u64| format!("{}-1", (std::time::SystemTime::now() - Duration::from_secs(ago)).duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+        let q = |ago: u64, ci: bool| ExportQueued { scope: "org.s".into(), current: id(ago), waited: ci.then_some((Duration::from_secs(300), 4)), ci, pending: vec!["org.s/a@1.0.1".into()] };
+        assert!(q(60, false).holding_for().is_some_and(|d| d >= Duration::from_secs(60) && d < Duration::from_secs(70)));
+        assert!(!q(60, false).stuck() && q(20 * 60, false).stuck());
+        assert!(ExportQueued { current: "another export".into(), ..q(0, false) }.holding_for().is_none());
+        let t = q(60, false).to_string();
+        assert!(t.starts_with("bit.cloud queued this export: org.s is busy with export ") && t.contains("started 60s ago") && t.contains("Don't export again"), "{t}");
+        let t = q(73 * 60, false).to_string();
+        assert!(t.contains("started 73m ago") && t.contains("looks stuck") && t.contains("Ask bit.cloud support to release export"), "{t}");
+        let t = q(60, true).to_string();
+        assert!(t.starts_with("bit.cloud is busy with another export of org.s (export ") && t.contains("bitx waited 5m for it to clear, sending the export 4 times") && t.contains("Re-run this job once bit.cloud shows org.s/a@1.0.1: a run before that makes new versions that conflict with the queued ones."), "{t}");
+        assert!(!t.contains("lane fetch"), "{t}");
+        let t = q(3 * 3600, true).to_string();
+        assert!(t.contains("started 3h 00m ago") && t.contains("Ask bit.cloud support to release export") && t.contains("Re-run this job once bit.cloud shows org.s/a@1.0.1"), "{t}");
+        let many = ExportQueued { pending: (1..=6).map(|i| format!("org.s/c{i}@1.0.0")).collect(), ..q(60, true) }.to_string();
+        assert!(many.contains("bit.cloud shows org.s/c1@1.0.0, org.s/c2@1.0.0, org.s/c3@1.0.0 and 3 more"), "{many}");
+        assert_eq!(rough_duration(Duration::from_secs(45)), "45s");
+        assert_eq!(rough_duration(Duration::from_secs(300)), "5m");
+        assert_eq!(rough_duration(Duration::from_secs(2 * 3600 + 5 * 60)), "2h 05m");
     }
 }

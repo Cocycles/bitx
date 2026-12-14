@@ -18,7 +18,7 @@
 //! - eject with the default options › should have the component files as a package (in node_modules).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

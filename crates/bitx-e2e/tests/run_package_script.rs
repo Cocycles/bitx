@@ -2,7 +2,7 @@
 //! is an app `bitx app list` shows and `bitx run` runs, as `npm run` does: `pre<script>` first, from the package's
 //! directory, `--port` as PORT.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 

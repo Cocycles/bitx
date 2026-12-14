@@ -483,6 +483,10 @@ enum Cmd {
         /// also the binary's path, how it was installed (npm, Homebrew, the installer) and how to upgrade it
         #[arg(long)]
         verbose: bool,
+        /// the version with this build's id (`<version>+<commit>`): what tells two builds with one version apart (CI
+        /// keys its cache of Bit's runtime on it)
+        #[arg(long, conflicts_with_all = ["json", "verbose"])]
+        build: bool,
     },
     /// Upgrade bitx the way it was installed (npm, Homebrew, the installer, cargo)
     ///
@@ -1365,6 +1369,9 @@ enum Cmd {
         skip_dependency_installation: bool,
         #[arg(long, hide = true)]
         skip_write_config_files: bool,
+        /// where a component not in the workspace is written back (default: the workspace's defaultDirectory)
+        #[arg(long)]
+        path: Option<String>,
     },
     /// Deprecate components (recorded on the next snap or tag)
     #[command(alias = "d")]
@@ -1488,7 +1495,7 @@ enum Cmd {
     /// Show workspace component status
     #[command(
         alias = "s",
-        after_help = "Environment:\n  BITX_NO_CACHE=1     don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_STATUS_LIVE=0  in a terminal, print once with the API verdicts instead of adding them when they're ready"
+        after_help = "Environment:\n  BITX_NO_CACHE=1       don't use the caches (file hashes, detected imports, extracted APIs, TypeScript's verdicts)\n  BITX_NO_BACKGROUND=1  macOS, Linux: don't judge the API verdicts the cache lacks with TypeScript in the background (never in CI)\n  BITX_STATUS_LIVE=0    Windows: in a terminal, print once with the API verdicts instead of adding them when they're ready"
     )]
     Status {
         /// output JSON
@@ -1980,6 +1987,10 @@ enum Cmd {
         /// run doctor checks on a remote scope
         #[arg(short, long, value_name = "remoteName")]
         remote: Option<String>,
+        /// write a tar.gz for a bug report: the last commands' log, versions, the workspace's config files, npm
+        /// registry settings, running processes, locks and disk space - secrets masked, no source files
+        #[arg(long, value_name = "path", num_args = 0..=1, default_missing_value = "")]
+        report: Option<String>,
     },
     /// Add an aspect to workspace.jsonc so the workspace loads it
     Use {
@@ -2097,6 +2108,9 @@ enum Cmd {
         /// (legacy's: bitx's log lists hidden snaps too)
         #[arg(long, hide = true)]
         show_hidden: bool,
+        /// the log as the component's remote scope has it
+        #[arg(short = 'r', long)]
+        remote: bool,
     },
     /// Show which version last changed each line of a component file
     ///
@@ -2119,6 +2133,9 @@ enum Cmd {
     /// (internal) complete a lean import in the background
     #[command(hide = true, name = "__complete-fetch")]
     InternalCompleteFetch { list: PathBuf },
+    /// (internal) judge and cache the API verdicts `status` showed syntax's for, in the background
+    #[command(hide = true, name = "__api-types-refresh")]
+    InternalApiTypesRefresh,
     /// An IDE's request (the VS Code extension's): one call of legacy's bit-server API, without a server. Prints the
     /// JSON the server responds with; what the call prints along the way goes to stderr
     #[command(hide = true)]
@@ -2537,7 +2554,16 @@ enum DepsCmd {
         #[arg(long, value_name = "workspace.jsonc|package.json")]
         target: Option<String>,
     },
-    /// Any other deps command (get, debug, blame, diagnose, circular, …): an error, bitx doesn't have it yet
+    /// Find circular dependencies in the component graph
+    Circular {
+        /// return the output in JSON format
+        #[arg(short, long)]
+        json: bool,
+        /// include component dependencies that are not in this workspace
+        #[arg(long)]
+        include_deps: bool,
+    },
+    /// Any other deps command (debug, diagnose, …): an error, bitx doesn't have it yet
     #[command(external_subcommand)]
     Other(Vec<OsString>),
 }
@@ -2977,7 +3003,7 @@ impl Cli {
                 }
                 crate::component_cmds::merge(pattern.as_deref(), auto_merge_resolve.as_deref(), manual, abort, resolve, no_snap, message.as_deref())
             }
-            Cmd::Recover { pattern, skip_dependency_installation, .. } => crate::component_cmds::recover(&pattern, skip_dependency_installation),
+            Cmd::Recover { pattern, skip_dependency_installation, path, .. } => crate::component_cmds::recover(&pattern, skip_dependency_installation, path),
             Cmd::Remove { patterns, force, track, keep_files, silent } => crate::component_cmds::remove(&patterns, force, track, keep_files, silent),
             Cmd::Deprecate { pattern, new_id, range } => crate::component_cmds::deprecate(&pattern, new_id.as_deref(), range.as_deref()),
             Cmd::EjectConf { pattern, propagate, override_ } => crate::component_cmds::eject_conf(&pattern, propagate, override_),
@@ -3003,19 +3029,19 @@ impl Cli {
             Cmd::Ci(CiCmd::Pr { message, lane, build, skip_tests, loose, ignore_build_errors, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repo, create_scopes }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None })
+                crate::ci_cmds::pr(crate::ci_cmds::PrOptions { message, lane, build, strict, dry_run, keep_lane, skip_cleanup, skip_tasks, json, change_request, wait, wait_timeout, wait_interval, simulate, fail_on, impact_repos: impact_repo, mirror: None, recreate_hash: None, release_mode: None, pull_title: None })
             }
-            Cmd::Ci(CiCmd::Run { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes }) => {
+            Cmd::Ci(CiCmd::Run { lane, dry_run, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, skip_tests, loose, ignore_build_errors, fail_on, impact_repo, create_scopes, release_mode }) => {
                 ci_create_scopes(create_scopes);
                 let build = crate::ci_cmds::CiBuild { build, skip_tests, loose, ignore_build_errors };
-                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo })
+                crate::ci_cmds::run(crate::ci_cmds::RunOptions { lane, dry_run: dry_run || no_export, no_export, json, no_verify, skip_install, change_request, wait, wait_timeout, wait_interval, simulate, build, fail_on, impact_repos: impact_repo, release_mode })
             }
-            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing }) => {
+            Cmd::Ci(CiCmd::Init { github, gitlab, azure, bitbucket, force, dry_run, check, migrate, keep_existing, release_mode }) => {
                 use crate::ci_cmds::CiProvider as P;
                 let provider = [(github, P::GitHub), (gitlab, P::GitLab), (azure, P::Azure), (bitbucket, P::Bitbucket)].into_iter().find(|(on, _)| *on).map(|(_, p)| p);
-                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing })
+                crate::ci_cmds::init(crate::ci_cmds::InitOptions { provider, force, dry_run, check, migrate, keep_existing, release_mode })
             }
-            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, .. }) => {
+            Cmd::Ci(CiCmd::Merge { message, build, skip_tests, loose, ignore_build_errors, strict, increment, prerelease_id, patch, minor, major, pre_release, auto_tag_increment, increment_by, versions_file, verbose, auto_merge_resolve, force_theirs, lane_name, skip_push, no_bitmap_commit, json, create_scopes, wait, wait_timeout, wait_interval, .. }) => {
                 ci_create_scopes(create_scopes);
                 if [patch, minor, major, pre_release.is_some()].iter().filter(|x| **x).count() > 1 {
                     bail!("you can use only one of the following - patch, minor, major, pre-release");
@@ -3063,6 +3089,9 @@ impl Cli {
                     no_bitmap_commit,
                     json,
                     change_request: false,
+                    wait,
+                    wait_timeout,
+                    wait_interval,
                 })
             }
             Cmd::Ci(CiCmd::Sync { lane, branch, all, main, dry_run, init }) => {
@@ -3071,6 +3100,8 @@ impl Cli {
                 Ok(())
             }
             Cmd::Status { json, verbose, expand, warnings, classic, updates, strict, fail_on_error, quick, .. } => {
+                // BITX_READ_ONLY=1 (an IDE's status): nothing written - bit.lock isn't settled, .bitmap isn't synced
+                let _read_only = std::env::var("BITX_READ_ONLY").is_ok_and(|v| v == "1").then(bit_core::read_only::enable);
                 crate::remote_cmds::fetch_pending_objects();
                 crate::workspace_cmds::status(json, verbose, expand, warnings, classic, updates, strict, fail_on_error, quick)
             }
@@ -3132,7 +3163,10 @@ impl Cli {
                 }
                 crate::graph_view::graph(id.as_deref(), remote.as_deref(), &crate::graph_view::GraphOpts { layout, png, svg, mermaid, dot, json, cycles, include_dependencies, depth, dependents, dependencies, changed })
             }
-            Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote } => {
+            Cmd::Doctor { diagnosis_name, json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote, report } => {
+                if let Some(path) = report {
+                    return crate::doctor_view::report(&path, json);
+                }
                 let flags = crate::doctor_view::DoctorFlags { json, list, save, archive, include_node_modules, include_public, exclude_local_scope, remote };
                 crate::doctor_view::doctor(diagnosis_name.as_deref(), flags)
             }
@@ -3157,9 +3191,12 @@ impl Cli {
                     resend: Vec::new(),
                     origin: None,
                     only: None,
+                    // (a terminal's export reports bit.cloud's queue at once)
+                    busy_wait: None,
                 },
                 &crate::export_view::Flags { verbose, json, open_browser, eject },
             ),
+            Cmd::Log { id, limit, json, parents, one_line, full_hash, full_message, remote: true, .. } => crate::workspace_cmds::log_remote(&id, limit, json, parents, one_line, full_hash, full_message),
             Cmd::Log { id, limit, json, parents, one_line, full_hash, full_message, .. } => {
                 crate::remote_cmds::fetch_pending_objects();
                 crate::workspace_cmds::log(&id, limit, json, parents, one_line, full_hash, full_message)
@@ -3229,6 +3266,14 @@ impl Cli {
             // no ids (legacy's importAllComponents): every exported workspace component's latest objects, nothing written
             Cmd::Import { ids, path: None, owner: false, fetch_deps, merge, override_local, all_history, .. } if ids.is_empty() => {
                 let ws = bit_core::workspace::Workspace::find(&std::env::current_dir()?)?;
+                // manifest mode: bit.lock's soft tags released since (a release pull request's, a new package's first
+                // release) settled first, as CI's import settles them - at those versions, exported, before the import
+                if ws.is_manifest_mode() {
+                    let settled = bit_core::snap::settle_soft_tags(&ws, Some(&bit_core::remote::Remote::new()))?;
+                    if !settled.is_empty() {
+                        bit_core::progress::log(&format!("import: {} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+                    }
+                }
                 // (exported ones only: a snap never exported has no remote to come from - legacy's hasScope)
                 let all: Vec<String> = ws.bitmap()?.entries.iter().filter(|e| !e.is_new() && !e.scope().is_empty()).map(|e| e.id().to_string()).collect();
                 // writing every component as its remote has it is checkout's job (legacy importAccordingToBitMap)
@@ -3360,6 +3405,7 @@ impl Cli {
                 DepsCmd::UnsetPeer { id } => crate::component_cmds::deps_peer(&id, None, true),
                 DepsCmd::Usage { dependency, json } => crate::component_cmds::deps_usage(&dependency, json),
                 DepsCmd::Write { target } => crate::component_cmds::deps_write(target.as_deref()),
+                DepsCmd::Circular { json, include_deps } => crate::cloud_cmds::deps_circular(json, include_deps),
                 DepsCmd::Other(args) => bail!("bitx doesn't have \"deps {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             },
             Cmd::Aspect(cmd) => match cmd {
@@ -3419,8 +3465,11 @@ impl Cli {
             }
             Cmd::Lane(LaneCmd::Other(args)) => bail!("bitx doesn't have \"lane {}\" yet", args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default()),
             Cmd::InternalCompleteFetch { list } => crate::remote_cmds::complete_fetch(&list),
+            Cmd::InternalApiTypesRefresh => crate::api_refresh::run(),
             Cmd::Install { force, legacy_roots, frozen, verbose, accept_registry_integrity, skip_compile, packages, lifecycle, save_prefix, add_missing_deps, skip_unavailable, lockfile_only, allow_scripts, disallow_scripts, skip_import, ignore_scripts, .. } => {
                 bit_core::install::lifecycle::IGNORE_SCRIPTS.store(ignore_scripts, std::sync::atomic::Ordering::Relaxed);
+                // (the heartbeat's top-level phase; the install's own steps follow it)
+                bit_core::progress::mark("install");
                 // legacy's install imports first (importCurrentObjects): the workspace components' remote heads, and
                 // the versions a `git pull` brought into .bitmap (CI's merge commit) - the heads' requests running
                 // while the packages install, what they brought written after
@@ -3545,7 +3594,7 @@ impl Cli {
                     .into()
                 });
                 let pre_id = prerelease_id.or(pre_release.filter(|p| !p.is_empty()));
-                let opts = bit_core::snap::TagOpts { release, exact: ver, pre_id, auto_release: auto_tag_increment, increment_by, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist: persist.is_some(), ignore_newest: ignore_newest_version, detach_head, versions, releases: None };
+                let opts = bit_core::snap::TagOpts { release, exact: ver, pre_id, auto_release: auto_tag_increment, increment_by, unmodified, snapped, skip_auto_tag, ignore_issues, soft, persist: persist.is_some(), ignore_newest: ignore_newest_version, detach_head, versions, releases: None, exact_releases: None };
                 // (`--persist=skip-build`: tagged without the build)
                 let skip_build = skip_build || persist.as_deref() == Some("skip-build");
                 // no release type asked for: each component's API change picks its own (unless `api_bump` is off)
@@ -3597,7 +3646,7 @@ impl Cli {
                 crate::account_cmds::login(&bit_core::account::LoginOptions { port, no_browser, skip_config_update, machine_name, refresh_token })
             }
             Cmd::Logout => crate::account_cmds::logout(),
-            Cmd::Version { json, verbose } => crate::account_cmds::version(json, verbose),
+            Cmd::Version { json, verbose, build } => crate::account_cmds::version(json, verbose, build),
             Cmd::Upgrade { check, version, dry_run } => crate::upgrade_cmd::run(crate::upgrade_cmd::Opts { check, version, dry_run }),
             Cmd::Config { action, json } => match action {
                 None => crate::account_cmds::config_list(None, json),
@@ -3657,7 +3706,7 @@ impl Cli {
                     }
                     None => args,
                 };
-                let opts = crate::remote_cmds::TestOptions { json, summary, env };
+                let opts = crate::remote_cmds::TestOptions { summary, env };
                 if json {
                     crate::remote_cmds::test_json(&args, unmodified || all, junit.as_deref(), &opts)
                 } else {
@@ -3700,6 +3749,7 @@ impl Cmd {
                 | Cmd::RunAction { .. }
                 | Cmd::Scope(ScopeCmd::Serve { .. })
                 | Cmd::InternalCompleteFetch { .. }
+                | Cmd::InternalApiTypesRefresh
                 | Cmd::External(_)
         )
     }
@@ -3979,7 +4029,7 @@ fn passthrough(mut args: Vec<OsString>) -> Result<()> {
         return run_tool("git", args);
     }
     if let Some(code) = aspect_command(&first, &args[1..])? {
-        std::process::exit(code);
+        bit_core::diag::exit(code);
     }
     let mut known: Vec<String> = <Cli as clap::CommandFactory>::command()
         .get_subcommands()
@@ -4067,7 +4117,7 @@ pub enum RippleCmd {
     },
     /// show job details and component build task summaries (auto-detects current lane, or your last export when on main)
     Log {
-        /// the Ripple CI job ID (optional — auto-detects from current lane, or your last export when on main)
+        /// the Ripple CI job: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane, or your last export when on main)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4081,7 +4131,7 @@ pub enum RippleCmd {
     },
     /// show build errors for a Ripple CI job (auto-detects current lane, or your last export when on main)
     Errors {
-        /// the Ripple CI job ID (optional — auto-detects from current lane, or your last export when on main)
+        /// the Ripple CI job: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane, or your last export when on main)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4095,7 +4145,7 @@ pub enum RippleCmd {
     },
     /// retry a failed Ripple CI job (auto-detects current lane when no job-id given)
     Retry {
-        /// the Ripple CI job ID to retry (optional — auto-detects from current lane)
+        /// the Ripple CI job to retry: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4106,7 +4156,7 @@ pub enum RippleCmd {
     },
     /// stop a running Ripple CI job (auto-detects current lane when no job-id given)
     Stop {
-        /// the Ripple CI job ID to stop (optional — auto-detects from current lane)
+        /// the Ripple CI job to stop: its ID, its slug or its bit.cloud URL (optional — auto-detects from current lane)
         job_id: Option<String>,
         /// lane ID to find the latest job for (default: detected from .bitmap)
         #[arg(long)]
@@ -4187,7 +4237,8 @@ pub enum CiCmd {
         /// then open the lane's bit.cloud change request, or update it (title and description from the pull request)
         #[arg(long)]
         change_request: bool,
-        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails
+        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails (or, for an
+        /// export to bit.cloud, when there is no bit.cloud login to read it: BIT_CLOUD_TOKEN)
         #[arg(long)]
         wait: bool,
         /// how long --wait waits for the build (e.g. 30m, 1h)
@@ -4221,6 +4272,10 @@ pub enum CiCmd {
         /// show what the event would do; a lane update snaps but doesn't export
         #[arg(short, long)]
         dry_run: bool,
+        /// as --dry-run - nothing reaches bit.cloud, no tag, no release pull request - but a pull request still gets
+        /// its comment and check: the impact, and with --build this job's build (a repository trying bitx in CI)
+        #[arg(long, conflicts_with = "dry_run")]
+        no_export: bool,
         /// the result as JSON on stdout (the run's output on stderr)
         #[arg(long)]
         json: bool,
@@ -4248,7 +4303,8 @@ pub enum CiCmd {
         #[arg(long)]
         ignore_build_errors: bool,
 
-        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails
+        /// wait for the Ripple CI build of the export, report its result on the pull request, fail when it fails (or, for an
+        /// export to bit.cloud, when there is no bit.cloud login to read it: BIT_CLOUD_TOKEN)
         #[arg(long)]
         wait: bool,
         /// how long --wait waits for the build (e.g. 30m, 1h)
@@ -4271,6 +4327,13 @@ pub enum CiCmd {
         /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
         #[arg(long)]
         create_scopes: bool,
+        /// how a merge to the default branch releases: `pr` keeps a release pull request with the next versions
+        /// (merging it tags and exports; nothing is pushed to the default branch), `on-merge` tags, exports and
+        /// commits the versions back on every merge (legacy's). Default: workspace.jsonc's
+        /// `teambit.git/ci.release`, else `on-merge`; `pr` takes a manifest-mode workspace (`bitx ci init --release-mode
+        /// pr` writes it into the CI file)
+        #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode)]
+        release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
     /// Writes the CI file that installs @cocycles/bitx and runs its ci run step (GitHub Actions, GitLab CI, Azure Pipelines or Bitbucket Pipelines: detected, or a flag), then lists the manual steps - the bit.cloud token is the BIT_CLOUD_TOKEN secret
     Init {
@@ -4302,6 +4365,11 @@ pub enum CiCmd {
         /// add bitx's block even though other Bit CI exports too (duplicate exports)
         #[arg(long)]
         keep_existing: bool,
+        /// how merges release: `on-merge` (the default) tags, exports and commits the versions back on every merge;
+        /// `pr` (manifest mode) keeps a release pull request with the next versions, and merging it releases. Without
+        /// it, a CI file bitx wrote keeps its mode
+        #[arg(long, value_name = "pr|on-merge", value_parser = crate::ci_cmds::parse_release_mode, conflicts_with = "check")]
+        release_mode: Option<crate::ci_cmds::ReleaseMode>,
     },
     /// Tags and exports new versions after a pull request is merged, commits .bitmap, archives the PR lane
     Merge {
@@ -4377,6 +4445,16 @@ pub enum CiCmd {
         /// create a missing bit.cloud scope the export needs, when you're an admin of its owner (no question asked)
         #[arg(long)]
         create_scopes: bool,
+        /// wait for the Ripple CI build of the release's export and fail when it fails (after the .bitmap commit);
+        /// without it the run looks once, and a failed build is a warning
+        #[arg(long)]
+        wait: bool,
+        /// how long --wait waits for the build (e.g. 30m, 1h)
+        #[arg(long, default_value = "30m", value_parser = crate::ci_cmds::parse_duration)]
+        wait_timeout: std::time::Duration,
+        /// how often --wait polls the build
+        #[arg(long, default_value = "10s", value_parser = crate::ci_cmds::parse_duration, hide = true)]
+        wait_interval: std::time::Duration,
     },
     /// Reconciles Bit lanes and the main scope with git branches (pull requests: a git host isn't wired yet)
     Sync {
@@ -4455,6 +4533,6 @@ fn run_tool(tool: &str, args: Vec<OsString>) -> Result<()> {
     #[cfg(not(unix))]
     {
         let status = cmd.status().with_context(|| format!("running {tool}"))?;
-        std::process::exit(status.code().unwrap_or(1));
+        bit_core::diag::exit(status.code().unwrap_or(1));
     }
 }

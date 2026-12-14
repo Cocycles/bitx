@@ -79,6 +79,12 @@ impl CustomPackage {
 /// `unit_dir` is read.
 pub fn custom_package(ws_root: &Path, unit_dir: &str, id: &ComponentId, package: &str, publish_config: Option<&Value>) -> Option<CustomPackage> {
     let (owner, _) = id.scope.split_once('.')?;
+    // a package that isn't published (`"private": true` - an app, a test fixture) goes to no registry: nothing to
+    // say about where it's served, and nothing recorded for a publish task to act on
+    let pj = std::fs::read(ws_root.join(unit_dir).join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    if pj.as_ref().is_some_and(|pj| !crate::workspace::manifest::publishes(pj)) {
+        return None;
+    }
     let mapped = bit_cloud_id(package);
     if mapped.as_ref().is_some_and(|(s, n)| *s == id.scope && *n == id.name) {
         return None;
@@ -245,6 +251,18 @@ mod tests {
         assert_eq!(explicit_default_scope(Some(&json!({ "teambit.workspace/workspace": { "defaultScope": "" } }))), None);
         assert_eq!(explicit_default_scope(Some(&json!({ "teambit.workspace/workspace": { "defaultScope": "my-scope" } }))), None);
         assert_eq!(explicit_default_scope(Some(&json!({ "teambit.workspace/workspace": { "defaultScope": "cocycles.slice" } }))), Some("cocycles.slice"));
+    }
+
+    #[test]
+    fn an_unpublished_package_has_no_registry() {
+        let dir = scratch();
+        let id = ComponentId::parse_scoped("acme.ui/v4").0;
+        std::fs::create_dir_all(dir.path().join("apps/v4")).unwrap();
+        // private (an app, a fixture): never published - nothing to say, nothing recorded
+        std::fs::write(dir.path().join("apps/v4/package.json"), r#"{ "name": "v4", "private": true }"#).unwrap();
+        assert_eq!(custom_package(dir.path(), "apps/v4", &id, "v4", None), None);
+        std::fs::write(dir.path().join("apps/v4/package.json"), r#"{ "name": "v4" }"#).unwrap();
+        assert!(custom_package(dir.path(), "apps/v4", &id, "v4", None).is_some());
     }
 
     #[test]

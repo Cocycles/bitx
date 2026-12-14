@@ -12,7 +12,7 @@
 //! - "should compile the renamed components": `node_modules/<pkg>/dist` exists (bitx compiles on link).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

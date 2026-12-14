@@ -26,7 +26,7 @@
 //!   extension`, the env in `show`) are kept.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

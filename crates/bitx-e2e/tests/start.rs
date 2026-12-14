@@ -4,7 +4,7 @@
 //! bitx pins) and the envs are small stand-ins in the workspace's node_modules - a stand-in env's dev server is
 //! a plain http server.
 
-mod common;
+use crate::common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

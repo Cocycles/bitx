@@ -16,7 +16,7 @@
 //! --hard`) in "when the remote component does not exist or does not have this missing version" is replaced by a
 //! re-created (empty) remote: the "does not exist" half of that scenario.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

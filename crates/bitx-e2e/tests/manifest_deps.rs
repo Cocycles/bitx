@@ -6,7 +6,7 @@
 //! tooling the code doesn't import. An entry already in the right field keeps its own (fitting) range. A `.bitmap`
 //! workspace's dependencies are computed, never written: `deps fix` refuses there.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

@@ -3,7 +3,7 @@
 //! component whatever its env - the tester, compositions and docs aspects' default dev patterns (dev-files
 //! computeDevPatternsFromSlot), so compositions and docs are still found.
 
-mod common;
+use crate::common;
 
 use common::*;
 

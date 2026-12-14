@@ -26,7 +26,7 @@
 //! `removeComponent(id, '--force')` is `remove <id> --silent --force`; `resetAll()` is `reset --all`.
 
 #![allow(dead_code, unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

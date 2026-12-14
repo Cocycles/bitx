@@ -8,7 +8,7 @@
 //!   code is asserted too, and the error's identifying text is kept.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

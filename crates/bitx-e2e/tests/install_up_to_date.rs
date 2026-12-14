@@ -6,7 +6,7 @@
 //! - a workspace env's env.jsonc (its peers' versions);
 //! - the workspace moved to another directory (its component packages link the files where it was).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

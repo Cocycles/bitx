@@ -4,7 +4,7 @@
 //! projects have on it), compile byte-compiles it (a syntax error fails that project only) and its generated files
 //! (bytecode, an editable install's egg-info) are never its files.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::Value;

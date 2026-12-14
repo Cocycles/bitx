@@ -3,7 +3,7 @@
 //! release's git tag), every tag is written back into package.json / Cargo.toml, and the ranges other packages
 //! of the workspace have on it follow.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

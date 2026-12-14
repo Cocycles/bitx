@@ -6,7 +6,7 @@
 //!
 //! Translation notes: `bit scope set <other> bar/foo` is a first workspace whose default scope is the other scope.
 
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -8,7 +8,7 @@
 //!   record the tag - code built against the snap's API no longer compiles.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

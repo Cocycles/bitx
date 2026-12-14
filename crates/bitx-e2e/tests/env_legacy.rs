@@ -22,7 +22,7 @@
 //!   tag with build (the env's packageJsonProps) and loading envs from the scope (capsules) stay ignored; importing
 //!   comp1 there installs its env and comp2 from the file scope.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

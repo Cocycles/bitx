@@ -5,7 +5,7 @@
 //! bitx's `list --json`, whose entries always carry both (`remoteVersion: "N/A"` for a never-exported component), so
 //! no flag is needed there. `--local-scope` keeps legacy's command.
 
-mod common;
+use crate::common;
 
 use common::*;
 

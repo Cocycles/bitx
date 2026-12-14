@@ -5,7 +5,7 @@
 //! - `reInitWorkspace`: a fresh workspace (`Helper::new`). `command.uninstall('a b')`: `uninstall a b`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

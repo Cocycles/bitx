@@ -2,7 +2,7 @@
 //! getSupportedFilesForTsserver) takes every .ts/.tsx file of the component, and Ripple's capsule compiles its specs
 //! with the rest, so a type error only a spec has fails both.
 
-mod common;
+use crate::common;
 
 use common::*;
 

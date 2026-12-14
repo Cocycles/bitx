@@ -49,7 +49,9 @@ s.serve_forever()
 EOF
 python3 -I "$T/server.py" "$WWW" "$T/port" &
 SERVER=$!
-for _ in $(seq 50); do [ -f "$T/port" ] && break; sleep 0.1; done
+# (up to 30s: a macOS runner's first python3 took past the 5s this waited, and the test failed on a missing port file)
+for _ in $(seq 300); do [ -f "$T/port" ] && break; kill -0 "$SERVER" 2>/dev/null || break; sleep 0.1; done
+[ -f "$T/port" ] || { echo "the fake bucket's server didn't start (python3 -I $T/server.py)" >&2; exit 1; }
 port=$(cat "$T/port")
 PUBLIC=http://127.0.0.1:$port/$BUCKET   # the CDN stands in for itself: the same files
 

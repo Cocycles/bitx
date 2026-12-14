@@ -5,7 +5,7 @@
 //! Without `--save-locally` the scope keeps its Versions as they were; an already-built version is skipped unless
 //! `--rebuild`; a workspace is refused; `--save-exit-code-file` writes the exit code as Ripple reads it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -5,8 +5,8 @@
 //! exported": `.bitmap` `_bit_lane.exported` false).
 //! Assertions: exit codes.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

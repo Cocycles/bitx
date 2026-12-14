@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use crate::hash::{random_hash, sha1_hex};
-use crate::heads::{diverge, Heads, Lane, LaneId, RemoteRefs, VersionGraph};
+use crate::heads::{diverge_unexported, Heads, Lane, LaneId, RemoteRefs, VersionGraph};
 use crate::models::{ComponentId, ModelComponent};
 use crate::object::{ObjectType, RawObject};
 use crate::repo::{read_json_opt, Repository, Transaction};
@@ -420,12 +420,12 @@ fn staged_on_main(repo: &Repository, bitmap: &crate::workspace::bitmap::BitMap) 
         if heads.remote_head.as_deref() == Some(head.as_str()) {
             // the workspace's version as a hash: .bitmap names tags by their version (`1.0.64`)
             let current = model.resolve(e.version()).unwrap_or_else(|| e.version().to_string());
-            if !diverge(&graph, Some(&current), Some(&head))?.source_only.is_empty() {
+            if !diverge_unexported(repo, &graph, &model, Some(&current), Some(&head))?.source_only.is_empty() {
                 errors.push(format!("{id} - the workspace is on {}, a detached head that was not exported", e.version()));
             }
             continue;
         }
-        let mut local = diverge(&graph, Some(&head), heads.remote_head.as_deref())?.source_only;
+        let mut local = diverge_unexported(repo, &graph, &model, Some(&head), heads.remote_head.as_deref())?.source_only;
         if local.is_empty() {
             continue;
         }

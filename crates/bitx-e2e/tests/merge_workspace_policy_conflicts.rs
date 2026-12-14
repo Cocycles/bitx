@@ -7,7 +7,7 @@
 //! the dependency … in the workspace.jsonc". (A conflict that can't be written doesn't stop the merge either, as
 //! legacy's writeWorkspaceJsoncWithConflictsGracefully: config_merge's unit tests.)
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

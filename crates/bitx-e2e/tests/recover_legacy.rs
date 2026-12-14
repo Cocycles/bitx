@@ -11,7 +11,7 @@
 //! removed components (remove_rename.rs `delete_lane_then_recover`; kept here too as part of its setup's group).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

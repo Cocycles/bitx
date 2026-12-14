@@ -390,7 +390,7 @@ fn pattern_note(pattern: Option<&str>) -> String {
 /// the user's token. `BITX_BIT_CLOUD=off` allows only a local API (loopback), for tests.
 fn org_scopes(org: &str) -> Result<Vec<String>> {
     let api = crate::remote::GlobalConfig::load().symphony_url();
-    if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") && !crate::ripple::is_loopback(&api) {
+    if crate::remote::bit_cloud_off() && !crate::ripple::is_loopback(&api) {
         bail!("unable to clone org \"{org}\": bit.cloud is off (BITX_BIT_CLOUD=off) and an org's scopes are listed there");
     }
     let mut scopes = crate::import::owner_scopes(org).with_context(|| format!("unable to list the scopes of org \"{org}\""))?;

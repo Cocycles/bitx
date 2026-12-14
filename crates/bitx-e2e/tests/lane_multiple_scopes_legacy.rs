@@ -24,7 +24,7 @@
 //!   `link_rewire_rewrites_relative_requires`; the other setups write bar1 with the rewired require.
 //! - `catScope(remotePath)` (the remote's components): the remote's `index.json` components.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

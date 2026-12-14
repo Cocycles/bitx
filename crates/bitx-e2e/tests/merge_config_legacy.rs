@@ -23,7 +23,7 @@
 //! (`NAS`), `lane merge main` for `lane merge <remote>/main` (`MAIN`), `.bitmap` edits for `envs set` of a workspace
 //! env (`set_env_in_bitmap`), and the env scenarios snap/tag with `-i NonLoadedEnv` (`ENV_ISSUE`).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

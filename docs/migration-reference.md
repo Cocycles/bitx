@@ -49,7 +49,29 @@ running copy was installed and how to upgrade it.
 | Only `teambit.harmony/node` or `teambit.react/react` envs | No download |
 | `BITX_RUNTIME=lazy` | The first `build`, `test`, `lint`, `format`, `check-types`, `env get` or `run` downloads it instead |
 | The download fails | The install still succeeds. The next install, build, test or lint retries. |
-| An older runtime exists | Updated in place, only when nothing is using it and a registry is reachable |
+| An older runtime exists | Updated in place to Bit's release tree, only when nothing is using it, a registry is reachable and the runtime installs from bit.cloud's registry |
+| A company registry is the default, or `@teambit`, `@bitdev` or `@bitdesign` is routed to a registry other than bit.cloud's (`@teambit:registry=…`) | The runtime resolves from that registry rather than from Bit's release lockfile (whose tarballs are bit.cloud's), and an existing runtime isn't updated. See [Company registries](#company-registries). |
+
+### Company registries
+
+An Artifactory, Nexus or Verdaccio set as npm's `registry` stays the default: bitx doesn't put bit.cloud's registry in
+its place, as legacy doesn't. Bit's own packages come from bit.cloud, and npm has only some of their versions (with
+different tarballs for some), so the company registry has to:
+
+- proxy `https://node-registry.bit.cloud` for `@teambit`, `@bitdev` and `@bitdesign`, and for your own bit.cloud
+  scopes, with a bit.cloud token sent as a bearer token, and npm for everything else. A virtual repository that routes these scopes to bit.cloud and the rest to
+  npmjs works, and so do `.npmrc` scope routes (`@teambit:registry=…`) to such a remote.
+- not send `X-Forwarded-For: 127.0.0.1` to bit.cloud: bit.cloud answers such requests with HTTP 400. A proxy running on
+  the same host as its clients may add it (Verdaccio does; override the header in the uplink's `headers`).
+
+Without the bit.cloud scopes, an install still succeeds, and what the registry can't serve is reported:
+
+- `N packages the registry couldn't resolve (not installed)` lists Bit's versions that are only on bit.cloud, and
+  private packages.
+- `N components' envs aren't installed (<env ids>): their packages weren't found in <registry>`: envs published on
+  bit.cloud (the `bitdev.*` envs). Their components aren't compiled, and can't be built or tested.
+- `Bit's runtime couldn't be installed from <registry>: N packages couldn't be fetched (N not found there) - <registry> has to proxy …`: on a fresh
+  machine, builds, tests and lint then have no runtime. The full list is in `~/.bitx/logs/bitx.log`.
 
 ## Files bitx adds or changes
 
@@ -117,7 +139,7 @@ in `check-types`, `test` and `validate`, are accepted.
 | `cloud`, `details`, `local-only`, `npmrc`, `system` | Error: "bitx doesn't have … yet" |
 | `completion`, `server`, `api-server`, `snap-distance`, `version-history`, `unuse` | Unknown command |
 | `lane add-readme`, `lane remove-readme`, `lane remove-comp`, `lane eject` | Not yet |
-| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose`, `deps circular` | Not yet |
+| `aspect list`, `aspect get`, `aspect list-core`, `env update`, `deps debug`, `deps diagnose` | Not yet |
 | `bit git set-merge-driver` | There's no `.bitmap` merge driver yet |
 | `capsule`, `ui-build`, `preview` | Not needed (bitx says why) |
 
@@ -130,7 +152,7 @@ bitx doesn't know fails. It never falls back to the legacy CLI.
 | --- | --- | --- |
 | `bit ci verify` | `bitx ci verify` | Status, then build and test every component |
 | `bit ci pr` | `bitx ci pr` | Adds `--change-request`, `--wait`, `--keep-lane`, `--dry-run`, `--json` |
-| `bit ci merge` | `bitx ci merge` | Bump: flag, else commit keyword (`BIT-BUMP-MAJOR`/`MINOR`, conventional commits), else **API change** |
+| `bit ci merge` | `bitx ci merge` | Bump: flag, else commit keyword (`BIT-BUMP-MAJOR`/`MINOR`, conventional commits) for the components its own pull request changed, else **API change** |
 | none | `bitx ci run` | Reads the git event and runs the matching step |
 | none | `bitx ci init` | Writes the GitHub, GitLab, Azure or Bitbucket file. `--migrate`, `--check`, `--dry-run`. |
 
@@ -159,7 +181,7 @@ GitHub sends it by default. GitLab, Azure and Bitbucket send it only with `BITX_
 **Caching.** Cache `~/.bitx/store`, keyed on `bit.lock`. `node_modules` is linked from the store.
 
 ```yaml
-- uses: actions/cache@v4
+- uses: actions/cache@v6
   with:
     path: ~/.bitx/store
     key: bitx-store-${{ runner.os }}-${{ hashFiles('bit.lock') }}
@@ -188,7 +210,7 @@ prebuilt UI goes to `~/.bitx/store`, which the store cache above holds.)
 ```yaml
 - id: bitx
   run: echo "version=$(bitx --version)" >> "$GITHUB_OUTPUT"
-- uses: actions/cache@v4
+- uses: actions/cache@v6
   with:
     path: ~/.bitx/runtime
     key: bitx-runtime-${{ runner.os }}-${{ steps.bitx.outputs.version }}
@@ -236,7 +258,7 @@ has no config of its own):
 | Export | Runs no lint or type checks. |
 | Version marker | A version bitx snaps or tags records `bitVersion` as `<Bit runtime>+bitx.<bitx version>` (`2.2.164+bitx.0.1.0-alpha.4`). The `+…` part is semver build metadata, so tools comparing versions still read 2.2.164. |
 | Keychain | Opt-in (`BITX_KEYCHAIN=1`) |
-| Silent builds | Stopped after 5 minutes without output (`BITX_BUILD_IDLE_TIMEOUT`) |
+| Silent builds | Stopped after 15 minutes without output or CPU use (`BITX_BUILD_IDLE_TIMEOUT`) |
 
 ## Configuration
 
@@ -267,10 +289,11 @@ has no config of its own):
 | `BITX_PREVIEW_CACHE=0` | Turns off `start`'s bundler cache |
 | `BITX_BUILD_OUTPUT` | `all` or `compact` |
 | `BITX_NO_CACHE=1` | `status` and the API checks (`api --diff`, `tag`, the CI report) skip their caches: file hashes, detected imports, extracted APIs and TypeScript's verdicts are computed again |
-| `BITX_STATUS_LIVE` | `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
-| `BITX_BUILD_IDLE_TIMEOUT` | Wait for a silent build (`15m`; `0` waits forever) |
+| `BITX_NO_BACKGROUND=1` | macOS and Linux: `status` doesn't judge the API verdicts its cache lacks with the workspace's TypeScript in the background (it never does in CI): those keep syntax's verdict. On Windows `status` judges them itself |
+| `BITX_STATUS_LIVE` | Windows: `0`: `status` in a terminal waits for the API verdicts before printing; `1`: shows status first and adds the verdicts when they're ready, even when redirected |
+| `BITX_BUILD_IDLE_TIMEOUT` | Wait for an idle build: no output, no CPU (default `15m`; `0` waits forever) |
 | `BITX_MIN_RELEASE_AGE` | Overrides `minimumReleaseAge` |
-| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry (offline or sandboxed runs): installs use npm's registry directly |
+| `BITX_BIT_CLOUD=off` | Never contact bit.cloud's registry or ask its API for anything a command can do without (offline or sandboxed runs): installs use npm's registry directly. Components a command needs from a scope (an env to import) are still fetched |
 | `BITX_CI_FORMAT` | `github`, `gitlab`, `azure`, `teamcity`, `buildkite` or `plain` |
 | `BITX_CODEQUALITY_REPORT` | GitLab Code Quality report path |
 | `BITX_GIT_CONTEXT_PROVIDERS` | Send the git context from non-GitHub CIs |
@@ -325,16 +348,42 @@ bitx globals                                 # every directory bitx and Bit use
 tail -n 200 ~/.bitx/logs/bitx.log
 tail -n 200 ~/.bitx/logs/build-output.log
 bitx doctor
+bitx doctor --report                         # one archive to attach to an issue
 ```
+
+### The log
+
+`~/.bitx/logs/bitx.log` records every command: a header (`[<time>] bitx <args> (pid N)`), bitx's version, the OS,
+the cwd and workspace, and at the end the exit code, the duration and peak memory. Each line starts with the
+milliseconds since the command started and the process' pid, so the lines of commands that ran at once (an IDE's)
+can be told apart. A failure's whole error chain is there, and so is a crash's backtrace.
+
+For a command that seems stuck, look for these lines:
+
+- `heartbeat:` every 30 s in long commands: the phase, how long it has lasted, and the HTTP requests and processes in
+  flight;
+- `http:` requests that failed, were retried or took over 5 s, and a summary at the end;
+- `process:` processes that failed (with their last stderr lines) or ran over a minute;
+- `lock: waiting for …, held by pid N` when another bitx process holds a lock.
+
+Run the command with `--log debug` (or `BITX_LOG=debug`) to log every request and process. The log rotates at 10 MB
+and keeps two older files (`bitx.log.1`, `bitx.log.2`). Tokens and passwords are masked.
+
+`bitx doctor --report [path]` writes a `.tar.gz` with the last commands' log, the versions of bitx, the OS, Node and
+npm, the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings, the bitx and Node
+processes running, the lock files and their holders, and the free disk space. Secrets are masked and no source file
+is included. It prints the archive's path and what's in it.
 
 | Symptom | Fix |
 | --- | --- |
 | `Node.js is needed … (none found on PATH)` | Install Node.js 22, and put it on `PATH` in that shell or CI step |
 | `Bit's runtime couldn't be installed or updated` | Run `bitx install` again. Allow npm's registry and `node-registry.bit.cloud` through any proxy. |
+| `… couldn't be installed from <registry>: N packages couldn't be fetched (… not found there)` | The company registry has to proxy bit.cloud for Bit's scopes: see [Company registries](#company-registries). "Not answered, or answered with an error": the registry is unreachable or erroring; it's tried again, and the next command that needs it tries again. |
+| `N components' envs aren't installed` | The envs' packages weren't found: on a company registry, see [Company registries](#company-registries) |
 | "runtime … not updated while it's in use" | Stop `bitx start`, `bitx run` and running builds, then install again |
 | A package only on bit.cloud doesn't resolve | `bitx whoami`, or `bitx login --refresh-token`. Check `installFromBitDevRegistry` and `BITX_BIT_CLOUD`. |
 | "only versions published in the last 24 hours" | Use `minimumReleaseAgeExclude`, or lower `minimumReleaseAge` |
-| Integrity mismatch | `bitx install --accept-registry-integrity` |
+| Integrity mismatch | `bitx install --accept-registry-integrity` (a workspace's install: it records the registry's integrity in `bit.lock`) |
 | Stale status or compile results | `bitx clear-cache` |
 | `pnpm-lock.yaml isn't updated by bitx` | Expected. Set `"lockfile": "pnpm"`, or delete pnpm-lock. |
 | A command ran git, or says "unknown command" | See [Not available yet](#not-available-yet) |
@@ -349,8 +398,7 @@ Open an issue in the bitx GitHub repository with:
 
 - `bitx --version`, your OS and `node --version`;
 - the full output, rerun with `BITX_ERROR_TRACE=1 RUST_BACKTRACE=1`;
-- the relevant lines of `~/.bitx/logs/bitx.log` (it keeps each command's error, and a crash's backtrace), or the
-  archive `bitx doctor --archive` writes, which includes it;
+- the archive `bitx doctor --report` writes (or the relevant lines of `~/.bitx/logs/bitx.log`);
 - `bitx doctor --json`;
 - for a status or install difference, the same command's output from the legacy CLI.
 

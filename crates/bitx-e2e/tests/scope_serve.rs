@@ -3,7 +3,7 @@
 //! npm; publishing is refused unless the server allows it, and a server started with a token answers only requests
 //! that carry it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

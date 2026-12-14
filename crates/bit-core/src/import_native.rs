@@ -156,7 +156,7 @@ fn relative(from: &str, to: &str) -> String {
 /// `dirs` added to the `members` list of the `section` table in `file`, as text (the file's formatting and comments
 /// kept): into its `members = [ … ]`, else a `members` line under the section; the file written from `fresh` when
 /// absent (an empty `fresh`: left alone). None when nothing changed; else what was done.
-fn register_members(file: &Path, section: &str, dirs: &[String], fresh: &str) -> Result<Option<String>> {
+pub(crate) fn register_members(file: &Path, section: &str, dirs: &[String], fresh: &str) -> Result<Option<String>> {
     let src = match fs::read_to_string(file) {
         Ok(s) => s,
         Err(_) if !fresh.is_empty() => fresh.to_string(),

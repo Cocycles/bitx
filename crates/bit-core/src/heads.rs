@@ -180,6 +180,8 @@ pub struct VersionGraph<'a> {
     /// edges that aren't parents: a squashed version's previous parents and an unrelated version's head (legacy
     /// follows them only when the parents alone share no snap)
     extra: RefCell<HashMap<String, Vec<String>>>,
+    /// the versions the VersionHistory lists (`parents` also caches what was looked up since)
+    listed: HashSet<String>,
 }
 
 impl<'a> VersionGraph<'a> {
@@ -203,12 +205,13 @@ impl<'a> VersionGraph<'a> {
                 }
             }
         }
-        Ok(Self { repo, parents: RefCell::new(parents), extra: RefCell::new(extra) })
+        let listed = parents.keys().cloned().collect();
+        Ok(Self { repo, parents: RefCell::new(parents), extra: RefCell::new(extra), listed })
     }
 
     /// Whether the component's VersionHistory lists `hash` (its history up to it is local)
     pub fn knows(&self, hash: &str) -> bool {
-        self.parents.borrow().contains_key(hash)
+        self.listed.contains(hash)
     }
 
     pub fn parents_of(&self, hash: &str) -> Result<Vec<String>> {
@@ -320,13 +323,52 @@ pub fn diverge(graph: &VersionGraph, source: Option<&str>, target: Option<&str>)
     }
 }
 
+/// `diverge` on main for what wasn't exported. Two cases where the local scope can't tell which of the local history
+/// the remote has, and all of it would look unexported (to status, export, reset, lane create):
+/// - the remote head is a version of unknown ancestry: neither the VersionHistory lists it nor is its Version here (a
+///   heads-only fetch that couldn't bring them). The remote has every version but those made here, so only the ones
+///   the model's `state` marks local stay source-only. A deliberate leniency: legacy throws `TargetHeadNotFound`
+///   there (its fetch never leaves that state), which would block status and every command reading the staged list
+///   until the scope is repaired; versions made here are always marked (snap, tag, and every version a lane merge
+///   brings into main), so none is hidden.
+/// - a source-only version that isn't here at all (no Version object, not in the VersionHistory) and not made here:
+///   a remote head merged into the local Component before its Version came (an interrupted fetch). A version made
+///   here always has its Version object, so it's the remote's.
+pub fn diverge_unexported(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, source: Option<&str>, target: Option<&str>) -> Result<Divergence> {
+    let mut d = diverge(graph, source, target)?;
+    let target_unknown = target.is_some_and(|t| !graph.knows(t) && !repo.has(t));
+    d.source_only.retain(|h| made_here(model, h) || (!target_unknown && (graph.knows(h) || repo.has(h))));
+    Ok(d)
+}
+
+/// The versions besides `head` that a lane merge moving main from `main_head` to `head` brings into main unexported:
+/// the lane's own snaps (their Version's `origin.lane`, or a squash or unrelated merge made on it). Main's versions
+/// among them came from the remote's main (another workspace's tags or snaps the lane was forked from), exported
+/// already. Legacy marks only the head local and finds the rest by divergence from the remote ref; bitx marks them
+/// all, for its fallback when that ref's ancestry is unknown ([`diverge_unexported`]).
+pub fn merged_into_main(repo: &Repository, id: &ComponentId, head: &str, main_head: Option<&str>) -> Result<Vec<String>> {
+    let brought = diverge(&VersionGraph::load(repo, id)?, Some(head), main_head)?.source_only;
+    Ok(brought
+        .into_iter()
+        .filter(|b| b != head)
+        .filter(|b| {
+            Version::load(repo, b).ok().flatten().is_some_and(|v| !v.value["origin"]["lane"].is_null() || v.value.get("squashed").is_some_and(|x| !x.is_null()) || v.value.get("unrelated").is_some_and(|x| !x.is_null()))
+        })
+        .collect())
+}
+
+/// Whether the model's `state` marks `hash` (by its tag, or its hash for a snap) as made in this scope.
+fn made_here(model: &ModelComponent, hash: &str) -> bool {
+    let state = &model.value["state"]["versions"];
+    state[hash]["local"] == true || model.tag_of(hash).is_some_and(|t| state[&t]["local"] == true)
+}
+
 /// Legacy's LocalHeadNotFound: the main head is a version made in this scope (so no remote can have it) and neither
 /// the VersionHistory lists it nor its Version object loads - the local scope lost it. A head fetched from a remote
 /// without its Version (a heads-only fetch) is fine.
 pub fn ensure_local_head(repo: &Repository, graph: &VersionGraph, model: &ModelComponent, id: &ComponentId) -> Result<()> {
     let Some(head) = model.head() else { return Ok(()) };
-    let made_here = |key: &str| model.value["state"]["versions"][key]["local"] == true;
-    if graph.knows(&head) || repo.has(&head) || !(made_here(&head) || model.tag_of(&head).is_some_and(|t| made_here(&t))) {
+    if graph.knows(&head) || repo.has(&head) || !made_here(model, &head) {
         return Ok(());
     }
     anyhow::bail!(

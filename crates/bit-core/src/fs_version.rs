@@ -250,6 +250,13 @@ impl WorkspaceContext {
             })
     }
 
+    /// Whether the workspace configures anything for a component - its .bitmap config, a merge's config, its
+    /// component.json, a matching variant: what could set its env over the one its Version records.
+    pub fn may_set_env(&self, e: &BitMapEntry) -> bool {
+        let id = e.id();
+        e.config().is_some() || self.merge_configs.contains_key(&id) || self.root.join(e.root_dir()).join("component.json").is_file() || !self.matching_variants(&id, e.root_dir()).is_empty()
+    }
+
     /// The local scope has `id` and its latest version's env is `teambit.envs/env` (legacy isUsingEnvEnv).
     /// [`Self::is_env_id`] for an aspect at a version: an exported env is one when that version of it is (legacy's
     /// findFirstEnv loads the env component at the version the component's aspect names).
@@ -316,6 +323,13 @@ impl WorkspaceContext {
             .unwrap_or_default();
         let bitmap_versions = components.iter().map(|(id, (v, _))| (id.clone(), v.clone())).collect();
         let package_root = entries.iter().find(|e| e.is_package_root()).map(|e| e.id());
+        // the workspace policy: workspace.jsonc's, with a .bitmap workspace's root package.json over it per package and
+        // lifecycle (legacy's merged root policy, which applyWorkspacePolicy gives the components' dependencies)
+        let mut policy_dependencies = policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default();
+        let mut policy_peers = policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default();
+        let (pj_deps, pj_peers) = crate::workspace::root_package_json_policy(root);
+        policy_dependencies.extend(pj_deps);
+        policy_peers.extend(pj_peers);
         Self {
             root: root.to_path_buf(),
             components,
@@ -323,8 +337,8 @@ impl WorkspaceContext {
             packages,
             soft_removed,
             package_root,
-            policy_dependencies: policy.map(|p| str_map(&p["dependencies"])).unwrap_or_default(),
-            policy_peers: policy.map(|p| str_map(&p["peerDependencies"])).unwrap_or_default(),
+            policy_dependencies,
+            policy_peers,
             variants,
             pkg_json_cache: Mutex::new(HashMap::new()),
             pkg_dir_cache: Mutex::new(HashMap::new()),
@@ -906,6 +920,9 @@ pub struct FsIssues {
     /// (file, specifier, classification) for debugging
     pub trace: Vec<(String, String, String)>,
     pub missing_packages: BTreeSet<String>,
+    /// manifest mode, a package that isn't published (a test fixture, a private app): its missing packages are a
+    /// warning, not a blocking issue - its own tools' to check, nobody installs it
+    pub missing_packages_soft: bool,
     /// env peers that are components (an env.jsonc peer whose package is a component): (id, version,
     /// the policy's range, package, optional) - recorded in the dependency-resolver data, not hashed
     pub env_peer_components: Vec<(ComponentId, String, String, String, Option<bool>, String)>,
@@ -961,7 +978,13 @@ pub fn from_filesystem(
     let model_c = Comparable::from_version(model);
     let mut issues = FsIssues::default();
     if !files.is_empty() && !files.iter().any(|f| f.relative_path == entry.main_file()) {
-        issues.main_file_removed = Some(entry.main_file().to_string());
+        // (manifest mode: a package that isn't published and has no entry file - a type-test project, a fixture - has
+        // no main to lose)
+        let unpublished_manifest = !ctx.root.join(crate::workspace::BITMAP).exists()
+            && std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|pj| !crate::workspace::manifest::publishes(&pj));
+        if !unpublished_manifest {
+            issues.main_file_removed = Some(entry.main_file().to_string());
+        }
     }
     // custom package names of the model's component deps (`packageName` in dependency-resolver data)
     let mut known_packages: HashMap<String, ComponentId> = HashMap::new();
@@ -1149,7 +1172,13 @@ pub fn from_filesystem(
                 None => eid.clone(),
             });
         }
-        if let Some(clean) = clean_config(cfg) {
+        if let Some(mut clean) = clean_config(cfg) {
+            // (manifest mode: the snap leaves out a package name Bit derives anyway, so the comparison does too -
+            // else every tagged package reads as modified. A Version tagged before that, which recorded the derived
+            // name, still compares equal: the name is the same either way)
+            if eid == "teambit.pkg/pkg" && !ctx.root.join(crate::workspace::BITMAP).exists() && !model_c.extensions.get(eid).is_some_and(|m| m["packageJson"]["name"] == clean["packageJson"]["name"]) {
+                crate::version_builder::drop_derived_package_name(&mut clean, &id);
+            }
             c.extensions.insert(eid.clone(), clean);
         }
     }
@@ -1370,7 +1399,18 @@ pub fn from_filesystem(
         }
     }
     let env_version = env_id.as_ref().and_then(|e| final_ext.get(e).and_then(|(_, v)| v.clone()));
-    match env_id.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
+    // no env configured nor recorded (a component never snapped): legacy's default env, whose policy the first snap
+    // records (new_component_base) - so a new component's forced packages are the ones its snap will have: missing
+    // ones are issues now and `install` installs them, rather than the issue showing up only once it's snapped.
+    // (not the workspace root, nor a crate's, Python project's or Java module's component, nor a manifest-mode
+    // package: their manifests say what they depend on)
+    let policy_env = env_id.clone().or_else(|| {
+        let default_applies = ctx.root.join(crate::workspace::BITMAP).exists()
+            && !entry.is_workspace_root()
+            && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_none();
+        default_applies.then(|| "teambit.harmony/node".to_string())
+    });
+    match policy_env.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
         Some(entries) => policy.extend(entries),
         None => policy.extend(stored.iter().filter(|p| p.source == "env").cloned()),
     }
@@ -1405,6 +1445,42 @@ pub fn from_filesystem(
     // manifest mode: a file in a folder with its own package.json (a project template create-vite ships, a test
     // fixture package) belongs to that package - its imports aren't this one's dependencies
     let manifest_mode = !ctx.root.join(crate::workspace::BITMAP).exists();
+    // manifest mode: what blocks a tag is what breaks the package for its consumers - not a test's or config's
+    // imports, not anything in a package that isn't published (a private app, a fixture, a playground), not a file a
+    // build or framework generates (an import into a git-ignored dist/, SvelteKit's `./$types`): those stay the repo's
+    // own tools' to check
+    let published = !manifest_mode || std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_none_or(|pj| crate::workspace::manifest::publishes(&pj));
+    issues.missing_packages_soft = manifest_mode && !published;
+    // manifest mode: modules the package's own declaration files declare (`declare module '@vite/env'` - a virtual
+    // module its build provides) aren't packages; nor is an optional dependency missing when it isn't installed (a
+    // platform's binary: napi-windows-process-start-time on macOS)
+    let (ambient_modules, optional_deps): (BTreeSet<String>, BTreeSet<String>) = if manifest_mode {
+        let mut ambient = BTreeSet::new();
+        for f in files.iter().filter(|f| f.relative_path.ends_with(".d.ts") || f.relative_path.ends_with(".d.mts") || f.relative_path.ends_with(".d.cts")) {
+            let Ok(src) = std::fs::read_to_string(&f.abs) else { continue };
+            for line in src.lines() {
+                let t = line.trim_start();
+                let Some(rest) = t.strip_prefix("declare module ") else { continue };
+                let rest = rest.trim_start();
+                let Some(q) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') else { continue };
+                if let Some(name) = rest[1..].split(q).next().filter(|n| !n.is_empty() && !n.contains('*')) {
+                    ambient.insert(name.to_string());
+                }
+            }
+        }
+        let optional = std::fs::read(comp_dir.join("package.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|pj| pj["optionalDependencies"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()).unwrap_or_default();
+        (ambient, optional)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    let ws_ignore = std::cell::OnceCell::new();
+    let generated_target = |file_dir: &str, spec: &str| -> bool {
+        if spec.ends_with("$types") || spec.contains("/$types") {
+            return true;
+        }
+        let target = normalize(&format!("{file_dir}/{spec}"));
+        ws_ignore.get_or_init(|| crate::workspace::files::WorkspaceIgnore::new(&ctx.root, false).ok()).as_ref().is_some_and(|ig| ig.is_ignored(&target))
+    };
     let mut nested_dirs: HashMap<String, bool> = HashMap::new();
     let mut in_nested_package = |rel: &str| -> bool {
         let mut dir = rel.rsplit_once('/').map(|(d, _)| d.to_string());
@@ -1442,7 +1518,7 @@ pub fn from_filesystem(
             // manifest mode: `~x` is a bundler alias in a script (Node never resolves it) - only a stylesheet's `~pkg`
             // names a package; and Yarn PnP's virtual `pnpapi` is never installed
             let style = [".css", ".scss", ".sass", ".less", ".styl"].iter().any(|e| f.relative_path.ends_with(e));
-            let class = if !ctx.root.join(crate::workspace::BITMAP).exists() && ((spec.starts_with('~') && !style) || spec == "pnpapi") {
+            let class = if !ctx.root.join(crate::workspace::BITMAP).exists() && ((spec.starts_with('~') && !style) || spec == "pnpapi" || ambient_modules.contains(spec.as_str())) {
                 Import::Ignored
             } else {
                 classify(ctx, &id, &comp_dir, &known_packages, &file_dir, &spec)
@@ -1456,14 +1532,21 @@ pub fn from_filesystem(
                 // (`require.resolve('./config/x.js')` with `config/x.cjs`): legacy takes it as fine, the file may be
                 // what a build outputs (processMissing)
                 Import::MissingFile if has_file_by_stem(&files, root_dir, &file_dir, &spec) => {}
+                Import::MissingFile if manifest_mode && (is_dev || !published || generated_target(&file_dir, &spec)) => {}
                 Import::MissingFile => issues.missing_files.entry(f.relative_path.clone()).or_default().push(spec.clone()),
                 Import::Untracked => issues.untracked.entry(f.relative_path.clone()).or_default().push(spec.clone()),
+                // (manifest mode: a package importing its own name - Node resolves it through its exports)
+                Import::SelfReference if manifest_mode => {}
                 Import::SelfReference => issues.self_reference = true,
                 Import::RelativeComponent(other, ver) => {
                     file_comps.push(other.clone());
                     file_relative.insert(other.clone());
-                    issues.relative_to_components.insert(other.to_string());
-                    issues.relative_imports.entry(f.relative_path.clone()).or_default().push((spec.clone(), other.to_string()));
+                    // (manifest mode: a test or config reaching a sibling package's source, or any file of a package
+                    // that isn't published - a dependency still, not an issue)
+                    if !(manifest_mode && (is_dev || !published)) {
+                        issues.relative_to_components.insert(other.to_string());
+                        issues.relative_imports.entry(f.relative_path.clone()).or_default().push((spec.clone(), other.to_string()));
+                    }
                     let map = if is_dev { &mut comp_dev } else { &mut comp_runtime };
                     map.insert(other, ver);
                 }
@@ -1494,7 +1577,7 @@ pub fn from_filesystem(
                     map.insert(other, ver);
                 }
                 Import::Package(name, installed) => {
-                    if !installed && !model_has_package(&model_c, &name) {
+                    if !installed && !model_has_package(&model_c, &name) && !optional_deps.contains(&name) {
                         issues.missing_packages.insert(name.clone());
                     }
                     if is_ts && !name.starts_with("@types/") {
@@ -2248,7 +2331,8 @@ fn relative_target_exists(p: &Path) -> bool {
     }
     // ESM TypeScript imports the emitted name: `./foo.js` is `foo.ts` / `foo.tsx` on disk
     let s = p.as_os_str().to_string_lossy();
-    for (js, ts) in [(".js", &[".ts", ".tsx"][..]), (".jsx", &[".tsx"][..]), (".mjs", &[".mts"][..]), (".cjs", &[".cts"][..])] {
+    // (and a declaration file's `./foo.js` is `foo.d.ts`)
+    for (js, ts) in [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".jsx", &[".tsx"][..]), (".mjs", &[".mts", ".d.mts"][..]), (".cjs", &[".cts", ".d.cts"][..])] {
         if let Some(stem) = s.strip_suffix(js) {
             if ts.iter().any(|t| Path::new(&format!("{stem}{t}")).is_file()) {
                 return true;

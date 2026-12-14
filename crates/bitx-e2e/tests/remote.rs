@@ -1,6 +1,6 @@
 //! Scope directories as remotes: export to one, import into a fresh workspace (the base of most e2e scenarios).
 
-mod common;
+use crate::common;
 
 use common::Helper;
 

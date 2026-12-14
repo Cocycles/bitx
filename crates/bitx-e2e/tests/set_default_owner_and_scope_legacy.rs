@@ -14,7 +14,7 @@
 //! - `packComponent(id, { d }, true)`: `bit pack <id> -d <dir>`, extracted to `<dir>/package`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::Path;

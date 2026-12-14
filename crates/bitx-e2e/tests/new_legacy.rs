@@ -10,7 +10,7 @@
 //! - `expectStatusToNotHaveIssues`: no `componentsWithIssues` / `invalidComponents` in `status --json`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

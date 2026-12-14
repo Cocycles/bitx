@@ -5,7 +5,7 @@
 //! preview failed on it ("Can't resolve …/dist/<name>.docs.mdx"). Its dist has it as it is, as anywhere else.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

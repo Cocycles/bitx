@@ -4,7 +4,7 @@
 //! the install (a remote that can't be reached is said once and skipped), and one scope that refuses doesn't keep the
 //! others' heads from coming.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::time::{Duration, Instant};

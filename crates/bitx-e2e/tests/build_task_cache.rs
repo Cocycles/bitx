@@ -6,7 +6,7 @@
 //! recomputed over all of them. A cached run reports exactly what an uncached one (`BITX_TASK_CACHE=0`) does.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::collections::BTreeMap;

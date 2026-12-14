@@ -7,7 +7,7 @@
 //! - a component with component dependencies gets its complete dependencies graph (its component dependencies'
 //!   package trees, its env's packages), and a fresh import installs from it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -311,6 +311,88 @@ fn a_bit_app_records_its_name_without_a_type() {
     assert_eq!(ext(&version_of(&h, "typed"), "teambit.harmony/application")["data"], json!({ "appName": "typed", "type": "gateway-app" }));
 }
 
+/// An app whose type only an installed aspect registers, an aspect legacy doesn't load (neither workspace.jsonc nor the
+/// component configures it): legacy doesn't know the type, finds no app, and records no application data - nor does
+/// bitx, though `app list` shows the app.
+#[test]
+fn an_app_type_legacy_does_not_load_is_not_recorded() {
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    assert_eq!(h.json("app list")[0]["name"], "portal", "app list shows the app");
+    h.bit("snap -m first");
+    assert_eq!(ext(&version_of(&h, "portal"), "teambit.harmony/application"), &Value::Null);
+}
+
+/// The same app with the aspect registering its type among the component's own aspects: legacy loads that aspect with
+/// the component, knows the type and records the app.
+#[test]
+fn an_app_type_of_an_aspect_the_component_configures_is_recorded() {
+    let h = Helper::new();
+    installed_app_type_fixture(&h);
+    h.bit("deps set portal @acme/edge.edge-host@1.0.0");
+    edit_bitmap_config(&h, "portal", "acme.edge/edge-host@1.0.0", json!({}));
+    h.bit("snap -m first");
+    assert_eq!(ext(&version_of(&h, "portal"), "teambit.harmony/application")["data"], json!({ "appName": "portal", "type": "edge-host" }));
+}
+
+/// A react-native-style env family in node_modules: `@acme/rn.rn-app-type` (an app type named `rn-app` unless its options
+/// name it), the base env `@acme/rn.rn-env` (component `acme.rn/rn-env`) whose `apps()` lists that app type, and
+/// `@acme/envs.my-rn` (component `acme.envs/my-rn`) extending the base env without its own `apps()`. Plus a workspace
+/// component `mobile` with an app file `mobile.rn-app.js`: a type only its env registers.
+fn rn_env_family(h: &Helper) {
+    let pkg = |name: &str, scope: &str, comp: &str| json!({ "name": name, "version": "1.0.0", "main": "dist/index.js", "componentId": { "scope": scope, "name": comp, "version": "1.0.0" } }).to_string();
+    h.write("node_modules/@acme/rn.rn-app-type/package.json", &pkg("@acme/rn.rn-app-type", "acme.rn", "rn-app-type"));
+    h.write(
+        "node_modules/@acme/rn.rn-app-type/dist/rn.app-type.js",
+        "\"use strict\";\nclass RnAppType {\n  constructor(name) {\n    this.name = name;\n  }\n  static from(appTypeOptions = {}) {\n    return (context) => {\n      const name = appTypeOptions.name || 'rn-app';\n      return new RnAppType(name);\n    };\n  }\n}\nexports.RnAppType = RnAppType;\n",
+    );
+    h.write("node_modules/@acme/rn.rn-env/package.json", &pkg("@acme/rn.rn-env", "acme.rn", "rn-env"));
+    h.write(
+        "node_modules/@acme/rn.rn-env/dist/rn-env.bit-env.js",
+        "\"use strict\";\nfunction _rnAppType() {\n  const data = require(\"@acme/rn.rn-app-type\");\n  _rnAppType = function () { return data; };\n  return data;\n}\nclass RnEnv {\n  apps() {\n    return _application().AppTypeList.from([_rnAppType().RnAppType.from()]);\n  }\n}\nexports.RnEnv = RnEnv;\n",
+    );
+    h.write("node_modules/@acme/envs.my-rn/package.json", &pkg("@acme/envs.my-rn", "acme.envs", "my-rn"));
+    h.write(
+        "node_modules/@acme/envs.my-rn/dist/my-rn.bit-env.js",
+        "\"use strict\";\nfunction _rnEnv() {\n  const data = require(\"@acme/rn.rn-env\");\n  _rnEnv = function () { return data; };\n  return data;\n}\n// (no apps() of its own: the base env's)\nclass MyRn extends _rnEnv().RnEnv {\n  name = 'my-rn';\n}\nexports.MyRn = MyRn;\n",
+    );
+    h.write("mobile/mobile.rn-app.js", "module.exports = { name: 'mobile' };\n");
+    h.write("mobile/index.js", "module.exports = require('./mobile.rn-app.js');\n");
+    h.bit("add mobile");
+}
+
+/// The application data `mobile` (rn_env_family) gets on its first snap with `env` (an env id, or none).
+fn rn_app_data(env: Option<&str>) -> Value {
+    let h = Helper::new();
+    rn_env_family(&h);
+    if let Some(env) = env {
+        edit_bitmap_config(&h, "mobile", &format!("{env}@1.0.0"), json!({}));
+    }
+    assert_eq!(h.json("app list")[0]["name"], "mobile", "app list shows the app");
+    h.bit("snap -m first");
+    ext(&version_of(&h, "mobile"), "teambit.harmony/application")["data"].clone()
+}
+
+/// An app type only an env's `apps()` registers (a `*-app` file suffix, as react-native's): recorded when the
+/// component's env is that env, or one extending it without its own `apps()` (legacy runs the inherited one); not
+/// recorded with no such env, as legacy never registers the type.
+#[test]
+fn an_app_type_an_env_registers_is_recorded_with_that_env_or_one_extending_it() {
+    let recorded = json!({ "appName": "mobile", "type": "rn-app" });
+    assert_eq!(rn_app_data(Some("acme.rn/rn-env")), recorded, "the base env");
+    assert_eq!(rn_app_data(Some("acme.envs/my-rn")), recorded, "an env extending it");
+    assert_eq!(rn_app_data(None), Value::Null, "no env registering the type");
+}
+
+/// `.bitmap`'s config for `name`: `aspect` set to `config`.
+fn edit_bitmap_config(h: &Helper, name: &str, aspect: &str, config: Value) {
+    let text = h.read(".bitmap");
+    let start = text.find("{\n").unwrap();
+    let mut bitmap: Value = serde_json::from_str(&text[start..]).unwrap();
+    bitmap[name]["config"][aspect] = config;
+    h.write(".bitmap", &format!("{}{}\n", &text[..start], serde_json::to_string_pretty(&bitmap).unwrap()));
+}
+
 // ---- offline snap ----
 
 /// `ws` uses the exported component `R/custom-env` as an extension (a dependency it doesn't have in the workspace),
@@ -386,6 +468,40 @@ fn an_offline_snap_takes_missing_dependencies_from_the_parent_graph() {
     let r = ws.run_with("snap -m second", &[("BITX_BIT_CLOUD", "off")]);
     assert!(r.ok, "{}", r.out);
     assert_eq!(flattened(&ws), online);
+}
+
+/// Offline or firewalled, bit.cloud's lookup host refuses the connection: the snap tries it once - not three times
+/// per scope with waits in between, again for the dependents' scopes - and makes the same versions as before.
+#[test]
+fn a_refused_lookup_host_is_tried_once_and_the_snap_goes_on() {
+    let (_h, ws) = with_an_external_dependency();
+    let before = ws.root.join("ws2-before");
+    copy_dir(&ws.ws, &before);
+    ws.bit("snap -m second");
+    let online = flattened(&ws);
+    fs::remove_dir_all(&ws.ws).unwrap();
+    copy_dir(&before, &ws.ws);
+    // the remote known only through bit.cloud's lookup, which a closed port stands for (connection refused)
+    forget_dependency(&ws);
+    let p = ws.path(".bit/scope.json");
+    let mut scope: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+    scope["remotes"] = json!({});
+    fs::write(&p, scope.to_string()).unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let lookup = format!("127.0.0.1:{}", closed.local_addr().unwrap().port());
+    drop(closed);
+    ws.bit(&format!("config set symphony_url http://{lookup}"));
+    let log = ws.root.join("home/.bitx/logs/bitx.log");
+    let _ = fs::remove_file(&log);
+    let t = std::time::Instant::now();
+    let r = ws.run_with("snap -m second", &[("BITX_BIT_CLOUD", "off")]);
+    let took = t.elapsed();
+    assert!(r.ok, "{}", r.out);
+    assert_eq!(flattened(&ws), online);
+    let text = fs::read_to_string(&log).unwrap_or_default();
+    // (each request's own line, not the command's closing summary of them)
+    let tries = text.lines().filter(|l| l.contains(&format!("http: POST {lookup}/graphql failed"))).count();
+    assert_eq!(tries, 1, "the lookup host was tried {tries} times ({took:?}):\n{text}");
 }
 
 #[test]

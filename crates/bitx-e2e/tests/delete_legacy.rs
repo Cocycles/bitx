@@ -23,7 +23,7 @@
 //!   (the default for file scopes) and it serves their packages. `snapAllComponentsWithoutBuild`: `snap --skip-build`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

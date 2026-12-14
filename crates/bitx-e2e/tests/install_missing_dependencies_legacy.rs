@@ -11,7 +11,7 @@
 //!   `['is-even', 'is-odd']`: the policy's names, sorted (serde_json's map is ordered by key).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

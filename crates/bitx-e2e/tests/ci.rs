@@ -2,7 +2,7 @@
 //! directory as the remote. `ci pr` exports the branch's lane (replacing it on the next commit), `ci merge` tags and
 //! exports after the merge, commits and pushes `.bitmap`, and archives the lane; `ci verify` fails on blockers.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

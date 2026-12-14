@@ -3,7 +3,7 @@
 //! narrowed parameter's call, a use of a dependent whose API changed through the change, a member set or read - and
 //! what still compiles isn't. Without TypeScript, syntax judges the same uses as closely as it can.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};
@@ -117,6 +117,39 @@ fn a_narrowed_parameter_breaks_the_call_with_typescript() {
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
     assert!(out.contains("breaks") && out.contains("src/flight.ts:3"), "{out}");
     assert!(!out.contains("is safe"), "{out}");
+}
+
+/// A package whose entry points are its build output (`main`, `exports` into dist), linked into the workspace's
+/// node_modules as a directory of its own (its sources linked file by file, its compiled JavaScript but no
+/// declarations yet), and changed without an API change: TypeScript reads the changed package's source, not the
+/// link's build output - the app's two files reach the change (the re-export too), the same count as the files
+/// importing it, and the app uses it safely. Before, the link's dist/index.js counted as the package: no file reached
+/// the change (0 locally, while a fresh clone without dist said 2) and the app "didn't import what changed".
+#[test]
+fn a_package_built_into_dist_is_judged_from_its_source_not_its_links_build_output() {
+    let Some(h) = workspace(true) else { return };
+    let manifest = json!({ "name": "@acme/dough", "version": "1.0.0", "type": "module", "main": "dist/index.js", "types": "dist/index.d.ts", "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } } });
+    h.write("packages/dough/package.json", &manifest.to_string());
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "dist entry points"]);
+    // the workspace link: a directory, the source linked into it, dist compiled into it
+    let link = h.ws.join("node_modules/@acme/dough");
+    std::fs::create_dir_all(link.join("dist")).unwrap();
+    std::fs::write(link.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(link.join("dist/index.js"), "export function knead(flour) {\n  return flour;\n}\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(h.ws.join("packages/dough/index.ts"), link.join("index.ts")).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(h.ws.join("packages/dough/index.ts"), link.join("index.ts")).unwrap();
+    h.write("packages/dough/index.ts", "export type Grams = number;\nexport function knead(flour: Grams): number {\n  return flour * 1;\n}\n");
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    let c = consumer(&v);
+    assert_eq!(c["typescript"]["ran"], true, "{c}");
+    assert_eq!(c["typescript"]["checked"], 2, "{c}");
+    assert_eq!((c["filesUsing"].as_u64(), c["filesSafe"].as_u64()), (Some(2), Some(2)), "{c}");
+    assert!(uses(c).is_empty(), "{c}");
+    let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
+    assert!(!out.contains("doesn't import what changed") && out.contains("2 files use the package safely") && out.contains("2 files reaching the changes"), "{out}");
 }
 
 /// Without TypeScript anywhere, syntax reports the call too, on its line - to review, as the change itself is (a

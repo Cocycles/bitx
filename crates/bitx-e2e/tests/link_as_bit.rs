@@ -3,7 +3,7 @@
 //! uses a bin directory of its own (a `bitx` link to the binary under test in the case's directory, or `--dir`):
 //! never the user's PATH or npm prefix.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::path::{Path, PathBuf};

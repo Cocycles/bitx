@@ -12,7 +12,7 @@
 //! - `remoteScopeWithDot` and `setPackageManager('teambit.dependencies/pnpm')` only shape the package manager /
 //!   package names; bitx has its own installer.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

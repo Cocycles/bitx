@@ -16,7 +16,7 @@
 //! - Each `it` replays the earlier ones (the describe's cells share one workspace).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -2,7 +2,7 @@
 //! packages that isn't one yet, neither); `bit help --all` lists every command grouped by workflow. And
 //! `bit impact` works in a repository never initialized.
 
-mod common;
+use crate::common;
 
 use common::{bin, strip_ansi, Helper};
 use std::path::Path;

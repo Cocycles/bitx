@@ -12,7 +12,7 @@
 //! - `populateComponents(1, undefined, '-v2')`: comp1's file rewritten with the suffix.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

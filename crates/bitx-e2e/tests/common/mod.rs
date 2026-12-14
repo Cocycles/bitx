@@ -46,14 +46,30 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 static LIVE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Wait until bitx's detached background work (`refresh-heads` after a switch, `__complete-fetch` after a lane
-/// import) no longer writes the workspace `ws`: it holds `.bit/.bitx-background.lock` while it runs, which bitx's own
-/// commands wait on the same way. Before copying or removing a workspace, which bitx doesn't see.
+/// import, `__api-types-refresh` after a status) no longer writes the workspace `ws`: it holds
+/// `.bit/.bitx-background.lock` (the API verdicts' refresh `.bit/.bitx-api-refresh.lock`) while it runs, which
+/// bitx's own commands wait on the same way. Before copying or removing a workspace, which bitx doesn't see.
 pub fn wait_for_background(ws: &Path) {
-    let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(ws.join(".bit").join(".bitx-background.lock")) else { return };
+    for lock in [ws.join(".bit").join(".bitx-background.lock"), ws.join(".bit").join(".bitx-api-refresh.lock")] {
+        let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&lock) else { continue };
+        let started = std::time::Instant::now();
+        while let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// `fs::remove_dir_all`, tried again for up to 10 s while a file in it is in use: Windows doesn't delete a file
+/// another process has open (os error 32), and a process that just ended, or the antivirus scanning what was just
+/// written, can hold one a moment longer.
+pub fn remove_dir_all_retrying(p: &Path) -> std::io::Result<()> {
     let started = std::time::Instant::now();
-    while let Err(fs::TryLockError::WouldBlock) = f.try_lock() {
-        assert!(started.elapsed() < std::time::Duration::from_secs(120), "bitx background work in {} still running after 2 minutes", ws.display());
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    loop {
+        match fs::remove_dir_all(p) {
+            Err(e) if e.raw_os_error() == Some(32) && started.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            r => return r,
+        }
     }
 }
 
@@ -324,6 +340,17 @@ impl Helper {
         wait_for_background(&self.ws);
     }
 
+    /// `bit status` outside CI - the API verdicts the cache lacks judged by the workspace's TypeScript in the background
+    /// (`__api-types-refresh`) - and that judging waited for: the next status shows TypeScript's verdicts. (In CI, as
+    /// the cases run, status shows syntax's and judges nothing.)
+    pub fn judge_status_api(&self) -> Run {
+        let Output { status, stdout, stderr } = self.command("status --log").env_remove("CI").output().unwrap();
+        let r = Run { out: strip_ansi(&format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr))), ok: status.success() };
+        assert!(r.ok, "{}", r.out);
+        self.settle();
+        r
+    }
+
     /// Keep `v` (a server) running until the case ends.
     pub fn keep<T: Send + 'static>(&self, v: T) {
         self.kept.lock().unwrap().push(Box::new(v));
@@ -453,8 +480,20 @@ impl Helper {
         self.json("status")
     }
 
+    /// Writes into the case's own files only: a symlink on the way that leaves the case's directory (a package bitx
+    /// linked from the user's real ~/.bitx/runtime or store) is replaced by a directory of the case's own, never
+    /// written through - a stand-in must never land in the user's runtime.
     pub fn write(&self, relative: &str, data: &str) {
         let p = self.ws.join(relative);
+        let root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let mut at = self.ws.clone();
+        for part in Path::new(relative).components() {
+            at.push(part);
+            let is_link = fs::symlink_metadata(&at).map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            if is_link && !fs::canonicalize(&at).map(|t| t.starts_with(&root)).unwrap_or(true) {
+                unlink(&at);
+            }
+        }
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, data).unwrap();
     }
@@ -668,3 +707,42 @@ pub fn skipped_without_typescript(case: &str) {
     eprintln!("\n{message}\n");
 }
 
+
+/// An installed aspect registering app type `edge-host`, as `(path in the package, content)`: `@acme/edge.edge-host`
+/// (component `acme.edge/edge-host@1.0.0`), its compiled dist registering the type (`getReactAppType('edge-host')` in
+/// its main runtime, Babel's `_defineProperty(this, "name", 'edge-host')` in its app type).
+pub fn edge_host_package_files() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "package.json",
+            json!({ "name": "@acme/edge.edge-host", "version": "1.0.0", "main": "dist/index.js", "componentId": { "scope": "acme.edge", "name": "edge-host", "version": "1.0.0" } }).to_string(),
+        ),
+        ("dist/index.js", "exports.EdgeHostAspect = { id: 'acme.edge/edge-host' };\n".to_string()),
+        (
+            "dist/edge-host.main.runtime.js",
+            "\"use strict\";\nclass EdgeHostMain {\n  static async provider([react, app]) {\n    const appType = new (_edgeAppType().EdgeAppType)(react === null || react === void 0 ? void 0 : react.getReactAppType('edge-host'));\n    app.registerAppType(appType);\n  }\n}\nexports.EdgeHostMain = EdgeHostMain;\n".to_string(),
+        ),
+        (
+            "dist/edge.app-type.js",
+            "\"use strict\";\nclass EdgeAppType {\n  constructor(reactAppType) {\n    this.reactAppType = reactAppType;\n    _defineProperty(this, \"name\", 'edge-host');\n  }\n}\nexports.EdgeAppType = EdgeAppType;\n".to_string(),
+        ),
+    ]
+}
+
+/// A workspace component `portal` whose app file `portal.edge-host.ts` imports `@acme/edge.edge-host`
+/// ([`edge_host_package_files`]), plus a `portal.helpers.ts` (the same shape, a suffix nothing registers).
+pub fn edge_host_app_component(h: &Helper) {
+    h.write("portal/portal.edge-host.ts", "import type { EdgeAppOptions } from '@acme/edge.edge-host';\n\nexport const Portal: EdgeAppOptions = {\n  name: 'portal',\n  port: 4100,\n};\n\nexport default Portal;\n");
+    h.write("portal/index.ts", "export { Portal } from './portal.edge-host';\n");
+    h.write("portal/portal.helpers.ts", "export const x = 1;\n");
+    h.bit("add portal");
+}
+
+/// An app type only an installed aspect registers: the edge-host package in node_modules and the `portal` component
+/// using it. Nothing in workspace.jsonc.
+pub fn installed_app_type_fixture(h: &Helper) {
+    for (path, content) in edge_host_package_files() {
+        h.write(&format!("node_modules/@acme/edge.edge-host/{path}"), &content);
+    }
+    edge_host_app_component(h);
+}

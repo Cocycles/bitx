@@ -9,7 +9,7 @@
 //! - `reInitWorkspace()` + `populateComponents(n)`: `Helper::new` + `populate(n)`; `tagAllWithoutBuild`: `tag`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

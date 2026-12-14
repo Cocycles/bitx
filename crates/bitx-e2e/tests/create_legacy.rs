@@ -22,7 +22,7 @@
 //! - `external package manager mode` uses legacy's `module` template, whose env (bitdev.node/node-env) only
 //!   bit.cloud serves: ignored (needs bit.cloud).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -62,6 +62,14 @@ pub(super) trait PrHost {
     fn cannot_post(&self) -> Option<String> {
         None
     }
+    /// the open pull request from branch `head` into `base`: its number (the release PR `ci run` maintains)
+    fn find_pull(&self, head: &str, base: &str) -> Result<Option<u64>>;
+    /// a pull request from `head` into `base` opened: its number and web page
+    fn create_pull(&self, head: &str, base: &str, title: &str, body: &str) -> Result<(u64, Option<String>)>;
+    /// a pull request's title and description replaced: its web page
+    fn edit_pull(&self, number: u64, title: &str, body: &str) -> Result<Option<String>>;
+    /// a pull request closed without merging (Azure: abandoned, Bitbucket: declined)
+    fn close_pull(&self, number: u64) -> Result<()>;
 }
 
 /// The host of this CI job when it's GitLab, an Azure Repos repository's Azure Pipelines, or Bitbucket; None for
@@ -120,7 +128,7 @@ fn clip(s: &str, max: usize) -> String {
 
 /// A JSON REST API with fixed auth headers; non-2xx answers are errors with the API's message and a permissions hint.
 struct Http {
-    agent: ureq::Agent,
+    agent: bit_core::platform::HttpAgent,
     name: &'static str,
     headers: Vec<(&'static str, String)>,
     /// said after a 401/403/404: what the token needs
@@ -129,7 +137,7 @@ struct Http {
 
 impl Http {
     fn new(name: &'static str, headers: Vec<(&'static str, String)>, hint: &'static str) -> Self {
-        let agent = bit_core::platform::http_config().timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false).build().into();
+        let agent = bit_core::platform::http_agent("ci-host", |c| c.timeout_global(Some(Duration::from_secs(30))).http_status_as_error(false));
         Http { agent, name, headers, hint }
     }
 
@@ -293,6 +301,27 @@ impl PrHost for GitLab {
         let v = self.http.check("POST", &self.url(&format!("/statuses/{}", s.sha)), status, v)?;
         Ok((v["id"].as_u64().map(|i| i.to_string()).unwrap_or_default(), verb, state.into()))
     }
+
+    fn find_pull(&self, head: &str, base: &str) -> Result<Option<u64>> {
+        let v = self.http.send("GET", &self.url(&format!("/merge_requests?state=opened&source_branch={}&target_branch={}", encode(head), encode(base))), None)?;
+        Ok(v.as_array().and_then(|l| l.first()).and_then(|m| m["iid"].as_u64()))
+    }
+
+    fn create_pull(&self, head: &str, base: &str, title: &str, body: &str) -> Result<(u64, Option<String>)> {
+        let payload = json!({ "source_branch": head, "target_branch": base, "title": title, "description": body, "remove_source_branch": true });
+        let v = self.http.send("POST", &self.url("/merge_requests"), Some(&payload))?;
+        Ok((v["iid"].as_u64().ok_or_else(|| anyhow!("GitLab created a merge request without an iid"))?, v["web_url"].as_str().map(String::from)))
+    }
+
+    fn edit_pull(&self, iid: u64, title: &str, body: &str) -> Result<Option<String>> {
+        let v = self.http.send("PUT", &self.url(&format!("/merge_requests/{iid}")), Some(&json!({ "title": title, "description": body })))?;
+        Ok(v["web_url"].as_str().map(String::from))
+    }
+
+    fn close_pull(&self, iid: u64) -> Result<()> {
+        self.http.send("PUT", &self.url(&format!("/merge_requests/{iid}")), Some(&json!({ "state_event": "close" })))?;
+        Ok(())
+    }
 }
 
 impl Host for GitLab {
@@ -304,7 +333,7 @@ impl Host for GitLab {
         let list = self.http.get(&self.url(&format!("/repository/commits/{sha}/merge_requests")))?;
         let list = list.as_array()?;
         let mr = list.iter().find(|m| m["state"] == "merged").or_else(|| list.first())?;
-        Some(json!({ "number": mr["iid"], "head": { "ref": mr["source_branch"] }, "base": { "ref": mr["target_branch"] }, "merged_at": mr["merged_at"], "html_url": mr["web_url"] }))
+        Some(json!({ "number": mr["iid"], "head": { "ref": mr["source_branch"] }, "base": { "ref": mr["target_branch"] }, "merged_at": mr["merged_at"], "html_url": mr["web_url"], "title": mr["title"], "merge_commit_sha": mr["merge_commit_sha"] }))
     }
 
     fn pull_details(&self, iid: u64) -> Option<(String, String, Option<String>)> {
@@ -414,6 +443,37 @@ impl PrHost for Azure {
         let v = self.http.send("POST", &self.url(&format!("/pullRequests/{number}/statuses")), Some(&body))?;
         Ok((v["id"].as_u64().map(|i| i.to_string()).unwrap_or_default(), if known.is_some() { "updated" } else { "created" }, state.into()))
     }
+
+    fn find_pull(&self, head: &str, base: &str) -> Result<Option<u64>> {
+        let q = format!("/pullrequests?searchCriteria.sourceRefName=refs/heads/{}&searchCriteria.targetRefName=refs/heads/{}&searchCriteria.status=active", encode(head), encode(base));
+        let v = self.http.send("GET", &self.url(&q), None)?;
+        Ok(v["value"].as_array().and_then(|l| l.first()).and_then(|p| p["pullRequestId"].as_u64()))
+    }
+
+    fn create_pull(&self, head: &str, base: &str, title: &str, body: &str) -> Result<(u64, Option<String>)> {
+        let payload = json!({ "sourceRefName": format!("refs/heads/{head}"), "targetRefName": format!("refs/heads/{base}"), "title": clip(title, 400), "description": clip(body, AZURE_DESCRIPTION_MAX) });
+        let v = self.http.send("POST", &self.url("/pullrequests"), Some(&payload))?;
+        let id = v["pullRequestId"].as_u64().ok_or_else(|| anyhow!("Azure DevOps created a pull request without an id"))?;
+        Ok((id, azure_pull_url(&v, id)))
+    }
+
+    fn edit_pull(&self, id: u64, title: &str, body: &str) -> Result<Option<String>> {
+        let v = self.http.send("PATCH", &self.url(&format!("/pullrequests/{id}")), Some(&json!({ "title": clip(title, 400), "description": clip(body, AZURE_DESCRIPTION_MAX) })))?;
+        Ok(azure_pull_url(&v, id))
+    }
+
+    fn close_pull(&self, id: u64) -> Result<()> {
+        self.http.send("PATCH", &self.url(&format!("/pullrequests/{id}")), Some(&json!({ "status": "abandoned" })))?;
+        Ok(())
+    }
+}
+
+/// Azure DevOps keeps a pull request's description to 4000 characters.
+const AZURE_DESCRIPTION_MAX: usize = 4000;
+
+/// A pull request's web page: its repository's, then `/pullrequest/<id>`.
+fn azure_pull_url(pr: &Value, id: u64) -> Option<String> {
+    pr["repository"]["webUrl"].as_str().map(|u| format!("{}/pullrequest/{id}", u.trim_end_matches('/')))
 }
 
 impl Host for Azure {
@@ -431,7 +491,7 @@ impl Host for Azure {
         };
         let pr = query("lastMergeCommit").or_else(|| query("commit"))?;
         let merged = pr["status"] == "completed";
-        Some(json!({ "number": pr["pullRequestId"], "head": { "ref": ref_branch(&pr["sourceRefName"]) }, "base": { "ref": ref_branch(&pr["targetRefName"]) }, "merged_at": if merged { pr["closedDate"].clone() } else { Value::Null } }))
+        Some(json!({ "number": pr["pullRequestId"], "head": { "ref": ref_branch(&pr["sourceRefName"]) }, "base": { "ref": ref_branch(&pr["targetRefName"]) }, "merged_at": if merged { pr["closedDate"].clone() } else { Value::Null }, "title": pr["title"] }))
     }
 
     fn pull_details(&self, id: u64) -> Option<(String, String, Option<String>)> {
@@ -527,6 +587,28 @@ impl PrHost for Bitbucket {
         self.http.send("POST", &format!("{}/commit/{}/statuses/build", self.base, s.sha), Some(&body))?;
         Ok((STATUS_KEY.into(), if known.is_some() { "updated" } else { "created" }, state.into()))
     }
+
+    fn find_pull(&self, head: &str, base: &str) -> Result<Option<u64>> {
+        let q = format!("source.branch.name=\"{head}\" AND destination.branch.name=\"{base}\" AND state=\"OPEN\"");
+        let v = self.http.send("GET", &format!("{}/pullrequests?q={}", self.base, encode(&q)), None)?;
+        Ok(v["values"].as_array().and_then(|l| l.first()).and_then(|p| p["id"].as_u64()))
+    }
+
+    fn create_pull(&self, head: &str, base: &str, title: &str, body: &str) -> Result<(u64, Option<String>)> {
+        let payload = json!({ "title": title, "description": body, "source": { "branch": { "name": head } }, "destination": { "branch": { "name": base } }, "close_source_branch": true });
+        let v = self.http.send("POST", &format!("{}/pullrequests", self.base), Some(&payload))?;
+        Ok((v["id"].as_u64().ok_or_else(|| anyhow!("Bitbucket created a pull request without an id"))?, v["links"]["html"]["href"].as_str().map(String::from)))
+    }
+
+    fn edit_pull(&self, id: u64, title: &str, body: &str) -> Result<Option<String>> {
+        let v = self.http.send("PUT", &format!("{}/pullrequests/{id}", self.base), Some(&json!({ "title": title, "description": body })))?;
+        Ok(v["links"]["html"]["href"].as_str().map(String::from))
+    }
+
+    fn close_pull(&self, id: u64) -> Result<()> {
+        self.http.send("POST", &format!("{}/pullrequests/{id}/decline", self.base), None)?;
+        Ok(())
+    }
 }
 
 impl Host for Bitbucket {
@@ -544,7 +626,7 @@ impl Host for Bitbucket {
         let list = v["values"].as_array()?;
         let pr = list.iter().find(|p| p["state"] == "MERGED").or_else(|| list.first())?;
         let merged = pr["state"] == "MERGED";
-        Some(json!({ "number": pr["id"], "head": { "ref": pr["source"]["branch"]["name"] }, "base": { "ref": pr["destination"]["branch"]["name"] }, "merged_at": if merged { pr["updated_on"].clone() } else { Value::Null } }))
+        Some(json!({ "number": pr["id"], "head": { "ref": pr["source"]["branch"]["name"] }, "base": { "ref": pr["destination"]["branch"]["name"] }, "merged_at": if merged { pr["updated_on"].clone() } else { Value::Null }, "title": pr["title"] }))
     }
 
     fn pull_details(&self, id: u64) -> Option<(String, String, Option<String>)> {

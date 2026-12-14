@@ -363,7 +363,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             for g in &groups {
                 if let crate::test_runner::Runner::Unsupported(why) = &g.runner {
                     for c in &g.components {
-                        errors.entry(c.id.clone()).or_default().push(format!("the env's tester can't run here: {why}"));
+                        errors.entry(c.id.clone()).or_default().push(g.cant_run(why));
                     }
                     continue;
                 }
@@ -786,16 +786,13 @@ fn declarations(ws: &Workspace, targets: &[(ComponentId, String, String, Value, 
 
 fn run_node(node: &Path, script: &Path, cwd: &Path, input: &Value) -> Result<Value> {
     use std::io::Write;
-    let mut child = crate::env_host::node_command(node)
-        .arg(script)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("starting node")?;
+    let mut cmd = crate::env_host::node_command(node);
+    cmd.arg(script).current_dir(cwd).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = crate::diag::proc::spawn(&mut cmd).context("starting node")?;
+    let tracked = crate::diag::proc::track(&cmd, child.id());
     child.stdin.take().expect("stdin").write_all(serde_json::to_string(input)?.as_bytes())?;
     let out = child.wait_with_output()?;
+    tracked.finish_output(&out.status, &out.stderr);
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         // node prints the throwing source line first: the message is the `Error: …` line
@@ -1005,6 +1002,34 @@ pub(crate) fn npm_ignore_rules(env: Option<&str>) -> ignore::gitignore::Gitignor
     b.build().unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
 }
 
+/// legacy's RemoveTypesProp, a snap and tag task that runs before the pack (Ripple's published package; `--build` runs
+/// legacy's own task, sign and the build without a pipeline this): the package.json's `types` is removed when it and
+/// `main` are set (JavaScript-truthy: a declarations-only component keeps it), whatever the component's own
+/// `packageJson` config set it to - unless the env has package.json props whose `types` isn't the `{main}.ts`
+/// legacy's TypeScript adds for the build (props without `types` too: `undefined !== '{main}.ts'`). An env with no
+/// props, or one that couldn't be asked, has it removed.
+pub(crate) fn remove_types_prop(pj: &mut Value, env: &crate::env_aspects::EnvPackageTypes) {
+    use crate::env_aspects::EnvPackageTypes;
+    if let EnvPackageTypes::Props(t) = env {
+        if t.as_deref() != Some("{main}.ts") {
+            return;
+        }
+    }
+    let truthy = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(_) => true,
+    };
+    if let Some(o) = pj.as_object_mut() {
+        if truthy(o.get("main")) && truthy(o.get("types")) {
+            // (shift_remove: the other props keep their order)
+            o.shift_remove("types");
+        }
+    }
+}
+
 /// Packs a new Version as its package (its files, the package's dist, the published package.json, without what
 /// `.npmignore` leaves out) and stores the tarball and the dist as its builder artifacts, with the pipeline report
 /// of the tasks that ran on it. Returns the package's `name@version`.
@@ -1019,7 +1044,10 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
         .into_iter()
         .map(|f| Ok((f.strip_prefix(&dist_dir)?.to_string_lossy().replace('\\', "/"), std::fs::read(&f)?)))
         .collect::<Result<_>>()?;
-    let pj = package_json(id, &name, &version, &v, &ws.root)?;
+    let mut pj = package_json(id, &name, &version, &v, &ws.root)?;
+    // (the env's own `types`: what decides whether legacy's RemoveTypesProp runs)
+    let env_types = crate::snap::env_of(&v.value).map_or(crate::env_aspects::EnvPackageTypes::Unknown, |env| crate::env_aspects::env_package_types(&ws.root, &env, v.value["mainFile"].as_str().unwrap_or("index.ts")));
+    remove_types_prop(&mut pj, &env_types);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for f in v.files() {
         if f.relative_path == "package.json" {
@@ -1031,8 +1059,8 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
     entries.extend(dist.iter().map(|(rel, b)| (format!("dist/{rel}"), b.clone())));
     if as_capsule {
         // the package legacy packs from its capsule (sign): the global types its compiler wrote into types/, and
-        // package.json as its pipeline leaves it - no workspace-only props, `types` removed by RemoveTypesProp (the
-        // `{main}.ts` it adds for the build, when there's a main), written without a trailing newline
+        // package.json as its pipeline leaves it - no workspace-only props (`types` is gone already: RemoveTypesProp),
+        // written without a trailing newline
         let entry = ws.bitmap()?.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string());
         if let Some(root) = entry {
             for e in std::fs::read_dir(ws.root.join(&root).join("types")).into_iter().flatten().flatten() {
@@ -1047,9 +1075,6 @@ fn pack_and_store(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &st
             // (shift_remove: the other props keep their order)
             o.shift_remove("exported");
             o.shift_remove("source");
-            if o.get("main").is_some() {
-                o.shift_remove("types");
-            }
         }
         entries.push(("package.json".into(), crate::json::stringify_indent(&pj, 2)?.into_bytes()));
     } else {
@@ -1347,6 +1372,31 @@ mod tests {
     }
 
     #[test]
+    fn types_go_unless_the_env_sets_its_own() {
+        use crate::env_aspects::EnvPackageTypes::*;
+        let pj = json!({ "name": "a", "main": "dist/index.js", "types": "dist/index.d.ts", "type": "module" });
+        let after = |env: crate::env_aspects::EnvPackageTypes, pj: &Value| {
+            let mut out = pj.clone();
+            remove_types_prop(&mut out, &env);
+            out
+        };
+        assert_eq!(after(Props(Some("{main}.ts".into())), &pj), json!({ "name": "a", "main": "dist/index.js", "type": "module" }));
+        // an env with no props, or not known: removed
+        assert!(after(NoProps, &pj).get("types").is_none());
+        assert!(after(Unknown, &pj).get("types").is_none());
+        // props of its own: its `types`, or none at all (`undefined !== '{main}.ts'`) - kept
+        assert_eq!(after(Props(Some("dist/{main}.d.ts".into())), &pj), pj);
+        assert_eq!(after(Props(None), &pj), pj);
+        // legacy's truthiness: no main, or an empty one (declarations only) - kept; an empty `types` stays as it is
+        let dts = json!({ "name": "a", "types": "index.d.ts" });
+        assert_eq!(after(NoProps, &dts), dts);
+        let empty_main = json!({ "name": "a", "main": "", "types": "index.d.ts" });
+        assert_eq!(after(NoProps, &empty_main), empty_main);
+        let empty_types = json!({ "name": "a", "main": "dist/index.js", "types": "" });
+        assert_eq!(after(NoProps, &empty_types), empty_types);
+    }
+
+    #[test]
     fn npm_ignore_is_legacys() {
         assert_eq!(npm_ignore(Some("teambit.harmony/node@1.0.0")), "\npackage-tar/\n.bit-capsule-ready\nartifacts/*");
         let rules = npm_ignore_rules(Some("teambit.envs/env"));
@@ -1464,6 +1514,10 @@ pub fn build_core(ws: &Workspace, items: &[(ComponentId, String, String)], only:
                         .iter()
                         .filter_map(|(id, _, d)| {
                             let krate = crate_of(id)?;
+                            // (`test = false` in its manifest: its tests are the repository's CI's)
+                            if name == "test" && env.tests_off(&ws.root.join(d)) {
+                                return None;
+                            }
                             // (its own target dir: a CARGO_TARGET_DIR the caller set would take its build and package elsewhere)
                             let ok = std::process::Command::new("cargo").args(args(&krate)).current_dir(&l.dir).env("CARGO_TARGET_DIR", l.dir.join("target")).stdout(std::process::Stdio::inherit()).status().is_ok_and(|s| s.success());
                             (!ok).then(|| (d.clone(), format!("cargo {name} failed (see its output above)")))
@@ -1707,6 +1761,10 @@ fn built_package(repo: &Repository, id: &str, version: &str, dir: &Path) -> Opti
 /// A core env component's test files (relative to it): its env's patterns, and what it recognizes by content.
 fn test_files(env: &dyn crate::core_envs::CoreEnv, dir: &Path) -> Vec<String> {
     let Some(patterns) = env.test_patterns() else { return Vec::new() };
+    // (`test = false` in its manifest: its tests are the repository's own CI's)
+    if env.tests_off(dir) {
+        return Vec::new();
+    }
     let set = crate::fs_version::dev_globset(&patterns.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     let mut out: Vec<String> = ignore::WalkBuilder::new(dir)
         .build()

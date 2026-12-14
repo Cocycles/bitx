@@ -17,7 +17,7 @@
 //!   from the public npm registry (is-positive).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

@@ -14,7 +14,7 @@
 //! - "updated" without "binary conflict": the checkout succeeds and the PNG has head's bytes.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

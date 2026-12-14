@@ -29,7 +29,7 @@
 //!   one) and scope aspect capsules, which bitx has none of: ignored by design.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

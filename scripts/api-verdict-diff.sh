@@ -88,17 +88,18 @@ fi
 echo "base: $BASE_BIN"
 echo "new:  $NEW_BIN"
 
-# the e2e suites' test binaries, built once (they run whichever bitx BITX_E2E_BIN names)
-test_flags=""
-for s in $SUITES; do test_flags="$test_flags --test $s"; done
-(cd "$ROOT" && cargo test -p bitx-e2e $test_flags --no-run)
+# the e2e suite's test binary, built once (it runs whichever bitx BITX_E2E_BIN names): one binary, its cases named
+# `<suite>::<case>` - a suite's cases are picked by their exact names (`impact_repo::` alone matches substrings)
+(cd "$ROOT" && cargo test -p bitx-e2e --test e2e --no-run)
+ALL_CASES=$(cd "$ROOT" && cargo test -q -p bitx-e2e --test e2e -- --list --format terse 2>/dev/null | sed -n 's/: test$//p')
+suite_cases() { printf '%s\n' "$ALL_CASES" | grep "^$1::"; }
 
 for side in base new; do
   bin=$([ $side = base ] && echo "$BASE_BIN" || echo "$NEW_BIN")
   rm -rf "$OUT/$side" && mkdir -p "$OUT/$side"
   for s in $SUITES; do
     echo "== $side: $s"
-    (cd "$ROOT" && BITX_E2E_BIN="$bin" BITX_DEBUG_API_LOG="$OUT/$side/$s" cargo test -p bitx-e2e --test "$s" -- --test-threads="$JOBS" > "$OUT/$side/$s.log" 2>&1) || echo "   ($s has failing cases with the $side build: $OUT/$side/$s.log)"
+    (cd "$ROOT" && BITX_E2E_BIN="$bin" BITX_DEBUG_API_LOG="$OUT/$side/$s" cargo test -p bitx-e2e --test e2e -- --test-threads="$JOBS" --exact $(suite_cases "$s") > "$OUT/$side/$s.log" 2>&1) || echo "   ($s has failing cases with the $side build: $OUT/$side/$s.log)"
     grep -h "test result" "$OUT/$side/$s.log" | sed 's/^/   /' || true
     if grep -q "SKIPPED" "$OUT/$side/$s.log"; then echo "   *** $s skipped TypeScript cases ***"; fi
   done

@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 
 use crate::deps::detect::component_package_name;
-use crate::models::{ComponentId, ModelComponent, Version};
+use crate::models::{ext_id, ComponentId, ModelComponent, Version};
 use crate::repo::Repository;
 use crate::workspace::files::{component_files, ComponentFile, WorkspaceIgnore};
 use crate::workspace::Workspace;
@@ -83,6 +83,9 @@ pub struct CompileReport {
     pub host_files: usize,
     /// env → (profile label, components)
     pub envs: BTreeMap<String, (String, usize)>,
+    /// the components of `unsupported` that have no compiler because an env isn't installed, with that env's id: on
+    /// it, or on a workspace env that couldn't be built because its env is one of them ([`envs_not_installed`])
+    pub env_not_installed: Vec<(ComponentId, String)>,
     pub ms: u128,
 }
 
@@ -412,6 +415,7 @@ pub fn compile_with(ws: &Workspace, only: &[String], force: bool, host: &crate::
             report.envs.entry(env).or_insert_with(|| (label, 0)).1 += n;
         }
     }
+    report.env_not_installed = envs_not_installed(&report.unsupported);
     report.ms = t0.elapsed().as_millis();
     if report.compiled > 0 && nm.is_dir() {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -500,7 +504,13 @@ fn make_targets(ws: &Workspace, repo: &Repository, entries: &[&crate::workspace:
             // (the workspace's current name first, as install links it)
             let package_name = crate::deps::detect::workspace_package_name(&id).or_else(|| version.as_ref().and_then(crate::install::recorded_package_name)).unwrap_or_else(|| component_package_name(&id));
             let env = match &version {
-                Some(v) => crate::install::env_with_version(v).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))),
+                // (an env version .bitmap sets for it - `bitx env set x env@<version>`, not snapped yet - over the
+                // stored one: the version install lays out for it and Bit's runtime loads)
+                // then the env legacy's calculateEnv loads for it: its config's env (the envs aspect's `env`, from
+                // .bitmap, component.json, the Version and the variants), not the env data the Version recorded - an
+                // env that didn't load when it was snapped left Bit's default env there (teambit.harmony/node) while
+                // its config names the team's env
+                Some(v) => bitmap_env_version(e).or_else(|| calculated_env(ws, ctx(), e, v)).or_else(|| crate::install::env_with_version(v)).or_else(|| v.env().map(|e| (e.split('@').next().unwrap_or(&e).to_string(), String::new()))),
                 // never snapped: the env the workspace configures for it (variants / component config), else legacy's default
                 None => Some(configured_env(ctx(), e).unwrap_or_else(|| ("teambit.harmony/node".to_string(), String::new()))),
             };
@@ -584,6 +594,46 @@ fn make_profiles(ws: &Workspace, nm: &Path, entries: &[&crate::workspace::BitMap
         }
     }
     profiles
+}
+
+/// The env and its version a .bitmap entry's config sets (`teambit.envs/envs: { env }` and that env's `<id>@<version>`
+/// entry, as `bitx env set x env@1.0.0` writes them). None when it sets no env, or none with a version.
+fn bitmap_env_version(e: &crate::workspace::BitMapEntry) -> Option<(String, String)> {
+    let config = e.config()?;
+    let env = config.get("teambit.envs/envs")?["env"].as_str()?;
+    let env = env.split('@').next().unwrap_or(env);
+    config.keys().find_map(|k| k.split_once('@').filter(|(id, v)| *id == env && !v.is_empty()).map(|(id, v)| (id.to_string(), v.to_string())))
+}
+
+/// A snapped component's env as legacy calculates it on load (envs.calculateEnv): the env its merged config names
+/// (with the version its extension entry pins), else the first env among its aspects - what `status` resolves, and a
+/// snap records. None: the same env the Version recorded (its stored env and version are used), or an env that isn't
+/// installed - legacy can't load it either and falls back, as the Version recorded.
+fn calculated_env(ws: &Workspace, ctx: &crate::fs_version::WorkspaceContext, e: &crate::workspace::BitMapEntry, v: &Version) -> Option<(String, String)> {
+    let bare = |s: &str| s.split('@').next().unwrap_or(s).to_string();
+    let recorded = v.env().map(|e| bare(&e));
+    // (the Version consistent with itself and nothing on the workspace side to change it: the stored env, no load)
+    let configured = v.value["extensions"].as_array().into_iter().flatten().find(|x| ext_id(x).as_deref() == Some(crate::fs_version::ENVS_ASPECT)).and_then(|x| x["config"]["env"].as_str()).map(bare);
+    if configured.is_some() && configured == recorded && !ctx.may_set_env(e) {
+        return None;
+    }
+    let (_, issues) = crate::fs_version::from_filesystem(ctx, e, &[], &Default::default(), v).ok()?;
+    let env = issues.env?;
+    let (id, version) = match env.split_once('@') {
+        Some((id, ver)) => (id.to_string(), ver.to_string()),
+        None => (env, String::new()),
+    };
+    if Some(&id) == recorded.as_ref() {
+        return None;
+    }
+    // an exported env that isn't installed: legacy can't load it, its components stay on the env the Version recorded
+    let nm = ws.root.join("node_modules");
+    let workspace_env = ctx.components.contains_key(&ctx.parse_id(&id).0);
+    if !crate::env_policy::is_core_env(&id) && !workspace_env {
+        let pkg = component_package_name(&ComponentId::parse_scoped(&id).0);
+        find_package_version(&nm, &pkg, &version).or_else(|| find_package_version(&nm, &pkg, ""))?;
+    }
+    Some((id, version))
 }
 
 /// A new component's env from the workspace config (`teambit.envs/envs` in its variants), as (id, version).
@@ -964,6 +1014,47 @@ fn with_source(map: String, rel: &str) -> String {
 
 // ---- reading an env's compiler setup -------------------------------------------------------------
 
+/// Why a component has no compiler when its env isn't installed ([`env_profile`])
+fn not_installed(env: &str, version: &str) -> String {
+    format!("{env}@{version}{}", not_installed_suffix())
+}
+
+fn not_installed_suffix() -> String {
+    format!(" is not installed (run {BIT} install)")
+}
+
+/// The components of `unsupported` (component, why) left without a compiler by an env that isn't installed, each with
+/// that env's id (no version): the components on it, and those on a workspace env that has no env file - not built,
+/// as its own env is one that isn't installed - and so on down such a chain.
+pub fn envs_not_installed(unsupported: &[(ComponentId, String)]) -> Vec<(ComponentId, String)> {
+    let suffix = not_installed_suffix();
+    // each component's root cause, when it's an env that isn't installed
+    let mut root: Vec<Option<String>> = unsupported
+        .iter()
+        .map(|(_, why)| why.strip_suffix(&suffix).map(|e| e.rsplit_once('@').map_or(e, |(n, _)| if n.is_empty() { e } else { n }).to_string()))
+        .collect();
+    // a workspace env not built because its env isn't installed: its components' "no env file in <its package>"
+    loop {
+        let known: Vec<(String, String)> = unsupported.iter().zip(&root).filter_map(|((id, _), r)| r.as_ref().map(|r| (crate::deps::detect::component_package_name(id), r.clone()))).collect();
+        let mut changed = false;
+        for (i, (_, why)) in unsupported.iter().enumerate() {
+            if root[i].is_some() {
+                continue;
+            }
+            let Some(dir) = why.strip_prefix("no env file in ") else { continue };
+            let dir = dir.replace('\\', "/");
+            if let Some((_, r)) = known.iter().find(|(pkg, _)| dir.ends_with(&format!("/{pkg}"))) {
+                root[i] = Some(r.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    unsupported.iter().zip(root).filter_map(|((id, _), r)| r.map(|r| (id.clone(), r))).collect()
+}
+
 fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &HashMap<String, String>) -> Result<Profile> {
     match env {
         // EnvEnv (envs' env) is the aspect env with other packaging: the same compiler
@@ -988,7 +1079,7 @@ fn env_profile(ws: &Workspace, nm: &Path, env: &str, version: &str, ws_envs: &Ha
     let pkg = component_package_name(&id);
     let dir = match ws_envs.get(env) {
         Some(root) => nm.join(&pkg).canonical().unwrap_or_else(|_| ws.root.join(root)),
-        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!("{env}@{version} is not installed (run {BIT} install)"))?,
+        None => find_package_version(nm, &pkg, version).or_else(|| find_package_version(nm, &pkg, "")).ok_or_else(|| anyhow!(not_installed(env, version)))?,
     };
     // an env Bit 2.2.164 can't load leaves its components on Bit's default env, teambit.harmony/node (legacy compiles
     // them with its TypeScript, as `bit envs` shows and snap records): compiled the same way, not with the env's own
@@ -2058,4 +2149,37 @@ pub(crate) fn walkdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod env_not_installed_tests {
+    use super::*;
+
+    /// Components with no compiler because an env isn't installed: on it, and on a workspace env that couldn't be
+    /// built because its own env is that one (its package has no env file) - attributed to the missing env; any
+    /// other reason stays a compiler bitx lacks.
+    #[test]
+    fn components_on_a_missing_env_and_on_a_workspace_env_built_on_it() {
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let ws_env = id("acme.design/envs/my-env");
+        let pkg = crate::deps::detect::component_package_name(&ws_env);
+        let unsupported = vec![
+            (ws_env.clone(), not_installed("bitdev.node/node-env", "5.0.3")),
+            (id("acme.design/button"), format!("no env file in /ws/node_modules/{pkg}")),
+            (id("acme.design/card"), format!("no env file in C:\\ws\\node_modules\\{}", pkg.replace('/', "\\"))),
+            (id("acme.design/readme"), not_installed("bitdev.general/readme-env", "2.0.2")),
+            (id("acme.design/other"), "a compiler bitx doesn't know".to_string()),
+        ];
+        let got = envs_not_installed(&unsupported);
+        let envs: Vec<(String, String)> = got.iter().map(|(c, e)| (c.to_string(), e.clone())).collect();
+        assert_eq!(
+            envs,
+            vec![
+                (ws_env.to_string(), "bitdev.node/node-env".to_string()),
+                (id("acme.design/button").to_string(), "bitdev.node/node-env".to_string()),
+                (id("acme.design/card").to_string(), "bitdev.node/node-env".to_string()),
+                (id("acme.design/readme").to_string(), "bitdev.general/readme-env".to_string()),
+            ]
+        );
+    }
 }

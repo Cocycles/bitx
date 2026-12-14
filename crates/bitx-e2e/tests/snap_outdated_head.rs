@@ -6,7 +6,7 @@
 //! Neither fetches: what the local scope knows is what counts - `bit import` brings it, and so does `bit install`,
 //! whose pre-install hook is the importer's `importCurrentObjects`.
 
-mod common;
+use crate::common;
 
 use common::*;
 

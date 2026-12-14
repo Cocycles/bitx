@@ -528,6 +528,56 @@ function uncoveredDependencies(contexts, deps, singleProgramEnvs) {
   };
 }
 
+/** A capsule's own tsconfig files (`tsconfig.json`, `tsconfig.<x>.json`), by path. */
+function capsuleTsconfigs(dir) {
+  try {
+    return fs.readdirSync(dir).filter((f) => /^tsconfig.*\.json$/.test(f)).map((f) => path.join(dir, f));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The project references of the capsules' tsconfigs that name no tsconfig, left out. A TypeScript compiler's
+ * pre-build references every dependency capsule of the build, and a dependency whose own tsconfig it can't find yet
+ * by its dir (legacy's comment: "a dependency from another env, its tsconfig.json wasn't written yet"). An env whose
+ * compiler isn't TypeScript's never writes one (a no-op compiler copying TypeScript sources, as for Node's type
+ * stripping; Babel), and TypeScript stops the whole compile on such a reference: "TS5083: Cannot read file
+ * '<dep>/tsconfig.json'". Run once every pre-build has written its tsconfigs (the builder runs them all before the
+ * first task): a reference missing then stays missing. Such a dependency is then an ordinary one, compiled before
+ * its dependents (`uncoveredDependencies`). Returns the tsconfigs changed.
+ *
+ * This mirrors upstream Bit's `pruneNonTsProjectReferences`: Ripple CI drops these references too, so a dependent
+ * that reads such a dependency's `.ts`-extension imports fails there with TS5097, not TS5083. Dropping them lets bitx
+ * reproduce Ripple's actual outcome instead of failing earlier with a different error. It changes nothing else in
+ * the env's config: bitx never adds compiler options (`rewriteRelativeImportExtensions`, `allowImportingTsExtensions`)
+ * that legacy and Ripple don't.
+ */
+function dropMissingReferences(dirs) {
+  const changed = [];
+  for (const dir of dirs) {
+    for (const file of capsuleTsconfigs(dir)) {
+      let config;
+      try {
+        config = JSON.parse(fs.readFileSync(file, 'utf8'));
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(config.references)) continue;
+      const kept = config.references.filter((r) => {
+        if (!r || typeof r.path !== 'string') return true;
+        const p = path.resolve(dir, r.path);
+        return fs.existsSync(/\.json$/.test(p) ? p : path.join(p, 'tsconfig.json'));
+      });
+      if (kept.length === config.references.length) continue;
+      config.references = kept;
+      fs.writeFileSync(file, JSON.stringify(config, null, 2));
+      changed.push(file);
+    }
+  }
+  return changed;
+}
+
 /** `BITX_DEBUG_DIAGNOSTICS=1`: what happens to each compile task's diagnostics, one JSON line per event on stderr. */
 const DEBUG_DIAGNOSTICS = process.env.BITX_DEBUG_DIAGNOSTICS === '1';
 
@@ -669,12 +719,16 @@ function watchDiagnostics(compiler) {
 
 /**
  * A compile task's results with every diagnostic its compiler reported (`reported`, by `watchDiagnostics`) on a
- * component's results - the compiler's own placement kept, as is its leaving out (as legacy) one in a capsule of
- * another env's component (that env's compile reports it) or in a package's file outside every capsule (under
- * node_modules: legacy prints it and fails nothing). Any other diagnostic the compiler left on no component (it
- * couldn't match its file to a capsule) goes to its capsule's component when that has results here, else to the
- * task's first component, saying it wasn't matched - the task fails and it is reported, never dropped: a false
- * failure is better than a false green. With no results at all, the first seeder gets a result for it.
+ * component's results - the compiler's own placement kept, as is its leaving out, as typescript-compiler 5 (Bit
+ * 2.2.164's core envs) leaves out: one in a capsule of another env's component (its seeder filter leaves it to that
+ * component's own env) or in a file outside every capsule (a package's under node_modules, or a workspace component's
+ * copy beside the capsules - "it fails no component"). Legacy prints such a diagnostic (its compiler's
+ * `consoleFailure`) and the build passes; so does this (`opts.print`, else stderr). A compiler pinning diagnostics on
+ * a project of its own (typescript-compiler 2.x: every one on the first project built) has put them on a row
+ * already, and they stay there. A diagnostic in the capsule of one of the task's components that the compiler left
+ * on no row (it couldn't match its file - `C:/…` against `C:\…` on Windows) goes to that component, a seeder without
+ * results getting one; one naming no file goes to the task's first component, saying it wasn't matched - never
+ * dropped. With no results at all, the first seeder gets a result for it.
  */
 function placeReportedDiagnostics(result, network, reported, opts = {}) {
   if (!result || !reported || !reported.length) return result;
@@ -684,6 +738,7 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
   const seederCapsules = [...((network && network.seedersCapsules) || [])];
   const seeders = new Set(seederCapsules.map((c) => bare(c.component.id)));
   const rowOf = new Map(rows.filter((r) => r.component).map((r) => [bare(r.component.id), r]));
+  const print = opts.print || ((text) => process.stderr.write(text));
   const lost = [];
   const seen = new Set();
   for (const d of reported) {
@@ -692,8 +747,10 @@ function placeReportedDiagnostics(result, network, reported, opts = {}) {
     const file = d.fileName || fileOfDiagnostic(d.text);
     const capsule = capsuleOf(file, capsules, opts);
     const id = capsule && capsule.id;
-    if (id && !rowOf.has(id) && !seeders.has(id)) continue;
-    if (!capsule && file && /(^|\/)node_modules\//.test(comparablePath(file, opts))) continue;
+    if ((id && !rowOf.has(id) && !seeders.has(id)) || (!capsule && file)) {
+      print(`✖ ${d.text.replace(/\s+$/, '')}\n`);
+      continue;
+    }
     lost.push({ text: d.text, id, file });
   }
   if (!lost.length) return result;
@@ -838,13 +895,16 @@ async function compileInWaves(pipe, run, deps, executeTask, Network, throughPack
   const componentsOf = (envId) => contexts[envId].capsuleNetwork.seedersCapsules.map((c) => bare(c.component.id));
   const results = new Map(run.map((entry) => [entry, []]));
   const singleProgramEnvs = new Set(run.filter(({ task }) => task.compilerInstance && task.compilerInstance.options && task.compilerInstance.options.singleProgramCompilation).map(({ env }) => env.id));
+  // (every pre-build has run: the tsconfigs are written)
+  const graphDirs = new Map();
+  for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) graphDirs.set(bare(c.component.id), c.path);
+  debugDiagnostics('references dropped', dropMissingReferences([...new Set(graphDirs.values())]));
   const waitsOn = uncoveredDependencies(contexts, deps, singleProgramEnvs);
   // (components reached through packages are compiled first too; one that fails doesn't stop the dependent - legacy's
   // dependent gets that package from the registry - which reads whatever declarations it wrote. One that wrote none
   // does: the dependent would type-check its source)
   const waitsFor = (id) => [...waitsOn(id), ...(throughPackages.get(id) || [])];
-  const capsuleDirs = new Map();
-  for (const context of Object.values(contexts)) for (const c of context.capsuleNetwork.graphCapsules) capsuleDirs.set(bare(c.component.id), c.path);
+  const capsuleDirs = graphDirs;
   const hasDeclarations = (id) => {
     const dir = capsuleDirs.get(id);
     try {

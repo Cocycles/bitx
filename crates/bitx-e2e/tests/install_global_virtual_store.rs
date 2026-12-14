@@ -6,7 +6,7 @@
 //!
 //! Offline: the packages are the case's own, from its local npm registry.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

@@ -13,7 +13,7 @@
 //!   cases ask for it with `--svg` (`--png` and `--layout` still mean an image).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

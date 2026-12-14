@@ -4,7 +4,7 @@
 //! Node-parity cases there are rewritten to assert the behavior legacy Bit shows: the remote directory's
 //! `index.json` and objects, `.bitmap`, files written, `list`/`status` state, exit codes.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -159,6 +159,31 @@ fn touch(h: &Helper, file: &str, marker: &str) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // export (e2e/commands/export.e2e.ts)
+
+/// A scope directory missing a dependency of the head being exported (legacy's export-validate,
+/// throwForMissingLocalDependencies): the export is refused, nothing written - comp1's new version would land
+/// without the comp2 version it depends on. Once the dependency is there, the same export goes through.
+#[test]
+fn export_to_a_scope_directory_missing_a_dependency_is_refused() {
+    let h = Helper::with_remote(R);
+    h.populate_in(R, 2);
+    h.bit("compile");
+    h.bit("tag -m first");
+    h.bit("export");
+    // the remote replaced by an empty scope: comp2's exported version isn't there anymore
+    let dir = remote_dir(&h, R);
+    fs::remove_dir_all(&dir).unwrap();
+    h.remote(R);
+    touch(&h, "comp1/index.js", "second");
+    h.bit("tag comp1 -m second");
+    let r = h.run("export");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains(&format!("the component dependency \"{R}/comp2@0.0.1\" required by \"{R}/comp1@0.0.2\" was not found")), "{}", r.out);
+    assert!(remote_components(&h, R).is_empty(), "nothing exported: {}", r.out);
+    // comp2 sent again: then comp1 goes too
+    h.bit("export --all-versions");
+    assert_eq!(remote_components(&h, R), ids(&["comp1", "comp2"]));
+}
 
 /// export --head-only on main (head_only_main_export_matches_node): the head reaches the remote, twice.
 #[test]

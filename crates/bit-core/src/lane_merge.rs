@@ -609,6 +609,8 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
     }
     for (id, head) in &main_moves {
         if let Some(m) = ModelComponent::load(&repo, id)? {
+            // the lane's snaps the merge brings into main are unexported there, not only the head legacy marks
+            let brought = crate::heads::merged_into_main(&repo, id, head, m.head().as_deref())?;
             // legacy's key order: ..., state, head
             let mut v = m.value.clone();
             if detached.contains(id) {
@@ -618,7 +620,15 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
                     history.push(cur.into());
                 }
                 v["detachedHeads"] = json!({ "current": head, "history": history });
-                v["state"]["versions"][head.as_str()] = json!({ "local": true });
+                if !v["state"]["versions"].is_object() {
+                    v["state"]["versions"] = json!({});
+                }
+                if let Some(vs) = v["state"]["versions"].as_object_mut() {
+                    for b in &brought {
+                        vs.entry(m.tag_of(b).unwrap_or_else(|| b.clone())).or_insert_with(|| json!({ "local": true }));
+                    }
+                    vs.insert(head.clone(), json!({ "local": true }));
+                }
                 txn.replace_object(RawObject::json(ObjectType::Component, m.hash.clone(), &v)?);
                 continue;
             }
@@ -627,6 +637,9 @@ fn merge_lane_inner(ws: &Workspace, remote: &crate::remote::Remote, opts: &LaneM
             let state = o.entry("state").or_insert_with(|| json!({}));
             let versions = state.as_object_mut().expect("state").entry("versions").or_insert_with(|| json!({}));
             if let Some(vs) = versions.as_object_mut() {
+                for b in &brought {
+                    vs.entry(m.tag_of(b).unwrap_or_else(|| b.clone())).or_insert_with(|| json!({ "local": true }));
+                }
                 vs.insert(head.clone(), json!({ "local": true }));
             }
             o.insert("head".into(), head.clone().into());

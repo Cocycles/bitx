@@ -16,7 +16,7 @@
 //! (fast-forward / diverged) › should indicate that this file was removed in the output (2 cases; the file removal
 //! itself is asserted).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

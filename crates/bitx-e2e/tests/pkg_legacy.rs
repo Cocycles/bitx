@@ -11,7 +11,7 @@
 //!   simple-config')` = the fixture's two files embedded (an aspect calling `pkg.registerPackageJsonNewProps`).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

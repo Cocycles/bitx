@@ -17,13 +17,15 @@ fn exit_for_issues(fail: bool) -> Result<()> {
     if fail {
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        std::process::exit(1);
+        bit_core::diag::exit(1);
     }
     Ok(())
 }
 
-/// Whether `bitx status` shows itself at once and the API verdicts the workspace's TypeScript gives once they're ready
-/// (a terminal), or everything together (redirected, `--json`). `BITX_STATUS_LIVE=1`/`0` forces it on or off.
+/// Windows (no background refresh yet): whether `bitx status` shows itself at once and the API verdicts the
+/// workspace's TypeScript gives once they're ready (a terminal), or everything together (redirected, `--json`).
+/// `BITX_STATUS_LIVE=1`/`0` forces it on or off.
+#[cfg(windows)]
 fn live_status() -> bool {
     use std::io::IsTerminal;
     match std::env::var("BITX_STATUS_LIVE").ok().as_deref() {
@@ -31,6 +33,23 @@ fn live_status() -> bool {
         Some("0") => false,
         _ => std::io::stdout().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"),
     }
+}
+
+/// What replaces the status a terminal was shown before TypeScript judged `judging` (`before`) with the complete one
+/// (`after`): redrawn in place when all of it is still on screen - moved up over it and cleared - else the verdicts
+/// as rows below it. Nothing when they didn't change it.
+#[cfg(windows)]
+fn redraw(before: &str, after: &str, report: &bit_core::status::StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &crate::pretty::Style) -> String {
+    if before == after {
+        return String::new();
+    }
+    let lines = before.matches('\n').count();
+    // (every line within the terminal's width - none wrapped - and all of them below its top)
+    let fits = terminal_size::terminal_size().is_some_and(|(w, h)| w.0 as usize >= st.width && lines < h.0 as usize);
+    if fits && lines > 0 {
+        return format!("\x1b[{lines}A\x1b[J{after}");
+    }
+    crate::pretty::judged_rows(report, judging, st)
 }
 
 /// legacy's default lane id (consumer.getDefaultLaneId: `LaneId.from('main', scope.name)`): the local scope's
@@ -73,23 +92,41 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
     report.staged.sort_by(|a, b| bit_core::collate::locale_compare(&a.id.to_string(), &b.id.to_string()));
     let name = ws.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let opts = crate::pretty::Options { verbose, all: expand, warnings };
-    // (a manifest-mode workspace shows its units instead, below)
-    let live = !as_json && !classic && !ws.is_manifest_mode() && live_status();
-    // what a terminal was shown before TypeScript judged the rest, and which components it was judging
+    // what each changed component's API change means for its consumers (the classic legacy text has no room for it):
+    // TypeScript's verdicts from the cache, syntax's where it has none - status never waits for TypeScript - and those
+    // judged in the background for the next status (`api_refresh`)
+    let mut pending = std::collections::BTreeSet::new();
+    // (where the background refresh isn't supported yet - Windows: TypeScript judges here, as before - a terminal
+    // shown the status at once, the verdicts added when they're ready)
+    #[cfg(windows)]
     let mut shown: Option<(String, std::collections::BTreeSet<ComponentId>)> = None;
-    // what each changed component's API change means for its consumers (the classic legacy text has no room for it)
-    if !classic && live {
-        let st = crate::pretty::Style::detect();
-        report = report.with_judged_api_live(&ws, &mut |standing, judging| {
-            use std::io::Write;
-            let text = crate::pretty::render_live(standing, &name, started.elapsed(), &opts, &st, judging);
-            print!("{text}");
-            let _ = std::io::stdout().flush();
-            shown = Some((text, judging.clone()));
-        });
+    if !classic && crate::api_refresh::SUPPORTED {
+        let (r, p) = report.with_cached_api(&ws);
+        report = r;
+        pending = p;
     } else if !classic {
-        report = report.with_judged_api(&ws);
+        #[cfg(windows)]
+        {
+            if !as_json && !ws.is_manifest_mode() && live_status() {
+                let st = crate::pretty::Style::detect();
+                report = report.with_judged_api_live(&ws, &mut |standing, judging| {
+                    use std::io::Write;
+                    let unchecked = crate::pretty::Unchecked { ids: judging, refresh: None, judging: true };
+                    let text = crate::pretty::render_unchecked(standing, &name, started.elapsed(), &opts, &st, &unchecked);
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                    shown = Some((text, judging.clone()));
+                });
+            } else {
+                report = report.with_judged_api(&ws);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            report = report.with_judged_api(&ws);
+        }
     }
+    let refresh = crate::api_refresh::spawn(&ws, &pending);
     let elapsed = started.elapsed();
     // --strict: any component with issues or warnings fails; --fail-on-error: only snap/tag blockers (legacy)
     let fail = (strict && report.components.iter().any(|s| !s.issue_list().is_empty() || !s.warnings.is_empty()))
@@ -103,11 +140,14 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
             print!("{}", crate::units_view::render(&report, view, &name, elapsed, &opts, &st));
             return exit_for_issues(fail);
         }
-        let text = crate::pretty::render(&report, &name, elapsed, &opts, &st);
-        match shown {
-            None => print!("{text}"),
-            Some((before, judging)) => print!("{}", redraw(&before, &text, &report, &judging, &st)),
+        let unchecked = crate::pretty::Unchecked { ids: &pending, refresh: refresh.as_ref(), judging: false };
+        let text = crate::pretty::render_unchecked(&report, &name, elapsed, &opts, &st, &unchecked);
+        #[cfg(windows)]
+        if let Some((before, judging)) = shown {
+            print!("{}", redraw(&before, &text, &report, &judging, &st));
+            return exit_for_issues(fail);
         }
+        print!("{text}");
         return exit_for_issues(fail);
     }
     let c = &report.components;
@@ -174,6 +214,11 @@ pub fn status(as_json: bool, verbose: bool, expand: bool, warnings: bool, classi
                 // the API change: its bump and each change with its verdict
                 if let Some(api) = report.api.as_ref().and_then(|a| a.get(&s.id)) {
                     d["api"] = json!({ "bump": bit_core::api::bump(api), "changes": api });
+                    // (typesChecked false: syntax's verdicts, TypeScript yet to judge them - they may change; not on
+                    // Windows yet, where status judges them itself, as before)
+                    if crate::api_refresh::SUPPORTED {
+                        d["api"]["typesChecked"] = json!(!pending.contains(&s.id));
+                    }
                 }
                 d
             }).collect::<Vec<_>>(),
@@ -540,6 +585,103 @@ pub fn log(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_li
     Ok(())
 }
 
+/// `log --remote` (legacy's `bit log <id> --remote`): the history the component's scope has, asked of the scope -
+/// its `scope { getLogs(id) }`, or a scope directory read directly. As legacy prints it: the entries as the scope
+/// returns them (the date in epoch ms, the hash and message whole), newest first; `--json` oldest first.
+pub fn log_remote(id: &str, limit: Option<usize>, json_out: bool, parents: bool, one_line: bool, full_hash: bool, full_message: bool) -> Result<()> {
+    let ws = workspace().ok();
+    let cid = ws.as_ref().and_then(|w| w.bitmap().ok()).and_then(|b| b.find(id).map(|e| e.id())).filter(|c| !c.scope.is_empty()).unwrap_or_else(|| bit_core::models::ComponentId::parse_scoped(id).0);
+    if cid.scope.is_empty() {
+        anyhow::bail!("{id}: log --remote needs the component's scope (scope/name)");
+    }
+    let mut logs = remote_logs(&bit_core::remote::Remote::new(), &cid)?;
+    if logs.is_empty() {
+        anyhow::bail!("no history on {} for {cid}", cid.scope);
+    }
+    if let Some(n) = limit {
+        // (the newest n)
+        logs.drain(..logs.len().saturating_sub(n));
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&logs)?);
+        return Ok(());
+    }
+    let st = crate::pretty::Style::detect();
+    let text = |e: &serde_json::Value, k: &str| e[k].as_str().map(String::from).or_else(|| e[k].as_i64().map(|n| n.to_string())).unwrap_or_default();
+    // --one-line / --parents: the hash cut to 9 characters and the message to its first line, unless --full-hash /
+    // --full-message (as the local log; the default view shows both whole)
+    let hash = |e: &serde_json::Value| if full_hash { text(e, "hash") } else { text(e, "hash").chars().take(9).collect() };
+    let message = |e: &serde_json::Value| if full_message { text(e, "message") } else { text(e, "message").lines().next().unwrap_or("").to_string() };
+    if parents {
+        for e in logs.iter().rev() {
+            println!("{} {} {} {}, <N/A>", st.yellow(&hash(e)), text(e, "username"), text(e, "date"), message(e));
+        }
+        return Ok(());
+    }
+    if one_line {
+        let rows: Vec<[String; 5]> = logs.iter().rev().map(|e| [hash(e), text(e, "tag"), text(e, "username"), text(e, "date"), message(e)]).collect();
+        let widths: Vec<usize> = (0..5).map(|i| rows.iter().map(|r| r[i].lines().map(|l| l.chars().count()).max().unwrap_or(0)).max().unwrap_or(0)).collect();
+        for r in &rows {
+            let line: Vec<String> = r.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+            println!("{}", line.join(" ").trim_end());
+        }
+        return Ok(());
+    }
+    let painted: Vec<String> = logs.iter().rev().map(|e| paint_remote_log(&st, &text(e, "tag"), &text(e, "hash"), &text(e, "username"), &text(e, "email"), &text(e, "date"), &text(e, "message"))).collect();
+    println!("{}", painted.join("\n"));
+    Ok(())
+}
+
+/// Legacy's paintLog for one entry of a remote log: the title, then the author, the date and the message as given.
+fn paint_remote_log(st: &crate::pretty::Style, tag: &str, hash: &str, username: &str, email: &str, date: &str, message: &str) -> String {
+    let title = if tag.is_empty() { format!("snap {hash}") } else { format!("tag {tag} ({hash})") };
+    let author = match (email.is_empty(), username.is_empty()) {
+        (false, false) => format!("author: {username} <{email}>\n"),
+        (false, true) => format!("author: <{email}>\n"),
+        (true, false) => format!("author: {username}\n"),
+        (true, true) => String::new(),
+    };
+    let date = if date.is_empty() { String::new() } else { format!("date: {date}\n") };
+    let message = if message.is_empty() { String::new() } else { format!("\n      {message}\n") };
+    format!("{}\n{author}{date}{message}", st.yellow(&title))
+}
+
+/// A component's log as its scope has it, oldest first: { message, username, email, date (epoch ms), hash, tag }.
+fn remote_logs(remote: &bit_core::remote::Remote, cid: &bit_core::models::ComponentId) -> Result<Vec<serde_json::Value>> {
+    if let Some(dir) = remote.file_remote_dir(&cid.scope) {
+        let repo = Repository::open(&dir)?;
+        let Some(model) = ModelComponent::load(&repo, cid)? else { return Ok(Vec::new()) };
+        let mut versions = Vec::new();
+        let mut seen = HashSet::new();
+        let mut frontier: Vec<String> = model.head().into_iter().collect();
+        while let Some(h) = frontier.pop() {
+            if !seen.insert(h.clone()) {
+                continue;
+            }
+            let Some(v) = Version::load(&repo, &h)? else { continue };
+            frontier.extend(v.parents());
+            versions.push(v);
+        }
+        versions.sort_by_key(|v| v.date_ms().unwrap_or(0));
+        return Ok(versions
+            .iter()
+            .map(|v| {
+                let log = &v.value["log"];
+                json!({
+                    "message": v.message(),
+                    "username": log["username"].as_str(),
+                    "email": log["email"].as_str(),
+                    "date": v.date_ms().map(|d| d.to_string()),
+                    "hash": v.hash,
+                    "tag": model.tag_of(&v.hash),
+                })
+            })
+            .collect());
+    }
+    let data = remote.graphql(&cid.scope, "query getLogs($id: String!) { scope { getLogs(id: $id) { message username email date hash tag } } }", json!({ "id": cid.to_string() }), "read")?;
+    Ok(data["scope"]["getLogs"].as_array().cloned().unwrap_or_default())
+}
+
 /// The versions `log` lists for `id` (None: a new component, no history yet). On a lane, the lane's head (its
 /// snaps, then main's history below them); history the local scope lacks is fetched first.
 pub(crate) fn log_data(ws: &Workspace, id: &str) -> Result<Option<LogData>> {
@@ -854,7 +996,7 @@ pub fn add(paths: Vec<String>, id: Option<String>, main: Option<String>, namespa
     let ws = Workspace::find(&cwd).ok().filter(|ws| !ws.is_manifest_mode());
     let Some(ws) = ws else {
         let status = std::process::Command::new("git").arg("add").args(&paths).status().context("running git add")?;
-        std::process::exit(status.code().unwrap_or(1));
+        bit_core::diag::exit(status.code().unwrap_or(1));
     };
     let st = crate::pretty::Style::detect();
     let added = bit_core::add::add(&ws, &bit_core::add::AddOptions { paths, cwd, id, main, namespace, scope, env, root })?;
@@ -879,8 +1021,14 @@ pub fn add(paths: Vec<String>, id: Option<String>, main: Option<String>, namespa
 /// unreachable remote is skipped, and a slow one after 5 seconds.
 fn warn_about_remote_id_collisions(ws: &Workspace, added: &[bit_core::add::Added], st: &crate::pretty::Style) {
     let Ok(bitmap) = ws.bitmap() else { return };
-    let new_ids: Vec<bit_core::models::ComponentId> =
+    let mut new_ids: Vec<bit_core::models::ComponentId> =
         bitmap.entries.iter().filter(|e| e.scope().is_empty() && added.iter().any(|a| a.id == e.id().to_string())).map(|e| e.id()).filter(|id| !id.scope.is_empty()).collect();
+    // BITX_BIT_CLOUD=off: a check the add can do without - only against the workspace's own remotes (file:// or
+    // http:// in scope.json), never bit.cloud
+    if bit_core::remote::bit_cloud_off() {
+        let remote = bit_core::remote::Remote::new();
+        new_ids.retain(|id| id.scope.split('/').next().is_some_and(|s| remote.is_configured_remote(s)));
+    }
     if new_ids.is_empty() {
         return;
     }
@@ -957,22 +1105,6 @@ pub fn start_native(port: Option<u16>, no_browser: bool, skip_compilation: bool)
 /// The exported lane the workspace is on, if any.
 fn lane_id_of(bitmap: &bit_core::workspace::BitMap) -> Option<bit_core::heads::LaneId> {
     bitmap.lane.as_ref().filter(|l| l["exported"] != false).and_then(|_| bitmap.lane_id()).and_then(|l| bit_core::heads::LaneId::parse(&l))
-}
-
-/// What replaces the status a terminal was shown before TypeScript judged `judging` (`before`) with the complete one
-/// (`after`): redrawn in place when all of it is still on screen - moved up over it and cleared - else the verdicts
-/// as rows below it. Nothing when they didn't change it.
-fn redraw(before: &str, after: &str, report: &bit_core::status::StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &crate::pretty::Style) -> String {
-    if before == after {
-        return String::new();
-    }
-    let lines = before.matches('\n').count();
-    // (every line within the terminal's width - none wrapped - and all of them below its top)
-    let fits = terminal_size::terminal_size().is_some_and(|(w, h)| w.0 as usize >= st.width && lines < h.0 as usize);
-    if fits && lines > 0 {
-        return format!("\x1b[{lines}A\x1b[J{after}");
-    }
-    crate::pretty::judged_rows(report, judging, st)
 }
 
 /// `status --quick` (legacy's): the new components and those whose files changed, from their files alone - no

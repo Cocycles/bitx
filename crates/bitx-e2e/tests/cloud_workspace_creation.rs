@@ -13,7 +13,7 @@
 //! `test --json` output for a Jest spec on the default env); the expectations below are that output.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

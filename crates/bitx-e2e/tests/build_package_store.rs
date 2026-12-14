@@ -5,7 +5,7 @@
 //! builds, and builds again from the reused store.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -53,6 +53,62 @@ fn build_names_an_inferred_type_from_a_package_reached_through_another() {
     assert_eq!(fs::read_to_string(h.path("build/comp1/dist/index.d.ts")).unwrap(), dts);
 }
 
+/// A workspace component the build doesn't cover (`build comp1`: its dependency comp2 isn't built) resolves inside
+/// the build root what it resolves in the workspace, as legacy's capsule of it would: its package's files - which
+/// bitx links to the component's sources - are copies there, and it gets its component's own versions (a pin in its
+/// dir's node_modules) from the build's store. A link into the workspace had a test that loads the dependency's
+/// source (`@remote-scope/comp2/index.js`, what an env's `^@scope/(.*)$ → @scope/$1/index.ts` Jest mapping resolves
+/// to) take it, and its imports, from the workspace: a second copy of a package the build's own code loads (two
+/// Reacts: "Invalid hook call"); a copy without its own versions loads the root's version instead of its pin (React
+/// 18 beside the capsule's 19). The spec checks one instance, of the pinned version.
+#[test]
+fn a_dependency_outside_the_build_loads_its_packages_from_the_build_root() {
+    dependency_outside_the_build(false);
+}
+
+/// The same with `nodeLinker: "hoisted"` (an npm-style node_modules of real dirs, no `.pnpm` store to clone), on the
+/// root's version (React at the root, as a hoisted workspace has it): the build root links the workspace's packages
+/// by their real paths, so the dependency's source in the workspace and the capsule load the same copy.
+#[test]
+fn a_dependency_outside_the_build_loads_its_packages_from_the_build_root_hoisted() {
+    dependency_outside_the_build(true);
+}
+
+fn dependency_outside_the_build(hoisted: bool) {
+    let h = Helper::new_with_scope(R);
+    if hoisted {
+        crate::harmony_helpers::set_dependency_resolver(&h, "nodeLinker", json!("hoisted"));
+    }
+    let reg = h.npm_registry(&["@ci"]);
+    for v in ["1.0.0", "2.0.0"] {
+        reg.publish(&h, &Package::new("@ci/single", v).file("index.js", &format!("module.exports = {{ version: '{v}', instance: Symbol('single') }};\n")));
+    }
+    h.write("comp2/index.js", "const single = require('@ci/single');\nmodule.exports = { single };\n");
+    h.write("comp1/index.js", "const { single } = require('@remote-scope/comp2');\nmodule.exports = { single };\n");
+    h.write(
+        "comp1/comp1.spec.js",
+        &format!("const single = require('@ci/single');\nconst fromSource = require('@remote-scope/comp2/index.js');\nconst {{ single: fromDist }} = require('./index');\n\ndescribe('comp1', () => {{\n  it('loads one instance of a package', () => {{\n    expect(single.version).toBe('{}');\n    expect(fromDist).toBe(single);\n    expect(fromSource.single).toBe(single);\n  }});\n}});\n", if hoisted { "1.0.0" } else { "2.0.0" }),
+    );
+    h.bit("add comp1");
+    h.bit("add comp2");
+    // the root's version is 1.0.0; both components pin 2.0.0 (isolated layout)
+    h.bit("install @ci/single@1.0.0");
+    if !hoisted {
+        h.bit("deps set comp1 @ci/single@2.0.0");
+        h.bit("deps set comp2 @ci/single@2.0.0");
+        h.bit("install");
+    }
+    h.bit("compile");
+    let out = h.run("build comp1");
+    assert!(out.ok, "{}", out.out);
+    assert!(jest_has(&out.out, "✓ loads one instance of a package"), "{}", out.out);
+    if hoisted {
+        assert!(!h.path("node_modules/.pnpm").exists(), "a hoisted install");
+    }
+    // the workspace's own package dir keeps its links to the sources
+    assert!(fs::symlink_metadata(h.path("node_modules/@remote-scope/comp2/index.js")).unwrap().file_type().is_symlink());
+}
+
 /// legacy's `excluded-fixtures/extensions/node-env`: an env composing Bit's node env.
 const NODE_ENV_INDEX: &str = "import { NodeEnv } from './node-env.extension';\n\nexport default NodeEnv;\nexport { NodeEnv };";
 const NODE_ENV_EXT: &str = "import { EnvsMain, EnvsAspect } from '@teambit/envs';
@@ -94,4 +150,54 @@ fn build_warns_about_an_env_bit_cannot_load() {
     h.bit("install");
     let out = h.run("build --dir build");
     assert!(out.out.contains(&format!("couldn't load the env {R}/node-env")) && out.out.contains("bitx install"), "{}", out.out);
+}
+
+/// An exported, unmodified dependency the build doesn't cover is its published package in the build root, as legacy's
+/// isolator installs it from the registry: its dist and declarations as its env built them. The workspace's copy holds
+/// bitx's workspace compile, without declarations: through a `types` entry at dist/*.d.ts (an `exports` `types`
+/// condition), a dependent's type-check missed the dependency's type-only exports.
+#[test]
+fn a_published_dependency_outside_the_build_brings_its_declarations() {
+    let h = Helper::with_remote(R);
+    h.write("comp2/src/shape.ts", "export type Shape = 'round' | 'square';\n\nexport const SHAPES: readonly Shape[] = ['round', 'square'];\n");
+    h.write("comp2/src/index.ts", "export type { Shape } from './shape';\nexport { SHAPES } from './shape';\n");
+    h.bit("add comp2 --main src/index.ts");
+    set_bitmap_config(&h, "comp2", json!({ "teambit.pkg/pkg": { "packageJson": { "types": "dist/src/index.d.ts", "exports": { ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" } } } } }));
+    h.bit("install");
+    // tagged (a file scope's tag builds it: its package with the env's declarations), exported
+    h.bit("tag comp2");
+    h.bit("export");
+    h.write("comp1/index.ts", "import type { Shape } from '@remote-scope/comp2';\nimport { SHAPES } from '@remote-scope/comp2';\n\nexport const first: Shape = SHAPES[0];\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    // the workspace's copy of comp2 has no declarations: what the build root got before
+    let _ = fs::remove_file(h.path("node_modules/@remote-scope/comp2/dist/src/index.d.ts"));
+    let _ = fs::remove_file(h.path("node_modules/@remote-scope/comp2/dist/src/shape.d.ts"));
+    let out = h.run("build comp1");
+    assert!(out.ok && !out.out.contains("TS2305") && !out.out.contains("TS7016"), "{}", out.out);
+}
+
+/// The packages taken from the registry are dependency-closed, as legacy's enforceDependencyClosedPackageSet keeps
+/// them: comp3 is published and unmodified, but it depends on comp2, which is modified (the workspace's copy) - so comp3
+/// stays the workspace's copy too, rather than a package that would load another comp2.
+#[test]
+fn a_published_dependency_reaching_a_workspace_copy_stays_a_workspace_copy() {
+    let h = Helper::with_remote(R);
+    h.write("comp2/index.ts", "export const two = 2;\n");
+    h.write("comp3/index.ts", "import { two } from '@remote-scope/comp2';\n\nexport const three = two + 1;\n");
+    h.bit("add comp2");
+    h.bit("add comp3");
+    h.bit("install");
+    h.bit("tag");
+    h.bit("export");
+    h.write("comp2/index.ts", "export const two = 2;\nexport const alsoTwo = 2;\n");
+    h.write("comp1/index.ts", "import { three } from '@remote-scope/comp3';\n\nexport const four = three + 1;\n");
+    h.bit("add comp1");
+    h.bit("install");
+    h.bit("compile");
+    let out = h.run("build comp1 --log");
+    assert!(out.ok, "{}", out.out);
+    assert!(out.out.contains("@remote-scope/comp3 depends on a component the build builds or takes from the workspace"), "{}", out.out);
+    assert!(!out.out.contains("@remote-scope/comp2@0.0.1 as its published package"), "{}", out.out);
 }

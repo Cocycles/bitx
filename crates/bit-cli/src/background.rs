@@ -7,10 +7,10 @@
 //! the lock belongs to the open file, which the child keeps until it exits - so there is no moment between the
 //! spawn and the child's start where the scope looks idle.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// `<scope>/<this>`: locked while background work writes the scope.
 pub const LOCK_FILE: &str = ".bitx-background.lock";
@@ -41,7 +41,11 @@ pub fn spawn(workspace_root: &Path, scope: &Path, args: &[&std::ffi::OsStr]) -> 
         let _ = scope;
         cmd.stdin(Stdio::null());
     }
-    cmd.spawn().map(drop)
+    // (detached: its own lines go into the log under its pid)
+    let child = bit_core::diag::proc::spawn(&mut cmd)?;
+    bit_core::progress::debug(&format!("background: started {} (pid {})", bit_core::diag::proc::describe(&cmd), child.id()));
+    drop(child);
+    Ok(())
 }
 
 /// In the background child: keep the lock for the rest of the process. On unix it already holds it (its stdin);
@@ -49,7 +53,8 @@ pub fn spawn(workspace_root: &Path, scope: &Path, args: &[&std::ffi::OsStr]) -> 
 pub fn hold(scope: &Path) -> Option<File> {
     #[cfg(unix)]
     {
-        let _ = scope;
+        // (its pid in the file, for a command waiting on it to name: the spawning command wrote its own)
+        let _ = std::fs::write(scope.join(LOCK_FILE), std::process::id().to_string());
         None
     }
     #[cfg(not(unix))]
@@ -59,25 +64,21 @@ pub fn hold(scope: &Path) -> Option<File> {
 /// Wait until no background work writes `scope` (up to [`MAX_WAIT`]).
 pub fn wait(scope: &Path) {
     // no lock file: background work never ran here
-    let Ok(f) = OpenOptions::new().read(true).write(true).open(scope.join(LOCK_FILE)) else { return };
-    let _ = acquire(&f);
+    let path = scope.join(LOCK_FILE);
+    let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) else { return };
+    let _ = acquire(&f, &path, false);
 }
 
 /// The background lock of `scope`, taken (waiting up to [`MAX_WAIT`] for work holding it); None when the scope
 /// is gone or the wait ran out.
 fn lock(scope: &Path) -> Option<File> {
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(scope.join(LOCK_FILE)).ok()?;
-    acquire(&f).then_some(f)
+    let path = scope.join(LOCK_FILE);
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).ok()?;
+    acquire(&f, &path, true).then_some(f)
 }
 
-/// Lock `f` exclusively, polling so the wait stays bounded.
-fn acquire(f: &File) -> bool {
-    let started = Instant::now();
-    loop {
-        match f.try_lock() {
-            Ok(()) => return true,
-            Err(TryLockError::WouldBlock) if started.elapsed() < MAX_WAIT => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return false,
-        }
-    }
+/// Lock `f` (`path`) exclusively, polling so the wait stays bounded; a wait is logged with the holder.
+/// `record_holder`: the lock is kept (this pid written into it), not only waited for.
+fn acquire(f: &File, path: &Path, record_holder: bool) -> bool {
+    bit_core::diag::lock::flock_with(f, path, "the scope's background lock", Some(MAX_WAIT), record_holder, || {}).unwrap_or(false)
 }

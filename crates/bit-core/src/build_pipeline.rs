@@ -125,10 +125,7 @@ pub fn prepare_root(ws: &Workspace) -> Result<BuildRoot> {
 fn lock_root(root: &Path) -> Result<std::fs::File> {
     let path = root.with_extension("lock");
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("locking {}", path.display()))?;
-    if f.try_lock().is_err() {
-        crate::progress::phase("waiting for another build of this workspace", 0);
-        f.lock().with_context(|| format!("locking {}", path.display()))?;
-    }
+    crate::diag::lock::flock(&f, &path, "the workspace's build lock", None, || crate::progress::phase("waiting for another build of this workspace", 0)).with_context(|| format!("locking {}", path.display()))?;
     Ok(f)
 }
 
@@ -319,14 +316,298 @@ pub fn link_root_node_modules(ws: &Workspace, root: &Path, capsules: &[Capsule])
         }
         at_root.insert(p, target);
     }
-    for (pkg, dir) in own {
+    for (pkg, dir) in &own {
         crate::platform::link_dir_absolute(dir, &nm.join(pkg))?;
     }
     if let Some(store) = &store {
         link_capsule_versions(ws, capsules, store, &at_root)?;
+        let bitmap = ws.bitmap()?;
+        let outside = components_outside(&ws_nm, &own);
+        prune_deps(&root.join(DEPS_DIR), &outside.iter().map(|(p, _)| p.as_str()).collect());
+        // an exported, unmodified dependency as its published package (legacy's isolator installs it from the
+        // registry: filterUnmodifiedExportedDependencies) - its dist and declarations as its env built them. The
+        // workspace's copy holds bitx's workspace compile, without declarations: a dependent's type-check through an
+        // `exports` `types` condition at dist/*.d.ts would miss its type-only exports
+        let published = published_outside(ws, &bitmap, &outside, &own);
+        // the others beside the capsules, outside node_modules, as legacy's capsule of a dependency is: tools treat
+        // what's in node_modules as a library - TypeScript doesn't type-check a `.ts` entry there (TS7016: no
+        // declarations), Jest doesn't transform it - and a workspace component is resolved as source
+        {
+            use rayon::prelude::*;
+            outside.par_iter().try_for_each(|(pkg, dir)| {
+                let at = root.join(DEPS_DIR).join(pkg);
+                match published.get(pkg) {
+                    Some(from) => crate::build_store::copy_package(from, &at),
+                    None => store.materialize(dir, &at),
+                }
+            })?;
+        }
+        for (pkg, dir) in &outside {
+            let at = root.join(DEPS_DIR).join(pkg);
+            crate::platform::link_dir(&at, &nm.join(pkg))?;
+            let root_dir = component_of_package(dir).and_then(|id| bitmap.entries.iter().find(|e| e.id() == id).map(|e| e.root_dir().to_string()));
+            link_own_versions(ws, pkg, root_dir.as_deref(), &at.join("node_modules"), store, &at_root)?;
+        }
     }
     crate::progress::log(&format!("capsules root node_modules linked in {} ms", started.elapsed().as_millis()));
     Ok(())
+}
+
+/// The workspace components outside the build (bitx's component links at the top of the workspace's node_modules,
+/// real dirs) and their package dirs: what the build root gets a copy of
+/// ([`crate::build_store::StoreMap::materialize`]) rather than a link into the workspace - every one, as legacy's
+/// capsules hold the whole graph: a link left to the workspace has a component reached only through another (the
+/// workspace's package.json of a component doesn't list its component dependencies) load its source, and its
+/// React, from the workspace. Copy-on-write clones and a component's few source files: cheap even by the hundred.
+fn components_outside(ws_nm: &Path, own: &HashMap<&str, &Path>) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = crate::build_store::top_level_packages(ws_nm)
+        .into_iter()
+        .filter(|(name, _)| !own.contains_key(name.as_str()) && crate::compile::is_component_link_dir(ws_nm, name))
+        .map(|(name, _)| {
+            let dir = ws_nm.join(&name);
+            (name, dir)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The workspace components outside the build that the build root takes as their published packages, by package
+/// name: the extracted package in bitx's store. As legacy's isolator decides (filterUnmodifiedExportedDependencies,
+/// then enforceDependencyClosedPackageSet): only what the build reaches (its capsules' dependencies, and theirs), each
+/// exported, unmodified, its version's package on the registry with declarations (a version that wasn't built or
+/// published isn't there), and no package whose dependencies lead - directly or through others - to a component the
+/// build builds or one that stays the workspace's copy: that one stays the workspace's copy too, as legacy keeps it a
+/// capsule. Anything else (a new or modified component, a registry that can't be read) keeps the workspace's copy.
+/// Each lookup is bounded ([`PUBLISHED_LOOKUP`]), a host that fails to answer isn't asked again in the build, and an
+/// answer (published or not) is remembered for the process.
+fn published_outside(ws: &Workspace, bitmap: &crate::workspace::bitmap::BitMap, outside: &[(String, PathBuf)], own: &HashMap<&str, &Path>) -> HashMap<String, PathBuf> {
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+    if outside.is_empty() {
+        return HashMap::new();
+    }
+    let outside_dirs: HashMap<&str, &Path> = outside.iter().map(|(p, d)| (p.as_str(), d.as_path())).collect();
+    // what the build reaches: its capsules' dependencies, then each reached package's (its published package's when
+    // it has one - a workspace link's package.json doesn't list its component dependencies)
+    let mut reached: Vec<String> = Vec::new();
+    let mut frontier: Vec<String> = own.values().flat_map(|d| package_deps(&read_package_json(d), true)).filter(|n| outside_dirs.contains_key(n.as_str())).collect();
+    frontier.sort();
+    frontier.dedup();
+    if frontier.is_empty() {
+        return HashMap::new();
+    }
+    let modified: HashSet<ComponentId> = match crate::status::quick_status(ws) {
+        Ok((modified, new)) => modified.into_iter().chain(new).collect(),
+        Err(e) => {
+            crate::progress::log(&format!("build root: the workspace's modified components unknown ({e:#}): the components outside the build are the workspace's copies"));
+            return HashMap::new();
+        }
+    };
+    let Ok(store) = crate::install::registry::Store::open() else { return HashMap::new() };
+    let regs = crate::install::registry::Registries::load(&ws.root, crate::remote::GlobalConfig::load().token());
+    let dl = crate::install::registry::Downloader::new();
+    let down: std::sync::Mutex<HashSet<String>> = Default::default();
+    // package name -> its published package (dir, package.json)
+    let mut published: HashMap<String, (PathBuf, Value)> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    while !frontier.is_empty() {
+        let level: Vec<String> = frontier.drain(..).filter(|n| seen.insert(n.clone())).collect();
+        reached.extend(level.iter().cloned());
+        let found: Vec<(String, Option<(PathBuf, Value)>)> = level
+            .par_iter()
+            .map(|pkg| {
+                let dir = outside_dirs[pkg.as_str()];
+                let version = installable_version(bitmap, &modified, dir);
+                let got = version.and_then(|v| match published_package(&regs, &dl, &store, &down, pkg, &v) {
+                    Ok(d) => {
+                        let pj = read_package_json(&d);
+                        if declares_types(&d, &pj) {
+                            crate::progress::log(&format!("build root: {pkg}@{v} as its published package"));
+                            Some((d, pj))
+                        } else {
+                            crate::progress::log(&format!("build root: {pkg}@{v} is published without declarations: the workspace's copy"));
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        crate::progress::log(&format!("build root: {pkg}@{v} isn't installable from the registry ({e}): the workspace's copy"));
+                        None
+                    }
+                });
+                (pkg.clone(), got)
+            })
+            .collect();
+        for (pkg, got) in found {
+            let deps = match &got {
+                Some((_, pj)) => package_deps(pj, false),
+                None => package_deps(&read_package_json(outside_dirs[pkg.as_str()]), false),
+            };
+            frontier.extend(deps.into_iter().filter(|n| outside_dirs.contains_key(n.as_str()) && !seen.contains(n)));
+            if let Some(p) = got {
+                published.insert(pkg, p);
+            }
+        }
+        frontier.sort();
+        frontier.dedup();
+    }
+    // dependency-closed (legacy's enforceDependencyClosedPackageSet): a published package reaching a component the
+    // build builds, or a workspace copy, stays a workspace copy itself - until nothing changes
+    loop {
+        let back: Vec<String> = published
+            .iter()
+            .filter(|(_, (_, pj))| package_deps(pj, false).iter().any(|n| own.contains_key(n.as_str()) || (outside_dirs.contains_key(n.as_str()) && !published.contains_key(n))))
+            .map(|(p, _)| p.clone())
+            .collect();
+        if back.is_empty() {
+            break;
+        }
+        for p in back {
+            crate::progress::log(&format!("build root: {p} depends on a component the build builds or takes from the workspace: the workspace's copy"));
+            published.remove(&p);
+        }
+    }
+    published.into_iter().map(|(p, (d, _))| (p, d)).collect()
+}
+
+/// How long a build waits for a registry's answer about one dependency's package before it takes the workspace's copy.
+const PUBLISHED_LOOKUP: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// The registry version of a workspace component outside the build, when it can be installed: exported (a scope in
+/// .bitmap, not local-only), not new, not modified - its link's `version` (a tag, or `0.0.0-<hash>` for a snap).
+fn installable_version(bitmap: &crate::workspace::bitmap::BitMap, modified: &std::collections::HashSet<ComponentId>, dir: &Path) -> Option<String> {
+    let id = component_of_package(dir)?;
+    let entry = bitmap.entries.iter().find(|e| e.id() == id)?;
+    if entry.scope().is_empty() || entry.is_new() || entry.local_only() || modified.contains(&id) {
+        return None;
+    }
+    read_package_json(dir)["version"].as_str().filter(|v| !v.is_empty()).map(String::from)
+}
+
+fn read_package_json(dir: &Path) -> Value {
+    std::fs::read(dir.join("package.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+/// The package names a package.json depends on (runtime, peer, optional; `dev` too).
+fn package_deps(pj: &Value, dev: bool) -> Vec<String> {
+    let mut keys = vec!["dependencies", "peerDependencies", "optionalDependencies"];
+    if dev {
+        keys.push("devDependencies");
+    }
+    keys.iter().flat_map(|k| pj[*k].as_object().into_iter().flatten().map(|(n, _)| n.clone())).collect()
+}
+
+/// `name@version`'s published package, extracted in bitx's store: the workspace's file scopes' packages first, then a
+/// known integrity the store holds, then the registry - one bounded request ([`PUBLISHED_LOOKUP`]), not asked when its
+/// host already failed to answer in this build (`down`, and install's host cut-off). An answer is remembered for the
+/// process; a failure to connect isn't (it marks the host down instead).
+fn published_package(regs: &crate::install::registry::Registries, dl: &crate::install::registry::Downloader, store: &crate::install::registry::Store, down: &std::sync::Mutex<std::collections::HashSet<String>>, name: &str, version: &str) -> std::result::Result<PathBuf, String> {
+    use crate::install::registry::connection_level;
+    static ANSWERS: std::sync::Mutex<Option<HashMap<String, std::result::Result<PathBuf, String>>>> = std::sync::Mutex::new(None);
+    let key = format!("{name}@{version}");
+    if let Some(a) = ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned()) {
+        return a;
+    }
+    let remember = |a: std::result::Result<PathBuf, String>| {
+        ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key.clone(), a.clone());
+        a
+    };
+    let in_store = |integrity: &str| store.path_for(integrity).ok().filter(|_| store.has(integrity));
+    // a file scope's package: its integrity read locally
+    if let Ok(Some(i)) = regs.scope_packages().integrity(name, version) {
+        if let Some(d) = in_store(&i) {
+            return remember(Ok(d));
+        }
+        return match dl.fetch_into_store(regs, store, name, version, &i, true) {
+            Ok(_) => remember(store.path_for(&i).map_err(|e| format!("{e:#}"))),
+            Err(e) => Err(format!("{e:#}")),
+        };
+    }
+    if let Some(d) = crate::install::registry::cached_integrity(name, version).and_then(|i| in_store(&i)) {
+        return remember(Ok(d));
+    }
+    let registry = regs.registry_for(name);
+    let host = crate::install::npm_config::host_of(&registry).unwrap_or_default();
+    if down.lock().unwrap_or_else(|e| e.into_inner()).contains(&host) || regs.host_cut_off(&registry, 1).is_some() {
+        return Err(format!("{host} didn't answer earlier in this build"));
+    }
+    let mark_down = |url: &str| {
+        regs.note_connection(url, true);
+        down.lock().unwrap_or_else(|e| e.into_inner()).insert(host.clone());
+    };
+    let url = format!("{registry}/{}", name.replacen('/', "%2F", 1));
+    let meta = match dl.get_json_within(regs, &registry, &url, "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8", PUBLISHED_LOOKUP) {
+        Ok(m) => m,
+        Err(e) => {
+            let e = format!("{e:#}");
+            if connection_level(&e) {
+                mark_down(&url);
+                return Err(e);
+            }
+            // (an answer: not published, refused - the same for the rest of the build)
+            return remember(Err(e));
+        }
+    };
+    let dist = &meta["versions"][version]["dist"];
+    let Some(integrity) = dist["integrity"].as_str().map(String::from) else {
+        return remember(Err(format!("{name}@{version} isn't published on {registry}")));
+    };
+    if let Some(t) = dist["tarball"].as_str() {
+        regs.remember_tarball(name, version, t);
+    }
+    if let Some(d) = in_store(&integrity) {
+        return remember(Ok(d));
+    }
+    match dl.fetch_into_store(regs, store, name, version, &integrity, true) {
+        Ok(_) => remember(store.path_for(&integrity).map_err(|e| format!("{e:#}"))),
+        Err(e) => {
+            let e = format!("{e:#}");
+            if connection_level(&e) {
+                mark_down(&url);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Whether a package's types entry - its `exports` `.` `types` condition, else `types` / `typings`, else the
+/// declaration file beside its `main` (TypeScript's own fallback) - is a declaration file it has.
+fn declares_types(dir: &Path, pj: &Value) -> bool {
+    let exports = &pj["exports"];
+    let main_dts = pj["main"].as_str().and_then(|m| {
+        let m = m.trim_start_matches("./");
+        [(".js", ".d.ts"), (".cjs", ".d.cts"), (".mjs", ".d.mts")].iter().find_map(|(js, dts)| m.strip_suffix(js).map(|b| format!("{b}{dts}")))
+    });
+    let entry = [&exports["."]["types"], &exports["types"], &pj["types"], &pj["typings"]].into_iter().find_map(|v| v.as_str().or_else(|| v["default"].as_str()).map(String::from)).or(main_dts);
+    entry.is_some_and(|t| [".d.ts", ".d.mts", ".d.cts"].iter().any(|x| t.ends_with(x)) && dir.join(t.trim_start_matches("./")).is_file())
+}
+
+/// Where the build root holds the workspace components outside the build
+/// (`<root>/.bitx-deps/<package>`), each linked from the root's node_modules.
+const DEPS_DIR: &str = ".bitx-deps";
+
+/// The copies in `<root>/.bitx-deps` of packages no longer outside the build (built now, or gone from the
+/// workspace) removed: the root's node_modules mustn't reach a stale copy, and it isn't left to grow.
+fn prune_deps(deps: &Path, keep: &std::collections::HashSet<&str>) {
+    for e in std::fs::read_dir(deps).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('@') && e.file_type().is_ok_and(|t| t.is_dir()) {
+            for s in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                if !keep.contains(format!("{name}/{}", s.file_name().to_string_lossy()).as_str()) {
+                    crate::platform::remove_link(&s.path());
+                }
+            }
+            let _ = std::fs::remove_dir(e.path());
+        } else if !keep.contains(name.as_str()) {
+            crate::platform::remove_link(&e.path());
+        }
+    }
+}
+
+/// The component a workspace package dir is (its package.json's `componentId`).
+fn component_of_package(dir: &Path) -> Option<ComponentId> {
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()?;
+    Some(ComponentId::new(v["componentId"]["scope"].as_str()?, v["componentId"]["name"].as_str()?))
 }
 
 /// The packages the workspace's install put at its root (bitx records them with the install); None when it doesn't
@@ -342,23 +623,34 @@ fn planned_roots(ws_nm: &Path) -> Option<std::collections::HashSet<String>> {
 /// would resolve the root's version (another component's), not the one its component was built and snapped with.
 fn link_capsule_versions(ws: &Workspace, capsules: &[Capsule], store: &crate::build_store::StoreMap, at_root: &HashMap<String, PathBuf>) -> Result<()> {
     let bitmap = ws.bitmap()?;
-    let ws_nm = ws.root.join("node_modules");
     for c in capsules {
-        let mut sources = vec![ws_nm.join(&c.package).join("node_modules")];
-        if let Some(entry) = bitmap.entries.iter().find(|e| e.id() == c.id) {
-            sources.push(ws.root.join(entry.root_dir()).join("node_modules"));
+        let root_dir = bitmap.entries.iter().find(|e| e.id() == c.id).map(|e| e.root_dir().to_string());
+        link_own_versions(ws, &c.package, root_dir.as_deref(), &c.dir.join("node_modules"), store, at_root)?;
+    }
+    Ok(())
+}
+
+/// A component's own versions (the links in its workspace package's `node_modules` and in its dir's, where the
+/// install puts the versions its component gets that the root's aren't) linked into `nm`, at the build store's
+/// copies: for a capsule, and for a workspace component outside the build that a capsule reaches - in the workspace
+/// its sources resolve those versions from its dir, and legacy's capsule of it gets them installed (a React 19
+/// component beside a root React 18 loads 19 there, as its dependent's capsule does).
+fn link_own_versions(ws: &Workspace, package: &str, root_dir: Option<&str>, nm: &Path, store: &crate::build_store::StoreMap, at_root: &HashMap<String, PathBuf>) -> Result<()> {
+    let ws_nm = ws.root.join("node_modules");
+    let mut sources = vec![ws_nm.join(package).join("node_modules")];
+    if let Some(dir) = root_dir {
+        sources.push(ws.root.join(dir).join("node_modules"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    // (the package's own links first: the install's current plan)
+    for (name, real) in sources.iter().flat_map(|nm| crate::build_store::top_level_packages(nm)) {
+        // (and never Bit's own @teambit/harmony and @teambit/legacy: the core aspects' copies)
+        if !seen.insert(name.clone()) || at_root.get(&name) == Some(&real) || crate::install::bit_owns_package(ws, &name) {
+            continue;
         }
-        let mut seen = std::collections::HashSet::new();
-        // (the package's own links first: the install's current plan)
-        for (name, real) in sources.iter().flat_map(|nm| crate::build_store::top_level_packages(nm)) {
-            // (and never Bit's own @teambit/harmony and @teambit/legacy: the core aspects' copies)
-            if !seen.insert(name.clone()) || at_root.get(&name) == Some(&real) || crate::install::bit_owns_package(ws, &name) {
-                continue;
-            }
-            // a workspace component or Bit's runtime: the root's link (a built component's is its capsule)
-            let Some(copy) = store.locate(&real) else { continue };
-            crate::platform::link_dir(&copy, &c.dir.join("node_modules").join(&name))?;
-        }
+        // a workspace component or Bit's runtime: the root's link (a built component's is its capsule)
+        let Some(copy) = store.locate(&real) else { continue };
+        crate::platform::link_dir(&copy, &nm.join(&name))?;
     }
     Ok(())
 }
@@ -398,6 +690,43 @@ pub fn output_log() -> PathBuf {
     crate::platform::bitx_dir().join("logs").join("build-output.log")
 }
 
+/// How many of the build output's last lines a CI job's log gets when the build fails ([`show_output_log`]).
+const OUTPUT_TAIL: usize = 80;
+
+/// Where the last build's full output is, for a failed build's message: its log file on a developer's machine. On a
+/// CI runner the file goes with the runner: when the build's output went to the job's log as it ran
+/// (`full_build_output`, CI's default), the message says it's there - printing its tail again would show each error
+/// twice, and the logger's lines bitx leaves out (its "✔ … Succeeded in" steps of a failed build) - else its last
+/// lines are printed first (a collapsible group) and the message says so.
+pub fn show_output_log() -> String {
+    let path = output_log();
+    if !on_ci_runner() {
+        return format!("the tasks' full output: {}", path.display());
+    }
+    if full_build_output() {
+        return "the tasks' output is in the job's log above".into();
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return "the tasks printed nothing more".into();
+    }
+    let tail = &lines[lines.len().saturating_sub(OUTPUT_TAIL)..];
+    let title = if tail.len() < lines.len() { format!("the tasks' output (its last {} of {} lines)", tail.len(), lines.len()) } else { "the tasks' output".to_string() };
+    crate::ci_format::group_untimed(&title);
+    for l in tail {
+        println!("{l}");
+    }
+    crate::ci_format::end_group();
+    format!("{title}: in the job's log above")
+}
+
+/// A CI provider's runner (its own variable, or `CI`), whose files go with it - not output just redirected to a file.
+fn on_ci_runner() -> bool {
+    let ci_set = std::env::var("CI").is_ok_and(|v| !v.is_empty() && v != "false" && v != "0");
+    ci_set || crate::ci_format::ci().is_some_and(|c| c.provider != crate::ci_format::Provider::Generic)
+}
+
 /// Copies the build host's output to [`output_log`], its status lines (Bit's logger: "building …", "running tasks …",
 /// "testing components …") to the live line; every line to the terminal when `echo`. Each line is activity for the
 /// idle watchdog ([`HostActivity`]).
@@ -408,12 +737,13 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
     let mut ci = echo.then(crate::ci_format::format).flatten().map(|_| CiStream::default());
     // whether a task of the running pipeline failed or threw: legacy's builder ends every pipeline with "Succeeded"
     let mut pipeline_failed = false;
+    let mut statuses = Statuses::default();
     for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
         activity.lock().unwrap().saw(&line);
         // Bit's status line (its loader's text): the live line only
         if let Some(status) = line.strip_prefix("BITX_STATUS ") {
             if !echo {
-                crate::progress::phase(status.chars().take(140).collect::<String>(), 0);
+                statuses.show(status.chars().take(140).collect::<String>());
             }
             if let Some(ci) = ci.as_mut() {
                 ci.status(status);
@@ -445,11 +775,36 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
             continue;
         }
         if let Some(status) = status_line(&line) {
-            crate::progress::phase(status, 0);
+            statuses.show(status);
         }
     }
     if ci.is_some_and(|c| c.open) {
         crate::ci_format::end_group();
+    }
+}
+
+/// The build host's status lines as the live line shows them: each text once as a phase (a line of its own without a
+/// terminal), a text seen before only redrawn - though still logged and the current phase (`mark`: what a hang or an
+/// interrupt reports) - Bit's isolator says "ensuring N capsule(s) for all envs and
+/// aspects …" again for every env and task that asks for the capsules, not a new step of the build.
+#[derive(Default)]
+struct Statuses {
+    seen: std::collections::HashSet<String>,
+}
+
+impl Statuses {
+    /// Whether `status` is new (then a phase), else a repeat (redrawn in place).
+    fn first(&mut self, status: &str) -> bool {
+        self.seen.insert(status.to_string())
+    }
+
+    fn show(&mut self, status: String) {
+        if self.first(&status) {
+            crate::progress::phase(status, 0);
+        } else {
+            crate::progress::mark(status.clone());
+            crate::progress::update(status);
+        }
     }
 }
 
@@ -568,6 +923,71 @@ impl Drop for LegacyBitmap {
     }
 }
 
+/// Bit's preview runtime bundle: its preview task writes it into `<workspace>/public/bit-preview` (legacy's
+/// PUBLIC_DIR under the workspace, its UI root) when the pre-bundle doesn't fit the workspace's aspects, and reuses
+/// it from there. A build keeps it beside its capsules root instead (`<root>.preview-bundle`): moved into the
+/// workspace for the run, and out again after - a build leaves no output in the workspace (a CI job's commit-back
+/// would stage it). A bundle the workspace had before the build (`bit start`'s) stays where it is.
+struct PreviewBundle {
+    dir: PathBuf,
+    stash: PathBuf,
+    /// `<root>.preview-bundle.pending`: written while the bundle may be in the workspace for a build, removed after -
+    /// left by a build that was killed, it says the workspace's bundle is the build's (freshly written, unmarked)
+    pending: PathBuf,
+    /// whether `public` was made for the bundle (removed with it, when it's left empty)
+    made_public: bool,
+    /// false: the workspace's own bundle, left alone
+    ours: bool,
+}
+
+/// In a bundle the build keeps (written as it moves the bundle out): a bundle in the workspace with it is the
+/// build's, left by a build that was killed while it was in - moved out again by the next.
+const BUNDLE_MARKER: &str = ".bitx-build-bundle";
+
+impl PreviewBundle {
+    fn bring(ws_root: &Path, root: &Path) -> Self {
+        let public = ws_root.join("public");
+        let dir = public.join("bit-preview");
+        let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let stash = root.with_file_name(format!("{name}.preview-bundle"));
+        let pending = root.with_file_name(format!("{name}.preview-bundle.pending"));
+        let made_public = public.symlink_metadata().is_err();
+        if dir.symlink_metadata().is_ok() {
+            // a build's own leftover (killed while the bundle was in): the build's again; else the workspace's
+            let leftover = dir.join(BUNDLE_MARKER).is_file() || std::fs::read_to_string(&pending).is_ok_and(|p| Path::new(p.trim()) == dir);
+            if !leftover {
+                return PreviewBundle { dir, stash, pending, made_public, ours: false };
+            }
+        } else if stash.is_dir() && std::fs::create_dir_all(&public).is_ok() && std::fs::rename(&stash, &dir).is_err() {
+            // (another filesystem: the preview task builds it again)
+            let _ = std::fs::remove_dir_all(&stash);
+        }
+        let _ = std::fs::write(&pending, dir.to_string_lossy().as_bytes());
+        PreviewBundle { dir, stash, pending, made_public, ours: true }
+    }
+}
+
+impl Drop for PreviewBundle {
+    fn drop(&mut self) {
+        if !self.ours {
+            return;
+        }
+        if self.dir.symlink_metadata().is_ok() {
+            let _ = std::fs::write(self.dir.join(BUNDLE_MARKER), "");
+            let _ = std::fs::remove_dir_all(&self.stash);
+            if std::fs::rename(&self.dir, &self.stash).is_err() {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        if self.made_public || self.dir.parent().is_some_and(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())) {
+            if let Some(public) = self.dir.parent() {
+                let _ = std::fs::remove_dir(public);
+            }
+        }
+        let _ = std::fs::remove_file(&self.pending);
+    }
+}
+
 /// Whether bitx runs a task natively. `BITX_BUILD_RUNTIME_ONLY=1` runs every task's own code (the parity check
 /// compares the two).
 fn is_native(aspect: &str, name: &str) -> bool {
@@ -581,6 +1001,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     // components only in its manifests, so their .bitmap is written for the run (the same components bitx sees) and
     // removed after it - the workspace stays manifest-only
     let _bitmap = LegacyBitmap::write(ws)?;
+    let _preview_bundle = PreviewBundle::bring(&ws.root, root);
     let bit = bit_package(ws)?;
     let script = std::env::temp_dir().join(format!("bitx-build-pipeline-{}-{}.cjs", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::write(&script, HOST).context("writing the build pipeline host")?;
@@ -588,7 +1009,8 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     if !std::env::var("NODE_OPTIONS").is_ok_and(|o| o.contains("max-old-space-size")) {
         cmd.arg("--max-old-space-size=8192");
     }
-    let child = cmd.arg(&script).current_dir(&ws.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    cmd.arg(&script).current_dir(&ws.root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = crate::diag::proc::spawn(&mut cmd);
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -596,6 +1018,7 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
             return Err(anyhow!("starting {}: {e}", node.display()));
         }
     };
+    let tracked = crate::diag::proc::track(&cmd, child.id());
     // the tasks' own output (Bit's logger, test runners' console, bundlers) goes to the build's output log; the
     // terminal shows its status lines on the live line and the results after (`--log` / BITX_BUILD_OUTPUT=all: all of it)
     let echo = full_build_output();
@@ -607,8 +1030,14 @@ pub fn run(ws: &Workspace, capsules: &[Capsule], root: &Path, opts: &PipelineOpt
     });
     let mut cache = crate::task_cache::BuildCache::new(ws, &bit, &node, capsules);
     let result = drive(ws, &mut child, &bit, capsules, root, opts, &activity, &mut cache);
-    let _ = child.kill();
-    let _ = child.wait();
+    match child.try_wait() {
+        Ok(Some(status)) => tracked.finish(&status),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            tracked.stopped();
+        }
+    }
     // (a host stopped for idling may have left processes holding its stderr: not waited for)
     if let Some(t) = output.filter(|_| !result.as_ref().is_err_and(|e| e.is::<HostIdle>())) {
         let _ = t.join();
@@ -623,6 +1052,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("the build pipeline host has no stdin"))?;
     let stdout = read_lines(child.stdout.take().ok_or_else(|| anyhow!("the build pipeline host has no stdout"))?);
     let idle = idle_timeout();
+    let mut cpu = CpuLiveness::new(Some(child.id()), idle);
     let job = json!({
         "type": "run",
         "bitDir": bit,
@@ -648,7 +1078,7 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
     };
     send(&mut stdin, &job)?;
     loop {
-        let Some(line) = next_line(&stdout, activity, idle)? else {
+        let Some(line) = next_line(&stdout, activity, idle, &mut cpu)? else {
             return Err(anyhow!("the build pipeline host exited without a result (its output is above)"));
         };
         if line.trim().is_empty() {
@@ -685,7 +1115,8 @@ fn drive(ws: &Workspace, child: &mut std::process::Child, bit: &Path, capsules: 
 
 /// What the build host last did, and when: a line on its stdout (the protocol) or stderr (Bit's status lines, the
 /// tasks' output), or bitx's last answer to it. Bit's runtime can wait forever without a word - importing an env's
-/// objects bit.cloud can't serve (offline), retried - so a host silent for [`idle_timeout`] is stopped.
+/// objects bit.cloud can't serve (offline), retried - so a host silent, and using no CPU ([`CpuLiveness`]), for
+/// [`idle_timeout`] is stopped.
 struct HostActivity {
     at: std::time::Instant,
     /// Bit's last status line (its loader's text: "importing 1 components to load aspects …")
@@ -716,23 +1147,56 @@ impl HostActivity {
 
 type Watch = std::sync::Arc<std::sync::Mutex<HostActivity>>;
 
-/// How long the build host may print nothing before it's stopped: `BITX_BUILD_IDLE_TIMEOUT` - minutes, or with a
-/// unit (`90s`, `10m`); `0` waits forever - else 5 minutes.
+/// How long the build host may sit idle - nothing printed, no CPU used by it or the processes it started - before
+/// it's stopped: `BITX_BUILD_IDLE_TIMEOUT` - minutes, or with a unit (`90s`, `10m`); `0` waits forever - else 15
+/// minutes, or 30 where its CPU can't be read (Windows, no `ps`: busy can't be told from idle there).
 fn idle_timeout() -> Option<std::time::Duration> {
-    parse_idle_timeout(std::env::var("BITX_BUILD_IDLE_TIMEOUT").ok().as_deref())
+    parse_idle_timeout(std::env::var("BITX_BUILD_IDLE_TIMEOUT").ok().as_deref(), crate::env_aspects::cpu_liveness())
 }
 
-fn parse_idle_timeout(v: Option<&str>) -> Option<std::time::Duration> {
-    const DEFAULT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Some(DEFAULT) };
-    let (num, unit) = match v.strip_suffix('s') {
-        Some(n) => (n, 1.0),
-        None => (v.strip_suffix('m').unwrap_or(v), 60.0),
-    };
-    match num.trim().parse::<f64>() {
-        Ok(n) if n <= 0.0 => None,
-        Ok(n) if n.is_finite() => Some(std::time::Duration::from_secs_f64(n * unit)),
-        _ => Some(DEFAULT),
+fn parse_idle_timeout(v: Option<&str>, cpu_readable: bool) -> Option<std::time::Duration> {
+    let default = std::time::Duration::from_secs(if cpu_readable { 15 } else { 30 } * 60);
+    crate::env_aspects::parse_timeout(v, default)
+}
+
+/// The idle watchdog's CPU reading: the CPU time of the build host and every process it started (the workers and
+/// compilers, test runners and bundlers its tasks run), sampled every few seconds. Any CPU used since the last sample
+/// is progress: a build busy on a loaded machine can go many minutes without a word, while a host waiting on a remote
+/// it can't reach uses none.
+struct CpuLiveness {
+    pid: Option<u32>,
+    /// each process's CPU ms at the last sample
+    last: HashMap<u32, u64>,
+    checked: std::time::Instant,
+    every: std::time::Duration,
+}
+
+impl CpuLiveness {
+    fn new(pid: Option<u32>, idle: Option<std::time::Duration>) -> Self {
+        let every = idle.map_or(std::time::Duration::from_secs(5), |i| (i / 3).min(std::time::Duration::from_secs(5)));
+        let last = pid.and_then(crate::env_aspects::tree_cpu_ms).unwrap_or_default();
+        CpuLiveness { pid, last, checked: std::time::Instant::now(), every }
+    }
+
+    /// Whether the processes used CPU since the last sample, sampling them if one is due.
+    fn progressed(&mut self) -> bool {
+        if self.checked.elapsed() < self.every {
+            return false;
+        }
+        self.checked = std::time::Instant::now();
+        match self.pid.and_then(crate::env_aspects::tree_cpu_ms) {
+            Some(now) => self.saw(now),
+            None => false,
+        }
+    }
+
+    /// Whether the sample `now` (CPU ms by pid) shows [`crate::env_aspects::CPU_PROGRESS_MS`] used since the last one,
+    /// which it becomes. A process that's new since counts all its CPU; one that exited, none (its CPU doesn't go
+    /// backwards: a worker ending while another works is still progress).
+    fn saw(&mut self, now: HashMap<u32, u64>) -> bool {
+        let used: u64 = now.iter().map(|(pid, cpu)| cpu.saturating_sub(self.last.get(pid).copied().unwrap_or(0))).sum();
+        self.last = now;
+        used >= crate::env_aspects::CPU_PROGRESS_MS
     }
 }
 
@@ -758,8 +1222,9 @@ fn read_lines(out: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Rece
 }
 
 /// The host's next stdout line (None: it exited), waiting as long as it shows it's alive: a [`HostIdle`] error once
-/// it has printed nothing - on stdout or stderr - for `idle` since bitx last heard from it or answered it.
-fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: &Watch, idle: Option<std::time::Duration>) -> Result<Option<String>> {
+/// it has printed nothing - on stdout or stderr - and used no CPU ([`CpuLiveness`]) for `idle` since bitx last heard
+/// from it or answered it.
+fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: &Watch, idle: Option<std::time::Duration>, cpu: &mut CpuLiveness) -> Result<Option<String>> {
     use std::sync::mpsc::RecvTimeoutError;
     // bitx has just sent or handled something: the wait starts now
     activity.lock().unwrap().at = std::time::Instant::now();
@@ -767,12 +1232,15 @@ fn next_line(rx: &std::sync::mpsc::Receiver<std::io::Result<String>>, activity: 
         return Ok(rx.recv().ok().transpose()?);
     };
     loop {
+        if cpu.progressed() {
+            activity.lock().unwrap().at = std::time::Instant::now();
+        }
         let quiet = activity.lock().unwrap().at.elapsed();
         if quiet >= idle {
             let a = activity.lock().unwrap();
             return Err(HostIdle { after: idle, status: a.status.clone(), line: a.line.clone() }.into());
         }
-        match rx.recv_timeout(idle - quiet) {
+        match rx.recv_timeout((idle - quiet).min(cpu.every)) {
             Ok(line) => return Ok(Some(line?)),
             Err(RecvTimeoutError::Disconnected) => return Ok(None),
             Err(RecvTimeoutError::Timeout) => {}
@@ -792,7 +1260,7 @@ impl std::fmt::Display for HostIdle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let secs = self.after.as_secs();
         let after = if secs >= 60 && secs % 60 == 0 { format!("{} minute{}", secs / 60, if secs == 60 { "" } else { "s" }) } else { format!("{secs}s") };
-        write!(f, "the build pipeline host printed nothing for {after} and was stopped")?;
+        write!(f, "the build pipeline host printed nothing and used no CPU for {after}, and was stopped")?;
         if let Some(s) = &self.status {
             write!(f, "; Bit was last: {s}")?;
         }
@@ -906,6 +1374,103 @@ impl std::error::Error for PipelineThrew {}
 
 /// The tasks of a host message (a result, or an error's completed ones), as bitx reads them.
 fn read_tasks(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
+    let mut tasks = read_tasks_as_reported(msg, capsules);
+    reattribute_errors(&mut tasks, capsules);
+    bundle_errors_to_their_owner(&mut tasks, capsules);
+    tasks
+}
+
+/// The capsule a path is in: its component (the longest capsule dir it's under, as given or canonical).
+fn capsule_owner(capsules: &[Capsule]) -> impl Fn(&str) -> Option<ComponentId> + '_ {
+    let dirs: Vec<(String, &ComponentId)> = capsules
+        .iter()
+        .flat_map(|c| {
+            let raw = c.dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+            let canonical = c.dir.canonicalize().ok().map(|d| d.to_string_lossy().trim_end_matches(['/', '\\']).to_string());
+            std::iter::once((raw, &c.id)).chain(canonical.map(|d| (d, &c.id)))
+        })
+        .collect();
+    move |path: &str| {
+        let t = path.trim_start();
+        dirs.iter().filter(|(d, _)| !d.is_empty() && t.starts_with(d.as_str()) && t[d.len()..].starts_with(['/', '\\'])).max_by_key(|(d, _)| d.len()).map(|(_, id)| (*id).clone())
+    }
+}
+
+/// A bundler's module error (`Module build failed …`, `moduleIdentifier: <loaders>!<file>`) a bundling task files
+/// under every component of its bundle (an env's preview: one MDX error "found in 5 components") goes to the one
+/// component whose file it names - when that component has a row in the task. An error whose file no component of
+/// the task owns (a shared file, the env's own) stays under every component of the bundle, as reported.
+fn bundle_errors_to_their_owner(tasks: &mut [TaskRun], capsules: &[Capsule]) {
+    let owner_of = capsule_owner(capsules);
+    let owner = |error: &str| -> Option<ComponentId> {
+        if !error.contains("moduleIdentifier:") {
+            return None;
+        }
+        let owners: Vec<ComponentId> = crate::ci_format::parse_module_build_errors(error).iter().map(|f| f.file.as_deref().and_then(&owner_of)).collect::<Option<Vec<_>>>()?;
+        // (one owner for every module error the text has: else it's the bundle's)
+        let first = owners.first()?.clone();
+        owners.iter().all(|o| *o == first).then_some(first)
+    };
+    for t in tasks.iter_mut() {
+        let rows: Vec<ComponentId> = t.components.iter().map(|(id, _)| id.clone()).collect();
+        let mut owned: Vec<(ComponentId, String)> = Vec::new();
+        for (id, errors) in t.components.iter_mut() {
+            errors.retain(|e| match owner(e).filter(|o| rows.contains(o)) {
+                Some(o) if o != *id => {
+                    owned.push((o, e.clone()));
+                    false
+                }
+                _ => true,
+            });
+        }
+        for (o, e) in owned {
+            if let Some((_, errs)) = t.components.iter_mut().find(|(id, _)| *id == o) {
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+}
+
+/// An error on a file of another component's capsule, filed under a component the task ran on: an env's compiler
+/// type-checks its components' dependencies too, and an older one files a dependency's error under whichever of its
+/// own components it was compiling (a dependency's type error shown on a component that doesn't even import it).
+/// It moves to the owner only when the owner has a row in the same task (still printed under the failing task); it's
+/// dropped only when the owner's own env already reports that exact error in this run (printed once); else it stays
+/// where the compile reported it - the owner's env may not check types at all, and a failed task always shows its
+/// error.
+fn reattribute_errors(tasks: &mut [TaskRun], capsules: &[Capsule]) {
+    let owner = capsule_owner(capsules);
+    // what each task reports, as the host gave it: the "already reported by the owner's env" check reads these
+    let reported: Vec<Vec<(ComponentId, Vec<String>)>> = tasks.iter().map(|t| t.components.clone()).collect();
+    for (i, t) in tasks.iter_mut().enumerate() {
+        let rows: Vec<ComponentId> = t.components.iter().map(|(id, _)| id.clone()).collect();
+        let mut moves: Vec<(ComponentId, String)> = Vec::new();
+        for (id, errors) in t.components.iter_mut() {
+            let mut keep = Vec::new();
+            for e in errors.drain(..) {
+                match owner(&e).filter(|o| o != id) {
+                    // the owner's row in this task: printed there
+                    Some(o) if rows.contains(&o) => moves.push((o, e)),
+                    // the owner's own env reports it already: printed once, there
+                    Some(o) if reported.iter().enumerate().any(|(j, r)| j != i && r.iter().any(|(rid, errs)| *rid == o && errs.contains(&e))) => {}
+                    _ => keep.push(e),
+                }
+            }
+            *errors = keep;
+        }
+        for (o, e) in moves {
+            if let Some((_, errs)) = t.components.iter_mut().find(|(id, _)| *id == o) {
+                if !errs.contains(&e) {
+                    errs.push(e);
+                }
+            }
+        }
+    }
+}
+
+fn read_tasks_as_reported(msg: &Value, capsules: &[Capsule]) -> Vec<TaskRun> {
     let id_of = |s: &str| capsules.iter().find(|c| c.id.to_string() == s).map(|c| c.id.clone());
     msg["tasks"]
         .as_array()
@@ -986,9 +1551,158 @@ fn read_result(msg: &Value, capsules: &[Capsule]) -> PipelineRun {
 
 #[cfg(test)]
 mod tests {
+    /// A status the host repeats (the isolator's, once per env) is a phase once; a new text is a phase again.
+    #[test]
+    fn a_repeated_status_is_announced_once() {
+        let mut s = super::Statuses::default();
+        let ensuring = "ensuring 3 capsule(s) for all envs and aspects for ws at /tmp/capsules";
+        assert!(s.first(ensuring));
+        assert!(s.first("building 3 components"));
+        assert!(!s.first(ensuring));
+        assert!(!s.first("building 3 components"));
+        assert!(s.first("ensuring 4 capsule(s) for all envs and aspects for ws at /tmp/capsules"));
+    }
+
     use super::*;
     use std::process::Command;
     use std::time::Duration;
+
+    /// the preview bundle a build's preview task writes into the workspace (`public/bit-preview`) leaves it with the
+    /// build, kept beside the capsules root for the next build; a bundle the workspace had stays
+    #[test]
+    fn the_preview_bundle_a_build_writes_leaves_the_workspace() {
+        let base = std::env::temp_dir().join(format!("bitx-preview-bundle-{}", uuid::Uuid::new_v4().simple()));
+        let (ws, root) = (base.join("ws"), base.join("capsules").join("abc"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let bundle = ws.join("public/bit-preview");
+        {
+            let _guard = PreviewBundle::bring(&ws, &root);
+            // (the preview task's write)
+            std::fs::create_dir_all(&bundle).unwrap();
+            std::fs::write(bundle.join("preview.js"), "bundle").unwrap();
+        }
+        assert!(!ws.join("public").exists(), "the workspace is left as it was");
+        let stash = base.join("capsules").join("abc.preview-bundle");
+        assert_eq!(std::fs::read_to_string(stash.join("preview.js")).unwrap(), "bundle");
+        // the next build finds it where the preview task looks, and it leaves again
+        {
+            let _guard = PreviewBundle::bring(&ws, &root);
+            assert_eq!(std::fs::read_to_string(bundle.join("preview.js")).unwrap(), "bundle");
+        }
+        assert!(!ws.join("public").exists() && stash.join("preview.js").is_file());
+        // a workspace's own bundle (and its public dir) stays
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("own.js"), "own").unwrap();
+        drop(PreviewBundle::bring(&ws, &root));
+        assert!(bundle.join("own.js").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// a build killed while the bundle is in the workspace (its guard never dropped) leaves it there: the next build
+    /// knows it for its own - by the pending record when the killed build wrote it, by the marker when it was moved
+    /// back in - and moves it out again, never mistaking it for the workspace's
+    #[test]
+    fn a_preview_bundle_a_killed_build_left_is_moved_out_by_the_next() {
+        let base = std::env::temp_dir().join(format!("bitx-preview-bundle-kill-{}", uuid::Uuid::new_v4().simple()));
+        let (ws, root) = (base.join("ws"), base.join("capsules").join("abc"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let bundle = ws.join("public/bit-preview");
+        let stash = base.join("capsules").join("abc.preview-bundle");
+        // killed while the preview task's freshly written bundle was in (unmarked)
+        let guard = PreviewBundle::bring(&ws, &root);
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("preview.js"), "fresh").unwrap();
+        std::mem::forget(guard);
+        drop(PreviewBundle::bring(&ws, &root));
+        assert!(!ws.join("public").exists(), "the killed build's bundle left the workspace");
+        assert_eq!(std::fs::read_to_string(stash.join("preview.js")).unwrap(), "fresh");
+        // killed while a kept bundle was moved back in: its marker says it's the build's (no pending record either)
+        std::mem::forget(PreviewBundle::bring(&ws, &root));
+        assert!(bundle.join(BUNDLE_MARKER).is_file());
+        let _ = std::fs::remove_file(base.join("capsules").join("abc.preview-bundle.pending"));
+        drop(PreviewBundle::bring(&ws, &root));
+        assert!(!ws.join("public").exists() && stash.join("preview.js").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// a copy in `.bitx-deps` of a package no longer outside the build (built now, or gone) is removed
+    #[test]
+    fn copies_no_longer_outside_the_build_are_pruned() {
+        let deps = std::env::temp_dir().join(format!("bitx-deps-prune-{}", uuid::Uuid::new_v4().simple()));
+        for p in ["@s/kept", "@s/built", "@gone/x", "plain", "plain-gone"] {
+            std::fs::create_dir_all(deps.join(p)).unwrap();
+            std::fs::write(deps.join(p).join("package.json"), "{}").unwrap();
+        }
+        prune_deps(&deps, &["@s/kept", "plain"].into_iter().collect());
+        let mut left: Vec<String> = walkdir_names(&deps);
+        left.sort();
+        assert_eq!(left, ["@s", "@s/kept", "plain"]);
+        let _ = std::fs::remove_dir_all(&deps);
+    }
+
+    fn walkdir_names(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('@') {
+                out.extend(std::fs::read_dir(e.path()).unwrap().flatten().map(|s| format!("{n}/{}", s.file_name().to_string_lossy())));
+            }
+            out.push(n);
+        }
+        out
+    }
+
+    #[test]
+    fn a_dependencys_error_filed_under_another_component_goes_to_its_owner() {
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let cap = |s: &str, dir: &str| Capsule { id: id(s), dir: PathBuf::from(dir), package: String::new() };
+        let capsules = vec![cap("acme.shop/hooks/use-cart", "/caps/hooks.use-cart"), cap("acme.shop/utils/format-price", "/caps/utils.format-price"), cap("acme.shop/ui/tag", "/caps/ui.tag")];
+        let err = "/caps/utils.format-price/format-price.ts(13,9): error TS2322: Type 'string' is not assignable to type 'number'.".to_string();
+        let own = "/caps/hooks.use-cart/use-cart.ts(1,1): error TS1: own".to_string();
+        let task = |env: &str, components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.compilation/compiler".into(), name: "TypescriptCompile".into(), description: String::new(), env: Some(env.into()), start: 0, end: 0, components, skipped: None, native: false };
+        // the owner's env reports it too: dropped from the other env's component
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone()]), (id("acme.shop/ui/tag"), vec![])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![err.clone()])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert!(tasks[0].failed().next().is_none(), "{:?}", tasks[0].components);
+        assert_eq!(tasks[1].failed().count(), 1);
+        // the owner has a row in the same task: moved there; the component's own errors stay
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()]), (id("acme.shop/utils/format-price"), vec![])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![own.clone()]), (id("acme.shop/utils/format-price"), vec![err.clone()])]);
+        // reported nowhere else and no row of the owner's (its env checks no types): kept where the compile reported
+        // it - a failed task always shows its error
+        let mut tasks = vec![task("react", vec![(id("acme.shop/hooks/use-cart"), vec![err.clone(), own.clone()])]), task("node", vec![(id("acme.shop/utils/format-price"), vec![])])];
+        reattribute_errors(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/hooks/use-cart"), vec![err, own])]);
+        assert!(tasks[1].failed().next().is_none());
+    }
+
+    /// One MDX error in an env's preview bundle, which the task files under every component of the bundle: it's the
+    /// docs file's component's; an error on a file no component of the task owns stays under every one.
+    #[test]
+    fn a_bundle_error_goes_to_the_component_whose_file_it_names() {
+        let id = |s: &str| ComponentId::parse_scoped(s).0;
+        let cap = |s: &str, dir: &str| Capsule { id: id(s), dir: PathBuf::from(dir), package: String::new() };
+        let capsules = vec![cap("acme.shop/ui/card", "/caps/ui.card"), cap("acme.shop/ui/tag", "/caps/ui.tag"), cap("acme.shop/hooks/cart", "/caps/hooks.cart")];
+        let mdx = |file: &str| format!("message:   × Module build failed (from ./node_modules/.pnpm/@teambit+mdx.modules.mdx-pre-loader@0.0.1/node_modules/@teambit/mdx.modules.mdx-pre-loader/dist/index.js):\n  ╰─▶   × card.docs.mdx:21:2: Unexpected character `!`\nmoduleName: ../caps/ui.card/dist/card.docs.mdx\nmoduleIdentifier: /ws/node_modules/babel-loader/lib/index.js??ruleSet[1].rules[3].use[0]!{file}");
+        let err = mdx("/caps/ui.card/dist/card.docs.mdx");
+        let other = "Cannot find module 'x'".to_string();
+        let task = |components: Vec<(ComponentId, Vec<String>)>| TaskRun { aspect: "teambit.preview/preview".into(), name: "GeneratePreview".into(), description: String::new(), env: Some("react".into()), start: 0, end: 0, components, skipped: None, native: false };
+        let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![err.clone(), other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![err.clone()])])];
+        bundle_errors_to_their_owner(&mut tasks, &capsules);
+        assert_eq!(tasks[0].components, vec![(id("acme.shop/ui/tag"), vec![other.clone()]), (id("acme.shop/ui/card"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![])]);
+        // the owner isn't in this bundle (its row is another task's): left under the bundle's components
+        let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![err.clone()]), (id("acme.shop/hooks/cart"), vec![err.clone()])])];
+        bundle_errors_to_their_owner(&mut tasks, &capsules);
+        assert_eq!(tasks[0].failed().count(), 2);
+        // a file no component owns (the env's own template): under every component, as reported
+        let shared = mdx("/env/preview/template.mdx");
+        let mut tasks = vec![task(vec![(id("acme.shop/ui/tag"), vec![shared.clone()]), (id("acme.shop/ui/card"), vec![shared.clone()])])];
+        bundle_errors_to_their_owner(&mut tasks, &capsules);
+        assert_eq!(tasks[0].failed().count(), 2);
+    }
 
     /// The source of a top-level `function <name>` of the build host (up to its closing brace at column 0).
     fn host_function(name: &str) -> String {
@@ -999,7 +1713,7 @@ mod tests {
 
     /// The build host's diagnostic matching functions, for a script run by Node (`run_host_script`).
     fn diagnostic_functions() -> String {
-        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics"];
+        let names = ["withoutVerbatimPrefix", "comparablePath", "capsuleOf", "fileOfDiagnostic", "watchDiagnostics", "placeReportedDiagnostics", "attributeDiagnostics", "capsuleTsconfigs", "dropMissingReferences"];
         let mut out = String::from("const path = require('path');\nconst fs = require('fs');\nconst bare = (id) => id.toStringWithoutVersion();\nconst comp = (id) => ({ id: { toStringWithoutVersion: () => id } });\n");
         for n in names {
             out.push_str(&host_function(n));
@@ -1086,10 +1800,10 @@ console.log(JSON.stringify([
     }
 
     /// A diagnostic the compiler reported but put on no component's results (its file matched no capsule path, as on
-    /// Windows) still fails the task: on its capsule's component when that has results, a seeder without results gets
-    /// one, and one whose file is in no capsule goes to the task's first component, saying so. One in another env's
-    /// component's capsule, or in a package outside every capsule, stays out (as legacy); one already on a row isn't
-    /// added again.
+    /// Windows) still fails the task when its file is in the capsule of one of the task's components: on that
+    /// component when it has results, a seeder without results gets one; one naming no file goes to the task's first
+    /// component, saying so. One in another env's component's capsule, or in a file outside every capsule, is printed
+    /// and fails nothing, as typescript-compiler 5 does; one already on a row isn't added again.
     #[test]
     fn a_reported_diagnostic_the_compiler_dropped_is_never_lost() {
         let body = format!(
@@ -1103,21 +1817,32 @@ const extraOwn = d('c:/users/runneradmin/appdata/local/bitx/capsules/k/lib-extra
 const appOwn = d('C:/Users/runneradmin/AppData/Local/bitx/capsules/k/app/index.ts');
 const pkg = d('C:/Users/runneradmin/AppData/Local/bitx/capsules/k/node_modules/@ci/wrapper/index.d.ts');
 const outside = d('D:/a/elsewhere/index.ts');
+const general = {{ text: 'error TS6053: File not found.\r\n' }};
+const printed = [];
+const opts = {{ ...win, print: (t) => printed.push(t.startsWith('✖ ') && t.endsWith('.\n') ? fileOfDiagnostic(t.slice(2)) : t) }};
 const errs = (r) => r.componentsResults.map((row) => [bare(row.component.id), row.errors.length, row.errors.map((e) => e.startsWith('bitx:') ? 'unmatched' : 'own')]);
-const one = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [own, extraOwn, appOwn, pkg, outside], win);
-const two = placeReportedDiagnostics({{ componentsResults: [] }}, network, [outside], win);
-const three = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [own.text] }}] }}, network, [own, own], win);
-const four = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [], win);
-console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four)]));
+const one = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [own, extraOwn, appOwn, pkg, outside, general], opts);
+const two = placeReportedDiagnostics({{ componentsResults: [] }}, network, [outside], opts);
+const three = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [own.text] }}] }}, network, [own, own], opts);
+const four = placeReportedDiagnostics({{ componentsResults: [{{ component: lib.component, errors: [] }}] }}, network, [], opts);
+const five = placeReportedDiagnostics({{ componentsResults: [] }}, network, [general], opts);
+console.log(JSON.stringify([errs(one), errs(two), errs(three), errs(four), errs(five), printed]));
 "#
         );
         let Some(out) = run_host_script("placed", &body) else { return };
         let v: Value = serde_json::from_str(&out).unwrap();
         let expected = json!([
             [["s/lib", 2, ["own", "unmatched"]], ["s/lib-extra", 1, ["own"]]],
-            [["s/lib", 1, ["unmatched"]]],
+            [],
             [["s/lib", 1, ["own"]]],
-            [["s/lib", 0, []]]
+            [["s/lib", 0, []]],
+            [["s/lib", 1, ["unmatched"]]],
+            [
+                "C:/Users/runneradmin/AppData/Local/bitx/capsules/k/app/index.ts",
+                "C:/Users/runneradmin/AppData/Local/bitx/capsules/k/node_modules/@ci/wrapper/index.d.ts",
+                "D:/a/elsewhere/index.ts",
+                "D:/a/elsewhere/index.ts"
+            ]
         ]);
         assert_eq!(v, expected);
     }
@@ -1213,6 +1938,35 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         assert_eq!(out, "[[1],[0],[1]]");
     }
 
+    /// A capsule's project reference to a dependency capsule that has no tsconfig (its env's compiler isn't
+    /// TypeScript's: a no-op compiler copying sources for Node's type stripping) is dropped: TypeScript stops the
+    /// whole compile on it ("TS5083: Cannot read file"). References to a tsconfig that's there stay.
+    #[test]
+    fn a_reference_to_a_capsule_without_a_tsconfig_is_dropped() {
+        let root = std::env::temp_dir().join(format!("bitx-refs-{}", uuid::Uuid::new_v4().simple()));
+        for d in ["app", "ts-lib", "plain-lib", "esm-lib"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("ts-lib/tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("esm-lib/tsconfig.esm.json"), "{}").unwrap();
+        let refs = |r: &[&str]| r.iter().map(|p| serde_json::json!({ "path": root.join(p).to_string_lossy() })).collect::<Vec<_>>();
+        let config = serde_json::json!({ "compilerOptions": { "composite": true }, "references": refs(&["ts-lib", "plain-lib", "esm-lib/tsconfig.esm.json", "missing/tsconfig.json"]) });
+        std::fs::write(root.join("app/tsconfig.json"), config.to_string()).unwrap();
+        std::fs::write(root.join("ts-lib/tsconfig.build.json"), serde_json::json!({ "references": refs(&["ts-lib"]) }).to_string()).unwrap();
+        let body = format!(
+            "const root = {root:?};\n\
+             const changed = dropMissingReferences(['app', 'ts-lib', 'plain-lib'].map((d) => path.join(root, d)));\n\
+             const app = JSON.parse(fs.readFileSync(path.join(root, 'app/tsconfig.json'), 'utf8'));\n\
+             const rel = (f) => path.relative(root, f).split(path.sep).join('/');\n\
+             console.log(JSON.stringify([changed.map(rel), app.references.map((r) => rel(r.path)), app.compilerOptions]));\n",
+            root = root.to_string_lossy(),
+        );
+        let out = run_host_script("refs", &body);
+        let _ = std::fs::remove_dir_all(&root);
+        let Some(out) = out else { return };
+        assert_eq!(out, r#"[["app/tsconfig.json"],["ts-lib","esm-lib/tsconfig.esm.json"],{"composite":true}]"#);
+    }
+
     /// The end of a pipeline in which a task failed or threw says it failed (legacy's builder says "Succeeded"
     /// whatever its tasks did); the next pipeline starts clean.
     #[test]
@@ -1243,12 +1997,54 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
 
     #[test]
     fn idle_timeout_values() {
-        assert_eq!(parse_idle_timeout(None), Some(Duration::from_secs(300)));
-        assert_eq!(parse_idle_timeout(Some("10")), Some(Duration::from_secs(600)));
-        assert_eq!(parse_idle_timeout(Some("90s")), Some(Duration::from_secs(90)));
-        assert_eq!(parse_idle_timeout(Some("2m")), Some(Duration::from_secs(120)));
-        assert_eq!(parse_idle_timeout(Some("0")), None);
-        assert_eq!(parse_idle_timeout(Some("soon")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_idle_timeout(None, true), Some(Duration::from_secs(900)));
+        assert_eq!(parse_idle_timeout(None, false), Some(Duration::from_secs(1800)));
+        assert_eq!(parse_idle_timeout(Some("10"), true), Some(Duration::from_secs(600)));
+        assert_eq!(parse_idle_timeout(Some("90s"), true), Some(Duration::from_secs(90)));
+        assert_eq!(parse_idle_timeout(Some("2m"), true), Some(Duration::from_secs(120)));
+        assert_eq!(parse_idle_timeout(Some("0"), true), None);
+        assert_eq!(parse_idle_timeout(Some("soon"), true), Some(Duration::from_secs(900)));
+    }
+
+    /// CPU used by the host or any process it started is progress - new workers included, exited ones not counted
+    /// against it; a sliver of CPU (the runtime's timers) isn't.
+    #[test]
+    fn cpu_liveness_counts_the_whole_tree() {
+        let mut l = CpuLiveness { pid: None, last: HashMap::from([(1, 1000), (2, 500)]), checked: std::time::Instant::now(), every: Duration::from_secs(5) };
+        // nothing used
+        assert!(!l.saw(HashMap::from([(1, 1000), (2, 500)])));
+        // under the threshold
+        assert!(!l.saw(HashMap::from([(1, 1010), (2, 510)])));
+        // a child working while the host is still
+        assert!(l.saw(HashMap::from([(1, 1010), (2, 900)])));
+        // the child exits, a new worker starts and works
+        assert!(l.saw(HashMap::from([(1, 1010), (3, 200)])));
+        // the worker exits: nothing used since
+        assert!(!l.saw(HashMap::from([(1, 1010)])));
+        // no pid: never progress (a sample can't be taken)
+        assert!(!l.progressed());
+    }
+
+    /// A quiet host busy on the CPU (a long compile or test run printing nothing) isn't stopped, though it's silent
+    /// for well past the idle time; its result comes through.
+    #[test]
+    fn a_quiet_host_using_cpu_is_waited_for() {
+        if !crate::env_aspects::cpu_liveness() {
+            return;
+        }
+        // a busy child of the host: CPU on a process the host started, the host itself asleep
+        let mut child = Command::new("sh")
+            .args(["-c", "yes > /dev/null & p=$!; sleep 4; kill $p; echo done"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let activity = Watch::default();
+        let rx = read_lines(child.stdout.take().unwrap());
+        let idle = Some(Duration::from_millis(1500));
+        let mut cpu = CpuLiveness::new(Some(child.id()), idle);
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
+        let _ = child.wait();
     }
 
     /// A host that says what it's doing, then waits on something that never comes (Bit's runtime importing an env
@@ -1271,21 +2067,25 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
         });
         let rx = read_lines(child.stdout.take().unwrap());
         let start = std::time::Instant::now();
-        let e = next_line(&rx, &activity, Some(Duration::from_secs(1))).unwrap_err();
+        let mut cpu = CpuLiveness::new(Some(child.id()), Some(Duration::from_secs(1)));
+        let e = next_line(&rx, &activity, Some(Duration::from_secs(1)), &mut cpu).unwrap_err();
         let _ = child.kill();
         let _ = child.wait();
         assert!(start.elapsed() < Duration::from_secs(10), "stopped after the idle time, not the host's sleep");
         let idle = e.downcast_ref::<HostIdle>().expect("a HostIdle error");
         assert_eq!(idle.status.as_deref(), Some("importing 1 components to load aspects from the workspace"));
         let msg = e.to_string();
-        assert!(msg.contains("printed nothing for 1s") && msg.contains("importing 1 components") && msg.contains("bitx install"), "{msg}");
+        assert!(msg.contains("used no CPU for 1s") && msg.contains("importing 1 components") && msg.contains("bitx install"), "{msg}");
     }
 
     /// Output keeps the host alive (a long task printing as it goes); its lines and its exit come through.
     #[test]
     fn a_host_that_prints_is_waited_for() {
+        // (Windows: Git's sh can take over a second to start on a CI runner - a longer limit, and still printing for
+        // longer than it)
+        let (tries, idle) = if cfg!(windows) { (8, 3000) } else { (3, 1200) };
         let mut child = Command::new("sh")
-            .args(["-c", "for i in 1 2 3; do echo working >&2; sleep 0.5; done; echo done"])
+            .args(["-c", &format!("for i in $(seq {tries}); do echo working >&2; sleep 0.5; done; echo done")])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1299,9 +2099,10 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
             }
         });
         let rx = read_lines(child.stdout.take().unwrap());
-        let idle = Some(Duration::from_millis(1200));
-        assert_eq!(next_line(&rx, &activity, idle).unwrap().as_deref(), Some("done\n"));
-        assert_eq!(next_line(&rx, &activity, idle).unwrap(), None);
+        let idle = Some(Duration::from_millis(idle));
+        let mut cpu = CpuLiveness::new(None, idle);
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
+        assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap(), None);
         let _ = child.wait();
     }
 }

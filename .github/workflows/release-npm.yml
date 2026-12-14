@@ -74,6 +74,14 @@ jobs:
         run: scripts/release-npm.sh --build-only --targets ${{ matrix.platform }}
       - name: smoke test
         run: dist/bin/${{ matrix.platform }}/bitx* --version
+      # the build id is the commit: `version --build` prints <version>+<commit> (CI's cache of Bit's runtime keys on it)
+      - name: the binary carries the commit
+        run: |
+          set -euo pipefail
+          id=$(git rev-parse --short=12 HEAD)
+          out=$(dist/bin/${{ matrix.platform }}/bitx* version --build)
+          echo "$out"
+          case $out in *"+$id") ;; *) echo "version --build printed '$out', not <version>+$id" >&2; exit 1 ;; esac
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.platform }}
@@ -104,6 +112,7 @@ jobs:
           p=$RUNNER_TEMP/prefix
           npm i -g --prefix "$p" --foreground-scripts "dist/npm/cocycles-bitx-linux-x64-$v.tgz" "dist/npm/cocycles-bitx-$v.tgz"
           "$p/bin/bitx" --version
+          case $("$p/bin/bitx" version --build) in *"+$(git rev-parse --short=12 HEAD)") ;; *) echo "the packed binary has no build id of this commit" >&2; exit 1 ;; esac
           test ! -e "$p/bin/bit"   # bitx only: a `bit` command would shadow the classic Bit CLI
       - uses: actions/upload-artifact@v4
         with:

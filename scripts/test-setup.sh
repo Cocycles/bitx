@@ -95,5 +95,5 @@ echo
 sed -n 's/^export /  export /p' "$H/env.sh"
 echo
 echo "Then, from $ROOT:"
-echo "  cargo test --release -p bitx-e2e --test fork_legacy   # one test file"
+echo "  cargo test --release -p bitx-e2e --test e2e fork_legacy::   # one test file"
 echo "  ./scripts/e2e.sh fork templates                       # files whose names contain these"

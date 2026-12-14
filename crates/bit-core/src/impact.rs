@@ -63,6 +63,10 @@ pub struct Impact {
     /// per change, the other changes that use it (dependents inside the change set, which `total` leaves out)
     #[serde(skip_serializing_if = "BTreeMap::is_empty", rename = "withinChanges")]
     pub within: BTreeMap<String, Vec<String>>,
+    /// per change, those of `within` that don't depend on it themselves: the workspace component each reaches it
+    /// through (`web` uses `dough` through `menu`)
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", rename = "withinThrough")]
+    pub within_through: BTreeMap<String, BTreeMap<String, String>>,
     /// `--base`: the git revision the changes are measured from (seeds are the components whose files differ)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -95,6 +99,40 @@ pub fn within(dependents: &BTreeMap<ComponentId, BTreeSet<String>>, seeds: &BTre
         }
     }
     out
+}
+
+/// Of `within`'s users (per seed), those without a dependency of their own on the seed, in the workspace's dependency
+/// graph `deps` (component → its component dependencies): the dependency each reaches the seed through - the first hop
+/// of its shortest path. A user the graph has no path for (bit.cloud's alone) is left as it is.
+pub fn within_through(deps: &HashMap<String, Vec<String>>, within: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (seed, users) in within {
+        for u in users {
+            let own = deps.get(u).map(Vec::as_slice).unwrap_or_default();
+            if own.contains(seed) {
+                continue;
+            }
+            // breadth-first from the user's own dependencies, each remembering the one it started from
+            let mut seen: BTreeSet<&str> = BTreeSet::from([u.as_str()]);
+            let mut queue: std::collections::VecDeque<(&str, &str)> = own.iter().map(|d| (d.as_str(), d.as_str())).collect();
+            while let Some((n, first)) = queue.pop_front() {
+                if !seen.insert(n) {
+                    continue;
+                }
+                if deps.get(n).is_some_and(|d| d.contains(seed)) {
+                    out.entry(seed.clone()).or_default().insert(u.clone(), first.to_string());
+                    break;
+                }
+                queue.extend(deps.get(n).into_iter().flatten().map(|d| (d.as_str(), first)));
+            }
+        }
+    }
+    out
+}
+
+/// The workspace's component graph as `within_through` reads it: each component's component dependencies, by id
+pub fn component_deps(st: &crate::status::StatusReport) -> HashMap<String, Vec<String>> {
+    st.components.iter().map(|c| (c.id.to_string(), c.fs_component_deps.iter().chain(c.pending_import_deps.iter()).map(|d| d.to_string()).collect())).collect()
 }
 
 fn owner(scope: &str) -> &str {
@@ -152,7 +190,8 @@ pub fn seeds(ws: &Workspace, st: &crate::status::StatusReport, pattern: Option<&
     if let Some(p) = pattern {
         return Ok((crate::defender::select(ws, Some(p), false)?, st.lane.clone()));
     }
-    let mut out: BTreeSet<ComponentId> = st.components.iter().filter(|c| c.is_new || c.is_modified()).map(|c| c.id.clone()).collect();
+    // (a deletion too: its dependents lose it)
+    let mut out: BTreeSet<ComponentId> = st.components.iter().filter(|c| c.is_new || c.is_modified() || c.pending_delete).map(|c| c.id.clone()).collect();
     out.extend(st.staged.iter().map(|s| s.id.clone()));
     if let Some(l) = &st.lane {
         let repo = crate::repo::Repository::open(&ws.scope_path)?;
@@ -168,7 +207,8 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
     // reverse edges: dependency → its workspace dependents (the component dependencies status works with)
     let mut users: HashMap<ComponentId, Vec<ComponentId>> = HashMap::new();
     for c in &st.components {
-        for d in &c.fs_component_deps {
+        // (a component pending import has its files' dependencies aside: it isn't loaded, but its dependents count)
+        for d in c.fs_component_deps.iter().chain(c.pending_import_deps.iter()) {
             users.entry(d.clone()).or_default().push(c.id.clone());
         }
     }
@@ -190,8 +230,11 @@ pub fn workspace_dependents(st: &crate::status::StatusReport, seeds: &[Component
 
 pub(crate) fn symphony(query: &str, variables: Value) -> Result<Value> {
     let cfg = crate::remote::GlobalConfig::load();
+    if !crate::remote::cloud_url_allowed(&cfg.symphony_url()) {
+        anyhow::bail!("bit.cloud is off (BITX_BIT_CLOUD=off): its API isn't asked");
+    }
     let url = format!("{}/graphql", cfg.symphony_url());
-    let agent: ureq::Agent = crate::platform::http_config().build().into();
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("impact", |c| c);
     let mut req = agent.post(&url).header("content-type", "application/json");
     if let Some(t) = cfg.token() {
         req = crate::device::authorize(req, "POST", &url, &t);
@@ -336,8 +379,9 @@ pub fn impact_for(ws: &Workspace, st: &crate::status::StatusReport, seed_ids: &[
     }
     let (total, components, scopes, accounts, changes) = compute(&dependents, &lane_scope, &seed_strs);
     let within = within(&dependents, &seed_strs);
+    let within_through = within_through(&component_deps(st), &within);
     let public_only = !offline && crate::remote::GlobalConfig::load().token().is_none();
-    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None })
+    Ok(Impact { seeds: seed_strs.into_iter().collect(), lane_scope, total, components, scopes, accounts, changes, remote: !offline, remote_error, public_only, paths: BTreeMap::new(), within, within_through, base: None, api_changes: BTreeMap::new(), types: None, consumers: Vec::new(), base_commit: None })
 }
 
 /// The merge-base of HEAD with the default branch (`origin/HEAD`, else `origin/main`, `main`, `origin/master`,
@@ -515,6 +559,18 @@ pub fn api_changes_since(ws: &Workspace, base: &str, pattern: Option<&str>, type
     for id in &seed_ids {
         let Some(e) = bitmap.entries.iter().find(|e| e.id() == *id) else { continue };
         let (now_dir, before_dir) = (ws.root.join(e.root_dir()), tmp.join(e.root_dir()));
+        // deleted since base (its directory gone): its whole API is removed
+        if !now_dir.is_dir() {
+            if before_dir.is_dir() {
+                let before = crate::api::package_api_in(&id.to_string(), &before_dir, &crate::api::entry_file_at(&before_dir, e.main_file(), &read_package_json(&before_dir)), &before_packages);
+                let empty = crate::api::PackageApi { id: id.to_string(), ..Default::default() };
+                let changes = crate::api::package_diff(&before, &empty);
+                if !changes.is_empty() {
+                    api_changes.insert(id.to_string(), changes);
+                }
+            }
+            continue;
+        }
         let now = crate::api::package_api_in(&id.to_string(), &now_dir, &crate::api::entry_file_at(&now_dir, e.main_file(), &read_package_json(&now_dir)), &now_packages);
         if let Some(why) = crate::api::partial_reason(&now) {
             partial.insert(id.to_string(), why);
@@ -648,6 +704,18 @@ mod tests {
         assert_eq!((changes[1].component_id.as_str(), changes[1].count), ("acme.billing/price", 2));
         // the seed price uses the seed checkout: left out of the impact, kept as a dependent within the changes
         assert_eq!(within(&deps, &seeds), BTreeMap::from([("acme.billing/checkout".to_string(), vec!["acme.billing/price".to_string()])]));
+    }
+
+    /// web imports menu and money, menu imports dough: web uses money itself and dough only through menu
+    #[test]
+    fn a_change_reached_through_another_component_says_through_which() {
+        let deps: HashMap<String, Vec<String>> = [("web", vec!["menu", "money"]), ("menu", vec!["dough"]), ("oven", vec!["dough"]), ("billing", vec!["dough", "oven"])]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+            .collect();
+        let within: BTreeMap<String, Vec<String>> = BTreeMap::from([("dough".to_string(), vec!["billing".to_string(), "oven".to_string(), "web".to_string()]), ("money".to_string(), vec!["web".to_string()]), ("oven".to_string(), vec!["billing".to_string(), "x".to_string()])]);
+        let through = within_through(&deps, &within);
+        assert_eq!(through, BTreeMap::from([("dough".to_string(), BTreeMap::from([("web".to_string(), "menu".to_string())]))]));
     }
 }
 

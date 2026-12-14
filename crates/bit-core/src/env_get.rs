@@ -39,7 +39,7 @@ pub fn env_get(ws: &Workspace, pattern: &str, services: Option<&str>, color: boo
     cmd.arg(&script).arg(bit_nm.join(crate::install::BIT_RUNTIME)).arg(&ws.root).arg(entry.id().to_string()).arg(services.unwrap_or_default());
     cmd.env("FORCE_COLOR", if color { "1" } else { "0" });
     crate::progress::phase(format!("loading Bit's runtime to ask {}'s env services", entry.id()), 0);
-    let out = cmd.output().with_context(|| format!("starting {}", node.display()));
+    let out = crate::diag::proc::output(&mut cmd).with_context(|| format!("starting {}", node.display()));
     let _ = std::fs::remove_file(&script);
     let out = out?;
     if !out.status.success() {

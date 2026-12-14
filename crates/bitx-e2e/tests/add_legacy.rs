@@ -9,7 +9,7 @@
 //!   console wording (the root's head moved) is asserted; the "is the workspace-root component" message is not.
 //! - `cloning … › should report the root version and the number of components`: only legacy's console wording.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

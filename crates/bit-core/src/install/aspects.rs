@@ -62,11 +62,16 @@ pub(crate) struct Detector<'a> {
     /// a package not in the store yet is fetched into it (an install's planning: its kind decided now, not by
     /// planning everything again once the install fetched it)
     fetch: Option<Fetch<'a>>,
+    /// packages whose fetch failed: not fetched again by this detector (planning reads kinds more than once - a
+    /// registry failing slowly cost every one of them its timeouts each time)
+    failed: Mutex<HashSet<String>>,
+    /// (fetches tried, of which failed)
+    fetches: Mutex<(usize, usize)>,
 }
 
 impl<'a> Detector<'a> {
     pub(crate) fn new() -> Self {
-        Detector { store: Store::open().ok(), kinds: Mutex::new(HashMap::new()), app_types: Mutex::new(BTreeSet::new()), fetch: None }
+        Detector { store: Store::open().ok(), kinds: Mutex::new(HashMap::new()), app_types: Mutex::new(BTreeSet::new()), fetch: None, failed: Mutex::new(HashSet::new()), fetches: Mutex::new((0, 0)) }
     }
 
     /// A detector that fetches a package missing from the store to read its kind.
@@ -80,7 +85,21 @@ impl<'a> Detector<'a> {
             return *k;
         }
         let fetched = |st: &Store, i: &str| {
-            st.has(i) || self.fetch.as_ref().zip(parse_node_id(base)).is_some_and(|(f, (name, version))| f(&name, &version, i) && st.has(i))
+            if st.has(i) {
+                return true;
+            }
+            if self.failed.lock().unwrap().contains(base) {
+                return false;
+            }
+            let Some((f, (name, version))) = self.fetch.as_ref().zip(parse_node_id(base)) else { return false };
+            let ok = f(&name, &version, i) && st.has(i);
+            let mut n = self.fetches.lock().unwrap();
+            n.0 += 1;
+            if !ok {
+                n.1 += 1;
+                self.failed.lock().unwrap().insert(base.to_string());
+            }
+            ok
         };
         let dir = self.store.as_ref().zip(integrity).filter(|(st, i)| fetched(st, i)).and_then(|(st, i)| st.path_for(i).ok());
         let (kind, types) = match dir {
@@ -92,6 +111,11 @@ impl<'a> Detector<'a> {
             self.kinds.lock().unwrap().insert(base.to_string(), kind);
         }
         kind
+    }
+
+    /// (packages fetched to read their kind, of which failed)
+    pub(crate) fn fetch_stats(&self) -> (usize, usize) {
+        *self.fetches.lock().unwrap()
     }
 
     pub(crate) fn app_types(&self) -> BTreeSet<String> {

@@ -21,7 +21,7 @@
 //!   (the bare-scope release dropping the component peers from the dependency-resolver data) lives in that path, so
 //!   its 3 cases are ignored.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

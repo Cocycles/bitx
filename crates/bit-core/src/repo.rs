@@ -395,7 +395,12 @@ impl Repository {
         #[cfg(not(unix))]
         let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(".bitx-journal.lock")).ok()?;
         if wait {
-            f.lock().ok()?;
+            // (a wait logged; on Unix the lock is the directory, which names no holder)
+            #[cfg(unix)]
+            let path = self.path.clone();
+            #[cfg(not(unix))]
+            let path = self.path.join(".bitx-journal.lock");
+            crate::diag::lock::flock(&f, &path, "the scope's journal lock", None, || {}).ok()?;
         } else {
             f.try_lock().ok()?;
         }

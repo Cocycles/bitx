@@ -10,7 +10,7 @@
 //!   `data[0].missingPackages[0]` as legacy does.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

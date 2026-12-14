@@ -38,16 +38,33 @@ async function main() {
   // `bitx test --json`: legacy's Tests, as Bit's MochaTester builds them (a TestResult per test: its titlePath, title,
   // state, duration and error; per file its counts and the run's duration)
   const legacy = [];
+  // per spec file, what bitx reports a failure with (BITX_TEST_RESULTS: its CI annotations, the pull request's comment,
+  // `--junit`): each test's status, duration and error (its stack: the message, then the frames)
+  const files = [];
+  const started = new Date().toISOString();
+  // (from the error itself, not legacy's JSON copy of it: an Error's message and stack aren't own enumerable props, so
+  // the copy of `throw new Error('boom')` or a node:assert failure has neither)
+  const errorText = (e) => {
+    if (!e || typeof e !== 'object') return String(e);
+    const head = `${e.name || 'Error'}: ${e.message}`;
+    const stack = typeof e.stack === 'string' ? e.stack : '';
+    return stack ? (stack.includes(String(e.message)) ? stack : `${head}\n${stack}`) : head;
+  };
+  // each recorded test's raw error (Mocha's test.err), for its failure text
+  const rawErrors = new Map();
   const plain = (e) => (e && typeof e === 'object' ? JSON.parse(JSON.stringify(e)) : e);
   for (const { id, specs, componentDir } of components) {
     process.stdout.write(`\n ${id}\n`);
     const mocha = new Mocha({ reporter: 'spec', ...options });
     specs.forEach((f) => mocha.addFile(f));
-    const byFile = new Map(specs.map((f) => [f, []]));
+    // (by the resolved path: Mocha names a test's file path.resolve()d - backslashes on Windows, where bitx passes C:/…)
+    const fileKey = (f) => (f ? path.resolve(f) : f);
+    const byFile = new Map(specs.map((f) => [fileKey(f), []]));
     const record = (test) => {
-      if (!test.state || !byFile.has(test.file)) return;
+      if (!test.state || !byFile.has(fileKey(test.file))) return;
       const r = { ancestor: test.titlePath(), name: test.title, status: test.state, duration: test.duration, error: undefined, failureErrOrStr: plain(test.err) };
-      byFile.get(test.file).push(r);
+      if (test.err) rawErrors.set(r, test.err);
+      byFile.get(fileKey(test.file)).push(r);
     };
     try {
       const { failures, duration } = await new Promise((resolve) => {
@@ -58,17 +75,30 @@ async function main() {
       });
       failed += failures;
       const testFiles = specs.map((f) => {
-        const results = byFile.get(f) || [];
+        const results = byFile.get(fileKey(f)) || [];
         const count = (s) => results.filter((r) => r.status === s).length;
         return { file: path.relative(componentDir || path.dirname(f), f), tests: results, pass: count('passed'), failed: count('failed'), pending: count('pending'), duration };
       });
       const errors = testFiles.flatMap((f) => f.error || f.tests.map((t) => t.failureErrOrStr)).filter(Boolean);
       legacy.push({ componentId: id, results: { testFiles }, errors });
+      for (const f of specs) {
+        const tests = (byFile.get(fileKey(f)) || []).map((r) => ({ name: r.name, status: r.status, duration: r.duration || 0, failure: r.status === 'failed' ? errorText(rawErrors.get(r) || r.failureErrOrStr || 'failed') : undefined }));
+        files.push({ path: f, start: started, tests });
+      }
     } catch (err) {
       // a spec that doesn't load (syntax, a missing module) fails its component, like legacy
       process.stderr.write(`Mocha found an error while working on component "${id}". ${(err && err.stack) || err}\n`);
       failed += 1;
       legacy.push({ componentId: id, results: { testFiles: [] }, errors: [plain(err)] });
+      for (const f of specs) files.push({ path: f, start: started, error: errorText(err), tests: [] });
+    }
+  }
+  // (the results are a report: writing them never changes the run's outcome)
+  if (process.env.BITX_TEST_RESULTS) {
+    try {
+      require('fs').writeFileSync(process.env.BITX_TEST_RESULTS, JSON.stringify(files));
+    } catch (e) {
+      process.stderr.write(`bitx test: couldn't write the test results: ${(e && e.message) || e}\n`);
     }
   }
   if (process.env.BITX_TEST_LEGACY_JSON) require('fs').writeFileSync(process.env.BITX_TEST_LEGACY_JSON, JSON.stringify({ components: legacy }));

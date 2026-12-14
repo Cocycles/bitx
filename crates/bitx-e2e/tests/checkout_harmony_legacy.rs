@@ -28,7 +28,7 @@
 //! - `ejectConf` (`bit eject-conf`) is not a bitx command: that case is ignored.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

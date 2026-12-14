@@ -6,7 +6,7 @@
 //! - `workspaceJsonc.addKeyValToWorkspace('ignoredFiles', [...])`: the key under `teambit.workspace/workspace`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

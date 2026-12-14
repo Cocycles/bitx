@@ -4,7 +4,7 @@
 //! libraries, so the views have kinds to group by. And the graph of a remote scope (`org.scope`) and of an org, read
 //! from local scope directories standing in for bit.cloud's scopes, the org's scopes from a stand-in API.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::{json, Value};

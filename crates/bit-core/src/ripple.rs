@@ -130,12 +130,82 @@ const SIMULATE_LANE: &str = r#"
     }
   "#;
 
+/// How many times a Ripple CI read is tried when it fails in transit (`Client::gql`).
+const READ_TRIES: u32 = 5;
+
+/// How long a read's retries may take in all, from its first try: past it, the last failure stands.
+const READ_RETRY_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long one Ripple CI read may take, answer included (the client's own timeout, two minutes, is for mutations):
+/// a hung server costs this much, not more.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One read's timeout: `READ_TIMEOUT`, or the time left to the caller's deadline when that's sooner (a second at
+/// least: a read past it still gets its answer or fails quickly).
+fn read_timeout(deadline: Option<Instant>) -> Duration {
+    let left = deadline.map_or(READ_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
+    left.min(READ_TIMEOUT).max(Duration::from_secs(1))
+}
+
+/// The first wait before a failed read is tried again (doubled after each): 1s, else `BITX_RIPPLE_RETRY_MS` (tests).
+fn read_retry_wait() -> Duration {
+    Duration::from_millis(std::env::var("BITX_RIPPLE_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
+}
+
+/// A request to bit.cloud's API that got no answer (`graphql`): its message, and whether asking again may get one.
+#[derive(Debug)]
+struct RequestFailed {
+    msg: String,
+    retry: bool,
+}
+impl std::fmt::Display for RequestFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+impl std::error::Error for RequestFailed {}
+
+/// Whether a request that got no answer may get one asked again: a connection broken on the way (reset, closed
+/// early, a garbled response). Not a timeout - the client's is two minutes, asked again it would only multiply - nor
+/// a connection refused outright (no DNS, no route, refused, not permitted: as for a scope lookup, a second later it's
+/// refused the same way, and an offline command must fail at once).
+fn retryable_transport(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::*;
+    match e {
+        ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => false,
+        ureq::Error::Io(io) => !matches!(io.kind(), TimedOut | ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable | NetworkDown | PermissionDenied),
+        _ => true,
+    }
+}
+
+/// Whether a failed Ripple CI read (`graphql`'s error) may answer when asked again: a connection broken on the way
+/// (`retryable_transport`), a 5xx or 408/429, an answer that isn't JSON. Not an answer from the API (its errors, a
+/// 4xx: access denied, not found), which says the same when asked again.
+fn transient_read_error(e: &anyhow::Error) -> bool {
+    if let Some(f) = e.downcast_ref::<RequestFailed>() {
+        return f.retry;
+    }
+    let l = format!("{e:#}").to_ascii_lowercase();
+    if l.contains("returned invalid json") {
+        return true;
+    }
+    match l.find("returned http ") {
+        Some(i) => {
+            let status: u16 = l[i + "returned http ".len()..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+            status >= 500 || status == 408 || status == 429
+        }
+        None => false,
+    }
+}
+
 /// How many times a simulation's persisted job is looked up, and the first backoff (doubled each time)
 const JOB_LOOKUP_ATTEMPTS: u32 = 3;
 const JOB_LOOKUP_DELAY_MS: u64 = 200;
 /// A build log stream ends after this long without data (SSE connections may stay open), or at the hard cap
 const LOG_IDLE: Duration = Duration::from_secs(3);
 const LOG_HARD_CAP: Duration = Duration::from_secs(30);
+/// The least a log is given past the caller's deadline (a job read at its very end still gets its errors).
+const LOG_MIN: Duration = Duration::from_secs(5);
 
 /// The phases `retry` accepts, and `stop`'s
 pub const RETRYABLE: PhaseCheck = PhaseCheck { allowed: &["FAILURE", "FAILED"], verb: "retry" };
@@ -438,6 +508,12 @@ impl FailedContainer {
             .collect()
     }
 
+    /// The error section's lines per failed task: [`error_lines`](Self::error_lines) split at the build pipeline's
+    /// `Failed task N: "<task>"` headers (see [`split_by_task`]). Empty without a log.
+    pub fn task_errors(&self) -> Vec<TaskErrors> {
+        split_by_task(&self.error_lines(false))
+    }
+
     /// Why the container failed when its build log has no error in it (`None`: the log has one, or there's
     /// no log): the build succeeded and was signed but the container still failed, or the log just stops mid-step
     /// (the container was stopped - out of memory, a timeout). The last step logged goes with it.
@@ -460,6 +536,67 @@ pub struct UncapturedFailure {
     pub last_step: String,
 }
 
+impl UncapturedFailure {
+    /// The failure said plainly, instead of a log tail that reads like a passing build.
+    pub fn reason(&self) -> &'static str {
+        if self.signed_succeeded {
+            "The build succeeded and was signed, but Ripple CI marked the container failed afterwards; the cause isn't in the build log."
+        } else {
+            "No error in the build log: it stops mid-step, so the container was likely stopped (out of memory, a timeout); the cause wasn't captured."
+        }
+    }
+}
+
+/// One failed task's lines of a build log's error section (`task`: None when the log names no task).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskErrors {
+    pub task: Option<String>,
+    pub lines: Vec<String>,
+}
+
+/// Error lines grouped by the build pipeline's `Failed task N: "<task>"` headers (legacy's build error, as
+/// `local_build` writes it too). When there are tasks, whatever comes before the first one goes - the preamble
+/// (`The following errors were found ...`), and the progress an earlier error-looking line pulled into the error
+/// section - and so does the closing `Found N errors in M components`: noise never pushes the tasks' errors past a
+/// report's caps. Lines without any header are one group without a task.
+pub fn split_by_task(lines: &[String]) -> Vec<TaskErrors> {
+    let mut out: Vec<TaskErrors> = Vec::new();
+    for l in lines {
+        match failed_task_header(l) {
+            Some(task) => out.push(TaskErrors { task: Some(task), lines: Vec::new() }),
+            None => match out.last_mut() {
+                Some(g) => g.lines.push(l.clone()),
+                None => out.push(TaskErrors { task: None, lines: vec![l.clone()] }),
+            },
+        }
+    }
+    if out.iter().any(|g| g.task.is_some()) {
+        if out.first().is_some_and(|g| g.task.is_none()) {
+            out.remove(0);
+        }
+        for g in out.iter_mut().filter(|g| g.task.is_some()) {
+            g.lines.retain(|l| !is_found_errors_line(l));
+        }
+    }
+    out
+}
+
+/// `Failed task 1: "compiler:TypescriptCompile" of env "..."` -> `compiler:TypescriptCompile`
+fn failed_task_header(line: &str) -> Option<String> {
+    let (n, rest) = line.trim().strip_prefix("Failed task ")?.split_once(':')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let name = rest.trim().strip_prefix('"')?.split('"').next()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `Found 2 errors in 1 components`
+fn is_found_errors_line(line: &str) -> bool {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    w.len() == 6 && w[0] == "Found" && w[1].parse::<u64>().is_ok() && w[2].starts_with("error") && w[3] == "in" && w[4].parse::<u64>().is_ok() && w[5].starts_with("component")
+}
+
 /// A job's build outcome per component: the failed containers with their logs, the components not built yet
 /// (blocked), and how many succeeded
 #[derive(Debug, Clone)]
@@ -479,10 +616,12 @@ impl JobBuildReport {
 
 /// The client: bit.cloud's API URL, the user's token, an HTTP agent
 pub struct Client {
-    agent: ureq::Agent,
+    agent: crate::platform::HttpAgent,
     api: String,
     token: Option<String>,
     cloud_domain: String,
+    /// when the caller stops waiting (`ci --wait-timeout`): a read isn't asked again past it
+    deadline: Option<Instant>,
 }
 
 impl Client {
@@ -490,20 +629,49 @@ impl Client {
     pub fn new() -> Result<Self> {
         let cfg = crate::remote::GlobalConfig::load();
         let api = cfg.symphony_url().trim_end_matches('/').to_string();
-        if std::env::var("BITX_BIT_CLOUD").is_ok_and(|v| v == "off") && !is_loopback(&api) {
+        if crate::remote::bit_cloud_off() && !is_loopback(&api) {
             bail!("bit.cloud is off (BITX_BIT_CLOUD=off): not sending Ripple CI requests to {api}");
         }
-        let agent = crate::platform::http_config().timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false).build().into();
-        Ok(Self { agent, api, token: cfg.token(), cloud_domain: cfg.cloud_domain() })
+        let agent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(Duration::from_secs(120))).http_status_as_error(false));
+        Ok(Self { agent, api, token: cfg.token(), cloud_domain: cfg.cloud_domain(), deadline: None })
+    }
+
+    /// Reads aren't asked again past `at` (a caller waiting until then, as `ci --wait-timeout`).
+    pub fn with_deadline(mut self, at: Instant) -> Self {
+        self.deadline = Some(at);
+        self
     }
 
     fn ensure_authenticated(&self) -> Result<&str> {
         self.token.as_deref().ok_or_else(|| anyhow!("You are not logged in. Please run \"{BIT} login\" first."))
     }
 
-    /// A Ripple CI GraphQL request: its `data` (null when absent), or the API's errors
+    /// A Ripple CI GraphQL request: its `data` (null when absent), or the API's errors. A read (a `query`, not a
+    /// `mutation`) whose connection broke on the way, or that got a 5xx or a garbled answer, is asked again, waiting
+    /// 1s, 2s, 4s, 8s (`READ_TRIES` in all): a CI job waiting for a build mustn't lose track of it over one dropped
+    /// connection. Bounded: no retry past `READ_RETRY_BUDGET` from the first try, nor past the caller's deadline. An
+    /// answer (an error, a denial), a timeout and a refused connection aren't asked again.
     fn gql(&self, query: &str, variables: Value) -> Result<Value> {
-        self.graphql("Ripple CI", query, variables)
+        if !query.trim_start().starts_with("query") {
+            // (a mutation keeps the client's timeout, cut at the caller's deadline)
+            let timeout = self.deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)));
+            return self.graphql_within("Ripple CI", query, variables, timeout);
+        }
+        let started = Instant::now();
+        let mut wait = read_retry_wait();
+        let mut tried = 1;
+        loop {
+            let in_time = |wait: Duration| started.elapsed() + wait <= READ_RETRY_BUDGET && self.deadline.is_none_or(|d| Instant::now() + wait < d);
+            match self.graphql_within("Ripple CI", query, variables.clone(), Some(read_timeout(self.deadline))) {
+                Err(e) if tried < READ_TRIES && transient_read_error(&e) && in_time(wait) => {
+                    crate::progress::log(&format!("ripple: a read failed (try {tried}/{READ_TRIES}), asking again in {}ms: {e:#}", wait.as_millis()));
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                    tried += 1;
+                }
+                r => return r,
+            }
+        }
     }
 
     /// Whether there's a token to send (`bitx login`, BIT_CLOUD_TOKEN, BIT_CONFIG_USER_TOKEN).
@@ -519,13 +687,22 @@ impl Client {
     /// A GraphQL request to bit.cloud's API: its `data` (null when absent), or the API's errors - worded as `label`'s
     /// (Ripple CI, change requests).
     pub(crate) fn graphql(&self, label: &str, query: &str, variables: Value) -> Result<Value> {
+        self.graphql_within(label, query, variables, None)
+    }
+
+    /// `graphql`, the whole request (connecting, sending, the answer) cut off after `timeout` when given, instead of
+    /// the client's own timeout.
+    fn graphql_within(&self, label: &str, query: &str, variables: Value, timeout: Option<Duration>) -> Result<Value> {
         let token = self.ensure_authenticated()?;
         let body = json!({ "query": query, "variables": variables });
         let url = format!("{}/graphql", self.api);
-        let req = self.agent.post(&url).header("Content-Type", "application/json");
+        let mut req = self.agent.post(&url).header("Content-Type", "application/json");
+        if let Some(t) = timeout {
+            req = req.config().timeout_global(Some(t)).build();
+        }
         let mut resp = crate::device::authorize(req, "POST", &url, &token)
             .send(serde_json::to_string(&body)?)
-            .map_err(|e| anyhow!("{label} API request failed: {e}"))?;
+            .map_err(|e| anyhow::Error::new(RequestFailed { retry: retryable_transport(&e), msg: format!("{label} API request failed: {e}") }))?;
         let status = resp.status().as_u16();
         let text = resp.body_mut().with_config().limit(u64::MAX).read_to_string().unwrap_or_default();
         if !(200..300).contains(&status) {
@@ -551,6 +728,25 @@ impl Client {
     /// The job of a slug (export reports slugs - `metadata.jobs` - not the ids `get_job` takes)
     pub fn get_job_by_slug(&self, slug: &str) -> Result<Option<RippleJob>> {
         Ok(RippleJob::from_value(&self.gql(GET_JOB_BY_SLUG, json!({ "slug": slug }))?["getJob"]))
+    }
+
+    /// The job a user named: a job id, a job slug (`<owner>-<scope>-<name>-<hash>`, what bit.cloud's pages and export
+    /// show), or a bit.cloud Ripple CI URL (`…/ripple-ci/job/<slug>`). An id goes to getJob(jobId), a URL's slug to
+    /// getJob(slug); anything else is asked as an id first, then - not a valid id there, or no such job - as a slug.
+    pub fn job_by_ref(&self, arg: &str) -> Result<Option<RippleJob>> {
+        match parse_job_ref(arg) {
+            JobRef::Id(id) => self.get_job(&id),
+            JobRef::Slug(slug) => match self.get_job_by_slug(&slug)? {
+                Some(j) => Ok(Some(j)),
+                None => self.get_job(&slug).or(Ok(None)),
+            },
+            JobRef::Either(x) => match self.get_job(&x) {
+                Ok(Some(j)) => Ok(Some(j)),
+                Ok(None) => self.get_job_by_slug(&x),
+                Err(e) if invalid_id_error(&e) => self.get_job_by_slug(&x),
+                Err(e) => Err(e),
+            },
+        }
     }
 
     /// The latest job of a lane (`scope/name`), optionally in a phase
@@ -582,11 +778,13 @@ impl Client {
     }
 
     /// A container's build log (its SSE stream's `message`s), ending after a quiet `LOG_IDLE` or at
-    /// `LOG_HARD_CAP`. Any failure is an empty log, as legacy has it.
+    /// `LOG_HARD_CAP` - sooner at the caller's deadline, though never under `LOG_MIN`. Any failure is an empty log,
+    /// as legacy has it.
     pub fn container_log(&self, job_id: &str, container: &str) -> Vec<String> {
         let Ok(token) = self.ensure_authenticated() else { return vec![] };
+        let cap = self.deadline.map_or(LOG_HARD_CAP, |d| d.saturating_duration_since(Instant::now()).clamp(LOG_MIN, LOG_HARD_CAP));
         let url = format!("{}/ripple-ci/api/job/log/{job_id}/{container}", self.api);
-        let agent: ureq::Agent = crate::platform::http_config().timeout_global(Some(LOG_HARD_CAP)).http_status_as_error(false).build().into();
+        let agent: crate::platform::HttpAgent = crate::platform::http_agent("ripple", |c| c.timeout_global(Some(cap)).http_status_as_error(false));
         let Ok(resp) = crate::device::authorize(agent.get(&url).header("Accept", "text/event-stream"), "GET", &url, &token).call() else { return vec![] };
         if !resp.status().is_success() {
             return vec![];
@@ -602,7 +800,7 @@ impl Client {
                 }
             }
         });
-        let deadline = Instant::now() + LOG_HARD_CAP;
+        let deadline = Instant::now() + cap;
         let mut messages = Vec::new();
         loop {
             let wait = LOG_IDLE.min(deadline.saturating_duration_since(Instant::now()));
@@ -689,8 +887,15 @@ impl Client {
     /// are main) - it's this user's - else the latest job of the lane (`lane`, else the current one). With
     /// `check`, a job found that way must be in one of its phases.
     pub fn resolve_job_id(&self, ctx: &WorkspaceContext, job_id: Option<&str>, lane: Option<&str>, check: Option<PhaseCheck>) -> Result<Resolution> {
-        if let Some(id) = job_id {
-            return Ok(Ok(ResolvedJob { id: id.to_string(), source: JobSource::Arg, last_export: None, job: None }));
+        if let Some(arg) = job_id {
+            // (a job id as given; a slug or a URL by its job's id - retry and stop take only ids)
+            if let JobRef::Id(id) = parse_job_ref(arg) {
+                return Ok(Ok(ResolvedJob { id, source: JobSource::Arg, last_export: None, job: None }));
+            }
+            return Ok(Ok(match self.job_by_ref(arg)? {
+                Some(job) if job.id.as_deref().is_some_and(|i| !i.is_empty()) => ResolvedJob { id: job.id().to_string(), source: JobSource::Arg, last_export: None, job: Some(job) },
+                _ => ResolvedJob { id: job_ref_text(arg), source: JobSource::Arg, last_export: None, job: None },
+            }));
         }
         let lane_id = lane.map(String::from).or_else(|| ctx.current_lane.clone());
         let last_export = ctx.last_export();
@@ -733,8 +938,8 @@ impl Client {
     /// The full job `ripple errors` reports on (legacy's own lookup there: the lane's latest job is re-fetched
     /// in full; a missing lane job has no message, the caller words it)
     pub fn errors_job(&self, ctx: &WorkspaceContext, job_id: Option<&str>, lane: Option<&str>) -> Result<JobLookup> {
-        if let Some(id) = job_id {
-            return Ok(JobLookup { job: self.get_job(id)?, source: Some(JobSource::Arg), ..Default::default() });
+        if let Some(arg) = job_id {
+            return Ok(JobLookup { job: self.job_by_ref(arg)?, source: Some(JobSource::Arg), ..Default::default() });
         }
         let lane_id = lane.map(String::from).or_else(|| ctx.current_lane.clone());
         if let Some(last) = ctx.last_export().filter(|l| !l.ripple_jobs.is_empty() && l.lane == lane_id) {
@@ -777,6 +982,53 @@ impl Client {
     pub fn job_url(&self, job: &RippleJob) -> String {
         job_url(&self.cloud_domain, job)
     }
+}
+
+/// How a job was named on the command line ([`Client::job_by_ref`]).
+#[derive(Debug, PartialEq, Eq)]
+enum JobRef {
+    /// a UUID: a job id
+    Id(String),
+    /// from a Ripple CI URL: its slug (or an id, for a job without one)
+    Slug(String),
+    /// a slug, or an id that isn't a UUID
+    Either(String),
+}
+
+fn is_uuid(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// A Ripple CI URL's job segment (`…/ripple-ci/job/<segment>`, its query and fragment off), else `arg` as given.
+fn job_ref_text(arg: &str) -> String {
+    let arg = arg.trim();
+    if arg.starts_with("http://") || arg.starts_with("https://") {
+        let path = arg.split(['?', '#']).next().unwrap_or(arg).trim_end_matches('/');
+        if let Some((_, rest)) = path.rsplit_once("/job/") {
+            if let Some(seg) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                return seg.to_string();
+            }
+        }
+    }
+    arg.to_string()
+}
+
+fn parse_job_ref(arg: &str) -> JobRef {
+    let text = job_ref_text(arg);
+    if is_uuid(&text) {
+        JobRef::Id(text)
+    } else if text != arg.trim() {
+        JobRef::Slug(text)
+    } else {
+        JobRef::Either(text)
+    }
+}
+
+/// The API's answer to getJob(jobId) with something that isn't a job id ("JobId is not valid") - only that one: an
+/// invalid token or any other error is the answer itself.
+fn invalid_id_error(e: &anyhow::Error) -> bool {
+    format!("{e:#}").to_lowercase().contains("jobid is not valid")
 }
 
 /// The URL `Client::job_url` gives, for a cloud domain
@@ -866,20 +1118,47 @@ pub fn ci_graph_nodes(job: &RippleJob) -> Vec<CiGraphNode> {
     out
 }
 
-/// The error section of a build log: from the earliest line with an error marker to the end, else the last 30
-/// lines. The named-Error marker is case-sensitive and needs a word start, so a serialized `isUserError: true`
-/// at the end of a log doesn't cut off the real error above it.
+/// The error section of a build log: from the earliest line with an error marker to the end, without the build
+/// pipeline's success and progress lines in it (`✔ … Succeeded`, `- (3/12) [Tester: …]`, `⚠ … skipped`), else the
+/// last 30 lines. The named-Error marker is case-sensitive and needs a word start, so a serialized `isUserError:
+/// true` at the end of a log doesn't cut off the real error above it.
 pub fn extract_errors_from_log(messages: &[String]) -> Vec<String> {
     if let Some(start) = messages.iter().position(|m| has_error_marker(&strip_ansi(m))) {
-        return messages[start..].to_vec();
+        return messages[start..].iter().filter(|m| !is_progress_line(&strip_ansi(m))).cloned().collect();
     }
     messages[messages.len().saturating_sub(30)..].to_vec()
+}
+
+/// A build pipeline line that reports success or progress, not an error: `✔ …`, `- (3/12) [Task]`, `⚠ … skipped`,
+/// `… Succeeded`. A line with an error marker is never one.
+fn is_progress_line(line: &str) -> bool {
+    let t = line.trim();
+    if has_error_marker(t) {
+        return false;
+    }
+    let step = |s: &str| {
+        let s = s.trim_start();
+        let Some(rest) = s.strip_prefix('(') else { return false };
+        let Some((n, rest)) = rest.split_once(')') else { return false };
+        n.split_once('/').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())) && rest.trim_start().starts_with('[')
+    };
+    let lower = t.to_ascii_lowercase();
+    t.starts_with('✔') || t.starts_with('✓') || t.strip_prefix('-').is_some_and(step) || step(t) || (t.starts_with('⚠') && lower.contains("skipped")) || lower.ends_with("succeeded") || lower.ends_with("succeeded.")
 }
 
 fn has_error_marker(line: &str) -> bool {
     let lower = line.to_lowercase();
     const PHRASES: [&str; 5] = ["errors were found", "failed task", "threw an error", "responded with the following error", "unable to find object"];
-    PHRASES.iter().any(|p| lower.contains(p)) || word_starts_with(&lower, "error:", false) || word_starts_with(&lower, "fail", true) || has_named_error(line)
+    PHRASES.iter().any(|p| lower.contains(p)) || word_starts_with(&lower, "error:", false) || word_starts_with(&lower, "fail", true) || has_named_error(line) || has_tsc_error(&lower)
+}
+
+/// TypeScript's `error TS2322:` (tsc prints no `error:`)
+fn has_tsc_error(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    lower.match_indices("error ts").any(|(i, m)| {
+        let digits = b[i + m.len()..].iter().take_while(|c| c.is_ascii_digit()).count();
+        (i == 0 || !is_word_byte(b[i - 1])) && digits > 0 && b.get(i + m.len() + digits) == Some(&b':')
+    })
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -1249,7 +1528,7 @@ mod tests {
     }
 
     fn client(m: &Mock, token: Option<&str>) -> Client {
-        Client { agent: crate::platform::http_config().http_status_as_error(false).build().into(), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into() }
+        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: m.url.clone(), token: token.map(String::from), cloud_domain: "bit.test".into(), deadline: None }
     }
 
     fn reqs(m: &Mock) -> Vec<(String, String, Value)> {
@@ -1333,6 +1612,41 @@ mod tests {
         let m = mock(vec![], json!({ "errors": [{ "message": "lane not found" }] }));
         let e = client(&m, Some("t")).simulate_lane(LANE_ID, &SimulateNetwork::default()).unwrap_err();
         assert!(e.to_string().contains("lane not found"), "{e}");
+    }
+
+    #[test]
+    fn only_the_apis_invalid_job_id_answer_falls_back_to_a_slug() {
+        assert!(invalid_id_error(&anyhow!("Ripple CI API error: JobId is not valid")));
+        assert!(!invalid_id_error(&anyhow!("Ripple CI API error: Invalid token")));
+        assert!(!invalid_id_error(&anyhow!("Ripple CI API error: access denied")));
+    }
+
+    #[test]
+    fn a_job_is_named_by_id_slug_or_url() {
+        let uuid = "27c99f01-1b2c-4d3e-8f90-0123456789ab";
+        assert_eq!(parse_job_ref(uuid), JobRef::Id(uuid.into()));
+        assert_eq!(parse_job_ref("cocycles-main-release-ZYGy-M7aL"), JobRef::Either("cocycles-main-release-ZYGy-M7aL".into()));
+        assert_eq!(parse_job_ref("https://bit.cloud/cocycles/slice/~lane/main/~ripple-ci/job/cocycles-main-release-ZYGy-M7aL?tab=log"), JobRef::Slug("cocycles-main-release-ZYGy-M7aL".into()));
+        assert_eq!(parse_job_ref("https://bit.cloud/ripple-ci/job/x-slug/"), JobRef::Slug("x-slug".into()));
+        assert_eq!(parse_job_ref(&format!("https://bit.cloud/ripple-ci/job/{uuid}")), JobRef::Id(uuid.into()));
+    }
+
+    /// a slug the API rejects as a job id ("JobId is not valid") is looked up as a slug; a URL by its slug alone
+    #[test]
+    fn a_slug_or_url_resolves_through_get_job_by_slug() {
+        let slug = "cocycles-main-release-ZYGy-M7aL";
+        let job = json!({ "id": "27c99f01-1b2c-4d3e-8f90-0123456789ab", "slug": slug, "status": { "phase": "FAILURE" } });
+        let m = mock(vec![json!({ "errors": [{ "message": "JobId is not valid" }] }), json!({ "data": { "getJob": job } })], Value::Null);
+        let r = client(&m, Some("t")).resolve_job_id(&ctx(None, false), Some(slug), None, Some(RETRYABLE)).unwrap().unwrap();
+        assert_eq!(r.id, "27c99f01-1b2c-4d3e-8f90-0123456789ab");
+        let reqs = m.requests.lock().unwrap().clone();
+        assert_eq!(reqs[1].2["variables"], json!({ "slug": slug }), "{reqs:?}");
+        let m = mock(vec![json!({ "data": { "getJob": job } })], Value::Null);
+        let found = client(&m, Some("t")).job_by_ref(&format!("https://bit.cloud/cocycles/slice/~lane/main/~ripple-ci/job/{slug}")).unwrap().unwrap();
+        assert_eq!(found.id(), "27c99f01-1b2c-4d3e-8f90-0123456789ab");
+        let reqs = m.requests.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].2["variables"], json!({ "slug": slug }));
     }
 
     fn ctx(current: Option<&str>, never_exported: bool) -> WorkspaceContext {
@@ -1459,11 +1773,65 @@ mod tests {
         assert!(has_error_marker("1 failed task"));
         assert!(has_error_marker("Error: boom"));
         assert!(has_error_marker("tests FAIL here"));
+        assert!(has_error_marker("index.ts(3,7): error TS2322: Type 'string' is not assignable"));
+        assert!(!has_error_marker("no error TS here") && !has_error_marker("terror TS2322: x"));
         assert!(!has_error_marker("failures are listed below"));
         assert!(!has_error_marker("myerror: nope"));
         assert!(!has_error_marker("Errors: none"));
         let long: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
         assert_eq!(extract_errors_from_log(&long).len(), 30);
+    }
+
+    #[test]
+    fn error_extraction_drops_success_and_progress_lines() {
+        let log = lines(&[
+            "installing",
+            "a.ts(1,1): error TS5097: An import path can only end with a '.ts' extension",
+            "\x1b[32m✔\x1b[39m compile typescript components. Succeeded",
+            "  - (3/12) [Tester: test] running",
+            "(4/12) [Linter: lint]",
+            "⚠ (5/12) [Preview: preview] skipped",
+            "The following errors were found while running the build pipeline",
+            "Failed task 1: \"compiler:TypescriptCompile\" of env \"acme.envs/node\"",
+            "component: s/a",
+            "    a.ts(1,1): error TS5097: An import path can only end with a '.ts' extension",
+        ]);
+        let out = extract_errors_from_log(&log);
+        assert_eq!(out, vec![log[1].clone(), log[6].clone(), log[7].clone(), log[8].clone(), log[9].clone()]);
+        assert!(!is_progress_line("- (2/3) [Compile] failed: Error: boom"));
+        assert!(!is_progress_line("- an item"));
+    }
+
+    #[test]
+    fn errors_are_split_by_failed_task() {
+        let log = lines(&[
+            "installing",
+            "The following errors were found while running the build pipeline",
+            "Failed task 1: \"compiler:TypescriptCompile\" of env \"acme.envs/react\"",
+            "component: s/a",
+            "a.tsx(3,7): error TS2322: Type 'string' is not assignable to type 'number'.",
+            "",
+            "Failed task 2: \"teambit.defender/tester:JestTest\"",
+            "  ● a › renders",
+            "    at Object.<anonymous> (a.spec.tsx:4:3)",
+            "Found 2 errors in 1 components",
+        ]);
+        let f = FailedContainer { container_name: "c".into(), component_ids: vec!["s/a".into()], log: Some(log) };
+        let groups = f.task_errors();
+        assert_eq!(groups.len(), 2, "{groups:?}");
+        assert_eq!(groups[0], TaskErrors { task: Some("compiler:TypescriptCompile".into()), lines: lines(&["component: s/a", "a.tsx(3,7): error TS2322: Type 'string' is not assignable to type 'number'."]) });
+        assert_eq!(groups[1], TaskErrors { task: Some("teambit.defender/tester:JestTest".into()), lines: lines(&["  ● a › renders"]) });
+        // no task headers: one group, nothing dropped
+        assert_eq!(split_by_task(&lines(&["Error: boom", "Found 1 errors in 1 components"])), vec![TaskErrors { task: None, lines: lines(&["Error: boom", "Found 1 errors in 1 components"]) }]);
+        assert!(split_by_task(&[]).is_empty());
+        // an inline tsc line starts the error section early: its progress lines don't push the task's error out
+        let mut log = lines(&["installing", "index.ts(1,1): error TS2304: Cannot find name 'x'."]);
+        log.extend((0..30).map(|i| format!("  - ({i}/30) [Pkg: pack] done")));
+        log.extend(lines(&["Failed task 1: \"compiler:TypescriptCompile\"", "a.tsx(3,7): error TS2322: the real one"]));
+        let f = FailedContainer { container_name: "c".into(), component_ids: vec!["s/a".into()], log: Some(log) };
+        assert_eq!(f.task_errors(), vec![TaskErrors { task: Some("compiler:TypescriptCompile".into()), lines: lines(&["a.tsx(3,7): error TS2322: the real one"]) }]);
+        assert_eq!(failed_task_header("Failed task x: \"y\""), None);
+        assert_eq!(failed_task_header("  Failed task 12: \"a:b\""), Some("a:b".into()));
     }
 
     #[test]
@@ -1510,5 +1878,154 @@ mod tests {
         assert!(is_loopback("http://[::1]:80"));
         assert!(!is_loopback("https://api.v2.bit.cloud"));
         assert!(!is_loopback("https://127.0.0.1.evil.com"));
+    }
+
+    /// A server on 127.0.0.1 answering each request with the next raw reply (None: the connection dropped without
+    /// one, as a reset), then `{}`; counts the requests.
+    fn raw_server(replies: Vec<Option<&'static str>>) -> (String, Arc<Mutex<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let count = Arc::new(Mutex::new(0usize));
+        let seen = count.clone();
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // the whole request, head and body, before replying or dropping: a request still being sent when
+                // the connection drops races the drop (a reset instead of the reply), which makes the count flaky
+                let (head_end, len) = loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break (buf.len(), 0);
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..p]).to_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        break (p + 4, len);
+                    }
+                };
+                while buf.len() < head_end + len {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                *seen.lock().unwrap() += 1;
+                match queue.lock().unwrap().pop_front() {
+                    Some(None) => drop(stream),
+                    Some(Some(raw)) => {
+                        let _ = stream.write_all(raw.as_bytes());
+                    }
+                    None => {
+                        let body = r#"{"data":{"getJob":{"id":"job-1","slug":"job-1-slug","status":{"phase":"SUCCESS"}}}}"#;
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    }
+                }
+            }
+        });
+        (url, count)
+    }
+
+    fn raw_client(url: &str) -> Client {
+        Client { agent: crate::platform::http_agent("ripple", |c| c.http_status_as_error(false)), api: url.into(), token: Some("t".into()), cloud_domain: "bit.test".into(), deadline: None }
+    }
+
+    /// A read that fails in transit - a dropped connection, a 502, a garbled answer - is asked again until it answers;
+    /// an answer (access denied) and a mutation aren't.
+    #[test]
+    fn a_read_failing_in_transit_is_asked_again() {
+        std::env::set_var("BITX_RIPPLE_RETRY_MS", "1");
+        let bad_gateway = "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 3\r\nconnection: close\r\n\r\nbad";
+        let garbled = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 5\r\nconnection: close\r\n\r\n<html";
+        let (url, count) = raw_server(vec![None, Some(bad_gateway), Some(garbled)]);
+        let job = raw_client(&url).get_job("job-1").unwrap().unwrap();
+        assert_eq!(job.phase(), Some("SUCCESS"));
+        assert_eq!(*count.lock().unwrap(), 4);
+        // failing for longer than the tries: the last failure
+        let (url, count) = raw_server(vec![None; READ_TRIES as usize + 2]);
+        let e = raw_client(&url).get_job("job-1").unwrap_err();
+        assert!(format!("{e:#}").contains("Ripple CI API request failed"), "{e:#}");
+        assert_eq!(*count.lock().unwrap(), READ_TRIES as usize);
+        // an answer isn't asked again
+        let denied = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 40\r\nconnection: close\r\n\r\n{\"errors\":[{\"message\":\"access denied\"}]}";
+        let (url, count) = raw_server(vec![Some(denied)]);
+        assert!(raw_client(&url).get_job("job-1").is_err());
+        assert_eq!(*count.lock().unwrap(), 1);
+        // nor a mutation (it may have been done)
+        let (url, count) = raw_server(vec![None]);
+        assert!(raw_client(&url).stop_job("job-1").is_err());
+        assert_eq!(*count.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn transient_read_errors() {
+        let t = |m: &str| transient_read_error(&anyhow!("{m}"));
+        assert!(t("Ripple CI API returned HTTP 503: unavailable"));
+        assert!(t("Ripple CI API returned HTTP 429: slow down"));
+        assert!(t("Ripple CI API returned invalid JSON: expected value at line 1 column 1"));
+        assert!(!t("Ripple CI API returned HTTP 401: unauthorized"));
+        assert!(!t("Ripple CI API error: access denied"));
+        use std::io::{Error as IoError, ErrorKind};
+        assert!(retryable_transport(&ureq::Error::Io(IoError::new(ErrorKind::ConnectionReset, "reset"))));
+        assert!(retryable_transport(&ureq::Error::Io(IoError::new(ErrorKind::UnexpectedEof, "closed"))));
+        assert!(!retryable_transport(&ureq::Error::Timeout(ureq::Timeout::Global)));
+        assert!(!retryable_transport(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(!retryable_transport(&ureq::Error::HostNotFound));
+        assert!(!retryable_transport(&ureq::Error::Io(IoError::new(ErrorKind::ConnectionRefused, "refused"))));
+    }
+
+    /// A refused connection isn't asked again (an offline command fails at once), and no read is asked again past
+    /// the caller's deadline.
+    #[test]
+    fn a_refused_read_or_one_past_the_deadline_is_not_asked_again() {
+        std::env::set_var("BITX_RIPPLE_RETRY_MS", "1");
+        // (port 1: never an ephemeral port another test's server could bind meanwhile, and nothing listens there -
+        // a port freed by dropping a listener could be taken by a parallel test's server)
+        let url = "http://127.0.0.1:1";
+        let t = Instant::now();
+        assert!(raw_client(url).get_job("job-1").is_err());
+        // (Windows takes ~2s to give up on one refused connection: it sends the SYN again twice)
+        let limit = if cfg!(windows) { 3500 } else { 500 };
+        assert!(t.elapsed() < Duration::from_millis(limit), "retried: {:?}", t.elapsed());
+        let (url, count) = raw_server(vec![None; 10]);
+        let c = raw_client(&url).with_deadline(Instant::now());
+        assert!(c.get_job("job-1").is_err());
+        assert_eq!(*count.lock().unwrap(), 1);
+    }
+
+    /// A server that takes the connection and never answers: the read is cut off at the caller's deadline (else at
+    /// READ_TIMEOUT), in flight, and not asked again.
+    #[test]
+    fn a_hung_read_ends_by_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let count = Arc::new(Mutex::new(0usize));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                *seen.lock().unwrap() += 1;
+                // (kept open, never answered)
+                held.push(stream);
+            }
+        });
+        let t = Instant::now();
+        let e = raw_client(&url).with_deadline(Instant::now() + Duration::from_millis(1500)).get_job("job-1").unwrap_err();
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(5), "{took:?}: {e:#}");
+        assert!(format!("{e:#}").contains("Ripple CI API request failed") && format!("{e:#}").to_lowercase().contains("timeout"), "{e:#}");
+        assert_eq!(*count.lock().unwrap(), 1, "a timed-out read was asked again");
+    }
+
+    #[test]
+    fn a_reads_timeout_is_capped_and_cut_at_the_deadline() {
+        assert_eq!(read_timeout(None), READ_TIMEOUT);
+        assert_eq!(read_timeout(Some(Instant::now() + Duration::from_secs(600))), READ_TIMEOUT);
+        let soon = read_timeout(Some(Instant::now() + Duration::from_secs(5)));
+        assert!(soon <= Duration::from_secs(5) && soon > Duration::from_secs(4), "{soon:?}");
+        assert_eq!(read_timeout(Some(Instant::now())), Duration::from_secs(1));
     }
 }

@@ -11,7 +11,7 @@
 //! Translation notes: bitx's human diff output is laid out differently, so headers are asserted on `diff --json`'s
 //! `diffOutput` texts, which carry legacy's headers verbatim (legacy builds its printed diff from the same strings).
 
-mod common;
+use crate::common;
 
 use common::*;
 

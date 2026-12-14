@@ -12,7 +12,7 @@
 //!   wording isn't asserted), plus that `stash list` names 2 components.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

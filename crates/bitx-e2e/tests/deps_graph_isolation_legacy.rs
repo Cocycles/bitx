@@ -17,7 +17,7 @@
 //!   `tagAllWithoutBuild('--skip-tests ...')`: `snap` / `tag` (bitx doesn't build or test on snap/tag).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

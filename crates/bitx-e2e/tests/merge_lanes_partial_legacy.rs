@@ -8,8 +8,8 @@
 //! The refusal's wording (legacy: 'consider adding "--include-deps" flag') is asserted as is, since it names the way
 //! out.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

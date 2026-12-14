@@ -5,7 +5,7 @@
 //! compiled and built against it (a block typed against merge-button@0.0.31 when its Version records 0.0.33).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

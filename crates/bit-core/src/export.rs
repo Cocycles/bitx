@@ -44,6 +44,9 @@ pub struct ExportReport {
     pub nothing_to_export: bool,
     /// the Ripple CI jobs bit.cloud started for the export
     pub ripple_jobs: Vec<String>,
+    /// bit.cloud answered the export: its answer lists every Ripple CI job it started (none listed: it started none,
+    /// as for an export that only deletes). False for an export elsewhere, or whose answer was lost.
+    pub ripple_answered: bool,
     /// the scopes this export created on bit.cloud (see scope_create)
     pub created_scopes: Vec<String>,
     /// the exported components whose package name Bit Cloud doesn't serve, with the registry their build publishes
@@ -98,6 +101,79 @@ struct Outgoing {
 /// An export's request is running (uploading, or bit.cloud storing it): the CLI's Ctrl-C doesn't end it then.
 pub static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The heads bit.cloud has for `comps`, from the scope itself: the lane object's, or on main each Component's.
+fn remote_heads(remote: &crate::remote::Remote, scope: &str, lane: Option<&LaneId>, comps: &[&Plan]) -> HashMap<ComponentId, String> {
+    match lane {
+        Some(l) => remote
+            .fetch_direct(&l.scope, &[l.to_string()], json!({ "type": "lane" }))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o.object.json_value().ok())
+            .flat_map(|v| v["components"].as_array().cloned().unwrap_or_default())
+            .filter_map(|c| Some((ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?), c["head"].as_str()?.to_string())))
+            .collect(),
+        None => {
+            let hashes: Vec<String> = comps.iter().map(|p| p.id.object_hash()).collect();
+            remote
+                .fetch_direct(scope, &hashes, json!({ "type": "object", "withoutDependencies": true }))
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o.object.json_value().ok())
+                .filter_map(|v| Some((ComponentId::new(v["scope"].as_str()?, v["name"].as_str()?), v["head"].as_str()?.to_string())))
+                .collect()
+        }
+    }
+}
+
+/// Whether bit.cloud has every component of `comps` at the head sent (a queued or lost export it completed).
+fn remote_has_heads(remote: &crate::remote::Remote, scope: &str, lane: Option<&LaneId>, comps: &[&Plan]) -> bool {
+    let heads = remote_heads(remote, scope, lane, comps);
+    comps.iter().all(|p| heads.get(&p.id) == Some(&p.head))
+}
+
+/// The first wait before a queued export is sent again (doubled after each): 15s, else `BITX_EXPORT_BUSY_RETRY_MS`.
+fn busy_retry_wait() -> std::time::Duration {
+    std::time::Duration::from_millis(std::env::var("BITX_EXPORT_BUSY_RETRY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(15_000))
+}
+
+/// An export bit.cloud queued (`queued`) behind another of the scope, waited out for at most `budget`: sent again
+/// after a growing wait (bit.cloud's exporter itself waits a minute for the scope each time), unless bit.cloud's
+/// heads show it completed the queued export meanwhile (then `Value::Null`: its answer, and its Ripple CI jobs, are
+/// unknown). Still queued at the end: the last ExportQueued, with how long it was waited for.
+fn wait_out_queue(remote: &crate::remote::Remote, scope: &str, lane: Option<&LaneId>, comps: &[&Plan], queued: anyhow::Error, budget: std::time::Duration, send: &dyn Fn() -> Result<Value>) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let mut wait = busy_retry_wait();
+    let mut sent = 1u32;
+    let mut last = queued;
+    loop {
+        let Some(q) = last.downcast_ref::<crate::remote::ExportQueued>().cloned() else { return Err(last) };
+        if started.elapsed() + wait > budget {
+            // what bit.cloud shows once it completed it: the lane, or each component's version
+            let pending = match lane {
+                Some(l) => vec![format!("lane {l}")],
+                None => comps.iter().map(|p| format!("{}@{}", p.id, p.model.display_version(&p.head))).collect(),
+            };
+            return Err(anyhow::Error::new(crate::remote::ExportQueued { waited: Some((started.elapsed(), sent)), ci: true, pending, ..q }));
+        }
+        let age = q.holding_for().map(|d| format!(" (holding it {}s)", d.as_secs())).unwrap_or_default();
+        crate::progress::log(&format!("export: {scope} is busy with export {}{age}; sending again in {}s", q.current, wait.as_secs()));
+        crate::progress::phase(format!("bit.cloud is busy with another export of {scope} ({}): sending again in {}s", q.current, wait.as_secs()), 0);
+        std::thread::sleep(wait);
+        wait *= 2;
+        if remote_has_heads(remote, scope, lane, comps) {
+            crate::progress::step(format!("bit.cloud completed the queued export (queued behind export {})", q.current), Some(started.elapsed()));
+            return Ok(Value::Null);
+        }
+        sent += 1;
+        match send() {
+            Ok(d) => return Ok(d),
+            Err(e) => last = e,
+        }
+    }
+}
+
 /// After a lost answer: bit.cloud's heads checked every 15s, from the scope itself (the lane object, or on main
 /// each Component), until every exported component is at the head sent - then the export is recorded like
 /// any other. Not there after 2 minutes: the export is sent again (`resend`, at most 3 times) - safe whatever
@@ -109,28 +185,7 @@ fn wait_for_remote_heads(remote: &crate::remote::Remote, scope: &str, lane: Opti
     let mut since_sent = std::time::Instant::now();
     let mut resends = 0;
     loop {
-        let remote_heads: HashMap<ComponentId, String> = match lane {
-            Some(l) => remote
-                .fetch_direct(&l.scope, &[l.to_string()], json!({ "type": "lane" }))
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(|o| o.object.json_value().ok())
-                .flat_map(|v| v["components"].as_array().cloned().unwrap_or_default())
-                .filter_map(|c| Some((ComponentId::new(c["id"]["scope"].as_str()?, c["id"]["name"].as_str()?), c["head"].as_str()?.to_string())))
-                .collect(),
-            None => {
-                let hashes: Vec<String> = comps.iter().map(|p| p.id.object_hash()).collect();
-                remote
-                    .fetch_direct(scope, &hashes, json!({ "type": "object", "withoutDependencies": true }))
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|o| o.object.json_value().ok())
-                    .filter_map(|v| Some((ComponentId::new(v["scope"].as_str()?, v["name"].as_str()?), v["head"].as_str()?.to_string())))
-                    .collect()
-            }
-        };
+        let remote_heads = remote_heads(remote, scope, lane, comps);
         let there = comps.iter().filter(|p| remote_heads.get(&p.id) == Some(&p.head)).count();
         if there == comps.len() {
             crate::progress::step(format!("bit.cloud has the export (confirmed by its heads after the answer was lost: {why})"), Some(started.elapsed()));
@@ -145,7 +200,7 @@ fn wait_for_remote_heads(remote: &crate::remote::Remote, scope: &str, lane: Opti
                     return Ok(());
                 }
                 // lost again, or queued behind the first: keep waiting for the heads
-                Err(e) if e.downcast_ref::<crate::remote::AnswerLost>().is_some() || format!("{e:#}").contains("queued this export") => {
+                Err(e) if e.downcast_ref::<crate::remote::AnswerLost>().is_some() || e.downcast_ref::<crate::remote::ExportQueued>().is_some() => {
                     crate::progress::log(&format!("export: sending again: {e:#}"));
                 }
                 Err(e) => return Err(e.context("sending the export again after the answer was lost")),
@@ -158,6 +213,32 @@ fn wait_for_remote_heads(remote: &crate::remote::Remote, scope: &str, lane: Opti
         );
         std::thread::sleep(std::time::Duration::from_secs(15));
     }
+}
+
+/// legacy's export-validate on the receiving scope (throwForMissingLocalDependencies), for a scope directory: each
+/// head being sent, its flattened dependencies in this scope must be there after the export - the scope has the
+/// dependency's version, or the export sends it. Else nothing is exported (a scope server checks this itself).
+fn throw_for_missing_in_scope_dir(dir: &Path, repo: &Repository, scope: &str, comps: &[&Plan], sent: &BTreeSet<String>) -> Result<()> {
+    let target = Repository::open(dir).ok();
+    for p in comps.iter().filter(|p| p.versions.contains(&p.head)) {
+        let Some(v) = crate::models::Version::load(repo, &p.head)? else { continue };
+        for (dep, ver) in crate::merge_lane_scope::flattened_deps(repo, &v)? {
+            if dep.scope != scope {
+                continue;
+            }
+            let theirs = target.as_ref().and_then(|t| ModelComponent::load(t, &dep).ok().flatten());
+            let ours = comps.iter().find(|c| c.id == dep).map(|c| &c.model);
+            let ver = ver.unwrap_or_default();
+            let hash = theirs.as_ref().and_then(|m| m.resolve(&ver)).or_else(|| ours.and_then(|m| m.resolve(&ver)));
+            let there = (theirs.is_some() || ours.is_some()) && hash.is_some_and(|h| sent.contains(&h) || target.as_ref().is_some_and(|t| t.has(&h)));
+            if !there {
+                let dependent = format!("{}@{}", p.id, p.model.display_version(&p.head));
+                let dep = if ver.is_empty() { dep.to_string() } else { format!("{dep}@{ver}") };
+                bail!("the component dependency \"{dep}\" required by \"{dependent}\" was not found in the scope {scope} ({}): export it too, or export it first. nothing was exported", dir.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A version exported on its own whose dependency (a component or an aspect, in the same scope) only exists in a
@@ -223,6 +304,9 @@ pub struct ExportOptions {
     pub origin: Option<&'static str>,
     /// only these components (a bare-scope merge pushes the components it merged, legacy pushToScopes' `ids`)
     pub only: Option<BTreeSet<ComponentId>>,
+    /// a CI export: bit.cloud queueing it behind another export of the scope is waited out for this long (sent
+    /// again), and said for a CI job; none: a terminal's export reports the queue at once
+    pub busy_wait: Option<std::time::Duration>,
 }
 
 /// Versions whose env is one of bitx's built-in envs (`cocycles.envs/python`, `/java`) can't be exported yet: that
@@ -492,6 +576,8 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
     report.custom_packages = crate::package_naming::custom_packages(&ws.root, &bitmap.entries).into_iter().filter(|(id, _)| exporting.contains(id)).collect();
     let date = crate::lane::now_ms();
     let mut sent_components: HashMap<ComponentId, Value> = HashMap::new();
+    // (every push to bit.cloud answered: Some(true); one answer lost: Some(false) - its Ripple CI jobs are unknown)
+    let mut hub_answers: Option<bool> = None;
     for (scope, comps) in &by_scope {
         let collect_started = std::time::Instant::now();
         crate::progress::phase(format!("collecting {} component{} for {scope}", comps.len(), if comps.len() == 1 { "" } else { "s" }), 0);
@@ -608,7 +694,8 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
         // nothing reaches the remote unverified: the versions sent against their scopes' copies, what they reference
         // complete (from their scopes when not local), and every object as it claims to be
         match &target {
-            Target::File(_) => {
+            Target::File(dir) => {
+                throw_for_missing_in_scope_dir(dir, &repo, scope, comps, &seen)?;
                 let required: BTreeSet<String> = comps.iter().flat_map(|p| p.versions.iter()).filter(|v| !remote_has.contains(*v)).filter_map(|v| repo.load(v).ok().flatten()).filter_map(|o| o.json_value().ok()).flat_map(|v| required_refs(&v)).collect();
                 if let Some((_, r)) = missing.iter().find(|(_, r)| required.contains(r)) {
                     bail!("object {r} a version being exported references is missing locally: nothing was exported");
@@ -650,11 +737,33 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
                     let push_options = crate::remote::push_options_header_from(opts.origin.unwrap_or("export"), opts.git.as_ref());
                     let pushed = remote.push_hub_with(&entries, push_options.clone());
                     IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // queued behind another export of the scope: waited for (`busy_wait`, CI) - sent again until
+                    // bit.cloud takes it, or completes the queued one (its heads), or the wait is over
+                    let pushed = match (pushed, opts.busy_wait) {
+                        (Err(e), Some(budget)) if e.downcast_ref::<crate::remote::ExportQueued>().is_some() => {
+                            let send = || {
+                                IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
+                                let r = remote.push_hub_with(&entries, push_options.clone());
+                                IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                                r
+                            };
+                            wait_out_queue(remote, scope, lane_id.as_ref(), comps, e, budget, &send).inspect(|d| {
+                                if d.is_null() {
+                                    hub_answers = Some(false);
+                                }
+                            })
+                        }
+                        (r, _) => r,
+                    };
                     let data = match pushed {
-                        Ok(d) => d,
+                        Ok(d) => {
+                            hub_answers.get_or_insert(true);
+                            d
+                        }
                         // the objects sent, the answer lost: bit.cloud may store them yet - wait for its heads
                         // (no time limit) and record the export then, instead of failing a stored export
                         Err(e) if e.downcast_ref::<crate::remote::AnswerLost>().is_some() => {
+                            hub_answers = Some(false);
                             wait_for_remote_heads(remote, scope, lane_id.as_ref(), comps, &format!("{e:#}"), &|| {
                                 IN_FLIGHT.store(true, std::sync::atomic::Ordering::SeqCst);
                                 let r = remote.push_hub_with(&entries, push_options.clone()).map(|_| ());
@@ -676,6 +785,7 @@ fn export_objects(ws: &Workspace, remote: &crate::remote::Remote, opts: &ExportO
             comps.iter().map(|p| ExportedComponent { id: p.id.clone(), head: p.head.clone(), versions: p.versions.len(), version_names: p.versions.iter().map(|v| p.model.display_version(v)).collect(), new_component: p.new_component }).collect(),
         );
     }
+    report.ripple_answered = hub_answers == Some(true);
     if dry_run {
         return Ok(report);
     }
@@ -1063,7 +1173,7 @@ pub(crate) fn staged_with(repo: &Repository, bitmap: &crate::workspace::bitmap::
         let heads = Heads::populate(&model, lane, &refs)?;
         let Some(local) = heads.local().map(String::from) else { continue };
         let graph = VersionGraph::load(repo, &id)?;
-        let d = diverge(&graph, Some(&local), heads.target())?;
+        let d = if lane.is_none() { crate::heads::diverge_unexported(repo, &graph, &model, Some(&local), heads.target())? } else { diverge(&graph, Some(&local), heads.target())? };
         let mut versions = d.source_only.clone();
         if lane.is_some() {
             versions.retain(|v| {
@@ -1078,7 +1188,7 @@ pub(crate) fn staged_with(repo: &Repository, bitmap: &crate::workspace::bitmap::
             if let Some(detached) = model.value["detachedHeads"]["current"].as_str().filter(|d| *d != local) {
                 let tag = model.tag_of(detached).unwrap_or_else(|| detached.to_string());
                 if model.value["state"]["versions"][&tag]["local"] == true {
-                    let dd = diverge(&graph, Some(detached), heads.target())?;
+                    let dd = crate::heads::diverge_unexported(repo, &graph, &model, Some(detached), heads.target())?;
                     for v in dd.source_only.iter().rev() {
                         if !versions.contains(v) {
                             versions.insert(0, v.clone());
@@ -1207,9 +1317,10 @@ fn descends_from(local: &Repository, remote: &Repository, objects: &[Outgoing], 
 struct ScopeExportLock(#[allow(dead_code)] fs::File);
 
 fn lock_scope_for_export(dir: &Path) -> Result<ScopeExportLock> {
-    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".bitx-export.lock")).with_context(|| format!("locking {} for the export", dir.display()))?;
-    // (flock on Unix, LockFileEx on Windows)
-    f.lock().with_context(|| format!("locking {} for the export", dir.display()))?;
+    let path = dir.join(".bitx-export.lock");
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).with_context(|| format!("locking {} for the export", dir.display()))?;
+    // (flock on Unix, LockFileEx on Windows; a wait logged with its holder)
+    crate::diag::lock::flock(&f, &path, "the scope's export lock", None, || {}).with_context(|| format!("locking {} for the export", dir.display()))?;
     Ok(ScopeExportLock(f))
 }
 

@@ -65,13 +65,23 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
 }
 
 pub fn render(report: &StatusReport, workspace_name: &str, elapsed: Duration, opts: &Options, st: &Style) -> String {
-    render_live(report, workspace_name, elapsed, opts, st, &std::collections::BTreeSet::new())
+    render_unchecked(report, workspace_name, elapsed, opts, st, &Unchecked { ids: &std::collections::BTreeSet::new(), refresh: None, judging: false })
 }
 
-/// `render`, with the components the workspace's TypeScript is still judging (`judging`) shown as such - "checking
-/// API…" where their verdict will be, unless syntax already found them breaking (TypeScript only settles what syntax
-/// left to review: a breaking change stays one).
-pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duration, opts: &Options, st: &Style, judging: &std::collections::BTreeSet<ComponentId>) -> String {
+/// The components whose API verdicts are syntax's, the workspace's TypeScript yet to judge them (`with_cached_api`'s
+/// pending), and the background refresh judging them (`api_refresh::spawn`: None when none may run).
+pub struct Unchecked<'a> {
+    pub ids: &'a std::collections::BTreeSet<ComponentId>,
+    pub refresh: Option<&'a crate::api_refresh::Refresh>,
+    /// `ids` are being judged by TypeScript in this process (Windows' live status, `api_refresh::SUPPORTED` false):
+    /// "checking API…" where their verdict will be, as before the background refresh
+    pub judging: bool,
+}
+
+/// `render`, the verdicts that may change once TypeScript judges them (`unchecked`) marked so - "(checking types…)"
+/// after the verdict, unless syntax already found the component breaking (TypeScript only settles what syntax left to
+/// review: a breaking change stays one).
+pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Duration, opts: &Options, st: &Style, unchecked: &Unchecked) -> String {
     let c = &report.components;
     // show the scope once when every component shares it
     let scopes: std::collections::BTreeSet<&str> = c.iter().map(|s| s.id.scope.as_str()).collect();
@@ -103,6 +113,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
     let removed_remote: Vec<&ComponentStatus> = c.iter().filter(|s| s.remotely_removed).collect();
     let removed_local: Vec<&ComponentStatus> = c.iter().filter(|s| s.locally_removed && s.pending_delete).collect();
     let unavailable: Vec<&ComponentStatus> = c.iter().filter(|s| s.unavailable_on_main).collect();
+    let soft_tagged: Vec<&ComponentStatus> = c.iter().filter(|s| s.soft_tagged).collect();
     // --updates: main's snaps the lane doesn't have
     let from_main: &[bit_core::lane_merge::PendingUpdate] = report.updates_from_main.as_deref().unwrap_or(&[]);
 
@@ -142,6 +153,13 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
     chips.extend(chip(invalid.len(), "✖", "invalid", &|s| st.red(s)));
     let n_issues = issues.len() + report.circular.len();
     chips.extend(chip(n_issues, "✖", if n_issues == 1 { "issue" } else { "issues" }, &|s| st.red(s)));
+    // a deletion the next snap/tag records, a snap or soft tag still to tag, a deletion on the remote, a component
+    // only on lanes: each something to do - never "clean" (legacy lists them all)
+    chips.extend(chip(removed_local.len(), "✕", "soft-removed", &|s| st.yellow(s)));
+    chips.extend(chip(removed_remote.len(), "✕", "deleted on the remote", &|s| st.yellow(s)));
+    chips.extend(chip(snapped.len(), "◆", "snapped, tag pending", &|s| st.cyan(s)));
+    chips.extend(chip(soft_tagged.len(), "◇", "soft-tagged", &|s| st.cyan(s)));
+    chips.extend(chip(unavailable.len(), "⚠", "unavailable on main", &|s| st.yellow(s)));
     chips.extend(chip(auto_tag.len(), "⟳", if on_lane { "will auto-snap" } else { "will auto-tag" }, &|s| st.dim(s)));
     chips.extend(chip(warned.len(), "⚠", "warnings", &|s| st.dim(s)));
     if chips.is_empty() {
@@ -185,7 +203,7 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "CHANGED",
         changed.len(),
-        match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review") || judging.contains(&s.id)), on_lane) {
+        match (breaking > 0 || changed.iter().any(|s| api_of(s) == Some("review") || (unchecked.judging && unchecked.ids.contains(&s.id))), on_lane) {
             (true, false) => bit_core::cmds!("{BIT} api --diff · {BIT} diff · {BIT} tag"),
             (true, true) => bit_core::cmds!("{BIT} api --diff · {BIT} diff · {BIT} snap"),
             (false, false) => bit_core::cmds!("{BIT} diff · {BIT} tag"),
@@ -195,15 +213,30 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
             .iter()
             .map(|s| {
                 // the API verdict first: what the change means for consumers, then what changed
+                // (syntax's verdict, TypeScript yet to judge it: it may change - said)
+                let judging = unchecked.judging && unchecked.ids.contains(&s.id);
+                let hint = if !unchecked.judging && unchecked.ids.contains(&s.id) && api_of(s) != Some("major") {
+                    let hint = match unchecked.refresh {
+                        Some(r) if r.covered.contains(&s.id.to_string()) => "(checking types…)",
+                        // (a refresh started earlier is running and doesn't cover it: a later status judges it)
+                        Some(_) => "(types checked next run)",
+                        None => "(types not checked)",
+                    };
+                    format!(" {}", st.dim(hint))
+                } else {
+                    String::new()
+                };
                 let verdict = match api_of(s) {
                     Some("major") => format!("{} ", st.red("⚠ breaking ·")),
-                    _ if judging.contains(&s.id) => format!("{} ", st.dim("checking API… ·")),
-                    Some("review") => format!("{} ", st.yellow("? api review ·")),
-                    Some("minor") => format!("{} ", st.green("+ api feature ·")),
+                    _ if judging => format!("{} ", st.dim("checking API… ·")),
+                    Some("review") if hint.is_empty() => format!("{} ", st.yellow("? api review ·")),
+                    Some("review") => format!("{}{hint} {} ", st.yellow("? api review"), st.yellow("·")),
+                    Some("minor") if hint.is_empty() => format!("{} ", st.green("+ api feature ·")),
+                    Some("minor") => format!("{}{hint} {} ", st.green("+ api feature"), st.green("·")),
                     _ => String::new(),
                 };
                 // an API change that's safe for consumers: still a change to its API, so it's shown (after what changed)
-                let compatible = !judging.contains(&s.id) && api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
+                let compatible = !judging && api_of(s) == Some("patch") && report.api.as_ref().and_then(|a| a.get(&s.id)).is_some_and(|c| !c.is_empty());
                 let compatible = if compatible { format!(" {}", st.dim("· api compatible")) } else { String::new() };
                 row(st.yellow("●"), &s.id, format!("{verdict}{}{compatible}", st.dim(&modified_summary(s, opts.verbose))))
             })
@@ -260,7 +293,8 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         &mut out,
         "BEHIND",
         behind.len(),
-        bit_core::cmds!("the remote has newer snaps · {BIT} checkout head"),
+        // (main's are tags: "versions"; a lane's are snaps)
+        if on_lane { bit_core::cmds!("the remote has newer snaps · {BIT} checkout head") } else { bit_core::cmds!("the remote has newer versions · {BIT} checkout head") },
         behind
             .iter()
             .map(|s| {
@@ -306,6 +340,13 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         bit_core::cmds!("{BIT} tag --snapped"),
         snapped.iter().map(|s| row(st.cyan("◆"), &s.id, st.dim("head is a snap, tag pending"))).collect(),
     );
+    section(
+        &mut out,
+        "SOFT-TAGGED",
+        soft_tagged.len(),
+        bit_core::cmds!("{BIT} tag --persist"),
+        soft_tagged.iter().map(|s| row(st.cyan("◇"), &s.id, st.dim("its next version is recorded, the tag pending"))).collect(),
+    );
     let mut issue_rows: Vec<String> = issues
         .iter()
         .map(|s| {
@@ -315,9 +356,10 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         })
         .collect();
     for cy in &report.circular {
-        issue_rows.push(format!("   {} {}", st.red("✖"), format!("circular: {}", cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → "))));
+        issue_rows.push(format!("   {} {}", st.red("✖"), format!("circular dependencies: {}", cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → "))));
     }
-    section(&mut out, "ISSUES", issue_rows.len(), "", issue_rows);
+    let issues_hint = if report.circular.is_empty() { "" } else { bit_core::cmds!("{BIT} deps circular shows the cycles") };
+    section(&mut out, "ISSUES", issue_rows.len(), issues_hint, issue_rows);
     let cycle_rows: Vec<String> = report.allowed_cycles.iter().map(|cy| format!("   {} {}", st.dim("↻"), st.dim(&cy.iter().map(|i| name(i)).collect::<Vec<_>>().join(" → ")))).collect();
     section(&mut out, "CYCLES", cycle_rows.len(), "Python allows them; their units are tagged together", cycle_rows);
     section(
@@ -348,16 +390,20 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         bit_core::cmds!("{BIT} checkout reset"),
         unavailable.iter().map(|s| row(st.yellow("⚠"), &s.id, String::new())).collect(),
     );
+    // legacy's "soft-removed components locally" and "components deleted on the remote"
     section(
         &mut out,
-        "REMOVED",
-        removed_local.len() + removed_remote.len(),
-        bit_core::cmds!("{BIT} recover"),
-        removed_local
-            .iter()
-            .map(|s| row(st.dim("✕"), &s.id, st.dim("soft-removed locally")))
-            .chain(removed_remote.iter().map(|s| row(st.yellow("✕"), &s.id, st.dim("deleted on the remote"))))
-            .collect(),
+        "SOFT-REMOVED COMPONENTS LOCALLY",
+        removed_local.len(),
+        if on_lane { bit_core::cmds!("{BIT} snap persists them · {BIT} recover undoes") } else { bit_core::cmds!("{BIT} snap/tag persists them · {BIT} recover undoes") },
+        removed_local.iter().map(|s| row(st.yellow("✕"), &s.id, st.dim(&format!("soft-removed · the next {} records the deletion", if on_lane { "snap" } else { "snap/tag" })))).collect(),
+    );
+    section(
+        &mut out,
+        "DELETED ON THE REMOTE",
+        removed_remote.len(),
+        bit_core::cmds!("{BIT} remove · {BIT} recover"),
+        removed_remote.iter().map(|s| row(st.yellow("✕"), &s.id, st.dim("deleted on the remote"))).collect(),
     );
 
     // auto-tag: a compact per-scope bar unless --all
@@ -419,6 +465,10 @@ pub fn render_live(report: &StatusReport, workspace_name: &str, elapsed: Duratio
         bit_core::cmds!("{BIT} snap   (records the dependency updates)")
     } else if !dep_updates.is_empty() {
         bit_core::cmds!("{BIT} tag   (records the dependency updates)")
+    } else if !removed_local.is_empty() && on_lane {
+        bit_core::cmds!("{BIT} snap   (records the deletion)")
+    } else if !removed_local.is_empty() {
+        bit_core::cmds!("{BIT} tag   (records the deletion)")
     } else if !exportable.is_empty() {
         bit_core::cmds!("{BIT} export")
     } else if !behind.is_empty() {
@@ -528,7 +578,7 @@ fn modified_summary(s: &ComponentStatus, _verbose: bool) -> String {
 }
 
 /// The dependency changes of a dependency-only modification, compactly: `+name@1.0.0`, `name 1.0 → 2.0`, `-name`.
-fn dependency_summary(s: &ComponentStatus) -> String {
+pub(crate) fn dependency_summary(s: &ComponentStatus) -> String {
     let mut items: Vec<String> = Vec::new();
     for r in &s.modified_reasons {
         let Some((label, rest)) = r.split_once(": ") else { continue };
@@ -554,25 +604,30 @@ fn dependency_summary(s: &ComponentStatus) -> String {
         // a version bump appears as -old/+new of the same id: merge into "id old → new"
         items.push(item);
     }
-    let mut merged: Vec<String> = Vec::new();
+    // (paired first, then listed in order: a removal listed before its addition is still one bump)
+    let mut pair: Vec<Option<String>> = vec![None; items.len()];
     let mut used = vec![false; items.len()];
     for i in 0..items.len() {
-        if used[i] {
-            continue;
+        let Some(added) = items[i].strip_prefix('+') else { continue };
+        let (aid, aver) = added.rsplit_once('@').unwrap_or((added, ""));
+        if let Some(j) = (0..items.len()).find(|&j| !used[j] && j != i && items[j].strip_prefix('-').is_some_and(|r| r.rsplit_once('@').map_or(r, |(id, _)| id) == aid)) {
+            let old = items[j].rsplit_once('@').map(|(_, v)| v).unwrap_or("");
+            pair[i] = Some(format!("{aid} {} → {aver}", short(old)));
+            used[i] = true;
+            used[j] = true;
         }
-        if let Some(added) = items[i].strip_prefix('+') {
-            let (aid, aver) = added.rsplit_once('@').unwrap_or((added, ""));
-            if let Some(j) = (0..items.len()).find(|&j| !used[j] && j != i && items[j].strip_prefix('-').is_some_and(|r| r.rsplit_once('@').map_or(r, |(id, _)| id) == aid)) {
-                let old = items[j].rsplit_once('@').map(|(_, v)| v).unwrap_or("");
-                merged.push(format!("{aid} {} → {aver}", short(old)));
-                used[i] = true;
-                used[j] = true;
-                continue;
-            }
-        }
-        merged.push(items[i].clone());
-        used[i] = true;
     }
+    let mut merged: Vec<String> = Vec::new();
+    for i in 0..items.len() {
+        match &pair[i] {
+            Some(m) => merged.push(m.clone()),
+            None if used[i] => {}
+            None => merged.push(items[i].clone()),
+        }
+    }
+    // the same change under two labels (an env is both a devDependency and an extension dependency): once
+    let mut seen = std::collections::HashSet::new();
+    merged.retain(|m| seen.insert(m.clone()));
     let shown: Vec<String> = merged.iter().take(2).cloned().collect();
     let more = if merged.len() > 2 { format!("  (+{} more)", merged.len() - 2) } else { String::new() };
     if shown.is_empty() { "policy/overrides".into() } else { format!("{}{more}", shown.join(" · ")) }
@@ -595,6 +650,10 @@ pub(crate) fn issue_name(t: &str) -> &'static str {
         "ImportNonMainFiles" => "imports a non-main file",
         "RemovedDependencies" => "uses a deleted component",
         "RemovedEnv" => "its env was deleted",
+        "CircularDependencies" => "circular dependencies with",
+        "MissingDependenciesOnFs" => "imports files that don't exist",
+        "UntrackedDependencies" => "imports untracked files",
+        "MainFileRemoved" => "main file removed",
         _ => "issue",
     }
 }
@@ -616,8 +675,9 @@ pub fn one_line_reason(e: &str) -> String {
     e.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The verdicts of the components TypeScript judged after the status was shown (`render_live`'s `judging`), as rows
-/// under it - for a terminal the status no longer fits in, where it can't be redrawn in place.
+/// The verdicts of the components TypeScript judged after the status was shown (Windows' live status: `judging`), as
+/// rows under it - for a terminal the status no longer fits in, where it can't be redrawn in place.
+#[cfg(windows)]
 pub fn judged_rows(report: &StatusReport, judging: &std::collections::BTreeSet<ComponentId>, st: &Style) -> String {
     let scopes: std::collections::BTreeSet<&str> = report.components.iter().map(|s| s.id.scope.as_str()).collect();
     let common = (scopes.len() == 1).then(|| scopes.iter().next().map(|s| s.to_string())).flatten();
@@ -636,4 +696,25 @@ pub fn judged_rows(report: &StatusReport, judging: &std::collections::BTreeSet<C
         out.push_str(&format!("   {} {}  {verdict}\n", st.yellow("●"), name(id)));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_env_bump_listed_as_a_dev_and_an_extension_dependency_is_summarized_once() {
+        let s = ComponentStatus {
+            modified_reasons: [
+                "devDependencies: - teambit.react/react-env@6.0.35",
+                "devDependencies: + teambit.react/react-env@6.0.36",
+                "extensionDependencies: - teambit.react/react-env@6.0.35",
+                "extensionDependencies: + teambit.react/react-env@6.0.36",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(dependency_summary(&s), "react-env 6.0.35 → 6.0.36");
+    }
 }

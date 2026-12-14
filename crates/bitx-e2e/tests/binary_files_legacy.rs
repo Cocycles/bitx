@@ -12,7 +12,7 @@
 //! - `importComponent('bar/foo')` is `import remote-scope/bar/foo` (`-x`: legacy's helper doesn't install either way
 //!   for a component without packages).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

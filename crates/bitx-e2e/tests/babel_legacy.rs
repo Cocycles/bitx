@@ -10,7 +10,7 @@
 //!   component isolated under `build/<name>` (the full pipeline runs on Ripple CI). That case is ignored by design.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

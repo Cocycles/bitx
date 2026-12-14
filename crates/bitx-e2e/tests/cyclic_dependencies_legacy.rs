@@ -20,7 +20,7 @@
 //! - `npm.addFakeNpmPackage(name, version, true)`: a package.json with a `componentId` in node_modules.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

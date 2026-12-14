@@ -6,7 +6,7 @@
 //! commands aren't in any released Bit since (they live in Bit Cloud's CLI), so these assert legacy's semantics read
 //! from its source instead of running it. JavaScript builds run with `--partial` (the preview isn't native yet).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -279,7 +279,6 @@ fn tag_from_built_snaps_reuses_their_build() {
     assert!(ok, "{out}");
     assert!(out.contains("tagging using bitx") && out.contains("2 component(s) tagged") && out.contains("remote-scope/comp1@2.0.0") && out.contains("remote-scope/comp2@0.1.0"), "{out}");
     let t1 = remote_version(&h, "remote-scope/comp1", "2.0.0");
-    let t2 = remote_version(&h, "remote-scope/comp2", "0.1.0");
     assert_eq!(t1["buildStatus"], "succeed");
     // the snap's build data, with the tag pipeline's run first (combineBuildDataFrom): the package repacked as the tag
     let (tb, sb) = (&ext(&t1, "teambit.pipelines/builder")["data"], &ext(&snap1, "teambit.pipelines/builder")["data"]);

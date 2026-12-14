@@ -15,7 +15,7 @@
 //! - `getComponentEnv('comp1')` (envs of `bit envs`/`show`): the `env` of `show comp1 --json`.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

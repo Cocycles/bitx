@@ -6,7 +6,7 @@
 //! Existing Bit CI (legacy bit-tasks workflows) is migrated, kept, or an error. Nothing here talks to a network: init
 //! only writes files (the test repositories' origins are local bare repositories; a host URL is only a remote's name).
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -47,10 +47,10 @@ fn step<'a>(job: &'a Yaml, uses: &str) -> &'a Yaml {
 
 /// What the GitHub template renders to for a default branch and a workspace prefix (the expected block).
 fn expected_workflow(branch: &str, dir: &str, prefix: &str) -> String {
-    include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN")
+    include_str!("../../bit-cli/src/ci_cmds/templates/bit.yml").replace("{{default-branch}}", branch).replace("{{working-directory}}", dir).replace("{{workspace-prefix}}", prefix).replace("{{token-env}}", "BIT_CLOUD_TOKEN").replace("{{token-secret}}", "BIT_CLOUD_TOKEN").replace("{{release-flags}}", "")
 }
 
-const START: &str = "# >>> bitx ci (managed, template v2) sha1:";
+const START: &str = "# >>> bitx ci (managed, template v7) sha1:";
 const END: &str = "# <<< bitx ci";
 
 /// A file that is one managed block: its content (asserting the markers).
@@ -77,6 +77,12 @@ fn outside_blocks(text: &str) -> String {
     out
 }
 
+/// How many times `title` heads a section of `out` (CI's plain output closes a group with `==> <title> · <time>`: not a
+/// heading).
+fn headings(out: &str, title: &str) -> usize {
+    out.lines().filter(|l| l.contains(title) && !l.contains(&format!("{title} · "))).count()
+}
+
 fn blocks_in(text: &str) -> usize {
     text.lines().filter(|l| l.trim_start().starts_with(START)).count()
 }
@@ -93,13 +99,20 @@ fn writes_the_github_workflow_for_ci_run() {
     // triggers
     let on = &y["on"];
     assert!(!on["push"].is_badvalue(), "{text}");
-    assert_eq!(strs(&on["pull_request"]["types"]), ["opened", "synchronize", "reopened", "closed", "edited"]);
+    // pushes only to the default branch (merges); a pull request's branch runs through its pull_request events
+    assert_eq!(strs(&on["push"]["branches"]), ["trunk"], "{text}");
+    assert_eq!(strs(&on["pull_request"]["types"]), ["opened", "synchronize", "reopened", "closed"]);
+    // a deleted branch's lane archived (a conflicted pull request gets no `closed` run); a merged pull request's
+    // `closed` event starts no job
     assert!(on.as_hash().unwrap().contains_key(&Yaml::String("delete".into())), "{text}");
+    assert_eq!(y["jobs"]["bit"]["if"].as_str(), Some("github.event.action != 'closed' || !github.event.pull_request.merged"), "{text}");
+    // the actions on their Node 24 majors
+    assert!(text.contains("actions/checkout@v7") && text.contains("actions/setup-node@v7") && text.contains("actions/cache@v6") && !text.contains("@v4"), "{text}");
     // permissions: the .bitmap commit, the comment, the check
     assert_eq!(y["permissions"]["contents"].as_str(), Some("write"));
     assert_eq!(y["permissions"]["pull-requests"].as_str(), Some("write"));
     assert_eq!(y["permissions"]["checks"].as_str(), Some("write"));
-    assert!(y["concurrency"]["group"].as_str().unwrap().contains("github.head_ref || github.ref_name"), "{text}");
+    assert!(y["concurrency"]["group"].as_str().unwrap().contains("github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name"), "{text}");
     assert_eq!(y["concurrency"]["cancel-in-progress"].as_bool(), Some(false));
     let job = &y["jobs"]["bit"];
     assert_eq!(job["defaults"]["run"]["working-directory"].as_str(), Some("."));
@@ -109,6 +122,13 @@ fn writes_the_github_workflow_for_ci_run() {
     assert_eq!(cache["with"]["path"].as_str(), Some("~/.bitx/store"));
     assert!(cache["with"]["key"].as_str().unwrap().contains("hashFiles('bit.lock')"), "{text}");
     let steps = job["steps"].as_vec().unwrap();
+    // a deleted branch's run, a pull request closed unmerged: only the lane archived - neither cache restored (~20 s
+    // of every such run)
+    let caches: Vec<&Yaml> = steps.iter().filter(|s| s["uses"].as_str().is_some_and(|u| u.starts_with("actions/cache"))).collect();
+    assert_eq!(caches.len(), 2, "{text}");
+    for c in caches {
+        assert_eq!(c["if"].as_str(), Some("github.event_name != 'delete' && github.event.action != 'closed'"), "{text}");
+    }
     assert!(steps.iter().any(|s| s["run"].as_str() == Some("npm i -g @cocycles/bitx")), "{text}");
     assert!(text.contains("npm i -g @cocycles/bitx") && !text.contains("isn't published"), "{text}");
     let run = steps.iter().find(|s| s["run"].as_str() == Some("bitx ci run --wait")).expect("the bitx ci run step");
@@ -490,15 +510,27 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     // unchanged: up to date, nothing written
     let out = h.bit("ci init");
     assert!(out.contains(".gitlab-ci.yml is up to date"), "{out}");
+    assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
-    let old = current.replace("(managed, template v2)", "(managed, template v0)") + "late:\n  script: [make late]\n";
+    let old = current.replace("(managed, template v7)", "(managed, template v0)") + "late:\n  script: [make late]\n";
     h.write(".gitlab-ci.yml", &old);
     // (reported, not a failure: an older block keeps working)
     let out = h.bit("ci init --check");
-    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v2") && out.contains("keeps working"), "{out}");
+    assert!(out.contains("outdated: .gitlab-ci.yml's block is template v0, bitx writes v7") && out.contains("keeps working"), "{out}");
+    assert!(!out.contains("is up to date") && out.contains("the Bit CI works (an older template"), "outdated isn't up to date: {out}");
+    // the v5, v4, v3 (release pull request) and v2 templates' blocks: outdated too, still working, not hand-edited
+    for v in ["v5", "v4", "v3", "v2"] {
+        h.write(".gitlab-ci.yml", &current.replace("(managed, template v7)", &format!("(managed, template {v})")));
+        let out = h.bit("ci init --check");
+        assert!(out.contains(&format!("block is template {v}, bitx writes v7")) && out.contains("keeps working") && !out.contains("edited by hand"), "{out}");
+    }
+    h.write(".gitlab-ci.yml", &old);
     let out = h.bit("ci init");
-    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v2)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v2)"), "{out}");
+    assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v7)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v7)"), "{out}");
+    // the commit to make, under one heading
+    assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
+    assert!(out.contains("1. Commit and push it"), "{out}");
     let upgraded = h.read(".gitlab-ci.yml");
     assert_eq!(upgraded, current.clone() + "late:\n  script: [make late]\n", "upgraded where it is, the rest untouched");
     h.bit("ci init --check");
@@ -506,7 +538,9 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     let edited = upgraded.replace("    - bitx ci run --wait\n", "    - bitx ci run --wait --verbose\n");
     h.write(".gitlab-ci.yml", &edited);
     let out = h.bit("ci init --check");
-    assert!(out.contains("edited by hand") && out.contains("the Bit CI is up to date"), "an edit alone is informational: {out}");
+    // an edit alone is informational - and not called up to date: what it runs isn't compared with the template
+    assert!(out.contains("edited by hand") && out.contains("the Bit CI is set up: its hand-edited block isn't compared with the template"), "{out}");
+    assert!(!out.contains("up to date"), "{out}");
     let out = h.fails("ci init");
     assert!(out.contains("was edited by hand") && out.contains("-    - bitx ci run --wait --verbose") && out.contains("+    - bitx ci run --wait") && out.contains("--force"), "{out}");
     assert_eq!(h.read(".gitlab-ci.yml"), edited);
@@ -563,4 +597,34 @@ fn migrate_replaces_a_legacy_gitlab_job_inside_the_pipeline() {
     assert!(y["bit-export"].is_badvalue() && y["bit"]["stage"].as_str() == Some("release"), "{text}");
     let out = h.bit("ci init --check");
     assert!(out.contains("up to date"), "{out}");
+}
+
+/// Every workspace's CI file releases on merge by default, manifest mode too: the release pull request is opted into
+/// with `ci init --release-mode pr` (manifest mode only), which a re-run and `--check` keep, and `--release-mode
+/// on-merge` takes out.
+#[test]
+fn the_release_pull_request_is_opt_in() {
+    let h = Helper::new();
+    repo_at(&h, &h.ws, "main");
+    h.bit("ci init --github");
+    assert!(!fs::read_to_string(h.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"), ".bitmap: on merge");
+    let out = h.fails("ci init --github --force --release-mode pr");
+    assert!(out.contains("needs a manifest-mode workspace"), "{out}");
+    let m = Helper::new();
+    m.remove(".bitmap");
+    repo_at(&m, &m.ws, "main");
+    let out = m.bit("ci init --github");
+    let text = fs::read_to_string(m.ws.join(WORKFLOW)).unwrap();
+    assert!(text.contains("run: bitx ci run --wait\n") && !text.contains("ci run --wait --release-mode"), "manifest mode: on merge by default\n{text}");
+    assert!(out.contains("ci init --release-mode pr"), "the next steps say how to opt in:\n{out}");
+    let out = m.bit("ci init --github --release-mode pr");
+    assert!(fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("bitx ci run --wait --release-mode pr"), "{out}");
+    assert!(out.contains("release pull request") && out.contains("posts its \"bitx\" status"), "{out}");
+    // kept: a re-run and --check don't switch it back
+    let out = m.bit("ci init --github");
+    assert!(out.contains("up to date") && fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode pr"), "{out}");
+    let out = m.bit("ci init --check");
+    assert!(out.contains("up to date"), "{out}");
+    m.bit("ci init --github --release-mode on-merge");
+    assert!(!fs::read_to_string(m.ws.join(WORKFLOW)).unwrap().contains("ci run --wait --release-mode"));
 }

@@ -2,7 +2,7 @@
 
 #### API changes · since `main`
 
-| Unit | Change | Verdict | Bump |
+| Component | Change | Verdict | Bump |
 |---|---|---|---|
 | [`acme.shop/cart`](https://bit.cloud/acme/shop/cart) | `Cart.clear` function added | 🟢 feature | minor |
 |  | `applyCoupon` function added | 🟢 feature |  |

@@ -8,6 +8,778 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
+  graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
+  company network), or that answers 404 or 410 for it. It downloads the same name and version from the configured
+  registry and checks it against the recorded integrity. bit.lock then records no tarball for it, and the install
+  summary lists each dropped pin. Legacy's install ends up the same way when it resolves the version again. A pinned
+  host that refuses the request (401, 403) fails the install with a credentials hint naming it, and one answering 5xx
+  is retried, then fails; neither falls back. A registry serving other bytes under that name and version is never
+  installed in the pinned tarball's place. A package pinned to an unreachable host that the registry lacks fails the
+  install as unreachable, rather than being left out as not found, and so does a stand-in the registry fails other
+  than with 404 (a 5xx, a refused token). A package both hosts answer 404 for is left out as not found, with a hint
+  that an Artifactory-style registry answers 404 to requests it isn't authorised for. When the registry refuses the
+  request in the pinned host's place, the summary's headline says so. The pinned host's credentials never go to the
+  registry, nor the registry's to the pinned host.
+- A tarball pin recorded without an integrity is dropped once the registry's integrity is looked up, rather than kept
+  beside it.
+- An install that fails because a host's name doesn't resolve says so (`its name doesn't resolve (DNS lookup
+  failed)`), not that connections are being cut, and a name with no DNS record isn't retried.
+- `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
+  build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
+  binary it can run, and each platform's in CI, carries it.
+- `bitx ci init` run again prints "Next steps" once.
+- A pull request's CI run after a release pull request's merge lists the released versions in its first import, not
+  the ones bit.lock had before the release (shown as old, or as deleted): the released soft tags are settled before it.
+- `bitx test` names an env it can't run the tester of once (`<env>  not run: no tester bitx can run`), not twice.
+- `bitx build` of core env components or packages with their own build script ends with one line of the components,
+  envs and tasks it counted, not only the time ("nothing to build" when nothing was).
+- A build's progress shows a status Bit's runtime repeats (`ensuring N capsule(s) …`, once per env) once, not a line
+  each time without a terminal.
+
+## [0.1.0-beta.0] - 2026-12-14
+
+The first beta, on npm's `latest` tag (`npm i -g @cocycles/bitx`). macOS and Linux are supported; Windows is a preview.
+
+### Known issues
+
+- A partial build in the CI job (`bitx snap --build`, `bitx ci merge --build`, `bitx build <id>`) takes a dependency it
+  doesn't build from its published package. When that package can't be used (no registry access, a company registry
+  without credentials, or a dependency never exported), it falls back to the workspace copy, which has no type
+  declarations: a dependent whose types point at the dependency's `dist/*.d.ts` fails to type-check (TS2724). Legacy
+  compiles such a dependency with its env; bitx will in a later release.
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
+
+### Added
+
+- A diagnostics log a hang, a slow command or a failure can be understood from: `~/.bitx/logs/bitx.log` now records
+  each command's start (bitx's version and build, the OS, the arguments with secrets masked, the cwd and workspace)
+  and end (exit code, duration, peak memory), a failure's whole error chain, and a panic's message, location and
+  backtrace. Ctrl-C and SIGTERM leave a line saying which phase the command was in. HTTP requests and child processes
+  are timed: failures, retries, requests over 5 s and processes running over a minute (a failing one with the last
+  lines of its stderr) are always logged, with a summary per command. Every request and process gets its own line
+  with `--log debug` or `BITX_LOG=debug`. Lock waits name the process holding the lock and repeat every 30 s. Long
+  commands (install, build, snap, tag, export, import, sign, test, compile, ci, start) write a heartbeat every 30 s
+  with their phase, elapsed time and what's in flight. pnpm's engine logs its stages, retries and failed scripts.
+  The log rotates at 10 MB (keeping two older files), concurrent bitx processes never interleave within a line, and
+  each line carries its process' pid. Tokens, `Authorization` headers, npmrc credentials (`_authToken`, `_auth`,
+  `_password`), passwords in URLs and the environment's token variables are masked. A healthy command adds a handful
+  of lines.
+- `bitx ci run --wait` (and `ci pr --wait`) show a failed Ripple CI build's errors, not only which components and
+  tasks failed: each failed component's errors per failed task, extracted from its build log as `bitx ripple errors`
+  does. They go to the job log (outside the collapsed Ripple CI group, with the job's link), to the CI's annotations
+  (an error with a file and line on its line - GitHub's annotations, GitLab's Code Quality report - and one per
+  failed component), and folded into the pull request's comment and check run. A failed `--simulate` gets the same.
+  The output is bounded: 25 lines per component and 150 in all in the job log, 20 and 100 in the comment, long lines
+  clipped, the rest counted with a pointer to the full log. A build log that can't be fetched is said, and the
+  report stays as before (the components, their failed tasks, the job's link); the run fails for the build, never
+  for its log. The build log's lines can't run CI commands in the job log (GitHub's are printed between
+  `::stop-commands::` markers; Azure's `##vso[` and TeamCity's `##teamcity[` are broken up), and token-shaped
+  strings, `_authToken=` values and `Authorization` credentials are masked wherever its errors go.
+- Release runs check Ripple CI: `ci merge`, and `ci run` on a push to the default branch (the release pull
+  request's merge too), look at the Ripple CI job their export started, after the export and its `.bitmap`
+  commit-back. Without `--wait`, one bounded look (about 20 s): a failed build, or a job that can't be read, is a
+  warning - a GitHub or GitLab warning annotation, the job's link and its errors in the log and the job summary - and
+  the run passes. With `--wait` (new on `ci merge`, with `--wait-timeout`) the run waits for the build and fails when
+  it fails, its errors shown; the commit-back has landed by then, so a Ripple CI failure never leaves the repository
+  behind the scope. Before, these runs didn't look at Ripple CI at all, and a release failing there stayed green.
+  **This changes every repository set up with `bitx ci init`:** its CI file runs `bitx ci run --wait` on pushes to
+  the default branch too, so the release job now waits for Ripple CI (up to `--wait-timeout`, 30 minutes by default)
+  and fails when the build fails, when the token can't read Ripple CI, or when Ripple CI never shows the job
+  bit.cloud named (given up on after 5 minutes). An export bit.cloud started no job for is never waited for. To keep
+  release jobs from waiting, drop `--wait` from the push trigger's `bitx ci run` (the run then only warns), or set a
+  shorter `--wait-timeout`.
+- `bitx doctor --report [path]` writes one `.tar.gz` for a bug report: the last 30 commands' log lines, the versions
+  (bitx, OS, Node, npm), the workspace's `workspace.jsonc`, `.bitmap` and `package.json`, the npm registry settings,
+  the running bitx processes and what they started (and the workspace's Node processes) with their ages, bitx's lock
+  files and their holders, and the disk space left. Of the environment, only bitx's own switches show their values;
+  other variables bitx reads are listed by name. Secrets are masked (a configured registry's path and every URL's
+  query too) and no source file is included. `doctor`'s other flags (`--save`, `--archive`) are unchanged.
+
+- `bitx log <id> --remote` (`-r`), as legacy's `bit log --remote`: the history the component's remote scope has,
+  printed as legacy prints it (with `--one-line`, `--parents`, `--full-hash`, `--full-message` and `--json` too). A
+  component the scope doesn't have fails with "no history on <scope> for <id>".
+- `bitx ripple log|errors|retry|stop` take a job's slug (`<owner>-<scope>-<name>-<hash>`) or its bit.cloud Ripple CI
+  URL, not only its id: what bit.cloud's pages and a pull request's comment show no longer fails with "JobId is not
+  valid".
+
+### Changed
+
+- `bitx install` no longer prints a line when Bit's runtime update waits because a process is using the runtime.
+  The next install updates it, and the runtime in use keeps working. The deferral, with the process holding the
+  runtime, goes to the diagnostics log (`~/.bitx/logs/bitx.log`).
+- bit.cloud refusing the token's Ripple CI reads ("access denied") is said plainly: "the token can't read Ripple CI
+  jobs for <owner>: access denied". Without `--wait` it's a warning annotation (the check run stays neutral); with
+  `--wait` the run fails, saying what token it needs. Before, it read as "Ripple CI not checked" and nothing more.
+- `bitx ci run --wait` (and `ci pr --wait`) fails when the export went to bit.cloud and there's no bit.cloud login
+  to read its Ripple CI build, instead of passing with the build "not checked". An export to a scope directory or a
+  self-hosted scope server has no Ripple CI build, and passes as before. The error says how to log in: set the `BIT_CLOUD_TOKEN`
+  environment variable (a bit.cloud access token; `BIT_CONFIG_USER_TOKEN` works too) in the CI job, or run
+  `bitx login`. The pull request still gets its report. Without `--wait`, nothing changes.
+- The release pull request is opt-in again: `bitx ci init` writes `--release-mode pr` only when asked
+  (`bitx ci init --release-mode pr`, manifest mode only); every workspace, manifest mode included, releases on merge by
+  default. A CI file that already has `--release-mode pr` keeps it when `ci init` runs again (and `ci init --check`
+  doesn't report it), `--release-mode on-merge` takes it out, and the templates' comments and `ci init`'s next steps
+  say so. The CI templates are version 5 (their comments changed): `ci init` upgrades an unedited v4 block, and
+  `ci init --check` reports it as outdated, still working.
+- The `ci init` GitHub workflow is template v6. A merged pull request's `closed` event starts no job (the push to the
+  default branch releases it and archives its lane), so a merge starts at most two runs instead of three. The `delete`
+  trigger stays: GitHub starts no `closed` run for a pull request closed while it has conflicts, and its deleted
+  branch's run archives the lane (after a merge, that run finds the lane archived already). The actions are on their
+  Node 24 majors (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/cache@v6`), so runs no longer get the
+  "Node.js 20 is deprecated" annotation or the actions' DEP0040 and DEP0169 warnings (bitx's own processes printed
+  neither). They need Actions runner 2.327.1 or newer: a self-hosted runner or GitHub Enterprise Server older than
+  that should keep a v5 block. setup-node's own npm cache is off: bitx caches its store, and a `packageManager` field
+  would make setup-node look for an npm lockfile. A step before `bitx ci run` removes setup-node's TypeScript and
+  ESLint problem matchers, which annotated each build error a second time at a path that isn't in the repository. `ci
+  init` upgrades a v4 or v5 block it wrote; `ci init --check` calls them outdated (they keep working).
+
+### Fixed
+
+- Manifest mode: another package in a directory bit.lock tracks a component in is a new package, not the tracked
+  component changed: one put where a deleted package was, or one replacing a package (another name, and its main
+  file isn't the tracked one's). It used to be adopted as the tracked component, read as a breaking change to it,
+  and a tag would release its code under that id, undoing a pending deletion. A deleted component's path never
+  adopts a package of another name, whatever its files. Once the deletion is released the new package is released
+  as itself; while it isn't, bit.lock's entry stays as it was and a tag leaves the new package out, saying why. A tag
+  that can't tell (the version isn't in the local scope) asks for `bitx import` first. A package renamed in place
+  keeps its main file and its id.
+- A recovery is at least a minor in every mode that bumps by API change: `bitx tag`, `ci merge` and the release pull
+  request, as the pull request's report says.
+- `bitx recover` whose install fails afterwards succeeds: the recovery is done, and it says to run `bitx install`.
+- Status in a fresh clone no longer looks up the version of a released deletion's record in bit.lock.
+- On a pull request's lane, a package is recovered only when `bitx recover` marked it so, not when an old bit.lock
+  entry was checked out with its directory.
+- Release-PR mode: main's recovery merged into a branch, when the branch's lane snaps it anyway (its files differ),
+  is listed in the report as what the lane has.
+
+- `bitx recover` of a component that isn't in the workspace puts it back where it was. In manifest mode bit.lock now
+  keeps a record of a released deletion (its path, id and the version that recorded the deletion, marked
+  `deleted`) instead of dropping the entry, and recover writes the package there. With no record, the package goes
+  under the package manager's workspace globs (pnpm-workspace.yaml, package.json `workspaces`) rather than
+  `{scope}/{name}`, which those globs don't list: the package then had no main file, and the pull request failed.
+  `--path` still decides. The package.json it writes has the version bit.lock records (the deleted head) and keeps
+  the env (`bit.env`). In pnpm mode its install updates pnpm-lock.yaml; with a pnpm-lock.yaml bitx doesn't keep, it
+  says to run `pnpm install`.
+- Release-PR mode: a pull request recovering a component snaps the recovery on its lane, so the pull request builds
+  what merging releases. It said "a recovery has nothing to snap on a lane" and created none.
+- Release-PR mode: main's recovery, merged into a branch before its release, is no longer reported as the branch's
+  own recovery, nor snapped on the branch's lane; only a recovery the branch's bit.lock changed since its fork is.
+- A recovery re-adds the component's API: the pull request's report shows it as a feature, as `bitx impact` does,
+  and the release bumps it as one (at least a minor; below 1.0 that's a patch). The report said "No public API
+  changes" while the impact report said "feature · minor".
+
+- A Ripple CI read bit.cloud refuses now says how to fix it, in the pull request's comment, its check run and the
+  job's warning: "the token can't read Ripple CI for <owner>: set BIT_CLOUD_TOKEN to a token with Ripple access".
+  The reason is no longer double-parenthesised, and the old "the build itself isn't affected" is gone.
+- Rerunning a release run (`GITHUB_RUN_ATTEMPT` above 1) with `--wait`, when an earlier attempt released this commit
+  (its soft tags are found already released), asks Ripple CI again instead of passing without a look. A job proven
+  to be that release's, because it built every released version, is judged as on the first attempt: a failed build
+  fails the rerun. Any other outcome is a warning annotation and never fails or holds the run. That covers another
+  release's job, an older one, and a read bit.cloud refuses. A rerun of a run that released nothing doesn't ask.
+- The errors extracted from a Ripple CI build log (`bitx ripple errors`, and the `--wait` report) keep only the
+  error lines and their context. The build pipeline's success and progress lines (`✔ … Succeeded`,
+  `- (3/12) [Tester: …]`, `⚠ … skipped`) are dropped.
+- A failed workspace verification lists its issues, one component a line (capped at 20), in the run's error and so
+  in the pull request's comment, even when an issue mentions a registry, a network or a 403. It used to say only
+  "Workspace status verification failed".
+- `impact --repo` says "files use the package" when one package changed, not "the packages".
+- A merge whose source branch never got a lane says so ("its lane … was never created, or the branch's deletion
+  archived it already"), instead of saying the lane is archived.
+- A build covering only some components (`snap --build`, `tag --build`, `ci pr --build`, `build <ids>`) takes an
+  exported, unmodified dependency it doesn't build as its published package, as legacy's isolator does: its dist and
+  declarations as its env built them. Before, it took the workspace's copy, which has no declarations; a dependent
+  type-checked through an `exports` `types` condition at `dist/*.d.ts` missed the dependency's type-only exports
+  (TS2724 / TS2305). Only the dependencies the build reaches are looked up, each answer is bounded (8 s) and
+  remembered for the build, and a registry host that fails to answer isn't asked again. A new or modified
+  dependency, one whose dependencies lead back to a component the build builds (directly or through others), or one
+  published without declarations keeps the workspace's copy.
+- The CI annotation for a build failure without a file kept component ids whole: `cocycles.slice/oven` was written
+  `cocycles.sliceoven`, read as a path.
+- An install that can't fetch the component versions bit.lock records (no access to their scope, no answer) no longer
+  writes a lock without what those components need. It says so, plans them from their files and manifests as new
+  components, and keeps bit.lock's entries for their envs' packages; an upgrade or a removed dependency in them is
+  still recorded. The next install asks again at once, and a lookup that got no answer is remembered with the
+  credentials it was asked with: a login since, or a token in the environment, asks again.
+- `bitx recover` of a component whose deletion was released now works on a fresh clone. It asks the component's
+  scope whether it's deleted (as `bitx import` would), instead of saying "wasn't deleted" until an explicit import.
+  The recovery now sits on the deleted head, so the next release tags the version after the deletion. It used to
+  stay on the version before the deletion, and every later tag on the default branch failed with "current version
+  is older than the latest".
+- `bitx recover` of a component that isn't in the workspace writes it back from the scope, as legacy's
+  `bit recover` does: the files of its last version before the deletion, into the workspace's default directory or
+  the one `--path <dir>` names, and it prints where. `--path` takes one component and a directory inside the
+  workspace that's empty or new and no component uses; anything else is refused before anything is written. In
+  manifest mode the package.json is made from what the version records: the name, the version, the manifest fields
+  a tag keeps, `private`, and the dependencies with their declared ranges. What it can't know is said: `scripts` and
+  other fields a tag doesn't keep, a `main` it didn't record, and path fields recorded in the env's build layout
+  for a package whose own build uses a tsconfig `outDir`.
+- A recovery that an older bitx left on the version before its deleted head no longer breaks the default branch's
+  runs: status, tag and CI move it onto the deleted head, when no live version lies between, and it stays pending
+  until it's released. A recovery released since (a live version past the one it's on) is done: its marker goes,
+  and on a live head the entry follows it. A branch still recovering a component that was recovered and deleted
+  again since doesn't undo the new deletion.
+- `bitx ci run` on a pull request keeps a recovered component at its recovered version, and no longer resets it to
+  the version the branch had before.
+- `bitx checkout head <id>` finds a recovered component whose head is the deletion, and keeps it recovered, instead
+  of "no workspace component matches". It checks out the files of the last version before the deletion, so none of
+  the component's files is removed.
+- Release-PR mode: a pull request behind the default branch no longer snaps main's released components on its lane
+  or lists them in its report. This happened when the branch forked before a release pull request merged. A
+  component the branch doesn't change since it forked is at main's released version on the lane, and isn't snapped
+  for a change of its dependencies alone. It is still snapped when its files differ from that version or from the
+  lane's (main's unreleased changes merged in, a change the branch reverted), when the branch changed any file
+  outside the components other than docs and the like (a manifest or lockfile of any toolchain), and as a dependent of the branch's changes. Git's diff counts a file moved out of a
+  component and file names it would quote. In manifest mode, a lane whose base moved with new versions in bit.lock
+  is now reset as in a `.bitmap` workspace, rather than getting its stale snaps on top.
+- `build` no longer patches a dependent's tsconfig to accept `.ts`-extension imports, which legacy and Ripple CI
+  don't do. Since 0.1.0-alpha.19, a TypeScript compile reading a dependency's `.ts` source that imports by `.ts`
+  paths got `rewriteRelativeImportExtensions`, but only when the dependency was built in the same run. A PR check
+  could pass while Ripple failed with "TS5097: An import path can only end with a '.ts' extension". The env's
+  compiler now runs with its own config, and its diagnostics count as they do in legacy. With typescript-compiler 2.x
+  (bitdev.react/react-env 6.0.36), every diagnostic lands on the dependent, and the build fails with TS5097, as
+  Ripple's does. With typescript-compiler 5 (the core envs, such as teambit.harmony/node), a diagnostic in another
+  env's component or in a file outside every capsule fails no component: it's printed, and the build passes, as
+  legacy's does. Before, `bitx build <dependent>` failed there, reporting the diagnostic as matching no capsule.
+  Project references to a dependency's capsule without a tsconfig are still dropped, as upstream Bit does, so a
+  failing build reports Ripple's TS5097 rather than "TS5083: Cannot read file".
+- Manifest mode: the default `bitx status` shows a unit whose dependencies (or env version) changed since its last
+  tag - `◌ dependencies` and what changed - and counts it among the changed units, as legacy's status and `--classic`
+  do. It was listed with no marker, though the next tag releases it.
+- Manifest mode: right after `bitx delete`, before git stages the deletion, status shows the deleted packages as
+  deleted (the next snap or tag removes them), not "kept, not removed".
+- An env bump is listed once in status' dependency updates, not twice (as a dev dependency and as an extension).
+- A pull request that deletes a component no longer says "with no public API change": the deletion's line says its
+  public API is removed, breaking anything still using it, as `bitx impact` does. The release is still a patch.
+- `bitx ripple list` shows a multi-line job name (a commit with a body) by its first line, keeping the table intact.
+- CI: the note on packages continuing the versions released to their scope names them. A release's summary lists a
+  deletion as `id@version (deleted)`, as the tag step does. The release pull request's change column says "first
+  release" for a new component instead of "patch".
+- CI wording: a pull request's lane the remote doesn't have says it was never snapped or is archived already (not
+  only "isn't on the remote"), the merge run's cleanup says what happened to the source branch's lane, status'
+  BEHIND section says "newer versions" on main (tags, not snaps), and the peer-conflicts and vulnerable-packages
+  notices of an install in CI are information (`◌`), not warnings, since they repeat on every run.
+- `bitx impact --repo` no longer says a repository "doesn't import what changed" while counting files of it that reach
+  the changes. A repository importing a changed package with no API change now reads as safe, with the files that
+  import it counted ("4 files use the packages safely"), in the terminal, the JSON (`filesUsing`, `filesSafe`) and the
+  pull request's markdown. Before, only the packages with a breaking or reviewable change were looked for. TypeScript
+  now reads a changed package's source, also when the workspace's link of the package (a directory in
+  `node_modules`) has compiled JavaScript in `dist` and the package's entry points go there: it had counted no files
+  reaching the changes locally, and some on a fresh clone in CI. When TypeScript reaches more files than import the
+  packages (through the repository's own files), both counts are shown. A subpath import (`@acme/pkg/sub`) of a
+  changed package counts as importing it.
+- `bitx impact`'s "within your changes" no longer lists a component as using a change it only reaches through
+  another component: `dough  used by billing, oven · reached by web through menu`. The JSON has the new
+  `withinThrough` (per change, each such component and the one it goes through); `withinChanges` is unchanged.
+- A snap or tag to a directory scope without `--build` (bitx's own compile and pack) packs no top-level `types` field
+  when the package has a `main`, as Ripple publishes it. Legacy's RemoveTypesProp runs before every snap and tag pack
+  and removes it whatever the component's own `packageJson` config says, unless the env has package.json props whose
+  `types` isn't `{main}.ts` (props without `types` too); an env without props has it removed.
+  `--build`, `ci --build` (legacy's snap and tag pipelines) and `sign` already dropped it. The `exports` map's `types`
+  conditions are kept. `bitx build`'s capsules and the workspace link keep `types`, as legacy's `bit build` does.
+
+- A build that covers only some components no longer loads two copies of React in Jest ("Invalid hook call").
+  Workspace components outside the build were copied into the build directory with their source files still linked
+  into the workspace, or, when reached only through another component, linked there whole. An env's Jest mapping to
+  `<package>/index.ts` then loaded the source, and its React, from the workspace. Every workspace component outside
+  the build is now a copy beside the capsules (outside `node_modules`, as legacy's dependency capsules are) that holds
+  its files themselves and gets its component's own dependency versions (the ones pinned in its directory) from the
+  build's package store. `ci merge --build` and `ci pr --build` no longer fail and roll back on such workspaces.
+  A copy no longer outside the build (built now, or removed) is pruned, and a directory link pointing at an ancestor
+  is left out of a copy instead of being followed forever.
+- A build no longer leaves Bit's preview bundle (`public/bit-preview`) in the workspace: it's kept beside the build
+  directory and reused by the next build. The `ci` commit-back never stages that bundle, bitx's preview scratch
+  directories or the CI caches (`.bitx-store`, `.bitx-runtime`), even when the workspace's `.gitignore` lacks them.
+  A build killed while the bundle was in the workspace leaves it marked as the build's: the next build moves it
+  out again rather than taking it for the workspace's own.
+- The summary of a `--build` run counts each component once across envs: "122/115 built" is now "122/122 built". Each
+  task row names its env, because a task runs once per env.
+- A command that doesn't load the workspace (`cat-object --scope <dir>`, the account commands) no longer
+  rebuilds the workspace's missing local scope (`.bit`). The commands that load the workspace still rebuild it, as
+  legacy does.
+- An export to a scope directory (`file://`) is refused when a dependency of an exported head, from the same scope,
+  is neither in that scope nor in the export, as legacy refuses it ("the component dependency … required by … was
+  not found"). Nothing is written.
+- Release-PR mode: the run on the default branch no longer re-releases a deletion released long ago. It read the
+  git history for release commits, found an older release pull request's commit on the release branch, and tagged
+  that deletion again; the export failed, and so did every later merge. It no longer reads the history: a pending
+  deletion stays in bit.lock until it's released, and a deletion whose component is already deleted on its scope,
+  at any version, is never planned, tagged or exported again (its entry is dropped quietly). When the local scope
+  can't tell (the head's Version isn't here), the deletion isn't recorded either, and the command says why.
+- `bitx ci run --dry-run` no longer writes bit.lock: the run is read-only, so status no longer settles the lock.
+- `bitx ci run`'s status blocks no longer show a release pull request's released versions as changed, behind and
+  soft-tagged before the import: released soft tags are settled before the status.
+- A recovered component whose recovery was released through the release pull request no longer shows as
+  "restored" in status: bit.lock's recovery marker is dropped once the version it's on isn't a deletion and is the
+  head (or the head isn't a deletion), so a recovery behind a deleted head stays pending.
+- An export that bit.cloud queues behind another export of the same scope ("busy with export …") no longer fails a
+  CI run at once:
+  - `bitx ci` sends it again, waiting longer each time, for up to 5 minutes (`BITX_CI_EXPORT_BUSY_WAIT`, in seconds).
+    It passes as soon as bit.cloud takes the export, or shows (by the scope's heads) that it completed the queued one.
+  - Still queued after that, the run fails and says which export holds the scope and since when. Its advice is for
+    CI: re-run the job once bit.cloud shows the queued versions (named) or the lane, since a re-run before that makes
+    new versions that conflict with the queued ones. If the blocking export has held the scope for over 15 minutes,
+    bit.cloud's queue looks stuck, and the advice adds to ask bit.cloud support to release that export id.
+  - A merge run keeps its tags rather than rolling them back, since bit.cloud completes the queued export with those
+    versions. A pull request's run is rolled back as after any other failure.
+  - Once bit.cloud has completed it, the merge job's re-run (or the next merge) takes bit.cloud's versions instead of
+    tagging them again, and commits them back. A run with nothing to tag used to skip the commit-back, so the
+    repository's `.bitmap` stayed behind the released versions.
+  - The pull request's comment no longer says "Lane … created" or "updated" when the run failed before its export:
+    a new lane is "not on bit.cloud", an existing one "not updated on bit.cloud" (with the commit it still mirrors).
+  - A terminal's `bitx export` still reports the queue at once, now with how long the blocking export has held the
+    scope, and the stuck-queue advice when it's over 15 minutes.
+- A bundler's module error in an env's preview bundle (an MDX docs file's syntax error) is listed under the component
+  whose file it names, not under every component the bundle shares ("Found 5 errors in 5 components" for one error).
+  An error on a file no component of the bundle owns stays under all of them.
+- Release-PR mode: a component first released through the release pull request is now settled. bit.lock records it
+  as new with a soft tag (nothing is committed back), and the CI import, the settle and `bitx import <id>` used to
+  skip or refuse it. Now the settle records its released version and its scope, as for the other released
+  components. Deleting it afterwards is detected and released through the next release pull request like any other
+  exported component's deletion. A new package is settled only when the released version has its files (now, or
+  in one of its last commits), never at another component's version with the same id.
+- In a fresh clone after a release pull request's release, `bitx status` and `bitx install` showed the released soft
+  tags as modified, even as breaking, until `bitx import` ran. This also showed in every CI run's status before its
+  import. Both now fetch the released versions and settle bit.lock as the import does. The lookup is bounded (a
+  short connect timeout, so an unreachable network costs seconds), an unreleased soft tag isn't looked up again
+  until bit.lock's soft tags change, and a lookup that got no answer isn't repeated for 10 minutes. The IDE's
+  status runs read-only (`BITX_READ_ONLY=1`) and writes nothing.
+- Release-PR mode: a deletion is released however the release pull request is merged (a merge commit, a squash
+  with only its title, a rebase), and by the next merge's run when the release's own run was cancelled. The release
+  pull request's commit keeps the pending deletion in bit.lock with its next version (a patch), and the run on the
+  default branch releases it from there like any other pending release. Once the deletion is on its scope, the
+  settle drops the entry, so the next release pull request's commit leaves no entry for the directory that's gone.
+- `bitx ci run --wait` no longer waits for a Ripple CI build that never starts. When an export has nothing for Ripple
+  CI to build (it only deletes components, or bit.cloud's answer to the export lists no Ripple CI job), the run says
+  "nothing for Ripple CI to build" and passes at once with a neutral check. It used to wait until `--wait-timeout`
+  (30 minutes by default) and then fail the pull request's check. A job that bit.cloud's answer lists is always
+  looked for.
+- A bit.cloud scope lookup that glitches is asked again, with a growing wait: a 5xx, an empty or garbled answer, or a
+  200 without the scope (bit.cloud answers like that for a moment under load). "Scope … was not found on bit.cloud"
+  now appears only when bit.cloud says so, in an error or with no scope on two answers half a second apart. When
+  bit.cloud never gives a usable answer, the error says it couldn't get one from bit.cloud, and the lookup host counts
+  as down for 45 seconds, so the other scopes' lookups fail at once instead of retrying each. A lookup host that
+  refuses the connection is still not retried, and still counts as down for 45 seconds.
+- Ripple CI reads (finding the export's job, polling it while waiting) are asked again when they fail on the way: a
+  dropped or reset connection, a 5xx, or an answer that isn't JSON. The waits are 1, 2, 4 and 8 seconds, with at most
+  20 seconds of retrying per read and none past `--wait-timeout`. A read that hangs is cut off after 20 seconds, or
+  at `--wait-timeout` if that comes first (it used to wait two minutes). One dropped connection no longer ends a
+  `--wait`.
+  Timeouts, refused connections (so an offline command still fails at once), answers such as access denied, and
+  mutations aren't retried.
+- A pull request merged while Ripple CI builds its lane no longer gets a red check that blames a component. The merge
+  run archives the lane, so the build's sign fails with `lane "…" was not found`. When the lane is confirmed gone from
+  its scope, bitx now reports this as "Ripple CI build superseded: the pull request was merged". The check is neutral,
+  the components show as superseded, and the run passes. A failure for any other reason still fails.
+- A build that fails in CI no longer ends with `the tasks' full output: ~/.bitx/logs/build-output.log`, a file that
+  disappears with the runner. The build's output already goes to the job's log as it runs, so the error now says
+  it's there, without printing it a second time. With `BITX_BUILD_OUTPUT=compact`, the output's last 80 lines are
+  printed to the job's log in a collapsible group, and the error points there. On a developer's machine, the error
+  still gives the file's path.
+- A failing test's pull request comment and check name what failed, for every tester bitx runs: Vitest, Mocha and an
+  env's own tester now report their per-test results, as Jest did, so the comment and check list the failed tests
+  (at most 10), each with its spec file and line and its assertion's first line, instead of "their output is in the
+  log above". In GitHub Actions each failed test gets one annotation (Vitest's own GitHub reporter no longer adds a
+  second). `bitx test --junit` gets Vitest's, Mocha's and an env tester's results too.
+- `bitx test` says a spec file that couldn't run (a missing import, a syntax error) apart from a failed test, as
+  legacy's results do: `✖ <env>  1 component · 1 spec file couldn't run: no tests ran`, or `2 failed tests`. The job
+  summary and the pull request's comment say the same.
+- A bundler's "Module build failed" error (an MDX docs file's syntax error in the preview build) is annotated at the
+  docs file's line in the workspace with the loader's message. The comment and the terminal name the loader by its
+  package and the file by its workspace path and line, instead of the loader chain's capsule and `.pnpm` paths. A
+  relative path in a build error (`./node_modules/…`, `../…`) is no longer mangled into `.index.js` or `..ui/…`.
+- Less noise in CI runs: a merge whose lane is already gone (the branch's deletion archived it, or the branch had no
+  lane) and the release pull request's merge say nothing about it. A branch behind the default branch is mentioned
+  only when main has newer config of the lane's components, and the note names them. In GitHub Actions and the other
+  CI services, `bitx install` doesn't repeat the `pnpm-lock.yaml` warning and lists peer conflicts on one line. The
+  bit.lock line in CI says the next release commits it. Vitest no longer warns that `envFile` is deprecated (bitx
+  passes `envDir: false` to Vite 6.3 and later).
+- The `ci init` GitHub workflow is template v7: a deleted branch's run and an unmerged pull request's `closed` run,
+  which only archive a lane, skip restoring the package store and runtime caches (about 20 s each).
+- `ci init` on a CI file whose bitx block already uses the secret (a rerun, an upgrade, `--force`) no longer asks to
+  `gh secret set` it: it lists the commit, with a one-line reminder that the secret must be set in the repository.
+  `ci init --check` and `ci init` no longer call a hand-edited block "up to date": it's kept, and not compared with
+  the template.
+- `bitx ci run` on the default branch: a bump keyword (`BIT-BUMP-MINOR`, `BIT-BUMP-MAJOR`, a conventional commit)
+  applies to the components its own pull request changed. A merge that changes no component, such as a README-only
+  pull request titled with `BIT-BUMP-MINOR`, tags nothing and writes no commit-back. Its keyword used to stay pending
+  and bump the next unrelated merge, which published the wrong version. It now bumps nothing, and the run says so.
+  When one run releases several merges together, each keyword bumps only the components its pull request changed
+  (the commits of a rebase-merged pull request count as one merge: grouped by the git host's pull request, else, when
+  the host doesn't say, by the push that brought them). The other components bump by their API change
+  or as a patch, and auto-tagged dependents bump as they always do. A keyword in a pull request that changes the
+  workspace's configuration (`workspace.jsonc`, a root manifest) also bumps the changed components that no released
+  merge's files touch, such as a dependency bump; lockfiles count as configuration. In a single-package repository
+  the root package owns every file but the workspace's own (configuration, lockfiles). A deletion stays a patch,
+  keyword or not, as the comment says. The version message (and so the Ripple CI job's name and message)
+  now lists only the merges whose changes the run releases, not a README merge that released nothing.
+- The pull request's comment:
+  - A bump keyword in a pull request with no API change is now shown: the heading says "minor bump by keyword", and
+    a **Bump** line lists each changed component with its next version.
+  - A pull request whose merge tags no component, such as a move, no longer also says "1 component changed …, with
+    no public API change" next to "Nothing to snap".
+  - The comment says "component", not "unit", as the CLI does.
+  - In release-PR mode, a deletion's note says the next release pull request records it, not merging.
+  - A component that's deleted on bit.cloud and re-added by the pull request is now reported. The heading says
+    "deleted on bit.cloud", and a note explains that merging releases nothing of it until `bitx recover <id>` is
+    committed. Once it's recovered, the comment says so ("♻️ recovered"). Its bump is now computed from its last
+    version, as the release computes it. It used to be computed from the base branch, where its files were missing,
+    so the comment promised a minor bump that the release didn't tag. The lane line no longer says "the branch
+    changes no component" for a branch that recovers one: it says merging releases the recovery.
+- `bitx install` downloads each package's tarball from its packument's `dist.tarball`, as pnpm and legacy Bit do,
+  instead of guessing the registry's standard path first. On registries that keep tarballs elsewhere (an Artifactory
+  or Nexus layout such as `-/@scope/name-1.0.0.tgz`, another path prefix, port or host), an install used to pay a
+  failed request plus a metadata request for every package, and failed when `dist.tarball` was on another host. It
+  now makes one tarball request per package. A version bit.lock or a dependency graph records only by integrity tries
+  the standard path first, then the packument's `dist.tarball` on any failure (not just a 404, and whatever its host).
+  bit.lock (and pnpm-lock.yaml in pnpm mode) records tarball URLs that aren't at the standard path, as pnpm does.
+  Credentials go only to a URL configured for them or on the registry's own scheme, host and port, never to another
+  host. A registry configured with `user:pass@` in its URL sends them as its Basic credential to its own scheme, host
+  and port, also for tarball URLs its packuments give without them. A recorded tarball URL the registry no longer
+  serves is rewritten in bit.lock once the packument's one works.
+- The bit.cloud token could go to another host. It was sent to any URL that merely started with Bit's registry
+  address: `https://node-registry.bit.cloud.example.com/…`, `https://node-registry.bit.cloud@example.com/…`, or
+  another port. Such a URL can come from a package's metadata, a bit.lock, or a dependency graph. The token now goes
+  only to Bit's registry's exact scheme, host and port, at or under its path. A URL with userinfo or a backslash gets
+  no credentials at all, and the npm credentials for a registry's own host go only to its own scheme and port.
+- A snap no longer asks a workspace env again only because the env was snapped since. Its answer was kept by the
+  version in the env's installed package.json, which every snap of the env rewrites, so each snap re-asked an env
+  snapped as a dependent (~6.5 s of a 12.5 s snap of 122 components). It's now kept by what the probe loads: the
+  env's exported version and its build. An env whose code changed is still asked again.
+- A component on a new workspace env, such as one extending another workspace env, now records its preview settings
+  and build plan when snapped, as legacy does. They came from the env's answer through Bit's runtime, which bitx read
+  only for exported envs, so the Version left the preview aspect out. `bitx start` then served the fallbacks
+  (`useNameParam: false`), the composition iframe got no `name=`, and switching compositions never changed the preview.
+  A workspace env is now asked as installed (the batch probe), also by `start` and `show`, instead of by a version that
+  a local snap can't be loaded at. An env component whose own env answered only after its Version was built gets that
+  env's preview settings too. A snap records the preview settings as the env gives them now, as legacy recomputes them
+  on load, not the parent's or a sibling's (a setting the env no longer gives, such as its preview strategy, is
+  dropped). The env's answer is kept per build of the env (all its compiled files and
+  the workspace envs it extends), so editing the env class, its preview config or a parent env is asked again. A new
+  component on a workspace env takes that answer before a sibling's, whose data may be from an earlier build of the
+  env (also in `start` and `show`, where no snap refreshes it). Components on one new env ask it once, not once each
+  in parallel. A deletion snap adds no preview data, as legacy runs no load for a removed component.
+- A new env component's Version describes the env by its bare id (`envs` data `self.services.env.id`), as legacy does,
+  not by the new snap's hash. Every new env's Version, and every component on it, differed from legacy's.
+- `status` no longer lists a component's whole exported history under READY TO EXPORT after `switch main` from a
+  local lane while main moved ahead on the remote. The switch's background check recorded main's new heads without
+  their Versions or history, so the exported versions looked local, and `export` and `reset` read the same list. Main's
+  new heads now come with their Version and history (no files), written before the refs and the merged components, so
+  an interrupted or failed refresh leaves the component as it was. If a head still arrives without them, only versions
+  made in this workspace count as unexported: every lane snap a lane merge brings into main now counts as made here.
+- `install` waits out a registry that rate-limits it (HTTP 429, or a 503 with `Retry-After`) instead of giving up after
+  four tries: a rate-limited request keeps being tried until its waits add up to about two minutes, honouring
+  `Retry-After` up to 60 seconds, and the host gets half as many requests at once after each 429, recovering
+  gradually as it answers again. The progress line and `~/.bitx/logs/bitx.log` say it's rate-limited and waiting.
+  Parallel CI jobs sharing bit.cloud's registry failed their installs on it. A host that never answered is now cut off
+  only after 24 failures in a row *and* 20 seconds of them: a proxy that resets the first connections, then works,
+  no longer fails the install.
+- `install` retries a registry's 408, 409 and 425 answers, as it does 429 and 5xx (honouring a `Retry-After` up to 30
+  seconds). A one-off `409 Conflict` from bit.cloud's registry used to leave the package out as "couldn't resolve":
+  the install still passed, wrote a bit.lock without the package and its dependents, and the next `install --frozen`
+  failed. Only a definitive answer - not found (404, 410) or not allowed (401, 403, and bit.cloud's 400 to a request
+  without a token) - now leaves a package out. Any
+  other error that outlasts the retries fails the install, naming the package and the status, and bit.lock is left as
+  it was.
+- An env's own code that never returns no longer hangs `install`, `compile` or workspace config writing. While it
+  works on a request, the Node process running the env's code (the env host) now reports that it's alive every few
+  seconds. A host that stays silent for 10 minutes is stopped, because its event loop is stuck (a compiler in an
+  endless loop, say), and the request fails with an error that names the env and the request.
+  `BITX_ENV_HOST_TIMEOUT` sets the limit in seconds. A long request whose host stays responsive is never cut, however
+  long it takes: a big compile, a type-aware lint, a compiler awaiting its own workers.
+- A dependency's install script that never finishes (it waits for input, or starts a server) no longer holds
+  `install` forever. It gets the same limit as the workspace's own lifecycle scripts: `BITX_LIFECYCLE_TIMEOUT`, 10
+  minutes by default. Then it's stopped along with every process it started, and the error names the package and the
+  script. Its stdin is closed, as it already was. A script still running when bitx is stopped (a Ctrl-C, a `kill`)
+  is stopped with it, and so is a workspace lifecycle script; both used to run on after bitx had gone.
+- Installing Bit's runtime no longer waits on a process left behind by its install. Once the install step exits,
+  bitx reads what's left of its output for a moment, then goes on. A daemon started by a dependency's script that
+  still held the output pipe used to keep the step waiting until that daemon exited. Each step is also limited to 30
+  minutes (`BITX_RUNTIME_INSTALL_TIMEOUT`), and a step stopped at that limit is stopped with every process it
+  started.
+- `install` in a workspace set to an external package manager no longer waits forever for an answer when there's no
+  terminal (CI, a script, an agent). A piped answer (`echo y | bitx install`) still counts. With no answer, the
+  install fails and says how to switch: answer yes, or remove `externalPackageManager` from workspace.jsonc.
+- A command run outside a workspace and outside any git repository (in `/tmp`, say) no longer reads the whole tree
+  under it looking for Python projects. A plain `bitx status` in `/tmp` took over two minutes before it said there's
+  no workspace. A repository's independent Python projects come from git's list of files; without git there are none.
+- Stopping `bitx run` no longer leaves the app running. An app whose startup blocks Node's event loop (a large app's
+  synchronous startup work) never ran its SIGTERM handler or its parent watchdog, so a Ctrl-C or `kill` to bitx left
+  it running on its own. The app now runs in a process group of its own, and bitx stops the whole group: SIGTERM
+  first, so the app's exit hooks run, then SIGKILL for whatever is still there 3 seconds later. A package-script app,
+  `bitx start`'s dev servers and the env host are stopped the same way. On a terminal the app keeps its keyboard:
+  its group gets the terminal, as a shell's job does, so stdin, Ctrl-C and Ctrl-Z go to the app (Vite's, Expo's
+  and Next's shortcuts, a CLI's prompts). bitx takes the terminal back when the app exits, and suspends itself along
+  with the app on Ctrl-Z. Without a terminal the app runs detached with its stdin closed. On Windows each of them
+  runs in a job object of its own: killing it stops what it started, and it ends with bitx. Only a process started
+  with `CREATE_BREAKAWAY_FROM_JOB` leaves the job; a browser a dev server opens with `start` or an `open` package
+  doesn't, and closes with bitx.
+- `status` names circular dependencies. A component in a cycle was listed as "issue: <ids>", and the legacy-style
+  view showed a bare "issue". It now reads "circular dependencies with <ids>", and the ISSUES section points to
+  `bitx deps circular`. Other issues bitx has no text of its own for (untracked or missing file dependencies, a
+  removed main file) also get a description now, legacy's where legacy has one.
+- `bitx deps circular` exists. `status` and a tag blocked by circular dependencies pointed to it, as legacy does, but
+  bitx didn't have it. Its text is legacy's: a header per cycle ("Cycle 1 of 2 - 3 components", the scope and version
+  they share), and the cycle drawn as a loop, or down the page when it doesn't fit. `--json` prints the cycles as
+  legacy does, and `--include-deps` includes cycles through components outside the workspace. The multiple-envs issue
+  no longer points to `bit aspect list`, which bitx doesn't have.
+- `BITX_BIT_CLOUD=off` keeps the everyday commands off bit.cloud. `bitx add` still looked the new components' scope
+  up on bit.cloud's API (its check for a remote component with the same id): with the setting off it checks only the
+  workspace's own remotes. bit.cloud's GraphQL queries (account, owner listings, impact, scope settings) check the
+  setting too, and every HTTP client refuses a request to bit.cloud's registry - an npmrc route to it included - as a
+  last guard, logged in `~/.bitx/logs/bitx.log`. Only bit.cloud's own registry hosts are refused: Bit's `registry`
+  set to a company's registry (an Artifactory) is never refused, and it stays the default npm registry with the
+  setting off, as legacy has it (bitx used npm's default registry instead). A loopback stand-in still answers, and
+  components a command needs from a scope (an env to import, a remote to export to) are still fetched.
+
+- `install` picks a transitive dependency's version the way pnpm's resolver prefers versions. A range no longer
+  takes a lower version only because something elsewhere in the same install pinned it. It takes, in order: a
+  direct dependency's version; the highest that fits among the versions `bit.lock` already has, the ones a repo's own
+  lockfile recorded (yarn.lock, package-lock.json, on a first install), and the ones its dependent's parent and the
+  ancestors above it depend on (pnpm hands those down the tree, never across branches);
+  else the highest version the range allows. An env that pins an old `@babel/core` (7.13.0) got the exact
+  `@babel/types` 7.15.0 that `styled-jsx` pins on another branch, not the newest 7.x its `^7.13.0` allows. A newer
+  Babel plugin that peers on that core (`@babel/helper-create-class-features-plugin` 7.29.18) then called a
+  `@babel/types` function the old copy doesn't have, and compiling the component failed with
+  `_core.types.getAssignmentIdentifiers is not a function`. Legacy Bit's install lays out the same graph the same way
+  without a lockfile. A missing peer still takes a version the install already has.
+- `app list`, `run` and the other commands that find apps know an app type registered by an installed aspect: one
+  that's only a package in node_modules, not a workspace component or a workspace.jsonc entry. bitx recognised only
+  core types, types registered by workspace aspects and `*-app` file suffixes, so an imported app such as
+  `<name>.bit-cloud.ts` wasn't an app until its aspect was added to workspace.jsonc. Now a file named
+  `<name>.<type>.ts` whose type is unknown is an app when a package it imports registers that type in its compiled
+  dist (`*.main.runtime.js` or `*app-type*.js`). Only those packages' dist files are read, not all of node_modules.
+  `run` loads that aspect first, at its installed version, so Bit's runtime knows the type too. `snap`, `tag` and
+  `install` still treat such an app as legacy does: its application data and its `.bit_roots` directory come only
+  when legacy would load the aspect registering its type (a core aspect, a workspace.jsonc entry, one of the
+  component's own aspects, or its env's `apps()`, including one inherited from an env it extends). The same now holds
+  for a type known only from a `*-app` file suffix.
+- Scope requests (import, export, fetch, heads) and bitx's other HTTP clients (Bit Cloud APIs, Ripple CI, the
+  advisory lookup, `upgrade`) now honor the proxy and TLS settings legacy Bit's scope requests do, from Bit's config:
+  `proxy` and `https_proxy` (http, https and socks proxies, credentials in the URL), `proxy.no_proxy` (domain
+  suffixes, prefixes like `10.*`, `*`, and `host:port` entries), `network.ca` / `proxy.ca`, `network.cafile` / `proxy.cafile` (added to
+  the OS's trust store), `network.strict-ssl` / `network.strict_ssl` / `proxy.strict_ssl`, and `network.cert` /
+  `network.key` (`proxy.cert` / `proxy.key`) as a client certificate. They used only the environment's proxy and the
+  OS's trust store, so behind a corporate proxy they couldn't reach a scope where legacy could. Without a proxy in
+  Bit's config, the environment's (`HTTPS_PROXY`, `NO_PROXY`, ...) is still used: the first of its proxies that
+  parses. A long-running command (`bitx start`) picks up a changed Bit config in its next request. Proxy credentials
+  are never printed, logged or put in `bitx doctor --report`, also in a proxy written without a scheme
+  (`user:password@host:port`) or with an unencoded `/` in its password, and `bitx doctor` lists the settings in
+  effect. Package installs keep npm's precedence.
+- `install` no longer sits for an hour in "loading dependency graphs" when the registry answers slowly or not at
+  all. Before planning, install reads the manifest of every package that depends on two versions of one name, to find
+  npm aliases. It asked the registry for each manifest missing from the store one at a time, four tries each, and
+  logged nothing: with ~1,400 packages the registry couldn't serve, the phase took 70 minutes. Peer variants of one
+  version no longer count as two versions, the remaining lookups run in parallel (two tries of at most 30 seconds
+  each), and a line in `~/.bitx/logs/bitx.log` gives their count and time. Metadata requests now count toward cutting
+  off a registry host, as downloads already did. A host that answered earlier in the install is cut off too, once at
+  least 32 requests in a row (two rounds of the requests the asking pool sends at once, when that's more: 32 for
+  downloads, 64 for metadata) failed below HTTP - no
+  connection, a timeout, a body that never finishes - and it has answered nothing for 90 seconds. Any HTTP answer,
+  a 502/503/429 included, is the registry answering: retried with backoff, never a reason to cut it off, so a registry
+  overloaded for a moment doesn't fail the install. A package fetched only to see whether it's an aspect is tried once
+  per install. When the first pass couldn't fetch everything, install fails instead of planning a second time. The
+  slower retry of downloads that failed below HTTP no longer asks a host that was cut off again.
+  all. Each step of the planning phase, the downloads, linking, dependency scripts and bit.lock writes now leave a
+  timed line in the log. Waiting for another bitx installing Bit's runtime is bounded at 15 minutes
+  (`BITX_RUNTIME_LOCK_TIMEOUT`), with the holder's pid logged every 30 seconds. `BITX_REGISTRY_RESPONSE_TIMEOUT` sets
+  how long a registry may take to start answering (60 seconds by default).
+- `compile` picks a snapped component's env as legacy does: the env its config names (or, with none named, the first
+  env among its aspects), not the env data its Version recorded. A component snapped while its env didn't load records
+  Bit's default env (teambit.harmony/node) there while its config names the team's env, so bitx compiled it with
+  TypeScript where legacy compiles it with the team's env (Babel, say) once that env loads. `compile` now uses the env
+  `status` reports and a snap records; an env that isn't installed still leaves the recorded one, as legacy falls back.
+- The build pipeline's idle guard no longer stops a build that's working quietly. It stopped the build host after 5
+  minutes without output, which a long compile or test run on a loaded machine can reach. CPU used by the host or any
+  process it started now counts as activity, as the env probe's watchdog does. Idle means no output and no CPU for
+  15 minutes (30 where CPU can't be read). `BITX_BUILD_IDLE_TIMEOUT` still sets the wait (`0` waits forever).
+- A component set to another version of an env than the rest of the workspace (`bitx env set x env@<older>` and
+  `bitx install`, not snapped yet) now builds with that version. The install laid out only the env roots
+  (`node_modules/.bit_roots/<env>@<version>`) of the versions the components' last snaps recorded, so Bit's runtime
+  couldn't load the version the component was set to, built it with teambit.harmony/node, and every task failed for
+  it. The env roots, legacy roots and the envs' peer policies now follow each component's env as configured, as legacy
+  loads each env version a component uses from its own root. An older or a newer version works the same way.
+- `install` resolves a package again when a component's declared range no longer allows the version the workspace
+  has, as pnpm does with a lockfile whose specifier changed. When components declared different ranges for a package
+  their env peers, the env's peer version replaced their merged range: a component moving to `react ^19.3.0` kept the
+  env's React 19.2.4, reported as a peer conflict, and on a first install it silently got a version outside its
+  range. The component now gets the version its range allows, in its own copy - or as the workspace's one version
+  when the env plans that peer for the whole workspace and one version fits every range and the env's
+  supportedRange (React 19.3.1 there).
+- On Linux, `install` tells glibc from musl the way Node's tooling does, from the ELF interpreter of the `node` it
+  runs (then `/bin/sh`'s, then `/usr/bin/ldd`), never from `/lib/ld-musl-*.so.1` being there. A glibc host with
+  musl-tools installed, common on CI images, got musl builds of native packages, and every env failed to load
+  ("Failed to load the pnpm Rust engine", "Failed to load SWC binary"). bitx's own static musl binary isn't asked.
+- The Bit runtime cache in the generated GitHub Actions and Azure Pipelines workflows is keyed on the bitx build
+  (`bitx version --build`: the version plus the commit it was built from), not on the version alone. A build from
+  main before a release bumps the version shared the published release's cache key, so it never saved its own
+  runtime and fetched it again on every run. `bitx version --json` and `--verbose` show the build too.
+- Release pull request: after a release, every later pull request snapped the released components again (and the
+  released deletions), and `status` showed them modified. bit.lock keeps the released versions as soft tags (nothing
+  is committed back), and only `ci merge`, the release run and `tag` settled them. A soft tag whose version the
+  scope has (its Version object local) is now the current version wherever the workspace is read (status, snap,
+  impact, the CI runs), and bit.lock is written settled; a pull request's run fetches the released versions first.
+  `tag --soft` right after settling no longer stops with "your workspace has outdated objects": a soft tag settles
+  only once its Version object is fetched too.
+- Release pull request: a deletion alone was never released. The release run's pending list left deletions out, so a
+  merge that only deleted a package said "nothing to release" and the package stayed live until an unrelated change
+  opened a release pull request, which listed it as `0.0.2 → 0.0.3 · patch` with no word of the deletion. A deletion
+  now opens or updates the release pull request, listed as `🗑️ deleted` (and `(deleted)` in its title), a patch
+  as a merge on release tags it. Once released, bit.lock drops the deleted package's entry (it kept it before).
+- In a `.bitmap` workspace, `bitx delete` made the pull request's CI fail: `ci verify` (and `build -u`, `test -u`)
+  still built and tested the soft-removed component, whose capsule had no files, so the env's preview of the others
+  failed with "Can't resolve …/dist/index.js". They now take the workspace's components as legacy does, deleted ones
+  left out. Nothing else changes for a `.bitmap` workspace.
+- `status` said "clean — nothing to tag or export" with a component deleted (`bitx delete`, a package removed in
+  manifest mode, in CI's status view), a snap or soft tag still to tag, a component deleted on its remote, or one
+  unavailable on main. Each now counts in the summary, and deletions are listed under legacy's heading,
+  "soft-removed components locally", with what records them (`bitx tag` / `bitx snap`).
+- A pull request's report now says what merging it does. A moved component (nothing to tag) no longer shows API
+  changes and a minor bump next to "Nothing to snap"; a component the merge doesn't release gets no bump; a
+  BIT-BUMP keyword (or conventional commit, when configured) in the branch's commits is every changed component's
+  bump, as the merge applies it (the report says which commit); a deletion is shown as one (`🗑️ 1 deleted`, a
+  patch) instead of a breaking API change with a minor or major bump. A deletion is one to review: the check is
+  neutral, and fails only with `--fail-on review`. A keyword in the pull request's title is read too (a merge
+  commit's message carries the title), and one only in a branch commit is said to apply with squash and rebase
+  merges. In release-PR mode the Bump column says it's what the next release pull request tags.
+- The release pull request, pushed with the job's token, got no checks (GitHub starts no workflow for a GITHUB_TOKEN
+  push), so with "bitx" a required check, as `ci init` suggests, it could never be merged. The run that pushes it now
+  posts its "bitx" status on its commit (a check run on GitHub, a commit status elsewhere): the commit is the
+  default branch's head with only the versions written, each change in it already checked on its own pull request.
+- `ci merge` reads the bump keywords (BIT-BUMP-MAJOR, BIT-BUMP-MINOR, conventional commits) of exactly the commits it
+  releases. Merges landing together were tagged with the first run's keywords only: its `git pull` brought in the
+  later merges, but their keywords were read from the history before the pull, so a BIT-BUMP-MINOR among them was
+  released as a patch, and the last merge's run then said it found the keyword and tagged nothing. The keywords now
+  come from the history after the pull, back to the last `.bitmap` commit-back. A merge landing while a run releases
+  (after its pull) goes under that run's commit-back: the commit-back then records the commit it released up to (a
+  `Bitx-Released:` line), and the next run releases the late merge with its keyword. Several merges released together
+  get each one's subject as the version message. A keyword in a merged pull request's title counts too (a one-commit
+  squash keeps the commit's message, not the title). - A pull request's comment and check run are posted again when
+  GitHub's API fails for a moment (a failed DNS lookup, a 5xx, a rate limit): up to four tries, waiting 1, 2 and 4
+  seconds. One that still fails leaves a warning annotation on the job and a line at the top of its summary, instead
+  of only a log line in a green job. - A run that failed in `ci verify` says what failed in the pull request's comment and the job summary. A failing test
+  shows as its spec file and line, its name and its assertion (the first 10 tests); a build failure shows the failed
+  task, its component and its errors. Before, the comment had "tests failed: their output is above" or the build's
+  first line only. A build's errors name the workspace's files instead of the build's capsule paths. - A
+  breaking-change annotation goes on the source line that declared the removed API, not on a README's code sample or a
+  test that names it. - `ci` output no longer contradicts itself or warns about nothing: "created lane" is said only
+  once something is snapped on it (not before "not created: the branch changes no component"); a lane that already had
+  a commit's changes says so instead of "updated: this commit's snaps on top"; a lane missing on the remote is
+  "nothing to archive" instead of "already removed" (it may never have existed); closing a pull request prints no
+  change request section when change requests are off; "no specific version bump in the commit message" is said only
+  when something is tagged; a pull request's or push's run with nothing to do doesn't list the explicit `ci` steps; a
+  branch behind the default branch is a note, not a warning; and a run that exported nothing doesn't blame the token's
+  Ripple CI permissions or link to a lane page that may not exist. With `--no-bitmap-commit`, `--skip-push` or in
+  manifest mode no commit-back marks the last release, so the run reads its merged commit and what its pull brought
+  in: a keyword can then apply to two runs (a bump too big rather than one lost). The merge run also archives the lane
+  of every merge it releases, not only its own merge's, and the commit-back's push is pulled and tried again (three
+  times) when the default branch moved before it.
+
+
+## [0.1.0-alpha.19] - 2026-12-09
+
+A pre-release on npm's `next` tag (`npm i -g @cocycles/bitx@next`); `latest` stays on 0.1.0-alpha.18 until 0.1.0-beta.0.
+
+### Fixed
+
+- `build` passes for a TypeScript component that depends on packages shipping their TypeScript source (a no-op
+  compiler, as for Node's type stripping, whose files import each other as `./a.ts`). The TypeScript compiler's
+  project references named the dependency's capsule, which has no tsconfig, and the compile stopped with "TS5083:
+  Cannot read file '<dep>/tsconfig.json'". Without the reference, every `.ts` import in the dependency's source was
+  "TS5097: An import path can only end with a '.ts' extension". References to a capsule without a tsconfig are now
+  dropped. A compile whose program reads such a source gets `rewriteRelativeImportExtensions`: only when the
+  dependency resolves to its `.ts` source (not to declarations it ships or its compile wrote), with TypeScript 5.7 or
+  newer, and when the tsconfig sets neither that option nor `allowImportingTsExtensions`. Without it, that compile
+  always failed.
+- `start` previews components whose env copies TypeScript to dist without compiling it (`.tsx` files in `dist`), and
+  components their env doesn't compile at all. The preview imported the copied file from node_modules, which the dev
+  server's loaders skip, and showed "Module parse failed" on `type`, `import type` and JSX. It now imports the source
+  file, as legacy's `--use-source` does, and the dev server transpiles it. A README used as docs for a package
+  without a dist (an app built by its own script) comes from the package's dir instead of a missing `dist/README.md`.
+- In a `build`, a workspace component outside the build that a built component depends on now resolves its own
+  dependencies from the build's package store. Before, the build root linked to the component's directory in the
+  workspace, so its compiled code loaded packages from the workspace's store while the capsule loaded the build's
+  copies. That meant two Reacts in one test ("Invalid hook call", "more than one copy of React") and a capsule's
+  Jest test failing where the workspace's `bitx test` passed. Such components are now copied into the build root
+  (a copy-on-write clone where the filesystem supports it), with their dependency links pointing into the build's
+  store, as legacy's capsules resolve them. Only the components the build reaches are copied.
+
+- In a workspace without a .bitmap (package.json, Cargo, Python or Java packages), a package is clean again after it's
+  tagged. A tag leaves a package name Bit derives from the id out of the Version (0.1.0-alpha.18), but status still
+  compared the package.json name with it, so every tagged package read as `config ~ teambit.pkg/pkg` modified. Each
+  pull request's lane snapped it again, and each merge tagged it again with no change. Status, snap, tag, `ci` and
+  auto-tag now compare the name the same way the tag records it. A version tagged before alpha.18, which recorded
+  the derived name, still compares equal. .bitmap workspaces are unchanged.
+- In a workspace without a .bitmap, a package deleted from the repo after it was exported is now soft-removed, as
+  legacy's `bit delete` does. bit.lock keeps its entry until the removal is recorded. `status` lists it as deleted
+  (`locallySoftRemoved` in `--json`), `impact` counts it as a change, and the next snap or tag records the removal
+  (`teambit.component/remove`), on a pull request's lane and on the merge to main. Export then marks it deleted in
+  its scope, and the pull request's report shows it as deleted. Before, bit.lock dropped the entry silently and the
+  last version stayed live. Only git's evidence counts: the directory had tracked files, git has none of them now,
+  and it isn't in a submodule or ignored. A package git shows moved or renamed (even with a new package name or a
+  bit.lock id of its own) keeps its id at its new path; a move that rewrites every file and changes the package
+  name too is one git can't follow, and reads as a deletion plus a new package. A directory where only what git
+  ignores is left (the node_modules a package manager or a CI cache leaves behind) counts as gone. A sparse checkout, a submodule that isn't checked out, files
+  deleted without git, a copy without git, and a package never exported aren't treated as deleted: bit.lock keeps
+  them, and `status` lists them. A package deleted on a lane and then restored is recovered by the next snap, as
+  legacy's `bit recover` does, and `ci pr` snaps that recovery onto the pull request's lane, so merging the lane
+  doesn't delete it. Switching lanes in such a workspace no longer brings back an older copy of bit.lock's component
+  versions with the lane's installed packages: the versions are the ones the switch checked out.
+- `ci run` on a pull request branch that is behind main no longer snaps, on its existing lane, components the branch
+  doesn't change. The switch to the lane checked out main's newer heads of the components the lane doesn't have,
+  keeping the branch's older files, so they looked modified: the lane got snaps of the old content, reverting work
+  main had merged since the branch forked, and merging the lane would have undone it. Those components now stay at
+  the branch's `.bitmap` versions, as on a lane created from the branch, and the lane gets only the branch's changes.
+- `ci merge` reads the BIT-BUMP-MAJOR / BIT-BUMP-MINOR keywords (and conventional commits) from the merged commit,
+  before it pulls. Before, it read them from the default branch's head after the pull: when main had moved on (another
+  merge, a commit-back), the keyword was lost and the release was a patch. When releases commit `.bitmap` back, a
+  merge also takes the keywords of every commit merged since the last commit-back (those that changed the
+  workspace): GitHub cancels a pending run when a newer one queues for the same branch, and that merge's keyword was
+  lost with its run. The commit-back is told by its content (the default commit-back message, or a `[skip ci]`
+  commit changing only `.bitmap` / bit.lock and lockfiles), not its author; with `--no-bitmap-commit` or
+  `--skip-push`, in manifest mode (its commit-backs bump the manifests' versions too), in a workspace releasing
+  through the release pull request (which commits nothing back, and bumps by API change), or when none is found in
+  the history the checkout has, only the merged commit counts. A keyword in a merge that tagged nothing (and so made no
+  commit-back) carries into the next release. The `ci init` GitHub workflow's comment no longer claims runs are
+  never cancelled.
+- The merge run's lane cleanup no longer prints "error archiving lane … was not found" when the merged branch's
+  deletion archived the lane first: a lane already gone is said as such.
+- A failed test in `ci verify` (and `ci run`'s verify) no longer exits the process on the spot: the pull request gets
+  its comment and failed `bitx` check, and the job its summary, as for any other failure. A failed `ci` command's
+  error is printed once, with its summary, not again on the way out.
+- A build error on a file of another component's capsule is reported on that component, not on whichever component
+  the env's compiler was compiling: a dependency's type error was shown on a component that doesn't import it (and
+  twice when the dependency's own env reported it too).
+- `impact` in a fresh clone whose local scope doesn't have the components' objects yet (a CI checkout, `--offline`)
+  counts the dependents their files import, instead of "0 components use them" (the `ci` report and the IDE's
+  impact view too). Status, tag, build and `bitx test`'s selection still treat such a component as not loaded.
+- The pull request comment's wording matches its data: the headline's bump is what merging tags, as the Bump column
+  says (below 1.0 a feature is a patch: "1 feature (patch, 0.x)"); the changes' own scope is labelled "your scope", as
+  `impact` says, not "their scope"; a branch that changes no component says so instead of "the lane already has this
+  pull request's changes".
+- The `ci init` GitHub workflow (template v4) runs once per change, as legacy's template does: pushes trigger it on
+  the default branch only (merges), and a pull request's branch through its `pull_request` events. A push to a
+  branch without a pull request no longer runs anything and gets no lane. The `edited` event is no longer a trigger
+  (it only updates change requests, which are opt-in). Workflows from an older `ci init` without the
+  runtime cache download Bit's runtime on every run: `bitx ci init` upgrades them.
+- The Node processes bitx starts no longer print the `punycode` deprecation (DEP0040), which Bit's runtime and the
+  envs' tools trigger through their dependencies: ~140 lines of every CI run's log. A preload bitx adds to
+  `NODE_OPTIONS` (`~/.bitx/node/no-punycode-warning.cjs`) drops that warning only, on every Node version; every
+  other warning still shows.
+
+- On macOS and Linux, `status` no longer waits for the workspace's TypeScript. A changed component's API verdict
+  ("+ api feature", "⚠ breaking") comes from the cache of TypeScript's verdicts when nothing that decides it changed
+  since, else from the syntax check, marked "(checking types…)" while TypeScript judges it in a detached background process for the
+  next status. On a large workspace an edit to an exported function made every status take tens of seconds. The
+  background check writes only that cache, doesn't start a second copy while one runs, and never runs in CI (`CI`
+  or a CI provider's own variable) or under `BITX_NO_BACKGROUND=1`. In `--json`, a verdict TypeScript hasn't checked
+  yet keeps syntax's value (often `"review"`, and always so in CI unless the cache already has the verdict), and its
+  `api` object gains `"typesChecked": false`; the existing fields are unchanged. `tag`, `snap`, `ci`, `api --diff`
+  and `impact` still run TypeScript, so bumps are unchanged. `BITX_STATUS_LIVE` no longer applies there: `status`
+  prints once, with its verdicts. On Windows, `status` is unchanged: it still runs TypeScript itself.
 - `logout` logs out of a login bitx reads from the legacy CLI's config too. bitx never writes the legacy CLI's files,
   so it stays logged in there, and bitx ignores that token from then on (it keeps only a fingerprint) until a new
   login. Before, `whoami` still reported you as logged in right after `logout`.
@@ -77,6 +849,65 @@ version this file doesn't describe, and the section becomes the GitHub release's
   stopped), a component whose previous version recorded exactly that env keeps that version's build plan (said),
   and any other - a new component, a changed env - refuses the snap ("env X couldn't be loaded offline … connect and
   retry"), as legacy fails to load the env.
+- `install` no longer sits silent while it checks the components' remote heads: on a terminal, a
+  "checking remote heads (N scopes)" line shows while that check runs before the install starts (on a lane) or is
+  still being waited on after it. Output that isn't a terminal is unchanged, without the stray "fetching files" line
+  the lane's fetch left. The main heads' requests now start before the lane's sync and the .bitmap versions' fetch,
+  not after them, so less of the check is left to wait on once the packages are installed.
+- A .bitmap workspace's root package.json is part of its workspace policy, as in legacy: `install` installs its
+  `dependencies` and `devDependencies` at the root, including packages no component imports, such as an app's native
+  modules or fonts, and its `peerDependencies` are peer policy. When workspace.jsonc's policy also lists a package,
+  the package.json's range wins, as in legacy, and `status`, `snap` and `tag` record that range as the components'
+  dependency version. Editing the root package.json makes the next install run again instead of reporting "already
+  up to date". In a workspace whose root package.json lists dependencies, components that import them may show as
+  modified once after upgrading, since they now record the package.json's range; workspaces without root
+  dependencies are unchanged.
+- `install` links a new root dependency that the dependency graph already has (another package's dependency, such
+  as react or lodash) in the install that adds it, whether it's added to workspace.jsonc's policy or the root
+  package.json. It used to report "already up to date" without the root link, and only the next install laid it
+  out.
+
+### Added
+
+- `create` templates for Python, Rust and Java, listed by `bitx templates` under their env: `python-lib`,
+  `python-app`, `python-service` (FastAPI), `rust-lib`, `rust-app`, `java-lib`, `java-app` (Maven or Gradle, as the
+  repository builds). The component is written as the repository writes its others and where it keeps them,
+  registered with uv, Cargo, Maven or Gradle, and tracked, in bitmap and manifest mode; no Bit runtime is needed.
+- `test = false` in a component's manifest (`[package.metadata.bit]`, `[tool.bit]`, a `bit.test` property): `test`,
+  `ci verify` and `sign` skip its tests, for tests that need a setup only the repository's CI makes.
+- **Release pull request** (`ci run --release-mode pr`, or `teambit.git/ci.release: "pr"`; manifest mode only): a
+  merge to the default branch tags nothing and pushes nothing to it. CI keeps one pull request from `bitx/release`
+  (`teambit.git/ci.releaseBranch`, never the default branch) with the next versions - each component's bump from its
+  API change since its last release, its dependents patched - written in `bit.lock` and the manifests, and a table
+  of them with their API changes; every merge regenerates it (pushed `--force-with-lease`). Merging it tags exactly
+  those versions, builds with `--build`, exports and archives the merged lane. Nothing is left to release: an open
+  one is closed. On GitHub, GitLab, Azure DevOps and Bitbucket. `bitx ci init` writes `--release-mode pr` into a
+  manifest-mode workspace's CI file (GitHub: allow Actions to create pull requests); a CI file written before keeps
+  releasing on merge until `bitx ci init` runs again (which switches a manifest-mode repository's to the release
+  pull request), as does every `.bitmap` workspace. The CI templates are version 3: `ci init` upgrades an
+  unedited earlier block, and `ci init --check` reports it as outdated.
+  (Known gap: a dependent's own API-driven bump isn't applied in the release pull request - it's patched.)
+- `ci run --no-export`: as `--dry-run` (nothing reaches bit.cloud, no tag, no release pull request), but a pull
+  request still gets its comment and check - the impact, and with `--build` this job's build: a repository trying
+  bitx in CI before it exports.
+
+### Changed
+
+- `tag --soft` in manifest mode records the exact versions the tag will make (not `patch` / `minor`, with
+  `--increment-by`) and writes them into the manifests, so a release pull request shows its numbers. In manifest mode
+  `tag` settles a soft tag whose version is already released (the lock wasn't committed back after its release)
+  instead of tagging it again; a `.bitmap` workspace's soft tags are legacy's.
+- `ci run --build` in manifest mode builds once: its verify step only checks the status, and the build pipeline
+  before the export builds and tests what the run exports (it built everything twice before). With `--skip-tests`,
+  in a `.bitmap` workspace, or when the run snaps nothing, verify builds and tests as before.
+- `build` and `ci verify` lay a workspace's crates out together in one isolated Cargo workspace (as `sign` lays them
+  out from their versions) and build it once, with the repository's feature set and target directory: its compiled
+  dependencies are reused, each crate compiles once, and each is packaged (`.crate` in `build/`; one with
+  unversioned git dependencies isn't). Before, each crate was copied and built on its own, its siblings again. On
+  bitx's own repository: `bitx build` 5m+ to 69s, `ci verify` 7m20s to 1m21s.
+- `test` and `ci verify` run the repository's own test command when its root manifest declares one
+  (`[workspace.metadata.bit] test = "..."` in Cargo.toml, `[tool.bit] test` in pyproject.toml) and every component of
+  that language is tested; `bitx test <id>`, or the changed components and their dependents, run their own tests.
 
 ## [0.1.0-alpha.18] - 2026-12-06
 
@@ -939,7 +1770,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
 First release after the npm name settled on `@cocycles/bitx`. Dependency graphs in snapped versions are opt-in
 (`BITX_DEPS_GRAPH=1`) until they match the classic CLI's size.
 
-[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...HEAD
+[Unreleased]: https://github.com/Cocycles/bitx/compare/v0.1.0-beta.0...HEAD
+[0.1.0-beta.0]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.19...v0.1.0-beta.0
+[0.1.0-alpha.19]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.18...v0.1.0-alpha.19
 [0.1.0-alpha.18]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.17...v0.1.0-alpha.18
 [0.1.0-alpha.17]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.16...v0.1.0-alpha.17
 [0.1.0-alpha.16]: https://github.com/Cocycles/bitx/compare/v0.1.0-alpha.15...v0.1.0-alpha.16

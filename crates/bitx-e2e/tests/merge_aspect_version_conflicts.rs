@@ -14,7 +14,7 @@
 //! MergeConflictFile.getConflictParsed, on every component load - status, snap and install alike): the file's line
 //! and the fix.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

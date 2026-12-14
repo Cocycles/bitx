@@ -8,7 +8,7 @@
 //! - `addExtensionToVariant('comp1', 'teambit.pkg/pkg', { packageJson: { name: 'once' } })`: the variant entry.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

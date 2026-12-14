@@ -16,7 +16,7 @@
 //!   dropped.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

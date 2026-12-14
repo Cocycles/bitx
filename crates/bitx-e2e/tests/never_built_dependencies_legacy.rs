@@ -13,7 +13,7 @@
 //! - The case passes on bitx because bitx never runs dependency scripts at all (see allow_scripts_legacy.rs), not
 //!   because it honors `neverBuiltDependencies`.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

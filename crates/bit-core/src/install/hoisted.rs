@@ -156,7 +156,7 @@ fn node_modules_chain(dir: &Path, nm: &Path) -> Vec<PathBuf> {
 
 /// The package's files at `dir`, hard-linked from the store; a symlink (the isolated layout's) or another version
 /// there is replaced.
-fn place(store: &Store, versions: &BTreeMap<(String, String), String>, name: &str, ver: &str, dir: &Path) -> Result<()> {
+pub(crate) fn place(store: &Store, versions: &BTreeMap<(String, String), String>, name: &str, ver: &str, dir: &Path) -> Result<()> {
     if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
         crate::platform::remove_symlink(dir)?;
     } else if dir.exists() {

@@ -10,7 +10,7 @@
 //! - `populateComponents(1)`: comp1 added, linked and compiled.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -64,6 +64,8 @@ fn git_scope_objects_deleted() -> Helper {
     }
     assert!(Command::new("git").current_dir(&h.ws).args(["init", "-q"]).status().unwrap().success());
     h.bit(&format!("init --bitmap --default-scope {R}"));
+    // (a new workspace.jsonc: the case's workspace ignores the default env's uninstalled packages again)
+    h.disable_missing_manually_configured_packages_issue();
     // the remote (h.remote writes .bit/scope.json; here the scope is .git/bit)
     let dir = h.root.join(R);
     fs::create_dir_all(&dir).unwrap();

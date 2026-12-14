@@ -13,7 +13,7 @@
 //! - `--ignore-issues="CircularDependencies"` is kept on tag (bitx accepts it).
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 

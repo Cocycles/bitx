@@ -280,7 +280,7 @@ fn writable(dir: &Path) -> bool {
 /// The latest version for this install method: npm's `latest` tag for an npm install, else the GitHub release
 /// marked latest (from the installer's mirror, for an installer copy that came from one).
 fn latest_version(method: &Method) -> Result<String> {
-    let agent: ureq::Agent = bit_core::platform::http_config().timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).max_redirects(0).build().into();
+    let agent: bit_core::platform::HttpAgent = bit_core::platform::http_agent("upgrade", |c| c.timeout_global(Some(std::time::Duration::from_secs(15))).http_status_as_error(false).max_redirects(0));
     if let Some(url) = std::env::var(LATEST_URL_ENV).ok().filter(|u| !u.is_empty()) {
         return latest_from_json(&agent, &url);
     }
@@ -291,7 +291,7 @@ fn latest_version(method: &Method) -> Result<String> {
     }
 }
 
-fn latest_from_json(agent: &ureq::Agent, url: &str) -> Result<String> {
+fn latest_from_json(agent: &bit_core::platform::HttpAgent, url: &str) -> Result<String> {
     let mut res = agent.get(url).header("Accept", "application/json").call().with_context(|| format!("couldn't reach {url}"))?;
     if !res.status().is_success() {
         bail!("{url} answered {}", res.status());
@@ -303,7 +303,7 @@ fn latest_from_json(agent: &ureq::Agent, url: &str) -> Result<String> {
 
 /// `<releases>/latest` redirects to `<releases>/tag/v<version>` (GitHub's, and a mirror of its layout): the version,
 /// from the redirect (no API call, so no rate limit).
-fn latest_release(agent: &ureq::Agent, releases: &str) -> Result<String> {
+fn latest_release(agent: &bit_core::platform::HttpAgent, releases: &str) -> Result<String> {
     let url = format!("{releases}/latest");
     let res = agent.head(&url).call().with_context(|| format!("couldn't reach {url}"))?;
     let location = res.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or_default();

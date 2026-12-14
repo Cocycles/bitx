@@ -1,6 +1,6 @@
 //! `bit tag` (e2e/commands/tag.e2e.ts): versions, release types, auto-tagged dependents, validation.
 
-mod common;
+use crate::common;
 
 use common::{Helper, FOO_FIXTURE};
 

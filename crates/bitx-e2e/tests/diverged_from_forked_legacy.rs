@@ -8,7 +8,7 @@
 //! is `snap -u`; switches pass `-x`; `mergeLaneWithoutBuild('lane-a')` is `lane merge remote-scope/lane-a -x`.
 
 #![allow(dead_code, unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

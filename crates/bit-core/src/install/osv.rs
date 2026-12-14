@@ -24,7 +24,7 @@ pub fn check(packages: &[(String, String)]) -> OsvReport {
     if packages.is_empty() {
         return report;
     }
-    let agent: ureq::Agent = crate::platform::http_config().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into();
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("osv", |c| c.timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false));
     for chunk in packages.chunks(1000) {
         let queries: Vec<Value> = chunk.iter().map(|(n, v)| json!({ "package": { "name": n, "ecosystem": "npm" }, "version": v })).collect();
         let resp = agent.post(OSV_BATCH).header("user-agent", concat!("bitx/", env!("CARGO_PKG_VERSION"))).send_json(json!({ "queries": queries }));
@@ -58,7 +58,7 @@ pub struct Advisory {
 /// Details for advisory ids (in parallel; unknown fields stay empty).
 pub fn details(ids: &[(String, String)]) -> Vec<Advisory> {
     use rayon::prelude::*;
-    let agent: ureq::Agent = crate::platform::http_config().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into();
+    let agent: crate::platform::HttpAgent = crate::platform::http_agent("osv", |c| c.timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().expect("pool");
     pool.install(|| {
         ids.par_iter()

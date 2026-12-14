@@ -8,7 +8,7 @@
 //! published package, never through its source under the dependent's compiler options.
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
@@ -74,6 +74,8 @@ fn a_stale_root_types_link_leaks_neither_into_the_build_nor_past_the_next_instal
     // a package with a stub type package of its own (no type definitions): no component declares it
     reg.publish(&h, &Package::new("@types/ci-stub", "1.0.0").file("README.md", "a stub\n"));
     reg.publish(&h, &Package::new("@ci/other", "1.0.0").manifest(json!({ "dependencies": { "@types/ci-stub": "1.0.0" } })));
+    // (@types routed here: the default env's own @types packages too)
+    reg.publish_default_env_types(&h);
     h.write("comp1/index.ts", "import { one } from '@ci/lib';\n\nexport const a = one;\n");
     h.bit("add comp1");
     h.bit("install @ci/lib@1.0.0");

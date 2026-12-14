@@ -16,7 +16,7 @@
 //!   `.npmignore` is written into each component's build directory, as legacy's PreparePackages writes it.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::process::Command;

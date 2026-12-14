@@ -6,7 +6,7 @@
 //! bit.cloud is never reached: `symphony_url` points at a closed port, so `whoami` falls back to the saved username,
 //! and the test plays the browser's redirect itself.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::{BufRead, BufReader, Read, Write};

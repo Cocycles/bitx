@@ -480,7 +480,7 @@ fn comp_dep_fields(id: &ComponentId, version: &str) -> (String, String, Value) {
 /// out of the snap when it's the name Bit derives from the id anyway: legacy's publisher sends a component whose
 /// recorded pkg config sets `packageJson.name` to an external registry (npm), so Ripple's build would fail publishing
 /// a package bit.cloud's registry already serves. A name of its own is kept, and published like legacy publishes it.
-fn drop_derived_package_name(cfg: &mut Value, id: &ComponentId) {
+pub(crate) fn drop_derived_package_name(cfg: &mut Value, id: &ComponentId) {
     if cfg["packageJson"]["name"].as_str() == Some(crate::deps::detect::default_package_name(id).as_str()) {
         if let Some(pj) = cfg["packageJson"].as_object_mut() {
             pj.shift_remove("name");

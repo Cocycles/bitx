@@ -8,7 +8,7 @@
 //! env's build tasks in a new Version. A probe that crashes (a signal other than SIGTERM/SIGKILL) isn't stopped: the
 //! envs it didn't answer are asked again in a new process.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::io::Read;

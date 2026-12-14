@@ -7,8 +7,8 @@
 //!
 //! Translation notes: `snapAllComponents('--skip-tasks PublishComponents')`: `snap --skip-tasks PublishComponents`.
 
-mod common;
-mod lane_support;
+use crate::common;
+use crate::lane_support;
 
 use common::*;
 use lane_support::*;

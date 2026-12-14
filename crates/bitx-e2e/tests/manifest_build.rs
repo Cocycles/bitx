@@ -2,7 +2,7 @@
 //! around it, in the package's folder, workspace dependencies first, then its test script (unless --skip-tests). A
 //! workspace package's own `bin` (a repo's build tool kept as a package) is on PATH for the others' scripts.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use serde_json::json;
@@ -34,11 +34,28 @@ fn build_runs_each_packages_own_script_dependencies_first() {
     h.bit("install");
     let out = h.bit("build -u");
     assert!(out.contains("its own build script"), "{out}");
+    // one closing line of the whole build's counts (not the env pipeline's and then the build's)
+    assert!(out.contains("2 with their own build script") && out.contains(" tasks · "), "{out}");
+    assert_eq!(out.lines().filter(|l| l.contains("components built")).count(), 1, "{out}");
     // core before ui (ui depends on it), each through the workspace builder's bin
     assert_eq!(h.read("order.txt"), "@my-scope/core\n@my-scope/ui\n", "{out}");
     // prebuild ran; ui's test script ran after its build
     assert!(h.ws.join("packages/core/pre.txt").is_file(), "{out}");
     assert!(h.ws.join("packages/ui/tested.txt").is_file(), "{out}");
+}
+
+/// Packages that aren't published and have no build script: nothing to build, said so - not "0 components built".
+#[test]
+fn nothing_to_build_says_so() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    h.write("packages/tools/package.json", &json!({ "name": "@my-scope/tools", "private": true, "main": "index.js" }).to_string());
+    h.write("packages/tools/index.js", "module.exports = {};\n");
+    h.bit("install");
+    let out = h.bit("build -u");
+    assert!(out.lines().any(|l| l.contains("✓") && l.contains("nothing to build · ")), "{out}");
+    assert!(!out.contains("0 components built"), "{out}");
 }
 
 #[test]

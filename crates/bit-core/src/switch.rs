@@ -274,7 +274,12 @@ fn plan(
         if check_stale && !maybe_stale && from_hash != to_hash {
             maybe_stale = VersionGraph::load(repo, &id)?.ancestors(&from_hash)?.contains(&to_hash);
         }
-        if let Some(plan) = crate::checkout::plan_component(ws, repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &to_hash, checkout_opts, &mut report)? {
+        if let Some(mut plan) = crate::checkout::plan_component(ws, repo, remote, &ignore, &root_dirs, entry, &model, &from_hash, &to_hash, checkout_opts, &mut report)? {
+            // manifest mode: a package deleted from the repo (git doesn't have its files) stays deleted - its version
+            // follows the target, its files aren't written back
+            if ws.is_manifest_mode() && entry.is_soft_removed() && !ws.root.join(entry.root_dir()).is_dir() {
+                plan.writes.clear();
+            }
             plans.push(plan);
         }
     }

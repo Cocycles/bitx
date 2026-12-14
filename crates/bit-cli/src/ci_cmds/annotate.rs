@@ -152,6 +152,13 @@ fn find_declaration(files: &[(String, String)], name: &str) -> Option<(String, u
     None
 }
 
+/// Whether a file can declare a component's API: source code, not its docs, tests, compositions or stories.
+fn is_api_source(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let code = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "rs", "py", "java", "kt", "go"].iter().any(|e| name.ends_with(&format!(".{e}")));
+    code && ![".spec.", ".test.", ".docs.", ".composition.", ".compositions.", ".stories.", ".preview."].iter().any(|m| name.contains(m))
+}
+
 /// A diff's lines: (repository path, line on the head side, removed?, text). A removed line sits where the hunk
 /// is on the head side - the line it was removed before.
 fn diff_lines(ws_root: &Path, base: &str, dir: &str) -> Vec<(String, u64, bool, String)> {
@@ -196,7 +203,12 @@ pub(crate) fn api_sites(ws: &bit_core::workspace::Workspace, base: Option<&str>,
         let entry = files.first().map(|(p, _)| p.clone());
         for c in relevant {
             let short = c.name.rsplit(['.', ':']).next().unwrap_or(&c.name);
-            let in_diff = |removed: bool| diff.iter().find(|(_, _, r, t)| *r == removed && words(t).contains(&short)).map(|(f, l, _, _)| (f.clone(), *l));
+            // (in source files only - a README's code sample or a test naming it isn't where it's declared - a line
+            // declaring it first)
+            let in_diff = |removed: bool| {
+                let named: Vec<&(String, u64, bool, String)> = diff.iter().filter(|(f, _, r, t)| *r == removed && is_api_source(f) && words(t).contains(&short)).collect();
+                named.iter().find(|(_, _, _, t)| declares(t, short)).or(named.first()).map(|(f, l, _, _)| (f.clone(), *l))
+            };
             let ws_path = |p: String| format!("{prefix}{p}");
             let at = if c.change == "removed" {
                 in_diff(true).or_else(|| find_declaration(&files, &c.name).map(|(p, l)| (ws_path(p), l))).or_else(|| entry.clone().map(|p| (ws_path(p), 1)))
@@ -228,16 +240,7 @@ pub(crate) fn build_sites(ws: &bit_core::workspace::Workspace, local: Option<&su
     if let Some(l) = local {
         found.extend(ci_format::build_annotations(ws, &l.report.tasks, l.loose));
     }
-    let bitmap = ws.bitmap().ok();
-    let paths = ci_format::PathMap::new(&ws.root);
-    for j in ripple {
-        for f in j.report.iter().flat_map(|r| &r.failed) {
-            let Some(id) = f.component_ids.first().map(|c| bit_core::ripple::strip_component_version(c).to_string()) else { continue };
-            let Some(root) = bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id)).map(|e| e.root_dir().to_string()) else { continue };
-            let text = f.error_lines(true).join("\n");
-            found.extend(ci_format::annotations(&ci_format::parse_any(&text), &paths, &id, Some(&root), "Ripple CI", None));
-        }
-    }
+    found.extend(ripple_annotations(ws, ripple));
     found
         .into_iter()
         .filter_map(|a| {
@@ -245,6 +248,29 @@ pub(crate) fn build_sites(ws: &bit_core::workspace::Workspace, local: Option<&su
             ws.root.join(&file).is_file().then(|| Site { path: format!("{prefix}{file}"), line, level: level(a.level), title: a.title, message: a.message })
         })
         .collect()
+}
+
+/// Ripple CI's failed containers' errors with a file and line in this workspace (workspace-relative paths): parsed
+/// from their whole logs, at their components' files. A superseded build has none.
+pub(crate) fn ripple_annotations(ws: &bit_core::workspace::Workspace, ripple: &[&super::report::Job]) -> Vec<ci_format::Annotation> {
+    let bitmap = ws.bitmap().ok();
+    let paths = ci_format::PathMap::new(&ws.root);
+    let mut found = Vec::new();
+    for j in ripple.iter().filter(|j| j.state != super::report::BuildState::Superseded) {
+        for f in j.report.iter().flat_map(|r| &r.failed) {
+            let Some(id) = f.component_ids.first().map(|c| bit_core::ripple::strip_component_version(c).to_string()) else { continue };
+            let Some(root) = bitmap.as_ref().and_then(|b| b.entries.iter().find(|e| e.id().to_string() == id)).map(|e| e.root_dir().to_string()) else { continue };
+            let text = f.error_lines(true).join("\n");
+            found.extend(ci_format::annotations(&ci_format::parse_any(&text), &paths, &id, Some(&root), "Ripple CI", None));
+        }
+    }
+    found.retain(|a| a.line.is_some() && a.file.as_ref().is_some_and(|f| ws.root.join(f).is_file()));
+    // (the build log's text: never a secret on the pull request)
+    for a in &mut found {
+        a.message = super::report::redact_log(&a.message);
+        a.title = super::report::redact_log(&a.title);
+    }
+    found
 }
 
 #[cfg(test)]
@@ -268,6 +294,12 @@ mod tests {
         assert_eq!(find_declaration(&files(), "Cart.gone"), Some(("cart/cart.ts".into(), 2)));
         assert_eq!(find_declaration(&files(), "./sub:formatPrice"), Some(("cart/index.ts".into(), 2)));
         assert_eq!(find_declaration(&files(), "missing"), None);
+    }
+
+    #[test]
+    fn api_changes_are_placed_in_source_files() {
+        assert!(is_api_source("packages/dough/src/index.ts") && is_api_source("a/b.tsx") && is_api_source("lib.rs"));
+        assert!(!is_api_source("packages/dough/README.md") && !is_api_source("a/b.spec.ts") && !is_api_source("a/b.docs.mdx") && !is_api_source("a/b.composition.tsx"));
     }
 
     #[test]

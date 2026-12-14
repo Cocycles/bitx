@@ -47,6 +47,7 @@ pub fn build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
         let Some(env_dir) = env_dir else { continue };
         // each component's link file, in its package's dist (legacy's writeLinkContents)
         let mut jobs = Vec::new();
+        let _capsules = Scratch(comps.iter().map(|(id, hash)| capsule_dir(ws, id, hash)).collect());
         for (id, hash) in &comps {
             match link_file(ws, repo, id, hash) {
                 Ok((link, main)) => jobs.push(json!({ "id": id.to_string(), "link": link, "main": main })),
@@ -60,6 +61,7 @@ pub fn build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
         }
         let output = ws.root.join(".bitx-preview").join(crate::hash::sha1_hex(env.as_bytes()).get(..12).unwrap_or("env"));
         let _ = std::fs::remove_dir_all(&output);
+        let _cleanup = Scratch(vec![output.clone()]);
         let job = json!({ "id": env_id, "dir": env_dir, "isDefault": false, "outputPath": output, "components": jobs });
         match run_host(ws, &job) {
             Ok(r) => {
@@ -92,9 +94,30 @@ pub fn build(ws: &Workspace, repo: &Repository, versions: &[(ComponentId, String
     Ok(out)
 }
 
+/// The preview build's scratch dirs in the workspace (`.bitx-preview/<env>`, `.bitx-capsules`), removed when dropped -
+/// their parents too once empty: a build leaves no output in the workspace (a CI job's commit-back would stage it).
+struct Scratch(Vec<PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_dir_all(p);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
 /// The package directory a file is in (the nearest ancestor with a package.json).
 fn package_dir_of(file: &Path) -> Option<PathBuf> {
     file.ancestors().skip(1).find(|d| d.join("package.json").is_file()).map(Path::to_path_buf)
+}
+
+/// A component version's capsule for its preview: `.bitx-capsules/<scope>_<name>@<version>` in the workspace.
+fn capsule_dir(ws: &Workspace, id: &ComponentId, hash: &str) -> PathBuf {
+    let fs_id = id.to_string().replace(['/', '\\'], "_");
+    ws.root.join(".bitx-capsules").join(format!("{fs_id}@{hash}"))
 }
 
 /// The component's link file (`dist/preview-<ms>.js` in its package) and its compiled main: legacy's
@@ -106,8 +129,7 @@ fn link_file(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str) ->
     // the component as legacy's capsule holds it - its files and dist, outside node_modules (bundler rules skip
     // node_modules: an env's MDX loader wouldn't see its docs), `<scope>_<name>@<version>` as legacy names it; its
     // dependencies resolve up to the workspace's node_modules
-    let fs_id = id.to_string().replace(['/', '\\'], "_");
-    let pkg = ws.root.join(".bitx-capsules").join(format!("{fs_id}@{hash}"));
+    let pkg = capsule_dir(ws, id, hash);
     let _ = std::fs::remove_dir_all(&pkg);
     copy_deref(&linked, &pkg).with_context(|| format!("copying {} into its capsule", linked.display()))?;
     let dist = pkg.join("dist");
@@ -155,6 +177,17 @@ fn link_file(ws: &Workspace, repo: &Repository, id: &ComponentId, hash: &str) ->
 /// `src`'s tree at `dst`, links followed (a linked package's files are links to the component's sources), its
 /// node_modules left out.
 pub(crate) fn copy_deref(src: &Path, dst: &Path) -> Result<()> {
+    copy_deref_in(src, dst, &mut Vec::new())
+}
+
+/// [`copy_deref`] with the real paths of the dirs being copied (`chain`): a dir link to one of them (an ancestor:
+/// `up -> ..`) would copy forever - left out.
+fn copy_deref_in(src: &Path, dst: &Path, chain: &mut Vec<PathBuf>) -> Result<()> {
+    let real = crate::platform::Canonical::canonical(src).unwrap_or_else(|_| src.to_path_buf());
+    if chain.contains(&real) {
+        return Ok(());
+    }
+    chain.push(real);
     std::fs::create_dir_all(dst)?;
     for e in std::fs::read_dir(src)?.flatten() {
         let name = e.file_name();
@@ -163,13 +196,19 @@ pub(crate) fn copy_deref(src: &Path, dst: &Path) -> Result<()> {
         }
         let from = e.path();
         let to = dst.join(&name);
-        let meta = std::fs::metadata(&from)?;
+        // (a dangling link: nothing to copy)
+        let Ok(meta) = std::fs::metadata(&from) else { continue };
         if meta.is_dir() {
-            copy_deref(&from, &to)?;
+            let target = crate::platform::Canonical::canonical(from.as_path()).unwrap_or_else(|_| from.clone());
+            if chain.contains(&target) {
+                continue;
+            }
+            copy_deref_in(&from, &to, chain)?;
         } else {
             std::fs::copy(&from, &to)?;
         }
     }
+    chain.pop();
     Ok(())
 }
 
@@ -212,7 +251,9 @@ fn run_host(ws: &Workspace, job: &Value) -> Result<Value> {
     std::fs::write(&script, crate::ui::preview::SCRIPT)?;
     let job_file = dir.join(format!("job-{}.json", uuid::Uuid::new_v4().simple()));
     std::fs::write(&job_file, serde_json::to_string(job)?)?;
-    let out = crate::env_host::node_command(node).arg(&script).arg("build").arg(&ws.root).arg(&job_file).current_dir(&ws.root).output().context("starting the preview host")?;
+    let mut cmd = crate::env_host::node_command(node);
+    cmd.arg(&script).arg("build").arg(&ws.root).arg(&job_file).current_dir(&ws.root);
+    let out = crate::diag::proc::output(&mut cmd).context("starting the preview host")?;
     let _ = std::fs::remove_file(&job_file);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let last = stdout.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok()).ok_or_else(|| anyhow!("the preview host printed nothing: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")))?;

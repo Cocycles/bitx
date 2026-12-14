@@ -88,7 +88,7 @@ fn last_export_header(st: &Style, last: &LastExport, job: &RippleJob) -> String 
 /// `bitx ripple` without a subcommand
 pub fn no_subcommand() -> Result<()> {
     println!("[ripple] please specify a subcommand. See --help for available commands.");
-    std::process::exit(1);
+    bit_core::diag::exit(1);
 }
 
 pub struct ListFlags {
@@ -156,7 +156,7 @@ pub fn list(f: ListFlags) -> Result<()> {
     let rows: Vec<Vec<String>> = jobs
         .iter()
         .map(|j| {
-            let name = truncate(j.name.as_deref().filter(|n| !n.is_empty()).unwrap_or("-"), 40);
+            let name = truncate(&list_name(j.name.as_deref()), 40);
             vec![
                 j.id().to_string(),
                 if j.simulation == Some(true) { format!("{name}{}", st.dim(" (simulation)")) } else { name },
@@ -382,12 +382,7 @@ pub fn errors(job_id: Option<&str>, lane: Option<&str>, full_log: bool, json_out
         }
         // no error in the log: say so plainly instead of a log tail that reads like a passing build
         if let (false, Some(u)) = (full_log, f.uncaptured_failure()) {
-            let why = if u.signed_succeeded {
-                "The build succeeded and was signed, but Ripple CI marked the container failed afterwards; the cause isn't in the build log."
-            } else {
-                "No error in the build log: it stops mid-step, so the container was likely stopped (out of memory, a timeout); the cause wasn't captured."
-            };
-            lines.push(st.yellow(&format!("    {why}")));
+            lines.push(st.yellow(&format!("    {}", u.reason())));
             if !u.last_step.is_empty() {
                 lines.push(gray(&st, &format!("    last logged: {}", u.last_step)));
             }
@@ -489,4 +484,21 @@ pub fn simulate(flags: SimulateFlags, json_out: bool) -> Result<()> {
     };
     println!("{}\n\n{}", lines.join("\n"), st.dim(&hint));
     Ok(())
+}
+
+/// A job's name for `ripple list`'s table: its first line (a commit's subject, not its body - a line break would break
+/// the table), else `-`.
+fn list_name(name: Option<&str>) -> String {
+    name.and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty())).unwrap_or("-").to_string()
+}
+
+#[cfg(test)]
+mod list_tests {
+    #[test]
+    fn a_multi_line_job_name_is_listed_by_its_first_line() {
+        assert_eq!(super::list_name(Some("release: salad 0.0.1\n\nMerge pull request #52\nfrom bitx/release")), "release: salad 0.0.1");
+        assert_eq!(super::list_name(Some("\n  build x  \n")), "build x");
+        assert_eq!(super::list_name(Some("")), "-");
+        assert_eq!(super::list_name(None), "-");
+    }
 }

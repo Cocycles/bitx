@@ -4,7 +4,7 @@
 //! component); bitx prints each issue's description with a count and the first few items, then the fix from legacy's
 //! issue solutions (@teambit/component-issues), once, and points to `status` for the full list.
 
-mod common;
+use crate::common;
 
 use common::*;
 

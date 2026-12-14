@@ -3,7 +3,7 @@
 //! object ("exists in orphanedVersions but it exists also in versions"), so `bitx run` crashed on it. A plain install
 //! rewrites the affected objects in place, keeping each original under the scope's tmp dir, once.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;

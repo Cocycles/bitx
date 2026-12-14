@@ -5,7 +5,7 @@
 //! scripts), `mcp-server setup|rules` writing the Cloud MCP setup (bitx runs no local stdio MCP server).
 //! Nothing contacts mcp.bit.cloud: these only write files.
 
-mod common;
+use crate::common;
 
 use common::*;
 use std::fs;
