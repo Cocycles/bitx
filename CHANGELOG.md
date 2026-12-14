@@ -8,6 +8,12 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Bit's runtime installs when npm's configuration names a company registry (an Artifactory): it comes from bit.cloud's
+  registry, from Bit's release lockfile, so a company registry's stale copy of a package (a version it doesn't list
+  yet) no longer stops it. When bit.cloud's registry can't be used from the network, it installs from the company
+  registry as before; `BITX_RUNTIME_REGISTRY=company` keeps it there.
+- An install reads a registry's package metadata that repeats a key (an Artifactory's copy can carry `modified` twice)
+  as npm and pnpm do, keeping the last value, instead of failing with "duplicate field".
 - `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
   build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
   binary it can run, and each platform's in CI, carries it.

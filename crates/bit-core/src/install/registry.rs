@@ -141,14 +141,16 @@ fn default_registry_of(npm: &super::npm_config::NpmConfig, dr: &serde_json::Valu
 /// (an Artifactory proxying npm, even with Bit's scopes routed to bit.cloud) serves other bytes for some of them.
 /// Read without [`Registries::load`]'s side effects (the network settings it installs).
 pub fn not_bit_cloud(project: &Path) -> Option<String> {
-    // (read once per project and process: `outdated()` asks on every command that may need the runtime)
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    // (read once per project and process: `outdated()` asks on every command that may need the runtime - and again
+    // once the project has an .npmrc of its own, or no longer has it: Bit's runtime's routes it to bit.cloud's registry)
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, bool), Option<String>>>> = std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(Default::default);
-    if let Some(r) = seen.lock().unwrap().get(project) {
+    let key = (project.to_path_buf(), project.join(".npmrc").exists());
+    if let Some(r) = seen.lock().unwrap().get(&key) {
         return r.clone();
     }
     let r = not_bit_cloud_with(project, &super::npm_config::Inputs::current());
-    seen.lock().unwrap().insert(project.to_path_buf(), r.clone());
+    seen.lock().unwrap().insert(key, r.clone());
     r
 }
 
@@ -1142,80 +1144,151 @@ pub(crate) fn extract(tgz: &[u8], dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `serde::Deserialize` for a struct of optional (or defaulted) fields that keeps a key's last value when the document
+/// repeats it, as `JSON.parse` (npm's, pnpm's) does - serde's derive rejects it ("duplicate field `modified`": a
+/// company registry's copy of a package's metadata can carry a key twice) - and skips the keys it doesn't list unread.
+macro_rules! last_wins {
+    ($ty:ident { $($field:ident: $key:literal),* $(,)? }) => {
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("an object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<$ty, A::Error> {
+                        let mut out = <$ty>::default();
+                        while let Some(key) = map.next_key::<String>()? {
+                            match key.as_str() {
+                                $($key => out.$field = map.next_value()?,)*
+                                _ => {
+                                    map.next_value::<serde::de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+                d.deserialize_map(V)
+            }
+        }
+    };
+}
+
 /// What an install reads of a package's registry metadata; serde skips every other field while reading, so it's
 /// never held (see `Downloader::get_packument_deadline`)
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Serialize, Default)]
 struct SlimPackument {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<serde_json::Value>,
-    #[serde(default, rename = "dist-tags", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "dist-tags", skip_serializing_if = "Option::is_none")]
     dist_tags: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     time: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     modified: Option<serde_json::Value>,
-    #[serde(default)]
     versions: std::collections::BTreeMap<String, SlimVersion>,
 }
 
 /// A version's manifest, as much as the install reads of it
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Serialize, Default)]
 struct SlimVersion {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<serde_json::Value>,
-    #[serde(default, rename = "optionalDependencies", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "optionalDependencies", skip_serializing_if = "Option::is_none")]
     optional_dependencies: Option<serde_json::Value>,
-    #[serde(default, rename = "peerDependencies", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "peerDependencies", skip_serializing_if = "Option::is_none")]
     peer_dependencies: Option<serde_json::Value>,
-    #[serde(default, rename = "peerDependenciesMeta", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "peerDependenciesMeta", skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<serde_json::Value>,
-    #[serde(default, rename = "bundleDependencies", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "bundleDependencies", skip_serializing_if = "Option::is_none")]
     bundle_dependencies: Option<serde_json::Value>,
-    #[serde(default, rename = "bundledDependencies", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "bundledDependencies", skip_serializing_if = "Option::is_none")]
     bundled_dependencies: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     bin: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     directories: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     dist: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     os: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     libc: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     engines: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     scripts: Option<LifecycleScripts>,
-    #[serde(default, rename = "hasInstallScript", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hasInstallScript", skip_serializing_if = "Option::is_none")]
     has_install_script: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     deprecated: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     gypfile: Option<serde_json::Value>,
-    #[serde(default, rename = "_hasShrinkwrap", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "_hasShrinkwrap", skip_serializing_if = "Option::is_none")]
     has_shrinkwrap: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     license: Option<serde_json::Value>,
 }
 
 /// The lifecycle scripts an install runs (a manifest's other scripts aren't read)
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(serde::Serialize, Default)]
 struct LifecycleScripts {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     preinstall: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     install: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     postinstall: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     prepare: Option<serde_json::Value>,
+}
+
+last_wins!(SlimPackument { name: "name", dist_tags: "dist-tags", time: "time", modified: "modified", versions: "versions" });
+last_wins!(SlimVersion { name: "name", version: "version", dependencies: "dependencies", optional_dependencies: "optionalDependencies", peer_dependencies: "peerDependencies", peer_dependencies_meta: "peerDependenciesMeta", bundle_dependencies: "bundleDependencies", bundled_dependencies: "bundledDependencies", bin: "bin", directories: "directories", dist: "dist", os: "os", cpu: "cpu", libc: "libc", engines: "engines", scripts: "scripts", has_install_script: "hasInstallScript", deprecated: "deprecated", gypfile: "gypfile", has_shrinkwrap: "_hasShrinkwrap", license: "license" });
+last_wins!(LifecycleScripts { preinstall: "preinstall", install: "install", postinstall: "postinstall", prepare: "prepare" });
+
+#[cfg(test)]
+mod slim_tests {
+    use super::*;
+
+    /// A key a registry's document repeats (an Artifactory's copy of @csstools/normalize.css carries `modified` twice)
+    /// keeps its last value, as npm and pnpm read it - at the top, in a version's manifest, in its scripts - and the
+    /// keys an install doesn't read are skipped.
+    #[test]
+    fn a_repeated_key_keeps_its_last_value() {
+        let doc = r#"{
+            "name": "@csstools/normalize.css", "modified": "2020-01-01T00:00:00.000Z", "readme": "x",
+            "versions": { "12.1.1": {
+                "version": "12.1.1", "dist": { "tarball": "old" }, "dist": { "tarball": "new" },
+                "scripts": { "postinstall": "a", "test": "t", "postinstall": "b" }, "nested": { "a": [1, { "b": null }] }
+            } },
+            "time": { "12.1.1": "2024-01-01T00:00:00.000Z" }, "modified": "2024-06-01T00:00:00.000Z", "name": null
+        }"#;
+        let p: SlimPackument = serde_json::from_str(doc).unwrap();
+        assert_eq!(p.modified, Some(serde_json::json!("2024-06-01T00:00:00.000Z")));
+        assert_eq!(p.name, None, "null reads as absent, as before");
+        let v = &p.versions["12.1.1"];
+        assert_eq!(v.dist, Some(serde_json::json!({ "tarball": "new" })));
+        assert_eq!(v.scripts.as_ref().and_then(|s| s.postinstall.clone()), Some(serde_json::json!("b")));
+        // (what it writes back is what it read, without what it skipped)
+        let back = serde_json::to_value(&p).unwrap();
+        assert_eq!(back["modified"], "2024-06-01T00:00:00.000Z");
+        assert!(back.get("readme").is_none() && back.get("name").is_none());
+    }
+
+    #[test]
+    fn a_document_that_isnt_an_object_is_an_error() {
+        assert!(serde_json::from_str::<SlimPackument>("[1]").is_err());
+        assert!(serde_json::from_str::<SlimPackument>(r#"{ "versions": null }"#).is_err());
+    }
 }
 
 #[cfg(test)]
