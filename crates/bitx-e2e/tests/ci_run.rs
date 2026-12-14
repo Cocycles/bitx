@@ -2874,6 +2874,39 @@ fn open_release_pull(gh: &GitHubApi) -> Value {
     gh.pulls().into_iter().rev().find(|p| p["state"] != "closed").unwrap_or_else(|| panic!("no open release pull request: {:?}", gh.pulls()))
 }
 
+/// A pull request's run from a fresh checkout after a release pull request's merge released its soft tags (bit.lock
+/// isn't committed back): the import lists the released versions - the soft tags are settled before it - not the
+/// versions bit.lock had before the release, shown as old ones.
+#[test]
+fn a_pull_request_after_a_release_imports_the_released_versions() {
+    let h = manifest_repo();
+    let cloud = Cloud::start();
+    let gh = GitHubApi::start();
+    let (initial, ..) = lock_versions(&h, "packages/a");
+    h.write("packages/a/index.ts", "export function add(x: number, y: number): number { return x + y; }\nexport function sub(x: number, y: number): number { return x - y; }\n");
+    git(&h, &["commit", "-q", "-am", "feat: sub"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    release_run(&h, &cloud, &gh, "the feature's merge");
+    git(&h, &["fetch", "-q", "origin"]);
+    let next_a = lock_entry(&git(&h, &["show", "origin/bitx/release:bit.lock"]), "packages/a")["nextVersion"]["version"].as_str().unwrap().to_string();
+    merge_release_pull_request(&h);
+    let out = release_run(&h, &cloud, &gh, "the release pull request's merge");
+    assert!(out.contains(&format!("a@{next_a}")) && out.contains("exported"), "{out}");
+
+    fresh_scope(&h);
+    git(&h, &["checkout", "-q", "-b", "fix/cart"]);
+    h.write("packages/b/README.md", "# b\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "docs: b"]);
+    let out = release_mode_pr_run(&h, &cloud, &gh, "docs: b");
+    let first_import = out.split("Workspace Status").next().unwrap();
+    assert!(first_import.contains("soft tag(s) already released"), "settled before the import:\n{out}");
+    assert!(!first_import.contains(&format!("{R}/a@{initial}")), "the version before the release isn't imported as current:\n{out}");
+    for line in first_import.lines().filter(|l| l.contains('↓')) {
+        assert!(line.contains("(latest)") && !line.contains("deleted"), "{line}\n{out}");
+    }
+}
+
 /// A package first released through the release pull request - new until then: bit.lock has no version for it, only
 /// its soft tag - is settled like the others in the next CI job (a fresh checkout), and deleting it afterwards is
 /// detected and released through the next release pull request, whose merge leaves main's bit.lock without it.

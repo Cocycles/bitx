@@ -1834,8 +1834,10 @@ pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
     for g in &groups {
         let ids: Vec<String> = g.components.iter().map(|c| c.id.to_string()).collect();
         if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
-            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": why } }));
-            env_errors.push(json!({ "envId": g.label, "message": why }));
+            // (the JSON's message names the env, as before: the human line has it as its label)
+            let message = format!("{}: {why}", g.label);
+            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": message } }));
+            env_errors.push(json!({ "envId": g.label, "message": message }));
             affected.extend(ids);
             continue;
         }
@@ -3027,6 +3029,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     let out = dir.unwrap_or_else(|| if ws.is_manifest_mode() { ws.root.join("node_modules").join(".cache").join("bitx").join("build") } else { bit_core::build_pipeline::capsules_root(&ws).join("build") });
     let started = Instant::now();
     let mut failed = 0;
+    // what the closing line counts, across the core envs' builds, the packages' own scripts and the env pipeline
+    let mut tally = BuildTotal::default();
     let mut header_printed = false;
     let mut header = || {
         if !std::mem::replace(&mut header_printed, true) {
@@ -3039,7 +3043,10 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             continue;
         }
         header();
+        tally.components += dirs.len();
+        tally.envs.push(bit_core::core_envs::env_id(env.toolchain()));
         let mut report = |b: bit_core::core_envs::Built| {
+            tally.tasks += 1;
             if !b.ok {
                 failed += 1;
             }
@@ -3071,6 +3078,8 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
     }
     if !scripted.is_empty() {
         let n = scripted.len();
+        tally.components += n;
+        tally.scripted = n;
         println!(" {} {}  {}", st.bold("bitx build"), st.dim("·"), st.dim(&format!("{n} package{} with its own build script, run as npm runs it", if n == 1 { "" } else { "s" })));
         let dirs: Vec<PathBuf> = scripted.iter().map(|e| ws.root.join(e.root_dir())).collect();
         let jobs = bit_core::package_script::jobs();
@@ -3101,6 +3110,7 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             let rel = dir.strip_prefix(&ws.root).unwrap_or(dir).display().to_string();
             let rel = if rel.is_empty() { ".".to_string() } else { rel };
             bit_core::progress::tick();
+            tally.tasks += results.len();
             for (step, line, r) in results {
                 match r {
                     Ok(r) if r.ok => bit_core::progress::step(format!("{rel:<32} {step}: {line}"), Some(r.took)),
@@ -3169,10 +3179,14 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             total - failed_tasks - skipped,
             crate::progress_view::duration(started.elapsed())
         );
-        if compact {
+        // (with core envs' or packages' own builds beside it and no failure, the closing line below counts the whole
+        // build: one line of counts, not the pipeline's and then the build's)
+        let error = report.error_message(loose);
+        let mixed = !core.is_empty() || !scripted.is_empty();
+        if compact && (!mixed || error.is_some()) {
             print_build_summary(&st, &report.tasks, ids.len(), loose, started.elapsed());
         }
-        if let Some(msg) = report.error_message(loose) {
+        if let Some(msg) = error {
             // (the files named by their workspace paths, not the build's capsules')
             let msg = bit_core::ci_format::workspace_paths(&ws, &report.tasks, &msg);
             if compact {
@@ -3191,8 +3205,15 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             }
             return Ok(());
         }
+        tally.components += ids.len();
+        tally.tasks += report.tasks.len();
+        for e in envs.into_iter().flatten() {
+            tally.envs.push(e.to_string());
+        }
     }
-    println!(" {} {}", if failed == 0 { st.green("✓") } else { st.red("✖") }, st.dim(&crate::progress_view::duration(started.elapsed())));
+    // (the core envs' and the packages' own builds beside it: the whole build's counts, not only its time)
+    tally.failed = failed;
+    println!(" {} {}", if failed == 0 { st.green("✓") } else { st.red("✖") }, st.dim(&tally.line(started.elapsed())));
     if failed > 0 {
         anyhow::bail!("{failed} component(s) failed to build");
     }
@@ -3215,6 +3236,45 @@ fn ci_build_report(ws: &Workspace, tasks: &[bit_core::local_build::TaskRun], com
     }
     bit_core::ci_format::summary(&bit_core::ci_format::build_summary(tasks, &notes, components, loose, took));
     bit_core::ci_format::finish("build");
+}
+
+/// What `bitx build`'s closing line counts: the components built (each core env's, each package with its own build
+/// script, the env pipeline's), the envs they built with, how many of them used their own build script, the tasks
+/// run (a core env's build of a component, a package script's step, a pipeline task) and the components that failed.
+#[derive(Default)]
+struct BuildTotal {
+    components: usize,
+    envs: Vec<String>,
+    scripted: usize,
+    tasks: usize,
+    failed: usize,
+}
+
+impl BuildTotal {
+    /// `5 components built · 2 envs · 1 with its own build script · 9 tasks · 42s`
+    fn line(&self, took: std::time::Duration) -> String {
+        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        if self.components == 0 && self.failed == 0 {
+            return format!("nothing to build · {}", crate::progress_view::duration(took));
+        }
+        let mut parts = vec![if self.failed == 0 {
+            format!("{} built", plural(self.components, "component", "components"))
+        } else {
+            format!("{} failed of {}", self.failed, plural(self.components, "component", "components"))
+        }];
+        let mut envs = self.envs.clone();
+        envs.sort();
+        envs.dedup();
+        if !envs.is_empty() {
+            parts.push(plural(envs.len(), "env", "envs"));
+        }
+        if self.scripted > 0 {
+            parts.push(format!("{} with {} own build script", self.scripted, if self.scripted == 1 { "its" } else { "their" }));
+        }
+        parts.push(plural(self.tasks, "task", "tasks"));
+        parts.push(crate::progress_view::duration(took));
+        parts.join(" · ")
+    }
 }
 
 /// The build pipeline on workspace components in the workspace's capsules, then the capsules copied to
@@ -3760,6 +3820,17 @@ fn lifecycle_lines(st: &Style, runs: &[bit_core::install::lifecycle::LifecycleRu
 #[cfg(test)]
 mod test_failure_tests {
     use super::*;
+
+    /// The closing line of a build with core env or package-script components counts them, never only the time.
+    #[test]
+    fn a_mixed_build_closes_with_its_counts() {
+        let took = std::time::Duration::from_secs(42);
+        let t = BuildTotal { components: 5, envs: vec!["cocycles.envs/rust".into(), "acme.envs/node".into(), "acme.envs/node".into()], scripted: 2, tasks: 9, failed: 0 };
+        assert_eq!(t.line(took), "5 components built · 2 envs · 2 with their own build script · 9 tasks · 42s");
+        let t = BuildTotal { components: 1, envs: Vec::new(), scripted: 1, tasks: 2, failed: 1 };
+        assert_eq!(t.line(took), "1 failed of 1 component · 1 with its own build script · 2 tasks · 42s");
+        assert_eq!(BuildTotal::default().line(took), "nothing to build · 42s");
+    }
 
     #[test]
     fn an_install_notice_is_information_in_ci() {

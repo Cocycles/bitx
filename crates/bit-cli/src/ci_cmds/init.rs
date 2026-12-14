@@ -743,11 +743,9 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, ho
         if how.changed {
             left.push(format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"));
         }
-        if !left.is_empty() {
-            section(st, "Next steps");
-            for (i, s) in left.iter().enumerate() {
-                println!("   {}. {s}", i + 1);
-            }
+        // (under the one "Next steps" heading above, with the secret's reminder below)
+        for (i, s) in left.iter().enumerate() {
+            println!("   {}. {s}", i + 1);
         }
         // (not checked: bitx can't read the repository's secrets without a host tool of its own - a reminder, not a
         // claim it's set)

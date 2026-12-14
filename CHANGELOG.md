@@ -6,6 +6,20 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
+### Fixed
+
+- `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
+  build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
+  binary it can run, and each platform's in CI, carries it.
+- `bitx ci init` run again prints "Next steps" once.
+- A pull request's CI run after a release pull request's merge lists the released versions in its first import, not
+  the ones bit.lock had before the release (shown as old, or as deleted): the released soft tags are settled before it.
+- `bitx test` names an env it can't run the tester of once (`<env>  not run: no tester bitx can run`), not twice.
+- `bitx build` of core env components or packages with their own build script ends with one line of the components,
+  envs and tasks it counted, not only the time ("nothing to build" when nothing was).
+- A build's progress shows a status Bit's runtime repeats (`ensuring N capsule(s) …`, once per env) once, not a line
+  each time without a terminal.
+
 ## [0.1.0-beta.0] - 2026-12-14
 
 The first beta, on npm's `latest` tag (`npm i -g @cocycles/bitx`). macOS and Linux are supported; Windows is a preview.

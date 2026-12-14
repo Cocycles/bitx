@@ -737,12 +737,13 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
     let mut ci = echo.then(crate::ci_format::format).flatten().map(|_| CiStream::default());
     // whether a task of the running pipeline failed or threw: legacy's builder ends every pipeline with "Succeeded"
     let mut pipeline_failed = false;
+    let mut statuses = Statuses::default();
     for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
         activity.lock().unwrap().saw(&line);
         // Bit's status line (its loader's text): the live line only
         if let Some(status) = line.strip_prefix("BITX_STATUS ") {
             if !echo {
-                crate::progress::phase(status.chars().take(140).collect::<String>(), 0);
+                statuses.show(status.chars().take(140).collect::<String>());
             }
             if let Some(ci) = ci.as_mut() {
                 ci.status(status);
@@ -774,11 +775,36 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
             continue;
         }
         if let Some(status) = status_line(&line) {
-            crate::progress::phase(status, 0);
+            statuses.show(status);
         }
     }
     if ci.is_some_and(|c| c.open) {
         crate::ci_format::end_group();
+    }
+}
+
+/// The build host's status lines as the live line shows them: each text once as a phase (a line of its own without a
+/// terminal), a text seen before only redrawn - though still logged and the current phase (`mark`: what a hang or an
+/// interrupt reports) - Bit's isolator says "ensuring N capsule(s) for all envs and
+/// aspects …" again for every env and task that asks for the capsules, not a new step of the build.
+#[derive(Default)]
+struct Statuses {
+    seen: std::collections::HashSet<String>,
+}
+
+impl Statuses {
+    /// Whether `status` is new (then a phase), else a repeat (redrawn in place).
+    fn first(&mut self, status: &str) -> bool {
+        self.seen.insert(status.to_string())
+    }
+
+    fn show(&mut self, status: String) {
+        if self.first(&status) {
+            crate::progress::phase(status, 0);
+        } else {
+            crate::progress::mark(status.clone());
+            crate::progress::update(status);
+        }
     }
 }
 
@@ -1525,6 +1551,18 @@ fn read_result(msg: &Value, capsules: &[Capsule]) -> PipelineRun {
 
 #[cfg(test)]
 mod tests {
+    /// A status the host repeats (the isolator's, once per env) is a phase once; a new text is a phase again.
+    #[test]
+    fn a_repeated_status_is_announced_once() {
+        let mut s = super::Statuses::default();
+        let ensuring = "ensuring 3 capsule(s) for all envs and aspects for ws at /tmp/capsules";
+        assert!(s.first(ensuring));
+        assert!(s.first("building 3 components"));
+        assert!(!s.first(ensuring));
+        assert!(!s.first("building 3 components"));
+        assert!(s.first("ensuring 4 capsule(s) for all envs and aspects for ws at /tmp/capsules"));
+    }
+
     use super::*;
     use std::process::Command;
     use std::time::Duration;

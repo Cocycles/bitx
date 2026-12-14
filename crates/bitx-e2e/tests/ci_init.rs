@@ -77,6 +77,12 @@ fn outside_blocks(text: &str) -> String {
     out
 }
 
+/// How many times `title` heads a section of `out` (CI's plain output closes a group with `==> <title> · <time>`: not a
+/// heading).
+fn headings(out: &str, title: &str) -> usize {
+    out.lines().filter(|l| l.contains(title) && !l.contains(&format!("{title} · "))).count()
+}
+
 fn blocks_in(text: &str) -> usize {
     text.lines().filter(|l| l.trim_start().starts_with(START)).count()
 }
@@ -504,6 +510,7 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     // unchanged: up to date, nothing written
     let out = h.bit("ci init");
     assert!(out.contains(".gitlab-ci.yml is up to date"), "{out}");
+    assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
     assert_eq!(h.read(".gitlab-ci.yml"), current);
     // an older template (its content untouched since), and a job the user added after it
     let old = current.replace("(managed, template v7)", "(managed, template v0)") + "late:\n  script: [make late]\n";
@@ -521,6 +528,9 @@ fn reruns_upgrade_an_untouched_block_and_keep_a_hand_edited_one() {
     h.write(".gitlab-ci.yml", &old);
     let out = h.bit("ci init");
     assert!(out.contains("upgraded the bitx ci block in .gitlab-ci.yml (template v0 → v7)") && out.contains("-# >>> bitx ci (managed, template v0)") && out.contains("+# >>> bitx ci (managed, template v7)"), "{out}");
+    // the commit to make, under one heading
+    assert_eq!(headings(&out, "Next steps"), 1, "one heading: {out}");
+    assert!(out.contains("1. Commit and push it"), "{out}");
     let upgraded = h.read(".gitlab-ci.yml");
     assert_eq!(upgraded, current.clone() + "late:\n  script: [make late]\n", "upgraded where it is, the rest untouched");
     h.bit("ci init --check");

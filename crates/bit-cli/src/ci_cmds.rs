@@ -1346,6 +1346,17 @@ fn verify_issues(report: &bit_core::status::StatusReport, strict: bool) -> Vec<S
 /// The workspace status, printed; an error when it has snap/tag blockers (`strict`: any issue or warning). In a
 /// `bitx ci run`, the dependencies are installed first (once).
 fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusReport> {
+    // manifest mode: bit.lock's soft tags a release pull request's merge released (it isn't committed back) settled
+    // first - else the status below reads the released versions as changes, "behind" and soft-tagged; and before
+    // the import, which would list the versions bit.lock had before the release as the current ones (the settle fetches
+    // the released versions' objects itself)
+    if ws()?.is_manifest_mode() && !DRY_RUN.load(std::sync::atomic::Ordering::Relaxed) {
+        let settled = bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
+        if !settled.is_empty() {
+            record_settled(&settled);
+            note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
+        }
+    }
     if IMPORT_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
         // a fresh runner's scope lacks the objects of the versions .bitmap names (exported by an earlier run): status
         // would report them as pending import. Fetched first, as legacy's install imports what .bitmap is ahead of
@@ -1358,15 +1369,6 @@ fn verify_status(st: &Style, strict: bool) -> Result<bit_core::status::StatusRep
     if INSTALL_FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
         section(st, "📦 Installing dependencies");
         crate::remote_cmds::install_prefetching(false, false, false, false, false, false, &[])?;
-    }
-    // manifest mode: bit.lock's soft tags a release pull request's merge released (it isn't committed back) settled
-    // first - else the status below reads the released versions as changes, "behind" and soft-tagged
-    if ws()?.is_manifest_mode() && !DRY_RUN.load(std::sync::atomic::Ordering::Relaxed) {
-        let settled = bit_core::snap::settle_soft_tags(&ws()?, Some(&Remote::new()))?;
-        if !settled.is_empty() {
-            record_settled(&settled);
-            note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
-        }
     }
     section(st, "📊 Workspace Status");
     let ws = ws()?;
