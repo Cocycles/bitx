@@ -703,10 +703,15 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
     let (default, source) = regs.default_registry();
     // (a host whose name doesn't resolve - a company registry looked up off its network - isn't one cutting
     // connections: said as it is)
-    let why = if failures.iter().filter(|f| f.contains(host.as_str())).any(|f| dns_failure(f)) {
-        "its name doesn't resolve (DNS lookup failed): a host only reachable inside a company network or VPN".to_string()
-    } else {
-        "connections are being cut".to_string()
+    let of_host: Vec<&String> = failures.iter().filter(|f| f.contains(host.as_str())).collect();
+    // (the configured registry standing in for its pinned tarballs refused the request: credentials, not the network)
+    let refused = of_host.iter().find_map(|f| ["401", "403"].into_iter().find(|s| f.contains(&format!("either: it answered {s}"))));
+    let dns = of_host.iter().any(|f| dns_failure(f));
+    let why = match (dns, refused) {
+        (true, None) => "its name doesn't resolve (DNS lookup failed): a host only reachable inside a company network or VPN".to_string(),
+        (true, Some(s)) => format!("its name doesn't resolve (DNS lookup failed), and the configured registry refused the request in its place (it answered {s}: its credentials are missing or not accepted)"),
+        (false, Some(s)) => format!("connections to it fail, and the configured registry refused the request in its place (it answered {s}: its credentials are missing or not accepted)"),
+        (false, None) => "connections are being cut".to_string(),
     };
     let mut lines = vec![format!(
         "couldn't reach {host} ({n} {}): {why}. Is a registry or proxy configured for npm that bitx didn't find? bitx uses: registry {}/ (from {source})",
@@ -988,7 +993,22 @@ impl Downloader {
                 let status = http_status(&format!("{t:#}")).map(|s| s.to_string()).unwrap_or_default();
                 Err(anyhow!("{e:#} (the configured registry {registry} doesn't serve {name}@{version} either: it answered {status})"))
             }
-            Err(t) => Err(anyhow!("{e:#}; {alt}: {t:#}")),
+            Err(t) if below_http => Err(anyhow!("{e:#}; {alt}: {t:#}")),
+            // the pinned host answered 404/410, and so did the registry: not found on either - left out as such, with
+            // a word on the credentials an Artifactory-style registry answers 404 without
+            Err(t) if matches!(http_status(&format!("{t:#}")), Some(404 | 410)) => {
+                let host = super::npm_config::host_of(pinned).unwrap_or_default();
+                Err(anyhow!(
+                    "{e:#}; {alt}: {t:#} (an Artifactory-style registry answers 404 to a request it isn't authorised for: this may be missing credentials for {host})"
+                ))
+            }
+            // the pinned host answered 404/410 and the registry failed otherwise (5xx after its retries, a refused
+            // token): the registry's failure, without the pinned host's status - not a package the registries "couldn't
+            // find", left out of the install
+            Err(t) => {
+                let status = http_status(&format!("{e:#}")).map(|s| s.to_string()).unwrap_or_default();
+                Err(anyhow!("{t:#} (the registry stood in for {pinned}, which its host no longer serves: it answered {status})"))
+            }
         }
     }
 
@@ -1649,6 +1669,10 @@ mod retry_tests {
         let lines = unreachable_summary(&[dns("a"), dns("b"), dns("c")], &regs).unwrap();
         assert!(lines[0].starts_with("couldn't reach pkgs.corp.example (3 packages): its name doesn't resolve (DNS lookup failed)"), "{lines:?}");
         assert!(!lines[0].contains("connections are being cut"), "{lines:?}");
+        // (the registry standing in refused the request: said, not "connections are being cut")
+        let refused = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection refused (os error 61) (the configured registry https://registry.example.com doesn't serve {p}@1.0.0 either: it answered 401)");
+        let lines = unreachable_summary(&[refused("a"), refused("b"), refused("c")], &regs).unwrap();
+        assert!(lines[0].contains("the configured registry refused the request in its place (it answered 401") && !lines[0].contains("being cut"), "{lines:?}");
         let cut = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection reset by peer (os error 54)");
         let lines = unreachable_summary(&[cut("a"), cut("b"), cut("c")], &regs).unwrap();
         assert!(lines[0].contains("connections are being cut"), "{lines:?}");

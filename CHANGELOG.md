@@ -16,7 +16,11 @@ version this file doesn't describe, and the section becomes the GitHub release's
   host that refuses the request (401, 403) fails the install with a credentials hint naming it, and one answering 5xx
   is retried, then fails; neither falls back. A registry serving other bytes under that name and version is never
   installed in the pinned tarball's place. A package pinned to an unreachable host that the registry lacks fails the
-  install as unreachable, rather than being left out as not found. The pinned host's credentials never go to the registry, nor the registry's to the pinned host.
+  install as unreachable, rather than being left out as not found, and so does a stand-in the registry fails other
+  than with 404 (a 5xx, a refused token). A package both hosts answer 404 for is left out as not found, with a hint
+  that an Artifactory-style registry answers 404 to requests it isn't authorised for. When the registry refuses the
+  request in the pinned host's place, the summary's headline says so. The pinned host's credentials never go to the
+  registry, nor the registry's to the pinned host.
 - A tarball pin recorded without an integrity is dropped once the registry's integrity is looked up, rather than kept
   beside it.
 - An install that fails because a host's name doesn't resolve says so (`its name doesn't resolve (DNS lookup

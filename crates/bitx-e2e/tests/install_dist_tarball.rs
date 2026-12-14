@@ -30,6 +30,8 @@ enum Answer {
     Hang,
     /// reads the request, then closes the connection without an answer (a host this machine can't reach, observed)
     Drop,
+    /// an empty answer with this status (a 503 from an overloaded registry)
+    Status(u16),
 }
 
 struct Server {
@@ -103,6 +105,7 @@ fn serve(mut client: TcpStream, seen: &Mutex<Vec<String>>, routes: &Mutex<HashMa
                 return;
             }
             Answer::Drop => return,
+            Answer::Status(code) => client.write_all(format!("HTTP/1.1 {code} Status\r\ncontent-length: 0\r\n\r\n").as_bytes()),
         };
         if written.is_err() {
             return;
@@ -626,4 +629,50 @@ fn a_pin_without_an_integrity_is_dropped_with_the_registry_integrity() {
     assert!(!lock.contains("tarball") && !lock.contains(&pinned_b), "{lock}");
     assert!(r.out.contains("dropped 1 tarball pin") && r.out.contains(&pinned_b), "{}", r.out);
     assert!(reg.asked(&s.b_path).len() >= 1, "{:?}", reg.heads());
+}
+
+/// The registry standing in for a pinned tarball, failing other than "not found": the install fails with the registry's
+/// failure - never a package the registries "couldn't find", left out. A pinned host answering 404 and a registry
+/// answering 503 (after its retries): fails. Both answering 404: left out as not found, with a word on the credentials
+/// an Artifactory-style registry answers 404 without. A pinned host that can't be reached and a registry refusing the
+/// request (401): the summary's headline says the registry refused it, not that connections are being cut.
+#[test]
+fn the_registry_standing_in_fails_with_its_own_failure() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let pinned = Server::start();
+    let (s, clean) = standard_install(&h, &reg);
+    let pinned_b_path = "/artifactory/api/npm/group/dt-b-1.0.0.tgz";
+    let pinned_b = format!("{}{pinned_b_path}", pinned.url);
+    let pinned_host = pinned.url.trim_start_matches("http://").to_string();
+    h.write("bit.lock", &pin_lock(&clean, &[("@acme/dt-b", Some(pinned_b.as_str()))], false));
+    npmrc_with_pinned(&h, &reg, &pinned);
+    let locked = h.read("bit.lock");
+
+    // pinned 404, registry 503
+    pinned.route(pinned_b_path, Answer::NotFound);
+    reg.route(&s.b_path, Answer::Status(503));
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    assert!(!installed(&h, "@acme/dt-b") && !r.out.contains("couldn't resolve"), "{}", r.out);
+    assert!(r.out.contains("HTTP 503") && r.out.contains("which its host no longer serves"), "{}", r.out);
+    assert_eq!(h.read("bit.lock"), locked);
+
+    // both 404: not found on either, the credentials hint named for the pinned host
+    reg.route(&s.b_path, Answer::NotFound);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.out.contains(&format!("may be missing credentials for {pinned_host}")), "{}", r.out);
+
+    // the pinned host dropping connections, the registry refusing (401): the headline says so
+    pinned.route(pinned_b_path, Answer::Drop);
+    reg.route(&s.b_path, Answer::Unauthorized);
+    h.write("bit.lock", &locked);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains(&format!("couldn't reach {pinned_host}")) && r.out.contains("refused the request in its place (it answered 401"), "{}", r.out);
+    assert!(!r.out.contains("connections are being cut"), "{}", r.out);
 }
