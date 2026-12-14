@@ -49,7 +49,9 @@ version this file doesn't describe, and the section becomes the GitHub release's
   workspace modules it builds with and the root build it needs (the poms above it and its parent chain; Gradle's
   settings, root script, `gradle.properties`, version catalogs, included builds and `buildSrc`), and sign lays them
   out as they are in the repository - the settings and `<modules>` kept to what's there - and builds a jar. On
-  apache/maven, its modules sign under the repository's own checks (license headers included).
+  apache/maven, its modules sign under the repository's own checks (license headers included). Paths a
+  version's graph names are only laid out inside sign's workspace (a Version is a scope's data). Known limit: each
+  module's graph carries its own copy of the root build files it needs (included builds and buildSrc included).
 - `import` of a Java module into another workspace: the modules it builds with come along, its parent pom is
   written next to it and pointed at, and the modules join the workspace's Maven or Gradle build (an aggregator pom
   when it has none).
@@ -62,7 +64,8 @@ version this file doesn't describe, and the section becomes the GitHub release's
 - `run` runs Python, Rust and Java apps with their own toolchain: a binary crate with `cargo run`, a Python project's
   `[project.scripts]` entry (`uv run`, else installed into the workspace venv first), a Java module's main class
   (Gradle's `run` with the application plugin; Maven's compile and runtime classpath, then `java`). A Java module
-  with a main method nothing imports is an app.
+  with a main method nothing imports is an app. A binary
+  crate is an app `run` lists in every workspace. Each runs in its own process tree, stopped with bitx.
 - Kotlin Multiplatform modules: their API and the classes they provide are read from every main source set
   (`src/commonMain`, `src/jvmMain`, …), an `expect`/`actual` pair once. A Gradle module's version also comes from the
   root build script, or the one version the build's convention plugins set (okhttp's `build-logic`).
@@ -71,7 +74,10 @@ version this file doesn't describe, and the section becomes the GitHub release's
   (`[tool.ruff]`, `ruff.toml`), its default rules as warnings when it's only installed; the checkstyle, ktlint or
   detekt plugin the module's Maven or Gradle build applies. `--fix` runs their fixes (ruff's, clippy's). A component
   no linter ran for is named with the reason (none configured, one not installed and how to get it); a build tool
-  that failed before linting shows its last lines. Nothing is installed.
+  that failed before linting shows its last lines. Nothing is installed. A tracked
+  crate is linted by clippy in every workspace (Rust is always on), a JavaScript `.bitmap` one included; a linter that
+  fails on its own (a manifest it can't read, a config error) fails lint, never "clean"; `lint --json` lists what
+  wasn't linted under `skipped`.
 - The Python, Rust and Java templates write a README (their docs page in `start` and on bit.cloud).
 
 ### Changed

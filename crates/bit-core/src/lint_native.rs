@@ -94,7 +94,13 @@ fn clippy(ws: &Workspace, comps: &[(ComponentId, String)], fix: bool, out: &mut 
         for (_, name) in &crates {
             cmd.args(["-p", name]);
         }
-        let Ok(o) = cmd.output() else { continue };
+        let o = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => {
+                out.skipped.extend(crates.iter().map(|(id, _)| (id.clone(), format!("cargo clippy didn't start: {e}"))));
+                continue;
+            }
+        };
         let mut per: BTreeMap<String, (String, usize, usize, usize, Vec<Value>)> = BTreeMap::new();
         for line in String::from_utf8_lossy(&o.stdout).lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
@@ -120,9 +126,17 @@ fn clippy(ws: &Workspace, comps: &[(ComponentId, String)], fix: bool, out: &mut 
             }
             e.4.push(json!({ "level": level, "message": v["message"]["message"], "code": v["message"]["code"]["code"] }));
         }
+        // clippy failed without a finding of its own (a manifest it can't read, a dependency it can't fetch): each
+        // crate failed with its output - never reported clean
+        let failed_alone = !o.status.success() && per.is_empty();
+        let stderr = String::from_utf8_lossy(&o.stderr).to_string();
         for (id, name) in &crates {
             let (output, errors, warnings, fixable, messages) = per.remove(name).unwrap_or_default();
-            out.results.push(result(id, Toolchain::Cargo, output, errors, warnings, fixable, Value::Array(messages)));
+            if failed_alone {
+                out.results.push(result(id, Toolchain::Cargo, tail(&stderr), 1, 0, 0, json!([{ "level": "error", "message": "cargo clippy failed" }])));
+            } else {
+                out.results.push(result(id, Toolchain::Cargo, output, errors, warnings, fixable, Value::Array(messages)));
+            }
         }
     }
 }
@@ -199,7 +213,21 @@ fn ruff(ws: &Workspace, comps: &[(ComponentId, String)], fix: bool, out: &mut Na
     for (_, dir) in comps {
         cmd.arg(if dir.is_empty() { "." } else { dir });
     }
-    let Ok(o) = cmd.output() else { return };
+    let o = match cmd.output() {
+        Ok(o) => o,
+        Err(e) => {
+            out.skipped.extend(comps.iter().map(|(id, _)| (id.clone(), format!("ruff didn't start: {e}"))));
+            return;
+        }
+    };
+    // (--exit-zero: a non-zero exit is ruff itself failing - a config it can't read - never "clean")
+    if !o.status.success() {
+        let why = tail(&String::from_utf8_lossy(&o.stderr));
+        for (id, _) in comps {
+            out.results.push(result(id, Toolchain::Python, why.clone(), 1, 0, 0, json!([{ "message": "ruff failed" }])));
+        }
+        return;
+    }
     let findings: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap_or_default();
     for (id, dir) in comps {
         let abs = ws.root.join(dir);
@@ -280,11 +308,17 @@ fn java(ws: &Workspace, comps: &[(ComponentId, String)], out: &mut NativeLint) {
                 .collect();
             cmd.args(tasks).arg("--continue");
         }
-        let Ok(o) = cmd.output() else { continue };
+        let o = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => {
+                out.skipped.push((id.clone(), format!("the build tool didn't start: {e}")));
+                continue;
+            }
+        };
         let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-        // checkstyle's `[ERROR] File.java:[3,1] …` / `[WARN] …`, ktlint's and detekt's `File.kt:3:1: …`
-        let errors = text.lines().filter(|l| l.contains("[ERROR]") && l.contains(".java")).count();
-        let warnings = text.lines().filter(|l| l.contains("[WARN") && (l.contains(".java") || l.contains(".kt"))).count() + text.lines().filter(|l| !l.contains('[') && (l.contains(".kt:") || l.contains(".java:"))).count();
+        // checkstyle's `[ERROR] File.java:[3,1] …` / `[WARN] File.java:[3,1] …`; ktlint's and detekt's `File.kt:3:1: …`
+        let errors = text.lines().filter(|l| l.contains("[ERROR]") && finding_at(l)).count();
+        let warnings = text.lines().filter(|l| (l.contains("[WARN") && finding_at(l)) || (!l.contains('[') && finding_at(l))).count();
         let errors = if !o.status.success() && errors == 0 && warnings == 0 { 1 } else { errors };
         let findings: Vec<&str> = text.lines().filter(|l| l.contains(".java") || l.contains(".kt")).take(200).collect();
         // (the build tool failed before linting - a pom it can't read, a plugin it can't fetch: its last lines say why)
@@ -300,9 +334,35 @@ fn java(ws: &Workspace, comps: &[(ComponentId, String)], out: &mut NativeLint) {
     }
 }
 
+/// A linter's finding line: a `.java` / `.kt` file followed by its line (`:[3,1]` checkstyle's, `:3:1` ktlint's and
+/// detekt's) - not any line naming a source file.
+fn finding_at(line: &str) -> bool {
+    [".java:", ".kt:"].iter().any(|ext| {
+        line.match_indices(ext).any(|(i, _)| {
+            let rest = &line[i + ext.len()..];
+            let rest = rest.strip_prefix('[').unwrap_or(rest);
+            rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+/// A tool's output, its last lines (what it said when it failed).
+fn tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(12)..].join("\n") + "\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finding_names_its_file_and_line() {
+        assert!(finding_at("[WARN] src/main/java/A.java:[3,1] (javadoc) Missing"));
+        assert!(finding_at("src/main/kotlin/A.kt:3:1: Unexpected blank line"));
+        assert!(!finding_at("Compiling src/main/java/A.java: done"));
+        assert!(!finding_at("> Task :app:compileKotlin (A.kt: up to date)"));
+    }
 
     #[test]
     fn package_ids_name_their_crate() {

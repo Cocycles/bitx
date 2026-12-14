@@ -190,6 +190,7 @@ fn sign_in(scope_dir: &Path, repo: &Repository, remote: &Remote, ids: &[String],
             let bare = component.split('@').next().unwrap_or(&component).to_string();
             // (under `repo/`: the build's tree holds the repository's files only - not the workspace's own, which a
             // license check over the tree (Apache RAT) would refuse)
+            let dir = crate::java::contained_path(&dir).ok_or_else(|| anyhow!("{id}: its version's graph names a module folder outside the layout: {dir}"))?;
             path_per_id.insert(bare.clone(), if dir == "." { JAVA_TREE.to_string() } else { format!("{JAVA_TREE}/{dir}") });
             if component.contains('@') && bare != id.to_string() && !checkout.iter().any(|c| c.split('@').next() == Some(bare.as_str())) {
                 checkout.push(component);

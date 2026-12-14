@@ -111,7 +111,7 @@ fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>)
             std::fs::create_dir_all(cp_file.parent().unwrap_or(&ws.scope_path))?;
             let mut build = crate::java::command(&root, BuildTool::Maven)?;
             build.args(["-DskipTests", "compile", "dependency:build-classpath", "-Dmdep.includeScope=runtime"]).arg(format!("-Dmdep.outputFile={}", cp_file.display())).args(["-am", "-pl", &rel]);
-            if !build.status()?.success() {
+            if !crate::children::run_tree(&mut build).context("running Maven")?.success() {
                 bail!("{} didn't compile (Maven's output above)", app.id);
             }
             let deps = std::fs::read_to_string(&cp_file).unwrap_or_default();
@@ -132,12 +132,9 @@ fn run_java(ws: &Workspace, app: &App, dir: &std::path::Path, port: Option<u16>)
 
 /// Run in the foreground, stopped with bitx; its exit code.
 fn run_foreground(cmd: &mut std::process::Command, name: &str) -> Result<i32> {
-    let status = cmd.spawn().with_context(|| format!("starting {name}")).and_then(|mut child| {
-        crate::children::register(child.id());
-        let status = child.wait();
-        crate::children::unregister(child.id());
-        Ok(status?)
-    })?;
+    // (its own process tree, the terminal handed over, stopped with bitx: `cargo run`'s, `uv run`'s and `gradle run`'s
+    // children too)
+    let status = crate::children::run_tree(cmd).with_context(|| format!("starting {name}"))?;
     Ok(status.code().unwrap_or(1))
 }
 

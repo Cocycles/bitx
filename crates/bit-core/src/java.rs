@@ -1019,7 +1019,8 @@ fn tool(root: &Path, t: BuildTool) -> Result<Command> {
     } else {
         Command::new(crate::platform::which(name).ok_or_else(|| anyhow::anyhow!(crate::tools::missing(if t == BuildTool::Maven { crate::tools::Tool::Maven } else { crate::tools::Tool::Gradle }, &format!("building with {name}"))))?)
     };
-    crate::tools::require(crate::tools::Tool::Java, &format!("building with {name}"))?;
+    // (no JDK check of bitx's own: Maven and Gradle find theirs - Homebrew's keg-only openjdk through its own
+    // wrapper, with no JAVA_HOME and only macOS's /usr/bin/java stub on PATH)
     cmd.current_dir(root).stdin(Stdio::null());
     match t {
         BuildTool::Maven => cmd.args(["-B", "-q"]),
@@ -1110,6 +1111,7 @@ pub fn install(root: &Path, dirs: &[String], stamp: &Path, force: bool) -> Resul
     // Compile resolves what it needs, and reports a dependency that really is missing)
     if !ok && t == BuildTool::Maven {
         crate::progress::log("java install: Maven's dependency prefetch didn't complete (go-offline asks for the build's own modules); compile resolves the rest");
+        eprintln!(" · Maven's dependency prefetch (go-offline) didn't complete - often only the build's own modules, which aren't published; compile resolves what it needs and says what's missing");
         return Ok(Installed::Done);
     }
     if !ok {
@@ -1400,10 +1402,31 @@ pub fn version_graph(root: &Path, dir: &str, id: &str, deps: &[(String, String)]
     serde_json::to_vec(&crate::toolchain::canonical(graph)).ok()
 }
 
+/// A path a version's graph names, as one that stays inside the folder it's laid out in: relative, `/`-separated,
+/// with no `..`, no root and no drive. None for anything else - a Version is data from a scope, and sign writes
+/// where it says (Ripple runs it on a CI host).
+pub fn contained_path(rel: &str) -> Option<String> {
+    let rel = rel.replace('\\', "/");
+    if rel.is_empty() || rel.starts_with('/') || rel.contains(':') {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.iter().any(|p| *p == "..") {
+        return None;
+    }
+    Some(if parts.is_empty() { ".".into() } else { parts.join("/") })
+}
+
 /// The root build files a Java graph recorded, written into `root` (a sign's workspace, the modules laid out where
 /// they are in their repository): each pom's `<module>`s and the Gradle settings' includes kept to the modules that
 /// are there, so the build tool builds them and nothing it doesn't have.
 pub fn lay_out_root(root: &Path, files: &[(String, String)]) -> Result<()> {
+    // (only paths inside the layout: a graph's keys are a scope's data)
+    let files: Vec<(String, String)> = files
+        .iter()
+        .map(|(rel, src)| contained_path(rel).filter(|r| r != ".").map(|r| (r, src.clone())).ok_or_else(|| anyhow::anyhow!("the version's build files name a path outside its layout: {rel}")))
+        .collect::<Result<_>>()?;
+    let files = &files;
     // (every file first: a pom keeps a module when the module's pom is there - an intermediate one written here too)
     for (rel, src) in files {
         let path = root.join(rel);
@@ -1493,7 +1516,12 @@ pub fn graph_layout(g: &serde_json::Value) -> Option<(Vec<(String, String)>, Vec
     let files: Vec<(String, String)> = g["workspace"].as_object()?.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
     let root = g["root"].as_str()?;
     g["packages"][root]["dir"].as_str()?;
+    // (a module's folder only inside the layout: a graph naming another is not a Java graph sign lays out)
     let modules: Vec<(String, String)> = g["packages"].as_object()?.values().filter_map(|n| Some((n["component"].as_str()?.to_string(), n["dir"].as_str()?.to_string()))).collect();
+    if modules.iter().any(|(_, d)| contained_path(d).is_none()) || files.iter().any(|(k, _)| contained_path(k).is_none_or(|r| r == ".")) {
+        return None;
+    }
+    let modules = modules.into_iter().map(|(c, d)| (c, contained_path(&d).unwrap_or_default())).collect();
     Some((files, modules))
 }
 
@@ -1635,6 +1663,27 @@ include 'groovy',
         assert!(env.import_matches("com.acme.money.format", "com.acme.money"));
         assert!(!env.import_matches("com.acme.moneyx.Money", "com.acme.money"));
         assert!(!env.import_matches("com.acme.money.fx.Rate", "com.acme.money"));
+    }
+
+    #[test]
+    fn a_graphs_paths_stay_inside_the_layout() {
+        assert_eq!(contained_path("api/pom.xml").as_deref(), Some("api/pom.xml"));
+        assert_eq!(contained_path("./a/./b").as_deref(), Some("a/b"));
+        assert_eq!(contained_path(".").as_deref(), Some("."));
+        for bad in ["../x", "a/../../x", "/etc/passwd", "C:\\x", "a\\..\\..\\x", ""] {
+            assert_eq!(contained_path(bad), None, "{bad}");
+        }
+        let d = std::env::temp_dir().join(format!("bitx-java-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = lay_out_root(&d.join("repo"), &[("../escaped.txt".into(), "x".into())]).unwrap_err();
+        assert!(e.to_string().contains("outside its layout"), "{e}");
+        assert!(!d.join("escaped.txt").exists());
+        let g = serde_json::json!({ "root": "module:a", "packages": { "module:a": { "component": "s/a", "dir": "../../tmp/a" } }, "workspace": { "pom.xml": "<project/>" } });
+        assert!(graph_layout(&g).is_none(), "a module folder outside the layout isn't laid out");
+        let g = serde_json::json!({ "root": "module:a", "packages": { "module:a": { "component": "s/a", "dir": "a" } }, "workspace": { "/etc/x": "y" } });
+        assert!(graph_layout(&g).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

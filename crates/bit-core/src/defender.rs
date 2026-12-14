@@ -149,6 +149,10 @@ pub fn run(ws: &Workspace, tool: &Tool, ids: &[ComponentId]) -> Result<DefenderR
         if !ids.contains(&id) {
             continue;
         }
+        // (a crate, a Python project, a Java module: its language's own linter lints it, below - not a JavaScript env)
+        if matches!(tool, Tool::Lint { .. }) && crate::core_envs::for_dir(&ws.root, &ws.root.join(&dir)).is_some() {
+            continue;
+        }
         let env = env.unwrap_or_else(|| ("teambit.harmony/node".into(), String::new()));
         by_env.entry(env).or_default().push((id, dir));
     }

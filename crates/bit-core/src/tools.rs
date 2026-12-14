@@ -76,12 +76,16 @@ pub fn find(t: Tool) -> Option<PathBuf> {
                     return Some(java);
                 }
             }
-            let java = crate::platform::which("java")?;
-            if cfg!(target_os = "macos") && java == std::path::Path::new("/usr/bin/java") {
-                let installed = std::process::Command::new("/usr/libexec/java_home").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-                return installed.then_some(java);
+            let on_path = crate::platform::which("java");
+            let stub = cfg!(target_os = "macos") && on_path.as_deref() == Some(std::path::Path::new("/usr/bin/java"));
+            if let Some(java) = on_path.filter(|_| !stub) {
+                return Some(java);
             }
-            Some(java)
+            if stub && std::process::Command::new("/usr/libexec/java_home").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) {
+                return Some(std::path::PathBuf::from("/usr/bin/java"));
+            }
+            // Homebrew's openjdk is keg-only (not linked, not registered with java_home): its own folder
+            ["/opt/homebrew/opt", "/usr/local/opt"].iter().flat_map(|base| std::fs::read_dir(base).into_iter().flatten().flatten()).filter(|e| e.file_name().to_string_lossy().starts_with("openjdk")).map(|e| e.path().join("bin").join("java")).find(|p| p.is_file())
         }
         Tool::Python => ["python3", "python"].iter().find_map(|n| crate::platform::which(n)),
         other => crate::platform::which(match other {

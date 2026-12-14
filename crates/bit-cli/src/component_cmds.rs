@@ -960,9 +960,12 @@ fn lint_json(ws: &bit_core::workspace::Workspace, r: &bit_core::defender::Defend
     let mut errors = r.errors.clone();
     errors.extend(r.unsupported.iter().map(|(id, env, why)| json!({ "componentId": id.to_string(), "env": env, "message": why })));
     lint_results.insert("errors".into(), Value::Array(errors));
+    // (crates, Python projects, Java modules no linter ran for, and why)
+    let skipped: Vec<Value> = r.skipped.iter().map(|(id, why)| json!({ "componentId": id.to_string(), "reason": why })).collect();
     Ok(json!({
         "duration": { "elapsed": elapsed.as_millis() as u64 },
         "lintResults": Value::Object(lint_results),
+        "skipped": skipped,
         "componentsIdsToLint": ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
     }))
 }
