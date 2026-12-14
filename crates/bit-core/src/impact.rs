@@ -735,7 +735,8 @@ pub fn package_name_in(dir: &std::path::Path, package_json: &Value) -> Option<St
 }
 
 /// The git tag a package's release is marked with, for its manifest version: `<package>@<version>` (changesets,
-/// lerna), `<dir>@<version>`, `<package>-v<version>` (release-please, cargo-release), `v<version>`, `<version>`.
+/// lerna), `<dir>@<version>`, `<package>-v<version>` (release-please, cargo-release), `<dir>/v<version>` (a Go module
+/// in a folder), `v<version>`, `<version>`.
 pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
     let name = package_name(&ws.root.join(dir));
     let leaf = std::path::Path::new(dir).file_name().map(|f| f.to_string_lossy().to_string()).filter(|l| l != ".");
@@ -746,6 +747,10 @@ pub fn release_tag(ws: &Workspace, dir: &str, version: &str) -> Option<String> {
     }
     if let Some(l) = &leaf {
         candidates.push(format!("{l}@{version}"));
+    }
+    // (Go names a nested module's releases by its directory in the repository)
+    if let Some(p) = crate::go::tag_prefix(&ws.root.join(dir)).filter(|p| !p.is_empty() && crate::go::is_module(&ws.root.join(dir))) {
+        candidates.push(format!("{p}v{version}"));
     }
     candidates.push(format!("v{version}"));
     candidates.push(version.to_string());

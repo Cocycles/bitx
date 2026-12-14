@@ -65,7 +65,8 @@ $ bitx status
 
 On a branch with changes, `bitx impact` shows what they do to the APIs, and to everything that uses them.
 
-Works with pnpm, npm, Yarn, Bun and Cargo workspaces. One native binary for macOS, Linux and Windows; no
+Works with pnpm, npm, Yarn, Bun and Cargo workspaces, and with Python, Java and Go modules
+([languages](docs/languages.md)). One native binary for macOS, Linux and Windows; no
 install scripts; from npm, Node 18+ only starts it.
 
 ## Understand your software
@@ -73,7 +74,7 @@ install scripts; from npm, Node 18+ only starts it.
 A unit is an application, service or library, with:
 
 - **An identity:** `acme/payments`, independent of the path or the repository it lives in.
-- **A contract:** its public API, read from source without a build (TypeScript and Rust today).
+- **A contract:** its public API, read from source without a build (TypeScript, Rust, Python, Java, Kotlin and Go).
 - **Versions of its own:** a history per unit, not per repository.
 - **Dependents:** the units that use it, in your workspace, in repositories you name, and on Bit Cloud.
 

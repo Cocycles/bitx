@@ -217,6 +217,35 @@ pub fn java_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
     info(None, "no signal".into())
 }
 
+/// A Go module's kind: a main package serving (a server framework, `ListenAndServe`) makes a service, a main package
+/// alone an app; importable packages a library.
+pub fn go_kind(dir: &Path, rel: &str, importers: usize) -> KindInfo {
+    let info = |kind: Option<&'static str>, reason: String| KindInfo { kind, reason, manifest_type: "module" };
+    if let Some(k) = declared(crate::go::bit_setting(dir, "kind").as_deref()) {
+        return info(Some(k), "declared in go.mod (// bit.kind)".into());
+    }
+    // (the module's files read once)
+    let files = crate::go::go_files(dir, false);
+    let signal = crate::go::kind_signal_in(dir, &files);
+    if let Some((k, why)) = signal.clone().filter(|(k, _)| *k == SERVICE) {
+        return info(Some(k), why);
+    }
+    let importable = !crate::go::packages_in(dir, &files).is_empty();
+    if importable && importers > 0 {
+        return info(Some(LIBRARY), importers_reason(importers));
+    }
+    if let Some((k, why)) = signal {
+        return info(Some(k), why);
+    }
+    if let Some((k, folder)) = folder_kind(rel) {
+        return info(Some(k), format!("in {folder}"));
+    }
+    if importable {
+        return info(Some(LIBRARY), "a library module (importable packages)".into());
+    }
+    info(None, "no signal".into())
+}
+
 /// One unit of a manifest-mode workspace, as `bitx status` lists it.
 #[derive(Debug, Clone)]
 pub struct Unit {
@@ -334,6 +363,19 @@ pub fn units(ws: &Workspace, report: &StatusReport) -> anyhow::Result<UnitsView>
                     api.items.len() + api.entries.iter().map(|x| x.items.len()).sum::<usize>()
                 });
                 let version = crate::workspace::manifest_version::read(&ws.root, e.root_dir());
+                // (a Go module's manifest version is its newest release tag, which a bitx tag doesn't write: the
+                // version bit.lock records when it's newer)
+                let version = match crate::core_envs::for_dir(&ws.root, &dir).map(|c| c.toolchain()) {
+                    Some(crate::toolchain::Toolchain::Go) => {
+                        let locked = crate::semver::Semver::parse(e.version());
+                        match (version.as_deref().and_then(crate::semver::Semver::parse), locked) {
+                            (Some(m), Some(l)) if l > m => Some(l.to_string()),
+                            (None, Some(l)) => Some(l.to_string()),
+                            _ => version,
+                        }
+                    }
+                    _ => version,
+                };
                 let custom_package = custom.get(&id).cloned();
                 // (deleted: the version it had, as bit.lock recorded it)
                 let deleted = e.is_soft_removed();

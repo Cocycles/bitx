@@ -25,7 +25,7 @@ pub struct Discovered {
     pub path: String,
     pub name: String,
     pub main_file: String,
-    /// which manifest declared it: `cargo`, `npm`, `pnpm`, `python`, `java`, `workspace.jsonc`
+    /// which manifest declared it: `cargo`, `npm`, `pnpm`, `python`, `java`, `go`, `workspace.jsonc`
     pub source: &'static str,
     /// the package.json `name` (npm packages): the component's package name
     pub package: Option<String>,
@@ -123,7 +123,7 @@ pub fn discover(root: &Path, ws_config: Option<&Value>) -> Result<Vec<Discovered
             }
         }
     }
-    // the other core envs (Python, Java), after npm: a directory with a package.json is an npm package
+    // the other core envs (Python, Java, Go), after npm: a directory with a package.json is an npm package
     for env in &after_npm {
         for dir in env.declared(root)? {
             if let Some(d) = env.component(root, &dir)? {
@@ -218,7 +218,7 @@ fn distinct_ids(mut found: Vec<Discovered>) -> Vec<Discovered> {
 /// Whether a colliding component's name gives way to its path: one bitx derived (its folder's; a crate's, a Python
 /// project's or a Java module's package name), not one its manifest sets for Bit, and not the root's.
 fn renamable(d: &Discovered) -> bool {
-    d.path != "." && !d.declared && (d.name == leaf(&d.path) || matches!(d.source, "cargo" | "python" | "java"))
+    d.path != "." && !d.declared && (d.name == leaf(&d.path) || matches!(d.source, "cargo" | "python" | "java" | "go"))
 }
 
 /// A package name as a component name: lower case, and no dots (component names can't hold them).
@@ -490,6 +490,20 @@ pub(crate) fn java_component(root: &Path, dir: &str) -> Result<Option<Discovered
     });
     let scope = crate::java::bit_setting(&abs, "scope").or(id_scope);
     Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::java::main_file(&abs), source: "java", package: None, scope, declared }))
+}
+
+/// A Go module (a directory with a go.mod); named like a crate: `// bit.name` in its go.mod, else its module path
+/// after the root module's (`github.com/acme/shop/libs/money` → `libs/money`), else its path's last element.
+pub(crate) fn go_component(root: &Path, dir: &str) -> Result<Option<Discovered>> {
+    let abs = root.join(dir);
+    let Some(m) = crate::go::read_go_mod(&abs) else { return Ok(None) };
+    let declared = crate::go::bit_setting(&abs, "name").is_some();
+    let (id_scope, name) = crate::go::bit_setting(&abs, "name").as_deref().map(split_bit_name).unwrap_or_else(|| {
+        let own = m.module.as_deref().map(|p| crate::go::module_name(root, p)).filter(|n| !n.is_empty()).map(|n| component_name(&n));
+        (None, own.unwrap_or_else(|| if dir == "." { root.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_else(|| "app".into()) } else { leaf(dir) }))
+    });
+    let scope = crate::go::bit_setting(&abs, "scope").or(id_scope);
+    Ok(Some(Discovered { path: dir.to_string(), name, main_file: crate::go::main_file(&abs), source: "go", package: None, scope, declared }))
 }
 
 fn npm_component(root: &Path, dir: &str, default_scope: Option<&str>) -> Result<Option<Discovered>> {

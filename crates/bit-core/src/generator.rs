@@ -201,6 +201,7 @@ fn core_templates(aspect: Option<&str>) -> Vec<TemplateInfo> {
                 crate::toolchain::Toolchain::Python => "Python",
                 crate::toolchain::Toolchain::Cargo => "Rust",
                 crate::toolchain::Toolchain::Java => "Java",
+                crate::toolchain::Toolchain::Go => "Go",
             };
             TemplateInfo { aspect_id: env.clone(), title: Some(title.into()), name: t.name.into(), description: t.description.into(), hidden: false, env: Some(env), install_missing_dependencies: None }
         })

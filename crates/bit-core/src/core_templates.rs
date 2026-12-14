@@ -1,7 +1,7 @@
-//! `bitx create`'s templates for the core envs (`cocycles.envs/python`, `/rust`, `/java`): built into bitx like the
+//! `bitx create`'s templates for the core envs (`cocycles.envs/python`, `/rust`, `/java`, `/go`): built into bitx like the
 //! envs themselves - no Bit runtime, no env to install. A new component is written the way the repository writes its
-//! others (its build backend, Python version, Rust edition, Maven parent or Gradle DSL) and registered where the
-//! language's own tool looks (uv's workspace members, Cargo's, Maven's modules, Gradle's settings), in manifest and
+//! others (its build backend, Python version, Rust edition, Maven parent or Gradle DSL, Go module path) and registered
+//! where the language's own tool looks (uv's workspace members, Cargo's, Maven's modules, Gradle's settings, go.work), in manifest and
 //! bitmap mode alike.
 
 use std::path::Path;
@@ -24,6 +24,8 @@ pub const TEMPLATES: &[CoreTemplate] = &[
     CoreTemplate { toolchain: Toolchain::Cargo, name: "rust-app", description: "create a Rust binary crate" },
     CoreTemplate { toolchain: Toolchain::Java, name: "java-lib", description: "create a Java library module (Maven or Gradle, as the repository builds)" },
     CoreTemplate { toolchain: Toolchain::Java, name: "java-app", description: "create a Java application module with a main class" },
+    CoreTemplate { toolchain: Toolchain::Go, name: "go-lib", description: "create a Go library module (go.mod, a package, go test)" },
+    CoreTemplate { toolchain: Toolchain::Go, name: "go-app", description: "create a Go command module (a main package)" },
 ];
 
 pub fn find(name: &str) -> Option<&'static CoreTemplate> {
@@ -64,6 +66,7 @@ pub fn files(root: &Path, t: &CoreTemplate, n: &Names, dir: &str) -> Vec<(String
         Toolchain::Python => python_files(root, t.name, n),
         Toolchain::Cargo => rust_files(root, t.name, n),
         Toolchain::Java => java_files(root, t.name, n, dir),
+        Toolchain::Go => go_files(root, t.name, n, dir),
     }
 }
 
@@ -201,6 +204,59 @@ fn java_files(root: &Path, name: &str, n: &Names, dir: &str) -> Vec<(String, Str
     out
 }
 
+// ---- go ------------------------------------------------------------------------------------------------------------
+
+/// The module path a new module at `dir` gets: under the root module's (`github.com/acme/shop/libs/money`), else
+/// under the repository's remote (`github.com/acme/shop/libs/money`), else `example.com/<scope>/<name>`.
+fn go_module_path(root: &Path, n: &Names, dir: &str) -> String {
+    let dir = crate::core_envs::normalize(dir);
+    if let Some(m) = crate::go::read_go_mod(root).and_then(|m| m.module) {
+        return format!("{m}/{dir}");
+    }
+    let remote = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["remote", "get-url", "origin"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| crate::git_context::parse_remote_url(&String::from_utf8_lossy(&o.stdout)));
+    match remote {
+        Some((host, repo)) => format!("{host}/{repo}/{dir}"),
+        None => {
+            let scope = if n.scope.is_empty() { "acme".to_string() } else { n.scope.replace('.', "/") };
+            format!("example.com/{scope}/{}", n.package)
+        }
+    }
+}
+
+/// The Go version the repository's modules declare: the root's go.mod or go.work, else the go command's.
+fn go_line(root: &Path) -> String {
+    crate::go::read_go_mod(root)
+        .and_then(|m| m.go)
+        .or_else(|| crate::go::read_go_work(root).and_then(|w| w.go))
+        .or_else(|| crate::go::declared_modules(root).iter().find_map(|d| crate::go::read_go_mod(&root.join(d))?.go))
+        .or_else(crate::go::go_version)
+        .unwrap_or_else(|| "1.22".into())
+}
+
+fn go_files(root: &Path, name: &str, n: &Names, dir: &str) -> Vec<(String, String)> {
+    let module = go_module_path(root, n, dir);
+    let go_mod = format!("module {module}\n\ngo {}\n", go_line(root));
+    if name == "go-app" {
+        let main = "package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc greet(name string) string {\n\treturn \"Hello, \" + name + \"!\"\n}\n\nfunc main() {\n\tname := \"world\"\n\tif len(os.Args) > 1 {\n\t\tname = os.Args[1]\n\t}\n\tfmt.Println(greet(name))\n}\n".to_string();
+        let test = "package main\n\nimport \"testing\"\n\nfunc TestGreet(t *testing.T) {\n\tif got := greet(\"Bit\"); got != \"Hello, Bit!\" {\n\t\tt.Errorf(\"greet() = %q\", got)\n\t}\n}\n".to_string();
+        return vec![("main.go".into(), main), ("go.mod".into(), go_mod), ("main_test.go".into(), test)];
+    }
+    // (a package name: lower case letters and digits)
+    let pkg: String = n.package.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    let pkg = if pkg.is_empty() || pkg.starts_with(|c: char| c.is_ascii_digit()) { format!("pkg{pkg}") } else { pkg };
+    let lib = format!("// Package {pkg} is a library module.\npackage {pkg}\n\n// Add returns the sum of a and b.\nfunc Add(a, b int) int {{\n\treturn a + b\n}}\n");
+    let test = format!("package {pkg}\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {{\n\tif got := Add(2, 3); got != 5 {{\n\t\tt.Errorf(\"Add(2, 3) = %d\", got)\n\t}}\n}}\n");
+    vec![(format!("{pkg}.go"), lib), ("go.mod".into(), go_mod), (format!("{pkg}_test.go"), test)]
+}
+
 // ---- placement and registration --------------------------------------------------------------------------------------
 
 /// Where the repository keeps this language's components: a glob's folder its workspace declares (`libs/*` in uv's
@@ -214,6 +270,15 @@ pub fn preferred_dir(root: &Path, t: Toolchain, leaf: &str) -> Option<String> {
             .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
             .and_then(|v| v.get("workspace")?.get("members")?.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
             .and_then(globbed),
+        Toolchain::Go => {
+            // the folder the workspace's modules share (`libs/*`)
+            let modules: Vec<String> = crate::go::declared_modules(root).into_iter().filter(|d| d != ".").collect();
+            let parents: Vec<&str> = modules.iter().filter_map(|m| m.rsplit_once('/').map(|(p, _)| p)).collect();
+            match parents.first() {
+                Some(p) if parents.iter().all(|x| x == p) && parents.len() == modules.len() => Some(format!("{p}/{leaf}")),
+                _ => None,
+            }
+        }
         Toolchain::Java => {
             let modules = crate::java::declared_modules(root).unwrap_or_default();
             let parents: Vec<&str> = modules.iter().filter_map(|m| m.rsplit_once('/').map(|(p, _)| p)).collect();
@@ -241,10 +306,42 @@ pub fn ensure_java_root(root: &Path, scope: &str, workspace_name: &str) -> Resul
 }
 
 /// The new component at `dir` registered where its language's tool looks: uv's workspace members (when it has a uv
-/// workspace), Cargo's (a root Cargo.toml made when there's none), the root pom's `<modules>`, Gradle's settings. What
-/// was done, for the report.
+/// workspace), Cargo's (a root Cargo.toml made when there's none), the root pom's `<modules>`, Gradle's settings, the
+/// go.work's `use`s (one made when the repository has other Go modules). What was done, for the report.
 pub fn register(root: &Path, t: Toolchain, dir: &str) -> Result<Option<String>> {
     match t {
+        Toolchain::Go => {
+            let use_line = format!("./{}", crate::core_envs::normalize(dir));
+            let work_path = root.join(crate::go::GO_WORK);
+            match std::fs::read_to_string(&work_path) {
+                Ok(src) => {
+                    let work = crate::go::parse_go_work(&src);
+                    if work.uses.iter().any(|u| crate::core_envs::normalize(u) == crate::core_envs::normalize(dir)) {
+                        return Ok(None);
+                    }
+                    // into its `use ( … )` block, else a `use` line of its own
+                    let out = match src.find("use (").or_else(|| src.find("use(")) {
+                        Some(at) => {
+                            let close = src[at..].find(')').map(|c| at + c).unwrap_or(src.len());
+                            format!("{}\t{use_line}\n{}", &src[..close], &src[close..])
+                        }
+                        None => format!("{}\nuse {use_line}\n", src.trim_end()),
+                    };
+                    std::fs::write(&work_path, out)?;
+                    Ok(Some(format!("added {use_line} to go.work")))
+                }
+                Err(_) => {
+                    // (a go.work only where the module has others to build with)
+                    let modules = crate::go::declared_modules(root);
+                    if modules.iter().all(|m| crate::core_envs::normalize(m) == crate::core_envs::normalize(dir)) {
+                        return Ok(None);
+                    }
+                    let uses: String = modules.iter().map(|m| if m == "." { "\t.\n".to_string() } else { format!("\t./{m}\n") }).collect();
+                    std::fs::write(&work_path, format!("go {}\n\nuse (\n{uses})\n", go_line(root)))?;
+                    Ok(Some(format!("wrote go.work with {} modules", modules.len())))
+                }
+            }
+        }
         Toolchain::Python => {
             if crate::python::uv_workspace(root).is_none() {
                 return Ok(None);
@@ -315,6 +412,34 @@ mod tests {
         assert!(pom.contains("<parent>") && pom.contains("<artifactId>parent</artifactId>") && java.iter().any(|(p, _)| p == "src/main/java/com/acme/money/Money.java"), "{pom}");
         register(&d, Toolchain::Java, "money").unwrap();
         assert!(std::fs::read_to_string(d.join("pom.xml")).unwrap().contains("<module>money</module>"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn go_templates_follow_the_repository() {
+        let d = std::env::temp_dir().join(format!("bitx-tpl-go-{}", uuid::Uuid::new_v4().simple()));
+        let w = |rel: &str, src: &str| {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        };
+        w("go.mod", "module github.com/acme/shop\n\ngo 1.23\n");
+        w("libs/tax/go.mod", "module github.com/acme/shop/libs/tax\n\ngo 1.23\n");
+        assert_eq!(preferred_dir(&d, Toolchain::Go, "money").as_deref(), Some("libs/money"));
+        let files = files(&d, find("go-lib").unwrap(), &Names::of("acme-money"), "libs/money");
+        let go_mod = &files.iter().find(|(p, _)| p == "go.mod").unwrap().1;
+        assert_eq!(go_mod, "module github.com/acme/shop/libs/money\n\ngo 1.23\n");
+        assert_eq!(files[0].0, "acmemoney.go");
+        for (rel, src) in &files {
+            w(&format!("libs/money/{rel}"), src);
+        }
+        // (no go.work yet: one made with every module)
+        assert!(register(&d, Toolchain::Go, "libs/money").unwrap().is_some());
+        assert_eq!(crate::go::read_go_work(&d).unwrap().uses, vec![".", "./libs/money", "./libs/tax"]);
+        w("libs/fx/go.mod", "module github.com/acme/shop/libs/fx\n");
+        register(&d, Toolchain::Go, "libs/fx").unwrap();
+        assert_eq!(crate::go::read_go_work(&d).unwrap().uses, vec![".", "./libs/money", "./libs/tax", "./libs/fx"]);
+        assert_eq!(register(&d, Toolchain::Go, "libs/fx").unwrap(), None);
         std::fs::remove_dir_all(&d).ok();
     }
 }

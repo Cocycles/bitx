@@ -202,12 +202,14 @@ pub trait CoreEnv: Sync {
 }
 
 /// Every core env, in the order commands run them.
-/// The env id a core env's components record: `cocycles.envs/python`, `cocycles.envs/java`, `cocycles.envs/rust`.
+/// The env id a core env's components record: `cocycles.envs/python`, `cocycles.envs/java`, `cocycles.envs/rust`,
+/// `cocycles.envs/go`.
 pub fn env_id(t: Toolchain) -> String {
     let lang = match t {
         Toolchain::Python => "python",
         Toolchain::Java => "java",
         Toolchain::Cargo => "rust",
+        Toolchain::Go => "go",
     };
     format!("{}/{lang}", crate::env_policy::BITX_ENVS_SCOPE)
 }
@@ -225,8 +227,8 @@ fn package_value(ecosystem: &str, name: &str, registries: Vec<serde_json::Value>
     v
 }
 
-pub fn all() -> [&'static dyn CoreEnv; 3] {
-    [&PYTHON, &JAVA, &CARGO]
+pub fn all() -> [&'static dyn CoreEnv; 4] {
+    [&PYTHON, &JAVA, &GO, &CARGO]
 }
 
 /// The core env of a toolchain.
@@ -235,6 +237,7 @@ pub fn of(t: Toolchain) -> &'static dyn CoreEnv {
         Toolchain::Python => &PYTHON,
         Toolchain::Java => &JAVA,
         Toolchain::Cargo => &CARGO,
+        Toolchain::Go => &GO,
     }
 }
 
@@ -605,6 +608,130 @@ impl CoreEnv for Java {
     }
 }
 
+// ---- go --------------------------------------------------------------------------------------------------------
+
+pub struct Go;
+pub static GO: Go = Go;
+
+impl CoreEnv for Go {
+    fn toolchain(&self) -> Toolchain {
+        Toolchain::Go
+    }
+    fn declared(&self, root: &Path) -> Result<Vec<String>> {
+        // the go.work's modules, else the root's module and those nested under it - the root's not in a repo whose
+        // root is an npm one
+        let root_npm = root.join("package.json").is_file();
+        Ok(crate::go::declared_modules(root).into_iter().filter(|d| !(d == "." && root_npm)).collect())
+    }
+    fn component(&self, root: &Path, dir: &str) -> Result<Option<Discovered>> {
+        crate::workspace::manifest::go_component(root, dir)
+    }
+    fn declares_workspace(&self, root: &Path) -> bool {
+        root.join(crate::go::GO_WORK).is_file()
+    }
+    fn read_version(&self, _root: &Path, dir: &Path) -> Option<String> {
+        // (a Go module's version is its release's git tag: `libs/money/v1.2.0`)
+        crate::go::module_version(dir)
+    }
+    fn write_versions(&self, w: VersionWrite) -> Result<()> {
+        crate::workspace::manifest_version::go_write(w)
+    }
+    fn names(&self, _root: &Path, dir: &Path) -> Vec<String> {
+        crate::go::read_go_mod(dir).and_then(|m| m.module).into_iter().collect()
+    }
+    fn refs(&self, root: &Path, dir: &str) -> Vec<Dep> {
+        // its requires naming another workspace module, by module path - or by directory, where a replace points the
+        // require at one
+        let Some(m) = crate::go::read_go_mod(&root.join(dir)) else { return Vec::new() };
+        m.requires
+            .iter()
+            .map(|r| match m.replaces.iter().find(|x| x.from == r.path && x.local()) {
+                Some(x) => Dep { to: Ref::Dir(join(dir, &x.to)), dev: false },
+                None => Dep { to: Ref::Name(r.path.clone()), dev: false },
+            })
+            .collect()
+    }
+    fn package_name(&self, dir: &Path) -> Option<String> {
+        crate::go::read_go_mod(dir)?.module
+    }
+    fn package(&self, _root: &Path, dir: &Path) -> Option<serde_json::Value> {
+        // its module path: what `go get` fetches (a proxy, or the repository its path names)
+        Some(package_value("go", &crate::go::read_go_mod(dir)?.module?, Vec::new(), true))
+    }
+    fn provides(&self, dir: &Path) -> Vec<String> {
+        crate::go::packages(dir)
+    }
+    fn imports(&self, dir: &Path) -> Vec<(String, String)> {
+        crate::go::go_files(dir, true).into_iter().flat_map(|(rel, src)| crate::go::imported_paths(&src).into_iter().map(move |p| (rel.clone(), p))).collect()
+    }
+    fn toolchains(&self, _root: &Path, dir: &Path) -> serde_json::Value {
+        let mut t = serde_json::Map::new();
+        if let Some(u) = crate::go::go_version() {
+            t.insert("used".into(), serde_json::json!(u));
+        }
+        if let Some(r) = crate::go::read_go_mod(dir).and_then(|m| m.go) {
+            t.insert("requires".into(), serde_json::json!(r));
+        }
+        if t.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "go": t }) }
+    }
+    fn install(&self, ws: &Workspace, dirs: &[String], force: bool) -> Result<Installed> {
+        crate::go::install(&ws.root, dirs, &ws.scope_path.join("tmp").join("go-install"), force)
+    }
+    fn install_command(&self) -> &'static str {
+        "go list -deps"
+    }
+    fn install_line(&self, n: usize, up_to_date: bool) -> String {
+        format!("dependencies of {} (Go) {}", plural(n, "module"), if up_to_date { "up to date" } else { "downloaded" })
+    }
+    fn compile(&self, ws: &Workspace, dirs: &[String]) -> Result<Vec<Failure>> {
+        let failed = crate::go::compile(&ws.root, dirs)?;
+        Ok(failed.into_iter().map(|d| (d, "doesn't compile (go build: see its output above)".to_string())).collect())
+    }
+    fn compile_label(&self, _ws: &Workspace) -> &'static str {
+        "go build"
+    }
+    fn test_patterns(&self) -> Option<&'static [&'static str]> {
+        Some(crate::go::TEST_PATTERNS)
+    }
+    fn tests_off(&self, dir: &Path) -> bool {
+        crate::go::bit_setting(dir, "test").as_deref() == Some("false")
+    }
+    fn test_label(&self, _ws: &Workspace) -> String {
+        "go test".into()
+    }
+    fn test_ready(&self, _ws: &Workspace) -> Result<()> {
+        crate::platform::which("go").map(|_| ()).ok_or_else(|| anyhow::anyhow!("go isn't installed (install Go from https://go.dev/dl)"))
+    }
+    fn test(&self, ws: &Workspace, components: &[(String, Vec<String>)]) -> Result<bool> {
+        let dirs: Vec<String> = components.iter().map(|(d, _)| d.clone()).collect();
+        crate::go::test(&ws.root, &dirs)
+    }
+    fn build(&self, ws: &Workspace, dirs: &[(String, String)], out: &Path, done: &mut dyn FnMut(Built)) -> Result<()> {
+        for (dir, name) in dirs {
+            let (ok, secs) = timed(|| crate::go::build(&ws.root, dir, out, name))?;
+            done(Built { name: name.clone(), ok, how: "go build", secs });
+        }
+        Ok(())
+    }
+    fn generated_dir(&self, name: &str, depth: usize) -> bool {
+        // (a module's vendored dependencies are never its own files)
+        depth == 1 && name == "vendor"
+    }
+    fn kind(&self, dir: &Path, rel: &str, importers: usize) -> KindInfo {
+        crate::units::go_kind(dir, rel, importers)
+    }
+    fn reads_api_of(&self, main_file: &str) -> bool {
+        main_file.ends_with(".go") || main_file == crate::go::GO_MOD
+    }
+    fn api_in_status(&self) -> bool {
+        // (a process per module)
+        false
+    }
+    fn api(&self, dir: &Path, main_file: &str, problems: &mut Vec<(String, String)>) -> Vec<ApiItem> {
+        crate::api_go::module_api(dir, main_file, problems)
+    }
+}
+
 // ---- cargo -----------------------------------------------------------------------------------------------------
 
 pub struct Cargo;
@@ -892,7 +1019,7 @@ pub fn repo_test_command(root: &Path, t: crate::toolchain::Toolchain) -> Option<
     match t {
         crate::toolchain::Toolchain::Cargo => read("Cargo.toml", &["workspace", "metadata", "bit", "test"]),
         crate::toolchain::Toolchain::Python => read(crate::python::PYPROJECT, &["tool", "bit", "test"]),
-        crate::toolchain::Toolchain::Java => None,
+        crate::toolchain::Toolchain::Java | crate::toolchain::Toolchain::Go => None,
     }
 }
 
@@ -991,12 +1118,16 @@ mod tests {
         w("py/pyproject.toml", "[project]\nname = \"py\"\nversion = \"1.0.0\"\n\n[tool.bit]\ntest = false\n");
         w("py2/pyproject.toml", "[project]\nname = \"py2\"\nversion = \"1.0.0\"\n");
         w("jv/pom.xml", "<project><artifactId>jv</artifactId><properties><bit.test>false</bit.test></properties></project>");
+        w("gm/go.mod", "// bit.test = false\nmodule example.com/gm\n\ngo 1.22\n");
+        w("gm2/go.mod", "module example.com/gm2\n\ngo 1.22\n");
         let env = |rel: &str| for_dir(&d, &d.join(rel)).unwrap_or_else(|| panic!("no core env for {rel}"));
         assert!(env("e2e").tests_off(&d.join("e2e")));
         assert!(!env("core").tests_off(&d.join("core")));
         assert!(env("py").tests_off(&d.join("py")));
         assert!(!env("py2").tests_off(&d.join("py2")));
         assert!(env("jv").tests_off(&d.join("jv")));
+        assert!(env("gm").tests_off(&d.join("gm")));
+        assert!(!env("gm2").tests_off(&d.join("gm2")));
         std::fs::remove_dir_all(&d).ok();
     }
 }
