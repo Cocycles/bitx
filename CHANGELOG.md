@@ -6,9 +6,21 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ## [Unreleased]
 
-## [0.1.0-beta.0] - 2026-12-11
+## [0.1.0-beta.0] - 2026-12-14
 
 The first beta, on npm's `latest` tag (`npm i -g @cocycles/bitx`). macOS and Linux are supported; Windows is a preview.
+
+### Known issues
+
+- A partial build in the CI job (`bitx snap --build`, `bitx ci merge --build`, `bitx build <id>`) takes a dependency it
+  doesn't build from its published package. When that package can't be used (no registry access, a company registry
+  without credentials, or a dependency never exported), it falls back to the workspace copy, which has no type
+  declarations: a dependent whose types point at the dependency's `dist/*.d.ts` fails to type-check (TS2724). Legacy
+  compiles such a dependency with its env; bitx will in a later release.
+- An env's custom build tasks don't run in `bitx sign` or `bitx build` yet.
+- In a hoisted install, a version a component pins (different from the root's) isn't given to its build capsule.
+- In release-pull-request mode, the settled bit.lock isn't committed back to the default branch; the next release pull
+  request's commit carries it.
 
 ### Added
 
