@@ -28,6 +28,10 @@ enum Answer {
     Redirect(String),
     /// takes the connection, never answers
     Hang,
+    /// reads the request, then closes the connection without an answer (a host this machine can't reach, observed)
+    Drop,
+    /// an empty answer with this status (a 503 from an overloaded registry)
+    Status(u16),
 }
 
 struct Server {
@@ -100,6 +104,8 @@ fn serve(mut client: TcpStream, seen: &Mutex<Vec<String>>, routes: &Mutex<HashMa
                 std::thread::sleep(std::time::Duration::from_secs(600));
                 return;
             }
+            Answer::Drop => return,
+            Answer::Status(code) => client.write_all(format!("HTTP/1.1 {code} Status\r\ncontent-length: 0\r\n\r\n").as_bytes()),
         };
         if written.is_err() {
             return;
@@ -414,4 +420,259 @@ fn a_registry_url_with_userinfo_authenticates_its_tarballs() {
     assert!(r.ok, "{}", r.out);
     assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
     assert!(!h.read("bit.lock").contains("tarball"), "{}", h.read("bit.lock"));
+}
+
+/// bit.lock with every `name@version`'s entry given `tarball` (`pins`: name → URL), or its `tarball` and `integrity`
+/// removed (`None`). bit.lock is `#` comment lines, then JSON.
+fn pin_lock(lock: &str, pins: &[(&str, Option<&str>)], drop_integrity: bool) -> String {
+    let (head, body): (Vec<&str>, Vec<&str>) = lock.lines().partition(|l| l.starts_with('#'));
+    let mut v: Value = serde_json::from_str(&body.join("\n")).unwrap();
+    let mut n = 0;
+    for (id, p) in v["packages"]["resolved"].as_object_mut().unwrap() {
+        for (name, url) in pins {
+            if id.starts_with(&format!("{name}@1.0.0")) {
+                match url {
+                    Some(u) => p["tarball"] = (*u).into(),
+                    None => {
+                        p.as_object_mut().unwrap().remove("tarball");
+                    }
+                }
+                if drop_integrity {
+                    p.as_object_mut().unwrap().remove("integrity");
+                }
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(n, pins.len(), "{lock}");
+    if drop_integrity {
+        for (name, _) in pins {
+            v["packages"]["integrity"].as_object_mut().map(|o| o.remove(&format!("{name}@1.0.0")));
+        }
+    }
+    format!("{}\n{}\n", head.join("\n"), serde_json::to_string_pretty(&v).unwrap())
+}
+
+/// The registry serving dt-a and @acme/dt-b at their standard paths, installed once: bit.lock records no tarball.
+fn standard_install(h: &Helper, reg: &Server) -> (Setup, String) {
+    let s = publish(h, reg, reg, "/npm/dt-a/-/dt-a-1.0.0.tgz", "/npm/@acme/dt-b/-/dt-b-1.0.0.tgz", Answer::NotFound);
+    let r = install(h, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    let lock = h.read("bit.lock");
+    assert!(!lock.contains("tarball"), "{lock}");
+    (s, lock)
+}
+
+fn fresh(h: &Helper) {
+    let _ = std::fs::remove_dir_all(h.path("node_modules"));
+    let _ = std::fs::remove_dir_all(h.root.join("store"));
+}
+
+/// The case's bitx log (`~/.bitx/logs/bitx.log`): the requests that failed below HTTP are logged there
+fn bitx_log(h: &Helper) -> String {
+    std::fs::read_to_string(h.root.join("home/.bitx/logs/bitx.log")).unwrap_or_default()
+}
+
+const PINNED_TOKEN: &str = "pinned-host-e2e-token";
+
+/// The registry's token for its `/npm/` path, and `PINNED_TOKEN` for the pinned server's whole host
+fn npmrc_with_pinned(h: &Helper, reg: &Server, pinned: &Server) {
+    let host = reg.url.trim_start_matches("http:");
+    let pinned_host = pinned.url.trim_start_matches("http:");
+    h.write(".npmrc", &format!("registry={}/npm/\n{host}/npm/:_authToken={TOKEN}\n{pinned_host}/:_authToken={PINNED_TOKEN}\n", reg.url));
+}
+
+/// A tarball recorded on a host this machine can't reach - a company registry off its network: a name that doesn't
+/// resolve, a host that drops every connection - with the same package and version on the configured registry:
+/// installed from the registry, checked against the recorded integrity, as legacy's install does when it resolves the
+/// version again (its lockfile entry then records no tarball, and bit.lock records none either). Each dropped pin is
+/// reported. The pinned host gets its own token, never the registry's; the registry gets only its own. A registry
+/// serving other bytes under the name and version is never installed in the pinned tarball's place, even when asked to
+/// accept the registry's integrity.
+#[test]
+fn a_recorded_tarball_on_an_unreachable_host_installs_from_the_registry() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let pinned = Server::start();
+    let (s, clean) = standard_install(&h, &reg);
+    // dt-a on a name that doesn't resolve (RFC 2606's `.invalid`), dt-b on a host that drops the connection
+    let pinned_a = "http://pinned-registry.invalid/artifactory/api/npm/group/dt-a-1.0.0.tgz".to_string();
+    let pinned_b_path = "/artifactory/api/npm/group/dt-b-1.0.0.tgz";
+    let pinned_b = format!("{}{pinned_b_path}", pinned.url);
+    pinned.route(pinned_b_path, Answer::Drop);
+    let pins = [("dt-a", Some(pinned_a.as_str())), ("@acme/dt-b", Some(pinned_b.as_str()))];
+    h.write("bit.lock", &pin_lock(&clean, &pins, false));
+    npmrc_with_pinned(&h, &reg, &pinned);
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    // the pinned hosts were tried first: the name lookup (logged), the dropping host (with its own token only)
+    assert!(bitx_log(&h).contains("pinned-registry.invalid"), "{}", bitx_log(&h));
+    let to_pinned = pinned.asked(pinned_b_path);
+    assert!(!to_pinned.is_empty(), "{:?}", pinned.heads());
+    assert!(to_pinned.iter().all(|x| x.contains(&format!("authorization: bearer {PINNED_TOKEN}"))), "{to_pinned:?}");
+    assert!(pinned.heads().iter().all(|x| !x.contains(TOKEN)), "the registry's token went to the pinned host: {:?}", pinned.heads());
+    let after: Vec<String> = reg.heads()[before..].to_vec();
+    for p in [&s.a_path, &s.b_path] {
+        let got: Vec<&String> = after.iter().filter(|x| x.starts_with(&format!("get {p} "))).collect();
+        assert_eq!(got.len(), 1, "{p}: {after:?}");
+        assert!(got[0].contains(&format!("authorization: bearer {TOKEN}")), "{got:?}");
+    }
+    assert!(after.iter().all(|x| !x.contains(PINNED_TOKEN)), "the pinned host's token went to the registry: {after:?}");
+    // reported, each pin named
+    assert!(r.out.contains("dropped 2 tarball pins") && r.out.contains(&pinned_a) && r.out.contains(&pinned_b), "{}", r.out);
+    // bit.lock as legacy's lockfile after resolving again: the registry's standard path, so no tarball recorded
+    let lock = h.read("bit.lock");
+    assert!(!lock.contains("tarball"), "{lock}");
+
+    // the registry serving another tarball under dt-b's name and version (its packument saying so too): not installed
+    // in the pinned one's place - not even with --accept-registry-integrity - and nothing changes
+    let (other, other_int) = pack(&h.root.join("other"), "@acme/dt-b", "1.0.0", json!({}));
+    reg.route(&s.b_path, Answer::Body("application/octet-stream", other));
+    let pk = reg.routes.lock().unwrap().get("/npm/@acme/dt-b").cloned().unwrap();
+    let Answer::Body(ty, body) = pk else { panic!() };
+    let mut pkv: Value = serde_json::from_slice(&body).unwrap();
+    pkv["versions"]["1.0.0"]["dist"]["integrity"] = other_int.into();
+    reg.route("/npm/@acme/dt-b", Answer::Body(ty, pkv.to_string().into_bytes()));
+    h.write("bit.lock", &pin_lock(&lock, &pins, false));
+    let pinned_lock = h.read("bit.lock");
+    fresh(&h);
+    for line in ["install", "install --accept-registry-integrity"] {
+        let r = install(&h, line);
+        assert!(!r.ok, "{line}: {}", r.out);
+        assert!(r.out.contains("integrity"), "{line}: {}", r.out);
+        assert!(!installed(&h, "@acme/dt-b"), "{line}: {}", r.out);
+        assert_eq!(h.read("bit.lock"), pinned_lock, "{line}");
+    }
+}
+
+/// A private package pinned to a host that can't be reached, which the registry doesn't have: the install fails on
+/// the unreachable host, as it does without the registry - never "couldn't resolve" with the package left out.
+#[test]
+fn a_pinned_package_the_registry_lacks_fails_on_the_unreachable_host() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let pinned = Server::start();
+    let (s, clean) = standard_install(&h, &reg);
+    let pinned_b_path = "/artifactory/api/npm/group/dt-b-1.0.0.tgz";
+    pinned.route(pinned_b_path, Answer::Drop);
+    let pinned_b = format!("{}{pinned_b_path}", pinned.url);
+    h.write("bit.lock", &pin_lock(&clean, &[("@acme/dt-b", Some(pinned_b.as_str()))], false));
+    npmrc_with_pinned(&h, &reg, &pinned);
+    // (the registry never had it: a private package of the company registry)
+    reg.route("/npm/@acme/dt-b", Answer::NotFound);
+    reg.route(&s.b_path, Answer::NotFound);
+    let locked = h.read("bit.lock");
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    assert!(!installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.out.contains("couldn't be fetched") && !r.out.contains("couldn't resolve"), "{}", r.out);
+    assert!(r.out.contains(&format!("couldn't reach {}", pinned.url.trim_start_matches("http://"))), "{}", r.out);
+    assert_eq!(h.read("bit.lock"), locked);
+    assert!(!pinned.asked(pinned_b_path).is_empty(), "{:?}", pinned.heads());
+}
+
+/// A pinned host that refuses the request (401): its credentials are the fix - no fallback to the registry, bit.lock
+/// keeps the pin, and the failure names the host. One that says the tarball is gone (404): the registry's, checked
+/// against the recorded integrity, and the pin reported as dropped.
+#[test]
+fn a_pinned_host_refusing_fails_and_one_without_the_tarball_falls_back() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let pinned = Server::start();
+    let (s, clean) = standard_install(&h, &reg);
+    let pinned_b_path = "/artifactory/api/npm/group/dt-b-1.0.0.tgz";
+    let pinned_b = format!("{}{pinned_b_path}", pinned.url);
+    pinned.route(pinned_b_path, Answer::Unauthorized);
+    h.write("bit.lock", &pin_lock(&clean, &[("@acme/dt-b", Some(pinned_b.as_str()))], false));
+    npmrc_with_pinned(&h, &reg, &pinned);
+    let locked = h.read("bit.lock");
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    let pinned_host = pinned.url.trim_start_matches("http://");
+    assert!(r.out.contains(&format!("{pinned_host} refused the request")) && r.out.contains(".npmrc"), "{}", r.out);
+    assert_eq!(h.read("bit.lock"), locked);
+    assert!(reg.heads()[before..].iter().all(|x| !x.starts_with(&format!("get {} ", s.b_path))), "{:?}", reg.heads());
+    assert!(pinned.heads().iter().all(|x| !x.contains(TOKEN)), "{:?}", pinned.heads());
+
+    // the same pin answering 404: the registry's tarball, the pin dropped and reported
+    pinned.route(pinned_b_path, Answer::NotFound);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.out.contains("dropped 1 tarball pin") && r.out.contains(&pinned_b) && r.out.contains("HTTP 404"), "{}", r.out);
+    assert!(!h.read("bit.lock").contains("tarball"), "{}", h.read("bit.lock"));
+}
+
+/// A pinned entry bit.lock records without an integrity: the registry's integrity is looked up, and the stale pin
+/// beside it goes - bit.lock records the registry's tarball (none for its standard path), and the drop is reported.
+#[test]
+fn a_pin_without_an_integrity_is_dropped_with_the_registry_integrity() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let pinned = Server::start();
+    let (s, clean) = standard_install(&h, &reg);
+    let pinned_b = format!("{}/artifactory/api/npm/group/dt-b-1.0.0.tgz", pinned.url);
+    h.write("bit.lock", &pin_lock(&clean, &[("@acme/dt-b", Some(pinned_b.as_str()))], true));
+    npmrc_with_pinned(&h, &reg, &pinned);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "@acme/dt-b"), "{}", r.out);
+    let lock = h.read("bit.lock");
+    assert!(!lock.contains("tarball") && !lock.contains(&pinned_b), "{lock}");
+    assert!(r.out.contains("dropped 1 tarball pin") && r.out.contains(&pinned_b), "{}", r.out);
+    assert!(reg.asked(&s.b_path).len() >= 1, "{:?}", reg.heads());
+}
+
+/// The registry standing in for a pinned tarball, failing other than "not found": the install fails with the registry's
+/// failure - never a package the registries "couldn't find", left out. A pinned host answering 404 and a registry
+/// answering 503 (after its retries): fails. Both answering 404: left out as not found, with a word on the credentials
+/// an Artifactory-style registry answers 404 without. A pinned host that can't be reached and a registry refusing the
+/// request (401): the summary's headline says the registry refused it, not that connections are being cut.
+#[test]
+fn the_registry_standing_in_fails_with_its_own_failure() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let pinned = Server::start();
+    let (s, clean) = standard_install(&h, &reg);
+    let pinned_b_path = "/artifactory/api/npm/group/dt-b-1.0.0.tgz";
+    let pinned_b = format!("{}{pinned_b_path}", pinned.url);
+    let pinned_host = pinned.url.trim_start_matches("http://").to_string();
+    h.write("bit.lock", &pin_lock(&clean, &[("@acme/dt-b", Some(pinned_b.as_str()))], false));
+    npmrc_with_pinned(&h, &reg, &pinned);
+    let locked = h.read("bit.lock");
+
+    // pinned 404, registry 503
+    pinned.route(pinned_b_path, Answer::NotFound);
+    reg.route(&s.b_path, Answer::Status(503));
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    assert!(!installed(&h, "@acme/dt-b") && !r.out.contains("couldn't resolve"), "{}", r.out);
+    assert!(r.out.contains("HTTP 503") && r.out.contains("which its host no longer serves"), "{}", r.out);
+    assert_eq!(h.read("bit.lock"), locked);
+
+    // both 404: not found on either, the credentials hint named for the pinned host
+    reg.route(&s.b_path, Answer::NotFound);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!installed(&h, "@acme/dt-b"), "{}", r.out);
+    assert!(r.out.contains(&format!("may be missing credentials for {pinned_host}")), "{}", r.out);
+
+    // the pinned host dropping connections, the registry refusing (401): the headline says so
+    pinned.route(pinned_b_path, Answer::Drop);
+    reg.route(&s.b_path, Answer::Unauthorized);
+    h.write("bit.lock", &locked);
+    fresh(&h);
+    let r = install(&h, "install");
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains(&format!("couldn't reach {pinned_host}")) && r.out.contains("refused the request in its place (it answered 401"), "{}", r.out);
+    assert!(!r.out.contains("connections are being cut"), "{}", r.out);
 }

@@ -1586,6 +1586,21 @@ fn install_with(force: bool, legacy_roots: bool, frozen: bool, verbose: bool, ac
             println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
         }
     }
+    if !r.pins_dropped.is_empty() {
+        let n = r.pins_dropped.len();
+        println!(
+            "\n {} {}  {}",
+            st.yellow("⚠"),
+            st.bold(&format!("dropped {n} tarball pin{}", if n == 1 { "" } else { "s" })),
+            st.dim("installed from the registry instead; bit.lock records the registry's tarball (review it in the diff)")
+        );
+        for p in r.pins_dropped.iter().take(if verbose { usize::MAX } else { 5 }) {
+            println!("   {p}");
+        }
+        if !verbose && n > 5 {
+            println!("   {}", st.dim(&format!("+ {} more  ({BIT} install --verbose)", n - 5)));
+        }
+    }
     if !r.resolve_skipped.is_empty() {
         println!("\n {} {}", st.yellow("◌"), st.bold("not resolved yet (unsupported spec)"));
         for s in &r.resolve_skipped {
