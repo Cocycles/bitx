@@ -335,6 +335,7 @@ pub(crate) fn root_range(ranges: &[&str]) -> String {
 /// versions only, those other than the most common; ranges only, those outside the intersection the root takes; both,
 /// the same (the most common version can't outcount the intersection, which counts it too). pnpm then links into the component's node_modules the kept ones
 /// whose version differs from the root's (dedupeDirectDeps).
+#[cfg(test)]
 pub(crate) fn kept_in_component(items: &[(&str, &str)]) -> Vec<bool> {
     let ranges: Vec<&str> = items.iter().map(|(r, _)| *r).collect();
     if items.len() <= 1 || ranges.iter().all(|r| *r == ranges[0]) {

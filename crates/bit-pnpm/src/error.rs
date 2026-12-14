@@ -52,6 +52,7 @@ pub fn to_engine_error<Diag: Diagnostic + ?Sized>(error: &Diag) -> engine_error:
 /// Convert a boxed [`miette::Report`] — what the crates that build their
 /// errors with `miette::miette!` hand back — into the same envelope.
 /// `Report` is not itself a [`Diagnostic`]; it derefs to the one it wraps.
+#[allow(dead_code)] // for engine crates that hand back a miette::Report; none is wired in yet
 pub fn report_to_engine_error(report: &miette::Report) -> engine_error::Error {
     to_engine_error(&**report)
 }
