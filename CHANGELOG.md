@@ -10,12 +10,17 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 - `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
   graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
-  company network). It downloads the same name and version from the configured registry, checks it against the
-  recorded integrity, and bit.lock then records no tarball for it. Legacy's install ends up the same way when it
-  resolves the version again. A registry serving other bytes under that name and version is never installed in its
-  place, and the pinned host's credentials never go to the registry.
+  company network), or that answers 404 or 410 for it. It downloads the same name and version from the configured
+  registry and checks it against the recorded integrity. bit.lock then records no tarball for it, and the install
+  summary lists each dropped pin. Legacy's install ends up the same way when it resolves the version again. A pinned
+  host that refuses the request (401, 403) fails the install with a credentials hint naming it, and one answering 5xx
+  is retried, then fails; neither falls back. A registry serving other bytes under that name and version is never
+  installed in the pinned tarball's place. A package pinned to an unreachable host that the registry lacks fails the
+  install as unreachable, rather than being left out as not found. The pinned host's credentials never go to the registry, nor the registry's to the pinned host.
+- A tarball pin recorded without an integrity is dropped once the registry's integrity is looked up, rather than kept
+  beside it.
 - An install that fails because a host's name doesn't resolve says so (`its name doesn't resolve (DNS lookup
-  failed)`), not that connections are being cut.
+  failed)`), not that connections are being cut, and a name with no DNS record isn't retried.
 - `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
   build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
   binary it can run, and each platform's in CI, carries it.

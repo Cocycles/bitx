@@ -159,6 +159,9 @@ pub struct InstallReport {
     /// packages whose recorded integrity matched no tarball; the registry's published one was accepted
     /// (--accept-registry-integrity) and recorded in bit.lock
     pub integrity_replaced: Vec<String>,
+    /// tarball pins (bit.lock's, or a dependency graph's) replaced with the registry's tarball - their host couldn't
+    /// be reached or no longer has it, or no integrity was recorded with them: `name@version: <pin> (<why>)`
+    pub pins_dropped: Vec<String>,
     /// the version bitx chose for each peer, for the whole workspace (pnpm mode passes them on as overrides)
     pub peers_chosen: BTreeMap<String, String>,
     /// roots are off, and two apps would get different versions of a peer through components they share: the hint
@@ -348,7 +351,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
         second.up_to_date = false;
         // (the toolchains installed in the first pass; the second found them up to date)
         second.toolchains = first.toolchains;
-        for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared)] {
+        for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared), (&mut second.pins_dropped, first.pins_dropped)] {
             let later = std::mem::replace(all, mine);
             all.extend(later.into_iter().filter(|a| !all.contains(a)).collect::<Vec<_>>());
         }
@@ -367,7 +370,7 @@ fn install_passes(ws: &Workspace, remote: &Remote, force: bool, legacy_roots: bo
     second.seeded_from = first.seeded_from;
     second.adopted_pnpm_edits = first.adopted_pnpm_edits;
     second.pnpm_lock_written |= first.pnpm_lock_written;
-    for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared)] {
+    for (all, mine) in [(&mut second.added, first.added), (&mut second.undeclared, first.undeclared), (&mut second.pins_dropped, first.pins_dropped)] {
         let later = std::mem::replace(all, mine);
         all.extend(later.into_iter().filter(|a| !all.contains(a)).collect::<Vec<_>>());
     }
@@ -2860,6 +2863,10 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         }
         crate::progress::phase("looking up package integrity", unknown.len());
     }
+    // the tarballs pinned for them (a graph's or bit.lock's `tarball`, recorded without an integrity): stale next to the
+    // registry's integrity, dropped once it's looked up (see Registries::drop_stale_pin)
+    let pinned_unknown: HashMap<(String, String), String> =
+        unknown.iter().filter_map(|(n, v)| match regs.tarball_for(n, v) { (u, true) => Some(((n.clone(), v.clone()), u)), _ => None }).collect();
     let meta_pool = rayon::ThreadPoolBuilder::new().num_threads(regs.network().metadata_concurrency()).build()?;
     let resolved: Vec<((String, String), Result<String>)> = meta_pool.install(|| {
         unknown
@@ -2875,6 +2882,9 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
     for (key, r) in resolved {
         match r {
             Ok(i) => {
+                if let Some(pin) = pinned_unknown.get(&key) {
+                    regs.drop_stale_pin(&key.0, &key.1, pin);
+                }
                 cached_integrity.insert(format!("{}@{}", key.0, key.1), i.clone());
                 versions.insert(key, i);
             }
@@ -2941,6 +2951,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
         // completes, so an interrupted install is never taken for an up-to-date one
         let _ = fs::remove_file(&state_path);
         report.lock_written |= pnpm_layout(ws, &nm, &regs, &plan, frozen)?;
+        report.pins_dropped = regs.pins_dropped();
         root_links = root_choice.len();
         report.fetch_ms = t1.elapsed().as_millis();
         t2 = Instant::now();
@@ -3038,6 +3049,7 @@ fn install_once_with(ws: &Workspace, remote: &Remote, force: Force, legacy_roots
             report.integrity_replaced.push(format!("{}@{}", key.0, key.1));
         }
         report.integrity_replaced.sort();
+        report.pins_dropped = regs.pins_dropped();
         // a recorded tarball that didn't serve its package (the registry moved it): bit.lock says where it came from
         // instead, or nothing when that's the standard path - not a failed request and a packument on every fresh
         // install from it

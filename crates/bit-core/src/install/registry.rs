@@ -102,6 +102,9 @@ pub struct Registries {
     /// `name@version` → the URL recorded on another host that couldn't serve its tarball, the registry's standing in
     /// (see `Downloader::fetch_into_store`): only the recorded integrity is accepted from the registry
     stood_in: std::sync::Mutex<HashMap<String, String>>,
+    /// `name@version` → the tarball pin bit.lock (or a dependency graph) recorded that this install replaced with the
+    /// registry's, and why: reported, so a dropped pin is reviewed in bit.lock's diff, never silent
+    pins_dropped: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
     /// remedies
     bitx_tool: bool,
@@ -201,6 +204,7 @@ impl Registries {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            pins_dropped: Default::default(),
             bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
@@ -412,6 +416,32 @@ impl Registries {
         self.moved.lock().unwrap().contains(&format!("{name}@{version}"))
     }
 
+    /// The tarball pins this install replaced with the registry's (`name@version: <pin> (<why>)`), sorted.
+    pub fn pins_dropped(&self) -> Vec<String> {
+        self.pins_dropped.lock().unwrap().iter().map(|(k, v)| format!("{k}: {v}")).collect()
+    }
+
+    /// `name@version`'s integrity came from the registry (none was recorded with its pin): a tarball pinned on another
+    /// host - or one the registry's packument says is elsewhere - is stale next to it and goes, as when the entry is
+    /// resolved again; bit.lock then records the registry's (none for its standard path). `pinned`: the URL known
+    /// before the lookup.
+    pub fn drop_stale_pin(&self, name: &str, version: &str, pinned: &str) {
+        let key = format!("{name}@{version}");
+        let registry = self.registry_for(name);
+        let mut tarballs = self.tarballs.lock().unwrap();
+        let now = tarballs.get(&key).cloned();
+        let off_host = super::npm_config::host_of(pinned) != super::npm_config::host_of(&registry);
+        if now.as_deref() == Some(pinned) && !off_host {
+            return;
+        }
+        if now.as_deref() == Some(pinned) {
+            tarballs.remove(&key);
+        }
+        drop(tarballs);
+        self.moved.lock().unwrap().insert(key.clone());
+        self.pins_dropped.lock().unwrap().insert(key, format!("{pinned} (recorded without an integrity: the registry's integrity and tarball are used)"));
+    }
+
     /// The tarball URL known for `name@version` to record in a lockfile entry: only one the registry's standard path
     /// isn't (pnpm's `toLockfileResolution`: compared without the protocol, `%2f` as `/`), so bit.lock stays as it
     /// was for every registry that serves the standard path.
@@ -574,6 +604,18 @@ pub fn transient(err: &str) -> bool {
     ["timed out", "timeout", "no complete response", "connection", "broke off", "reset", "broken pipe", "unexpected eof", "dns", "lookup", "temporarily", "network", "io error", "io:", "os error", "tls"]
         .iter()
         .any(|m| e.contains(m))
+}
+
+/// The HTTP status a request's failure reports (`… responded with HTTP 404 …`), if it got that far.
+pub fn http_status(err: &str) -> Option<u16> {
+    err.split(" responded with HTTP ").nth(1).and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok())
+}
+
+/// Whether a request's failure is a host name that doesn't exist (no DNS record): asked again it fails the same, so
+/// it isn't retried - unlike a resolver that didn't answer this time ("temporary failure in name resolution").
+pub fn dns_no_such_host(err: &str) -> bool {
+    let e = err.to_lowercase();
+    ["nodename nor servname", "name or service not known", "no such host is known", "no address associated with hostname"].iter().any(|m| e.contains(m))
 }
 
 /// Whether a registry's answer says for good that a package isn't there for this install: not found (404, 410), or not
@@ -834,25 +876,37 @@ impl Downloader {
         // `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) - the packument's
         // dist.tarball says where, whatever its host (credentials go only where they're configured for: see
         // `auth_header`). Not when the registry's host is cut off, or didn't answer: its packument wouldn't come either.
-        // A tarball recorded on another host that can't be reached (a company registry off its network: no DNS, no
-        // route) is the same package from the configured registry - its packument's dist.tarball, else the standard
-        // path -, verified against the same recorded integrity: what legacy's install gets when it resolves the
-        // version again from the registry (its lockfile entry then records no tarball), and what bitx records too
+        // A tarball recorded on another host (a company registry) that can't be reached from here - no DNS, no route,
+        // no answer - or that answers it's gone (404, 410) is the same package from the configured registry: its
+        // packument's dist.tarball, else the standard path, verified against the same recorded integrity. That's what
+        // legacy's install gets when it resolves the version again from the registry (its lockfile entry then records
+        // no tarball), and what bitx records too - each such pin reported. Not for a host that refused the request
+        // (401, 403: its credentials are the fix), nor one that failed otherwise (5xx: retried, then an error)
         let off_host = super::npm_config::host_of(&url).is_some() && super::npm_config::host_of(&url) != super::npm_config::host_of(&registry);
         let first = match first {
-            // (not after a failure below HTTP on the registry's own host: it - the packument's too - isn't answering,
-            // and asking it again only adds to what a resetting registry is sent)
-            Err(e) if !integrity_failed(&e) && (off_host || !connection_level(&format!("{e:#}"))) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self
-                .dist_tarball(regs, &registry, name, version)
-                .filter(|u| *u != url)
-                .or_else(|| off_host.then(|| regs.tarball_url(name, version)).filter(|u| *u != url))
-            {
+            Err(e) if off_host && !integrity_failed(&e) => {
+                let msg = format!("{e:#}");
+                let host = super::npm_config::host_of(&url).unwrap_or_default();
+                let below_http = connection_level(&msg);
+                let why = match http_status(&msg) {
+                    _ if below_http && dns_failure(&msg) => Some(format!("{host} doesn't resolve")),
+                    _ if below_http => Some(format!("{host} couldn't be reached")),
+                    Some(s @ (404 | 410)) => Some(format!("{host} answered HTTP {s}")),
+                    _ => None,
+                };
+                match (why, http_status(&msg)) {
+                    (None, Some(401 | 403)) => Err(anyhow!(
+                        "{msg}: {host} refused the request - its credentials are missing or not accepted. Configure them for {host} in .npmrc (//{host}/:_authToken=…); the registry's are never sent there"
+                    )),
+                    (None, _) => Err(e),
+                    (Some(_), _) if regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_some() => Err(e),
+                    (Some(why), _) => self.stand_in(regs, store, &registry, name, version, integrity, &url, &why, e, below_http),
+                }
+            }
+            // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
+            // it again only adds to what a resetting registry is sent)
+            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
                 Some(alt) => {
-                    // (the registry's tarball standing in for one recorded on another host: remembered for the
-                    // install, as later tries download from `alt` directly)
-                    if off_host {
-                        regs.stood_in.lock().unwrap().entry(format!("{name}@{version}")).or_insert_with(|| url.clone());
-                    }
                     regs.remember_tarball(name, version, &alt);
                     let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
                     if r.is_ok() {
@@ -902,6 +956,39 @@ impl Downloader {
                 Ok((n, Some(published)))
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The registry's tarball for `name@version` in place of the one recorded at `pinned` (another host, which failed
+    /// with `e` - `why` says how): the packument's dist.tarball, else the standard path, against the recorded
+    /// integrity. Remembered (and the pin reported as dropped) only once it served the package; a failure is the
+    /// pinned host's when that host couldn't be reached and the registry hasn't the version either - an unreachable
+    /// host, as without the registry, never a package the registry "couldn't find" left out of the install.
+    #[allow(clippy::too_many_arguments)]
+    fn stand_in(&self, regs: &Registries, store: &Store, registry: &str, name: &str, version: &str, integrity: &str, pinned: &str, why: &str, e: anyhow::Error, below_http: bool) -> Result<usize> {
+        let key = format!("{name}@{version}");
+        // (only the recorded integrity is accepted from the registry from now on: see the integrity branch)
+        regs.stood_in.lock().unwrap().entry(key.clone()).or_insert_with(|| pinned.to_string());
+        let alt = self
+            .dist_tarball(regs, registry, name, version)
+            .filter(|u| u != pinned)
+            .unwrap_or_else(|| regs.tarball_url(name, version));
+        if alt == pinned {
+            return Err(e);
+        }
+        match self.fetch_from(regs, store, registry, &alt, integrity) {
+            Ok(n) => {
+                regs.remember_tarball(name, version, &alt);
+                regs.moved.lock().unwrap().insert(key.clone());
+                regs.pins_dropped.lock().unwrap().insert(key, format!("{pinned} ({why}; the registry's tarball matched the recorded integrity)"));
+                Ok(n)
+            }
+            // (the registry's status as a bare number: this failure is the pinned host's, not a "not found")
+            Err(t) if below_http && definitive(&format!("{t:#}")) => {
+                let status = http_status(&format!("{t:#}")).map(|s| s.to_string()).unwrap_or_default();
+                Err(anyhow!("{e:#} (the configured registry {registry} doesn't serve {name}@{version} either: it answered {status})"))
+            }
+            Err(t) => Err(anyhow!("{e:#}; {alt}: {t:#}")),
         }
     }
 
@@ -989,6 +1076,10 @@ impl Downloader {
                 }
                 Err(e) => {
                     regs.note_connection(&url, true);
+                    // (a name with no DNS record: the same answer next time)
+                    if dns_no_such_host(&e.to_string()) {
+                        return Err(anyhow!("{url}: {e}"));
+                    }
                     last = Some(anyhow!("{url}: {e}"));
                 }
             }
@@ -1392,6 +1483,7 @@ mod retry_tests {
             tarballs: Default::default(),
             moved: Default::default(),
             stood_in: Default::default(),
+            pins_dropped: Default::default(),
             bitx_tool: false,
         };
         (regs, dir)
@@ -1545,6 +1637,13 @@ mod retry_tests {
             assert!(dns_failure(e), "{e}");
         }
         assert!(!dns_failure("io: Connection refused (os error 61)") && !dns_failure("timed out reading response"));
+        // (a name with no record isn't asked again; a resolver that didn't answer this time is)
+        assert!(dns_no_such_host("io: failed to lookup address information: nodename nor servname provided, or not known"));
+        assert!(dns_no_such_host("io: failed to lookup address information: Name or service not known"));
+        assert!(dns_no_such_host("No such host is known. (os error 11001)"));
+        assert!(!dns_no_such_host("io: failed to lookup address information: Temporary failure in name resolution"));
+        assert_eq!(http_status("https://h/x.tgz responded with HTTP 404 Not Found"), Some(404));
+        assert_eq!(http_status("https://h/x.tgz: io: Connection refused"), None);
         let (regs, dir) = regs_with("https://registry.example.com", false, &[]);
         let dns = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: failed to lookup address information: nodename nor servname provided, or not known");
         let lines = unreachable_summary(&[dns("a"), dns("b"), dns("c")], &regs).unwrap();
