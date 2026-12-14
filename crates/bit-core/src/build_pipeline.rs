@@ -2043,8 +2043,11 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
     /// Output keeps the host alive (a long task printing as it goes); its lines and its exit come through.
     #[test]
     fn a_host_that_prints_is_waited_for() {
+        // (Windows: Git's sh can take over a second to start on a CI runner - a longer limit, and still printing for
+        // longer than it)
+        let (tries, idle) = if cfg!(windows) { (8, 3000) } else { (3, 1200) };
         let mut child = Command::new("sh")
-            .args(["-c", "for i in 1 2 3; do echo working >&2; sleep 0.5; done; echo done"])
+            .args(["-c", &format!("for i in $(seq {tries}); do echo working >&2; sleep 0.5; done; echo done")])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -2058,7 +2061,7 @@ console.log(JSON.stringify([kept, reported, other].map((r) => r.componentsResult
             }
         });
         let rx = read_lines(child.stdout.take().unwrap());
-        let idle = Some(Duration::from_millis(1200));
+        let idle = Some(Duration::from_millis(idle));
         let mut cpu = CpuLiveness::new(None, idle);
         assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap().as_deref(), Some("done\n"));
         assert_eq!(next_line(&rx, &activity, idle, &mut cpu).unwrap(), None);

@@ -1987,7 +1987,9 @@ mod tests {
         let url = "http://127.0.0.1:1";
         let t = Instant::now();
         assert!(raw_client(url).get_job("job-1").is_err());
-        assert!(t.elapsed() < Duration::from_millis(500), "retried: {:?}", t.elapsed());
+        // (Windows takes ~2s to give up on one refused connection: it sends the SYN again twice)
+        let limit = if cfg!(windows) { 3500 } else { 500 };
+        assert!(t.elapsed() < Duration::from_millis(limit), "retried: {:?}", t.elapsed());
         let (url, count) = raw_server(vec![None; 10]);
         let c = raw_client(&url).with_deadline(Instant::now());
         assert!(c.get_job("job-1").is_err());

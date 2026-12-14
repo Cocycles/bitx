@@ -2091,7 +2091,9 @@ mod push_retry_tests {
         let r = remote_at(format!("http://127.0.0.1:{port}"));
         let t = std::time::Instant::now();
         let Err(first) = r.scope_url("org.one") else { panic!("a closed port answered") };
-        assert!(t.elapsed() < Duration::from_millis(1000), "retried: {:?}", t.elapsed());
+        // (Windows takes ~2s to give up on one refused connection: it sends the SYN again twice)
+        let limit = if cfg!(windows) { 3500 } else { 1000 };
+        assert!(t.elapsed() < Duration::from_millis(limit), "retried: {:?}", t.elapsed());
         let lookup = format!("lookup:127.0.0.1:{port}");
         assert_eq!(r.unreachable_host("org.one", &first).as_deref(), Some(lookup.as_str()), "{first:#}");
         // another scope, another Remote of the same command: no connection tried, the same answer
