@@ -2,7 +2,7 @@
 //! it (clippy; ruff - errors when the repository configures it, warnings for its defaults; the build's checkstyle),
 //! and every component no linter ran for named with the reason.
 
-mod common;
+use crate::common;
 
 use common::Helper;
 use std::process::Command;
