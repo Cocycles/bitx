@@ -27,6 +27,7 @@ fn registry(h: &Helper, packages: &[Package]) {
     for p in packages {
         reg.publish(h, p);
     }
+    reg.publish_default_env_types(h);
     reg.route_all(h);
     h.keep(reg);
 }

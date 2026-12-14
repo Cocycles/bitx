@@ -1999,11 +1999,12 @@ fn forced_packages_not_installed_are_missing_manually_configured() {
     set_bitmap_config(&h, "comp1", json!({ "teambit.dependencies/dependency-resolver": policy }));
     let status = h.status();
     let issue = issue_obj(&status, "my-scope/comp1", "MissingManuallyConfiguredPackages").unwrap_or_else(|| panic!("{status}"));
-    assert_eq!(issue["data"], json!(["is-positive", "@types/jest"]), "{issue}");
+    // (the default env's forced dev packages too - its @types/jest is the config's)
+    assert_eq!(issue["data"], json!(["is-positive", "@types/jest", "@types/node"]), "{issue}");
     assert_eq!(issue["isTagBlocker"], true, "{issue}");
     assert_eq!(issue["description"], "missing packages that were manually set", "{issue}");
     assert_eq!(issue["solution"], "run \"bit install\"", "{issue}");
-    assert_eq!(issue["dataAsString"], "          is-positive, @types/jest", "{issue}");
+    assert_eq!(issue["dataAsString"], "          is-positive, @types/jest, @types/node", "{issue}");
     assert!(!issues_of(&status, "my-scope/comp1").contains(&"MissingPackagesDependenciesOnFs".into()), "{status}");
     let err = h.fails("snap -m snap");
     assert!(err.contains("MissingManuallyConfiguredPackages"), "{err}");
@@ -2015,6 +2016,25 @@ fn forced_packages_not_installed_are_missing_manually_configured() {
     ws["teambit.component/issues"] = json!({ "ignoreIssues": ["MissingManuallyConfiguredPackages"] });
     h.write("workspace.jsonc", &serde_json::to_string_pretty(&ws).unwrap());
     assert!(!all_issues(&h.status()).contains(&"MissingManuallyConfiguredPackages".into()), "{}", h.status());
+}
+
+/// a new component with no env configured has the default env's forced packages (teambit.harmony/node's @types/jest,
+/// @types/node) as its first snap records them: not installed, they're missing before the snap too - not only once
+/// it's tagged, when `snap --unmodified` would be the first to stop on them
+#[test]
+fn new_component_has_the_default_envs_forced_packages() {
+    let h = Helper::new();
+    let ws_text = h.read("workspace.jsonc");
+    let mut ws: Value = serde_json::from_str(&strip_jsonc(&ws_text)).unwrap();
+    ws.as_object_mut().unwrap().remove("teambit.component/issues");
+    h.write("workspace.jsonc", &serde_json::to_string_pretty(&ws).unwrap());
+    h.populate(1);
+    let missing = |status: &Value| issue_obj(status, "my-scope/comp1", "MissingManuallyConfiguredPackages").map(|i| i["data"].clone());
+    let status = h.status();
+    assert_eq!(missing(&status), Some(json!(["@types/jest", "@types/node"])), "{status}");
+    h.bit("tag --ignore-issues MissingManuallyConfiguredPackages");
+    let status = h.status();
+    assert_eq!(missing(&status), Some(json!(["@types/jest", "@types/node"])), "{status}");
 }
 
 /// a forced package that is installed isn't missing
