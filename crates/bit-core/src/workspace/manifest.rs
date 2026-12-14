@@ -1260,18 +1260,31 @@ enum PackageAt {
     Unsure,
 }
 
+/// The package name a Version records (its pkg config's `packageJson.name`, else the dependency resolver's
+/// `packageName`); None for one that records neither (a legacy-made Version may not).
+fn recorded_package_name(v: &Value) -> Option<String> {
+    let ext = |aspect: &str| v["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
+    ext("teambit.pkg/pkg")["config"]["packageJson"]["name"].as_str().map(String::from).or_else(|| ext("teambit.dependencies/dependency-resolver")["data"]["packageName"].as_str().map(String::from))
+}
+
+/// Whether `package` is the component's own name: the one its Version records, else (none recorded) the one Bit
+/// derives from its id.
+fn named_as(package: &str, recorded: Option<&str>, derived: &str) -> bool {
+    package == derived || recorded == Some(package)
+}
+
 fn package_at(root: &Path, scope_path: &Path, path: &str, id: &str, l: &Value, package: &str) -> PackageAt {
     let cid = crate::models::ComponentId::parse_scoped(id).0;
-    if cid.scope.is_empty() || package == crate::deps::detect::default_package_name(&cid) {
+    let derived = crate::deps::detect::default_package_name(&cid);
+    if cid.scope.is_empty() || package == derived {
         return PackageAt::Same;
     }
     let Some(version) = l["version"].as_str().filter(|v| !v.is_empty()) else { return PackageAt::Same };
     let Ok(repo) = crate::repo::Repository::open(scope_path) else { return PackageAt::Unsure };
     let Some(model) = crate::models::ModelComponent::load(&repo, &cid).ok().flatten() else { return PackageAt::Unsure };
     let Some(v) = model.resolve(version).and_then(|h| crate::models::Version::load(&repo, &h).ok().flatten()) else { return PackageAt::Unsure };
-    let ext = |aspect: &str| v.value["extensions"].as_array().into_iter().flatten().find(|e| crate::models::ext_id(e).as_deref() == Some(aspect)).cloned().unwrap_or(Value::Null);
-    let recorded = ext("teambit.pkg/pkg")["config"]["packageJson"]["name"].as_str().map(String::from).or_else(|| ext("teambit.dependencies/dependency-resolver")["data"]["packageName"].as_str().map(String::from));
-    if recorded.as_deref().is_none_or(|r| r == package) {
+    // (no name recorded - a legacy-made Version: the derived one, which it isn't - on to the checks below)
+    if named_as(package, recorded_package_name(&v.value).as_deref(), &derived) {
         return PackageAt::Same;
     }
     // another name: deleted (its head, or the soft tag a release pull request released) - never the same component,
@@ -1694,6 +1707,23 @@ fn read_state(scope_path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    /// A Version that records no package name (a legacy-made one): a package of another name than the derived one isn't
+    /// taken for the component by its name - the deletion and main-file checks decide. One that records a name, or a
+    /// package of the derived name, is.
+    #[test]
+    fn a_version_without_a_recorded_package_name_is_compared_with_the_derived_one() {
+        let legacy = serde_json::json!({ "extensions": [ { "name": "teambit.envs/envs", "config": {} } ] });
+        assert_eq!(super::recorded_package_name(&legacy), None);
+        assert!(!super::named_as("zed", super::recorded_package_name(&legacy).as_deref(), "@acme/shop.b"));
+        assert!(super::named_as("@acme/shop.b", super::recorded_package_name(&legacy).as_deref(), "@acme/shop.b"));
+        let recorded = serde_json::json!({ "extensions": [ { "name": "teambit.pkg/pkg", "config": { "packageJson": { "name": "b" } } } ] });
+        assert_eq!(super::recorded_package_name(&recorded).as_deref(), Some("b"));
+        assert!(super::named_as("b", super::recorded_package_name(&recorded).as_deref(), "@acme/shop.b"));
+        assert!(!super::named_as("zed", super::recorded_package_name(&recorded).as_deref(), "@acme/shop.b"));
+        let resolver = serde_json::json!({ "extensions": [ { "name": "teambit.dependencies/dependency-resolver", "config": {}, "data": { "packageName": "b" } } ] });
+        assert_eq!(super::recorded_package_name(&resolver).as_deref(), Some("b"));
+    }
+
     /// `bitx delete --update-main` on a lane marks `{removed, removeOnMain}`: kept on a lane, `{removed: true}` once the
     /// entry reaches main with its files gone (snap and settle drop only that)
     #[test]

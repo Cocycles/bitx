@@ -3878,6 +3878,51 @@ fn an_old_entry_checked_out_with_its_directory_isnt_recovered_on_the_lane() {
     assert!(out.contains(&format!("◆ {R}/a")) && !out.contains(&format!("◆ {R}/b")), "b isn't recovered without bitx recover:\n{out}");
 }
 
+/// The lag with no soft tag (main's bit.lock has the deleted package at its last live version; only its scope's head
+/// is the deletion), and a package of another name at its path that copies its main file: main's run goes on, and
+/// neither it nor a local tag releases that package as the deleted one.
+#[test]
+fn a_package_copying_a_deleted_ones_main_file_isnt_released_as_it() {
+    let (h, cloud, gh, before, _) = released_deletion_of_b(false);
+    let mut lock: Value = { let t = h.read("bit.lock"); serde_json::from_str(&t[t.find('{').unwrap()..]).unwrap() };
+    let mut e = lock_entry(&git(&h, &["show", &format!("{before}:bit.lock")]), "packages/b");
+    e.as_object_mut().unwrap().remove("nextVersion");
+    lock["components"]["packages/b"] = e;
+    h.write("bit.lock", &(serde_json::to_string_pretty(&lock).unwrap() + "\n"));
+    git(&h, &["checkout", &before, "--", "packages/b/index.ts"]);
+    h.write("packages/b/package.json", "{\n  \"name\": \"zed\",\n  \"version\": \"1.0.0\",\n  \"main\": \"index.ts\"\n}\n");
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-q", "-m", "feat: zed where b was"]);
+    git(&h, &["push", "-q", "origin", "main"]);
+    fresh_scope(&h);
+    let out = release_run(&h, &cloud, &gh, "zed's merge");
+    assert!(!out.contains(&format!("◆ {R}/b")), "{out}");
+    fresh_scope(&h);
+    h.bit("import");
+    let t = h.run("tag -m zed");
+    assert!(!t.out.contains(&format!("{R}/b@")) && !t.out.contains(&format!("◆ {R}/b ")), "zed released as b\n{}", t.out);
+}
+
+/// Offline (the remote unreachable), a fresh scope: neither status, a tag nor a snap versions a package of another
+/// name at a deleted component's path as that component.
+#[test]
+fn offline_a_package_at_a_deleted_ones_path_is_never_versioned_as_it() {
+    let (h, _cloud, _gh, before, _) = released_deletion_of_b(false);
+    git(&h, &["checkout", &before, "--", "packages/b/index.ts"]);
+    h.write("packages/b/package.json", "{\n  \"name\": \"zed\",\n  \"version\": \"1.0.0\",\n  \"main\": \"index.ts\"\n}\n");
+    h.write("packages/b/zed.ts", "export const zed = 1;\n");
+    fresh_scope(&h);
+    let remote = h.root.join(R);
+    let away = h.root.join("remote-away");
+    assert!(remote.is_dir(), "remote dir {remote:?}");
+    fs::rename(&remote, &away).unwrap();
+    for cmd in ["status", "tag -m zed", "snap -m zed"] {
+        let r = h.run(cmd);
+        assert!(!r.out.contains(&format!("◆ {R}/b ")) && !r.out.contains(&format!("{R}/b@1.0.3")) && !r.out.contains(&format!("{R}/b  1.0")), "{cmd} versions zed as b offline\n{}", r.out);
+    }
+    fs::rename(&away, &remote).unwrap();
+}
+
 /// The release pull request's mode, a pull request behind main: forked before main's release pull request merged
 /// (its bit.lock names the versions before that release), its lane gets only what the branch changes since it forked
 /// - not main's released components - and its report lists only those. With main merged in while main has changes
