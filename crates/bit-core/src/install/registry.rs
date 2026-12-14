@@ -99,6 +99,9 @@ pub struct Registries {
     /// `name@version`s whose tarball wasn't where it was looked for, and came from the packument's dist.tarball
     /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
     moved: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// `name@version` → the URL recorded on another host that couldn't serve its tarball, the registry's standing in
+    /// (see `Downloader::fetch_into_store`): only the recorded integrity is accepted from the registry
+    stood_in: std::sync::Mutex<HashMap<String, String>>,
     /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
     /// remedies
     bitx_tool: bool,
@@ -197,6 +200,7 @@ impl Registries {
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
             tarballs: Default::default(),
             moved: Default::default(),
+            stood_in: Default::default(),
             bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
@@ -546,6 +550,15 @@ pub fn connection_level(err: &str) -> bool {
         .any(|m| e.contains(m))
 }
 
+/// Whether a request's failure is its host's name not resolving (no DNS record, no DNS server answering) - the
+/// operating system's resolver errors as the HTTP client reports them on macOS, Linux and Windows.
+pub fn dns_failure(err: &str) -> bool {
+    let e = err.to_lowercase();
+    ["failed to lookup address", "nodename nor servname", "name or service not known", "no such host is known", "temporary failure in name resolution", "no address associated with hostname", "dns error", "getaddrinfo"]
+        .iter()
+        .any(|m| e.contains(m))
+}
+
 /// Whether a registry request's failure is worth another try: no answer in time, a connection refused or cut off,
 /// the registry's rate limit (429), a request it couldn't take right now (408, 409 - bit.cloud's registry answered one
 /// for a package mid-update -, 425) or a server error (5xx, an overloaded proxy's 502/503/504) - not an answer that
@@ -646,8 +659,15 @@ pub fn unreachable_summary(failures: &[String], regs: &Registries) -> Option<Vec
         return None;
     }
     let (default, source) = regs.default_registry();
+    // (a host whose name doesn't resolve - a company registry looked up off its network - isn't one cutting
+    // connections: said as it is)
+    let why = if failures.iter().filter(|f| f.contains(host.as_str())).any(|f| dns_failure(f)) {
+        "its name doesn't resolve (DNS lookup failed): a host only reachable inside a company network or VPN".to_string()
+    } else {
+        "connections are being cut".to_string()
+    };
     let mut lines = vec![format!(
-        "couldn't reach {host} ({n} {}): connections are being cut. Is a registry or proxy configured for npm that bitx didn't find? bitx uses: registry {}/ (from {source})",
+        "couldn't reach {host} ({n} {}): {why}. Is a registry or proxy configured for npm that bitx didn't find? bitx uses: registry {}/ (from {source})",
         if n == 1 { "package" } else { "packages" },
         super::npm_config::redact(default)
     )];
@@ -813,12 +833,26 @@ impl Downloader {
         // path prefix or host), or keeps a version's key normalized but its file as published (esprima-fb's
         // `3001.1.0-dev-harmony-fb` is `esprima-fb-3001.0001.0000-dev-harmony-fb.tgz`) - the packument's
         // dist.tarball says where, whatever its host (credentials go only where they're configured for: see
-        // `auth_header`). Not when the registry's host is cut off, or didn't answer: its packument wouldn't come either
+        // `auth_header`). Not when the registry's host is cut off, or didn't answer: its packument wouldn't come either.
+        // A tarball recorded on another host that can't be reached (a company registry off its network: no DNS, no
+        // route) is the same package from the configured registry - its packument's dist.tarball, else the standard
+        // path -, verified against the same recorded integrity: what legacy's install gets when it resolves the
+        // version again from the registry (its lockfile entry then records no tarball), and what bitx records too
+        let off_host = super::npm_config::host_of(&url).is_some() && super::npm_config::host_of(&url) != super::npm_config::host_of(&registry);
         let first = match first {
-            // (not after a failure below HTTP: the registry's host - the packument's too - isn't answering, and asking
-            // it again only adds to what a resetting registry is sent)
-            Err(e) if !integrity_failed(&e) && !connection_level(&format!("{e:#}")) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self.dist_tarball(regs, &registry, name, version).filter(|u| *u != url) {
+            // (not after a failure below HTTP on the registry's own host: it - the packument's too - isn't answering,
+            // and asking it again only adds to what a resetting registry is sent)
+            Err(e) if !integrity_failed(&e) && (off_host || !connection_level(&format!("{e:#}"))) && regs.host_cut_off(&registry, regs.network().tarball_concurrency()).is_none() => match self
+                .dist_tarball(regs, &registry, name, version)
+                .filter(|u| *u != url)
+                .or_else(|| off_host.then(|| regs.tarball_url(name, version)).filter(|u| *u != url))
+            {
                 Some(alt) => {
+                    // (the registry's tarball standing in for one recorded on another host: remembered for the
+                    // install, as later tries download from `alt` directly)
+                    if off_host {
+                        regs.stood_in.lock().unwrap().entry(format!("{name}@{version}")).or_insert_with(|| url.clone());
+                    }
                     regs.remember_tarball(name, version, &alt);
                     let r = self.fetch_from(regs, store, &registry, &alt, integrity).map_err(|t| anyhow!("{e:#}; {alt}: {t:#}"));
                     if r.is_ok() {
@@ -838,6 +872,16 @@ impl Downloader {
                 let published = self.dist_integrity(regs, name, version).map_err(|m| anyhow!("{e:#}; registry metadata: {m:#}"))?;
                 if published == integrity {
                     return Err(e);
+                }
+                // (the registry standing in for a tarball recorded on another host: only the recorded integrity will do
+                // - other bytes under the name and version are another package, a private one's public namesake as
+                // like as not, never accepted in its place)
+                let pinned = regs.stood_in.lock().unwrap().get(&format!("{name}@{version}")).cloned();
+                if let Some(pinned) = pinned {
+                    let host = super::npm_config::host_of(&pinned).unwrap_or_default();
+                    return Err(anyhow!(
+                        "{e:#}: the recorded tarball's host ({host}) didn't serve it, and {registry} serves another tarball under its name and version ({published}) - not installed in its place"
+                    ));
                 }
                 if !accept_published && regs.bitx_tool {
                     return Err(anyhow!(
@@ -1347,6 +1391,7 @@ mod retry_tests {
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
             tarballs: Default::default(),
             moved: Default::default(),
+            stood_in: Default::default(),
             bitx_tool: false,
         };
         (regs, dir)
@@ -1486,6 +1531,29 @@ mod retry_tests {
         for r in ["https://artifactory.example/api/npm/npm", "https://registry.yarnpkg.com", "http://registry.npmjs.org"] {
             assert!(!is_npm_registry(r), "{r}");
         }
+    }
+
+    /// A host whose name doesn't resolve is said to be one, not one cutting connections
+    #[test]
+    fn an_unresolvable_host_is_reported_as_such() {
+        for e in [
+            "io: failed to lookup address information: nodename nor servname provided, or not known",
+            "io: failed to lookup address information: Name or service not known",
+            "io: failed to lookup address information: Temporary failure in name resolution",
+            "No such host is known. (os error 11001)",
+        ] {
+            assert!(dns_failure(e), "{e}");
+        }
+        assert!(!dns_failure("io: Connection refused (os error 61)") && !dns_failure("timed out reading response"));
+        let (regs, dir) = regs_with("https://registry.example.com", false, &[]);
+        let dns = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: failed to lookup address information: nodename nor servname provided, or not known");
+        let lines = unreachable_summary(&[dns("a"), dns("b"), dns("c")], &regs).unwrap();
+        assert!(lines[0].starts_with("couldn't reach pkgs.corp.example (3 packages): its name doesn't resolve (DNS lookup failed)"), "{lines:?}");
+        assert!(!lines[0].contains("connections are being cut"), "{lines:?}");
+        let cut = |p: &str| format!("{p}@1.0.0: https://pkgs.corp.example/npm/{p}-1.0.0.tgz: io: Connection reset by peer (os error 54)");
+        let lines = unreachable_summary(&[cut("a"), cut("b"), cut("c")], &regs).unwrap();
+        assert!(lines[0].contains("connections are being cut"), "{lines:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

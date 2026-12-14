@@ -415,3 +415,89 @@ fn a_registry_url_with_userinfo_authenticates_its_tarballs() {
     assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
     assert!(!h.read("bit.lock").contains("tarball"), "{}", h.read("bit.lock"));
 }
+
+/// A tarball recorded on a host this machine can't reach - a company registry off its network: a name that doesn't
+/// resolve, a port nothing listens on - with the same package and version on the configured registry: installed from
+/// the registry, checked against the recorded integrity, as legacy's install does when it resolves the version again
+/// (its lockfile entry then records no tarball, and bit.lock records none either). The pinned host's token never goes
+/// to the registry, the registry's token only to the registry; a registry serving other bytes under the name and
+/// version is never installed in the pinned tarball's place, even when asked to accept the registry's integrity.
+#[test]
+fn a_recorded_tarball_on_an_unreachable_host_installs_from_the_registry() {
+    let h = Helper::new();
+    let reg = Server::start();
+    let s = publish(&h, &reg, &reg, "/npm/dt-a/-/dt-a-1.0.0.tgz", "/npm/@acme/dt-b/-/dt-b-1.0.0.tgz", Answer::NotFound);
+    let r = install(&h, "install dt-a@1.0.0 @acme/dt-b@1.0.0");
+    assert!(r.ok, "{}", r.out);
+    let clean = h.read("bit.lock");
+    assert!(!clean.contains("tarball"), "{clean}");
+
+    // bit.lock pinning both tarballs elsewhere: dt-a on a name that doesn't resolve (RFC 2606's `.invalid`), dt-b on
+    // a loopback port nothing listens on - with a token configured for that host
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+    };
+    let pinned_a = "http://pinned-registry.invalid/artifactory/api/npm/group/dt-a-1.0.0.tgz".to_string();
+    let pinned_b = format!("http://{closed}/artifactory/api/npm/group/dt-b-1.0.0.tgz");
+    // (bit.lock: `#` comment lines, then JSON)
+    let pin = |lock: &str| -> String {
+        let (head, body): (Vec<&str>, Vec<&str>) = lock.lines().partition(|l| l.starts_with('#'));
+        let mut v: Value = serde_json::from_str(&body.join("\n")).unwrap();
+        let mut n = 0;
+        for (id, p) in v["packages"]["resolved"].as_object_mut().unwrap() {
+            if id.starts_with("dt-a@1.0.0") {
+                p["tarball"] = pinned_a.clone().into();
+                n += 1;
+            } else if id.starts_with("@acme/dt-b@1.0.0") {
+                p["tarball"] = pinned_b.clone().into();
+                n += 1;
+            }
+        }
+        assert_eq!(n, 2, "{lock}");
+        format!("{}\n{}\n", head.join("\n"), serde_json::to_string_pretty(&v).unwrap())
+    };
+    h.write("bit.lock", &pin(&clean));
+    const PINNED_TOKEN: &str = "pinned-host-e2e-token";
+    let host = reg.url.trim_start_matches("http:");
+    h.write(".npmrc", &format!("registry={}/npm/\n{host}/npm/:_authToken={TOKEN}\n//{closed}/:_authToken={PINNED_TOKEN}\n", reg.url));
+    let fresh = |h: &Helper| {
+        let _ = std::fs::remove_dir_all(h.path("node_modules"));
+        let _ = std::fs::remove_dir_all(h.root.join("store"));
+    };
+    fresh(&h);
+    let before = reg.heads().len();
+    let r = install(&h, "install");
+    assert!(r.ok, "{}", r.out);
+    assert!(installed(&h, "dt-a") && installed(&h, "@acme/dt-b"), "{}", r.out);
+    let after: Vec<String> = reg.heads()[before..].to_vec();
+    for p in [&s.a_path, &s.b_path] {
+        let got: Vec<&String> = after.iter().filter(|x| x.starts_with(&format!("get {p} "))).collect();
+        assert_eq!(got.len(), 1, "{p}: {after:?}");
+        assert!(got[0].contains(&format!("authorization: bearer {TOKEN}")), "{got:?}");
+    }
+    assert!(after.iter().all(|x| !x.contains(PINNED_TOKEN)), "the pinned host's token went to the registry: {after:?}");
+    // bit.lock as legacy's lockfile after resolving again: the registry's standard path, so no tarball recorded
+    let lock = h.read("bit.lock");
+    assert!(!lock.contains("tarball") && !lock.contains("pinned-registry.invalid") && !lock.contains(&closed), "{lock}");
+
+    // the registry serving another tarball under dt-b's name and version (its packument saying so too): not installed
+    // in the pinned one's place - not even with --accept-registry-integrity - and nothing changes
+    let (other, other_int) = pack(&h.root.join("other"), "@acme/dt-b", "1.0.0", json!({}));
+    reg.route(&s.b_path, Answer::Body("application/octet-stream", other));
+    let pk = reg.routes.lock().unwrap().get("/npm/@acme/dt-b").cloned().unwrap();
+    let Answer::Body(ty, body) = pk else { panic!() };
+    let mut pkv: Value = serde_json::from_slice(&body).unwrap();
+    pkv["versions"]["1.0.0"]["dist"]["integrity"] = other_int.into();
+    reg.route("/npm/@acme/dt-b", Answer::Body(ty, pkv.to_string().into_bytes()));
+    h.write("bit.lock", &pin(&lock));
+    let pinned_lock = h.read("bit.lock");
+    fresh(&h);
+    for line in ["install", "install --accept-registry-integrity"] {
+        let r = install(&h, line);
+        assert!(!r.ok, "{line}: {}", r.out);
+        assert!(r.out.contains("integrity"), "{line}: {}", r.out);
+        assert!(!installed(&h, "@acme/dt-b"), "{line}: {}", r.out);
+        assert_eq!(h.read("bit.lock"), pinned_lock, "{line}");
+    }
+}

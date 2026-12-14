@@ -8,6 +8,14 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- `bitx install` off a company network no longer fails on a package whose lockfile entry or component dependency
+  graph records a tarball on a host it can't reach (a company registry that doesn't resolve or answer outside the
+  company network). It downloads the same name and version from the configured registry, checks it against the
+  recorded integrity, and bit.lock then records no tarball for it. Legacy's install ends up the same way when it
+  resolves the version again. A registry serving other bytes under that name and version is never installed in its
+  place, and the pinned host's credentials never go to the registry.
+- An install that fails because a host's name doesn't resolve says so (`its name doesn't resolve (DNS lookup
+  failed)`), not that connections are being cut.
 - `bitx version --build` of a published binary prints `<version>+<commit>` again, not the bare version: the release
   build passes the commit in (its sources are a `git archive` copy, not a git checkout), and the release checks every
   binary it can run, and each platform's in CI, carries it.
