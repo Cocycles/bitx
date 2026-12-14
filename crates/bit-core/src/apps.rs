@@ -239,6 +239,10 @@ pub fn list(ws: &Workspace) -> Result<AppList> {
             port: None,
             inferred_name: false,
             script: None,
+            type_aspect: None,
+            type_aspect_version: None,
+            static_type: false,
+            aspects: BTreeSet::new(),
             id,
         });
     }
