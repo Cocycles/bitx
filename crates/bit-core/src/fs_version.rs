@@ -1399,7 +1399,18 @@ pub fn from_filesystem(
         }
     }
     let env_version = env_id.as_ref().and_then(|e| final_ext.get(e).and_then(|(_, v)| v.clone()));
-    match env_id.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
+    // no env configured nor recorded (a component never snapped): legacy's default env, whose policy the first snap
+    // records (new_component_base) - so a new component's forced packages are the ones its snap will have: missing
+    // ones are issues now and `install` installs them, rather than the issue showing up only once it's snapped.
+    // (not the workspace root, nor a crate's, Python project's or Java module's component, nor a manifest-mode
+    // package: their manifests say what they depend on)
+    let policy_env = env_id.clone().or_else(|| {
+        let default_applies = ctx.root.join(crate::workspace::BITMAP).exists()
+            && !entry.is_workspace_root()
+            && crate::toolchain::Toolchain::of(&ctx.root, &comp_dir).is_none();
+        default_applies.then(|| "teambit.harmony/node".to_string())
+    });
+    match policy_env.as_deref().and_then(|e| current_env_policy(ctx, e, env_version.as_deref(), &comp_dir)) {
         Some(entries) => policy.extend(entries),
         None => policy.extend(stored.iter().filter(|p| p.source == "env").cloned()),
     }
