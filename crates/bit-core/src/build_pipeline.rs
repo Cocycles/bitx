@@ -783,8 +783,9 @@ fn tee_output(err: impl std::io::Read, echo: bool, activity: Watch) {
     }
 }
 
-/// The build host's status lines as the live line shows them: each text once as a phase (logged, and a line of its own
-/// without a terminal), a text seen before only redrawn - Bit's isolator says "ensuring N capsule(s) for all envs and
+/// The build host's status lines as the live line shows them: each text once as a phase (a line of its own without a
+/// terminal), a text seen before only redrawn - though still logged and the current phase (`mark`: what a hang or an
+/// interrupt reports) - Bit's isolator says "ensuring N capsule(s) for all envs and
 /// aspects …" again for every env and task that asks for the capsules, not a new step of the build.
 #[derive(Default)]
 struct Statuses {
@@ -801,6 +802,7 @@ impl Statuses {
         if self.first(&status) {
             crate::progress::phase(status, 0);
         } else {
+            crate::progress::mark(status.clone());
             crate::progress::update(status);
         }
     }

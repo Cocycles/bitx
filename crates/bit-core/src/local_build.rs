@@ -363,7 +363,7 @@ pub fn build(ws: &Workspace, versions: &[(ComponentId, String)], opts: &BuildOpt
             for g in &groups {
                 if let crate::test_runner::Runner::Unsupported(why) = &g.runner {
                     for c in &g.components {
-                        errors.entry(c.id.clone()).or_default().push(format!("the env {}'s tester can't run here: {why}", g.label));
+                        errors.entry(c.id.clone()).or_default().push(g.cant_run(why));
                     }
                     continue;
                 }

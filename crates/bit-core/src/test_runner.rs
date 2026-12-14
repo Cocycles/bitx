@@ -52,6 +52,19 @@ pub struct Group {
     pub components: Vec<TestComponent>,
 }
 
+impl Group {
+    /// Why its runner can't run, said of its label (the reason itself doesn't name it): `the env <id>'s tester can't
+    /// run here: …` for an env's group (an env id names its scope), `<label> can't run here: …` for a core env's tool
+    /// (`pytest`, `cargo test`) or a package's script.
+    pub fn cant_run(&self, why: &str) -> String {
+        if self.label.contains('/') && !self.label.contains(' ') {
+            format!("the env {}'s tester can't run here: {why}", self.label)
+        } else {
+            format!("{} can't run here: {why}", self.label)
+        }
+    }
+}
+
 /// What `bitx test` would run, like legacy `bit test`: with no arguments the new and modified components
 /// (`unmodified`: every component); arguments are component patterns (ids, names, `scope/*`, `scope/**`)
 /// or spec file paths (only those files run). Components without spec files are left out.
@@ -759,6 +772,15 @@ fn config_path(body: &str, src: &str, main: &Path, dir: &Path, prop: &str) -> Op
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn cant_run_is_worded_per_label() {
+        let g = |label: &str| Group { label: label.into(), runner: Runner::Unsupported(String::new()), components: Vec::new() };
+        assert_eq!(g("acme.envs/node@1.0.0").cant_run("no tester bitx can run"), "the env acme.envs/node@1.0.0's tester can't run here: no tester bitx can run");
+        assert_eq!(g("pytest").cant_run("no .venv"), "pytest can't run here: no .venv");
+        assert_eq!(g("acme.ui/button · its test script").cant_run("x"), "acme.ui/button · its test script can't run here: x");
+    }
     #[test]
     fn commented_out_code_is_not_read() {
         let src = "// react.overrideJestConfig(require.resolve('./jest/jest.config')),\nconst u = 'http://x'; /* block\n overrideJestConfig( */ env.registerEnv(a);\n";

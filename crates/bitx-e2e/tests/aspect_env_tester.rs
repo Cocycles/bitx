@@ -129,4 +129,7 @@ fn an_env_without_a_tester_is_named_once() {
     let line = out.lines().find(|l| l.contains("not run")).unwrap_or_else(|| panic!("{out}"));
     assert!(line.contains("no tester bitx can run"), "{out}");
     assert_eq!(line.matches(NONE).count(), 1, "{line}");
+    // --json: the message names the env, as a consumer reading only it needs
+    let json = h.run("test --json").out;
+    assert!(json.contains(&format!("{NONE}: no tester bitx can run")), "{json}");
 }

@@ -1834,8 +1834,10 @@ pub fn test_json(args: &[String], unmodified: bool, junit: Option<&std::path::Pa
     for g in &groups {
         let ids: Vec<String> = g.components.iter().map(|c| c.id.to_string()).collect();
         if let bit_core::test_runner::Runner::Unsupported(why) = &g.runner {
-            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": why } }));
-            env_errors.push(json!({ "envId": g.label, "message": why }));
+            // (the JSON's message names the env, as before: the human line has it as its label)
+            let message = format!("{}: {why}", g.label);
+            out.push(json!({ "data": { "components": [], "errors": [] }, "error": { "message": message } }));
+            env_errors.push(json!({ "envId": g.label, "message": message }));
             affected.extend(ids);
             continue;
         }
@@ -3177,10 +3179,14 @@ pub fn build(ids: &[String], dir: Option<PathBuf>, unmodified: bool, tasks: Opti
             total - failed_tasks - skipped,
             crate::progress_view::duration(started.elapsed())
         );
-        if compact {
+        // (with core envs' or packages' own builds beside it and no failure, the closing line below counts the whole
+        // build: one line of counts, not the pipeline's and then the build's)
+        let error = report.error_message(loose);
+        let mixed = !core.is_empty() || !scripted.is_empty();
+        if compact && (!mixed || error.is_some()) {
             print_build_summary(&st, &report.tasks, ids.len(), loose, started.elapsed());
         }
-        if let Some(msg) = report.error_message(loose) {
+        if let Some(msg) = error {
             // (the files named by their workspace paths, not the build's capsules')
             let msg = bit_core::ci_format::workspace_paths(&ws, &report.tasks, &msg);
             if compact {
@@ -3248,6 +3254,9 @@ impl BuildTotal {
     /// `5 components built · 2 envs · 1 with its own build script · 9 tasks · 42s`
     fn line(&self, took: std::time::Duration) -> String {
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        if self.components == 0 && self.failed == 0 {
+            return format!("nothing to build · {}", crate::progress_view::duration(took));
+        }
         let mut parts = vec![if self.failed == 0 {
             format!("{} built", plural(self.components, "component", "components"))
         } else {
@@ -3820,6 +3829,7 @@ mod test_failure_tests {
         assert_eq!(t.line(took), "5 components built · 2 envs · 2 with their own build script · 9 tasks · 42s");
         let t = BuildTotal { components: 1, envs: Vec::new(), scripted: 1, tasks: 2, failed: 1 };
         assert_eq!(t.line(took), "1 failed of 1 component · 1 with its own build script · 2 tasks · 42s");
+        assert_eq!(BuildTotal::default().line(took), "nothing to build · 42s");
     }
 
     #[test]
