@@ -293,7 +293,8 @@ pub fn render_unchecked(report: &StatusReport, workspace_name: &str, elapsed: Du
         &mut out,
         "BEHIND",
         behind.len(),
-        bit_core::cmds!("the remote has newer snaps · {BIT} checkout head"),
+        // (main's are tags: "versions"; a lane's are snaps)
+        if on_lane { bit_core::cmds!("the remote has newer snaps · {BIT} checkout head") } else { bit_core::cmds!("the remote has newer versions · {BIT} checkout head") },
         behind
             .iter()
             .map(|s| {
@@ -577,7 +578,7 @@ fn modified_summary(s: &ComponentStatus, _verbose: bool) -> String {
 }
 
 /// The dependency changes of a dependency-only modification, compactly: `+name@1.0.0`, `name 1.0 → 2.0`, `-name`.
-fn dependency_summary(s: &ComponentStatus) -> String {
+pub(crate) fn dependency_summary(s: &ComponentStatus) -> String {
     let mut items: Vec<String> = Vec::new();
     for r in &s.modified_reasons {
         let Some((label, rest)) = r.split_once(": ") else { continue };
@@ -603,25 +604,30 @@ fn dependency_summary(s: &ComponentStatus) -> String {
         // a version bump appears as -old/+new of the same id: merge into "id old → new"
         items.push(item);
     }
-    let mut merged: Vec<String> = Vec::new();
+    // (paired first, then listed in order: a removal listed before its addition is still one bump)
+    let mut pair: Vec<Option<String>> = vec![None; items.len()];
     let mut used = vec![false; items.len()];
     for i in 0..items.len() {
-        if used[i] {
-            continue;
+        let Some(added) = items[i].strip_prefix('+') else { continue };
+        let (aid, aver) = added.rsplit_once('@').unwrap_or((added, ""));
+        if let Some(j) = (0..items.len()).find(|&j| !used[j] && j != i && items[j].strip_prefix('-').is_some_and(|r| r.rsplit_once('@').map_or(r, |(id, _)| id) == aid)) {
+            let old = items[j].rsplit_once('@').map(|(_, v)| v).unwrap_or("");
+            pair[i] = Some(format!("{aid} {} → {aver}", short(old)));
+            used[i] = true;
+            used[j] = true;
         }
-        if let Some(added) = items[i].strip_prefix('+') {
-            let (aid, aver) = added.rsplit_once('@').unwrap_or((added, ""));
-            if let Some(j) = (0..items.len()).find(|&j| !used[j] && j != i && items[j].strip_prefix('-').is_some_and(|r| r.rsplit_once('@').map_or(r, |(id, _)| id) == aid)) {
-                let old = items[j].rsplit_once('@').map(|(_, v)| v).unwrap_or("");
-                merged.push(format!("{aid} {} → {aver}", short(old)));
-                used[i] = true;
-                used[j] = true;
-                continue;
-            }
-        }
-        merged.push(items[i].clone());
-        used[i] = true;
     }
+    let mut merged: Vec<String> = Vec::new();
+    for i in 0..items.len() {
+        match &pair[i] {
+            Some(m) => merged.push(m.clone()),
+            None if used[i] => {}
+            None => merged.push(items[i].clone()),
+        }
+    }
+    // the same change under two labels (an env is both a devDependency and an extension dependency): once
+    let mut seen = std::collections::HashSet::new();
+    merged.retain(|m| seen.insert(m.clone()));
     let shown: Vec<String> = merged.iter().take(2).cloned().collect();
     let more = if merged.len() > 2 { format!("  (+{} more)", merged.len() - 2) } else { String::new() };
     if shown.is_empty() { "policy/overrides".into() } else { format!("{}{more}", shown.join(" · ")) }
@@ -690,4 +696,25 @@ pub fn judged_rows(report: &StatusReport, judging: &std::collections::BTreeSet<C
         out.push_str(&format!("   {} {}  {verdict}\n", st.yellow("●"), name(id)));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_env_bump_listed_as_a_dev_and_an_extension_dependency_is_summarized_once() {
+        let s = ComponentStatus {
+            modified_reasons: [
+                "devDependencies: - teambit.react/react-env@6.0.35",
+                "devDependencies: + teambit.react/react-env@6.0.36",
+                "extensionDependencies: - teambit.react/react-env@6.0.35",
+                "extensionDependencies: + teambit.react/react-env@6.0.36",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(dependency_summary(&s), "react-env 6.0.35 → 6.0.36");
+    }
 }

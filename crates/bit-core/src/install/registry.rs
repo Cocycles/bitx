@@ -13,6 +13,22 @@ use base64::Engine;
 use sha2::{Digest, Sha512};
 
 pub const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+/// The npm scopes of Bit's own packages on bit.cloud's registry: a company registry proxies node-registry.bit.cloud
+/// for them (npm has only some of their versions, and other tarballs for some of those)
+pub const BIT_CLOUD_SCOPES: &[&str] = &["@teambit", "@bitdev", "@bitdesign"];
+
+/// What helps when Bit's packages can't come from `registry`, as said in messages: npm's own registry (bit.cloud's
+/// left out - `BITX_BIT_CLOUD=off`, `installFromBitDevRegistry: false`) doesn't have the ones only on bit.cloud; a
+/// company registry has to proxy bit.cloud for Bit's scopes
+pub fn bit_cloud_scopes_hint(registry: &str) -> String {
+    if is_npm_registry(registry) {
+        return format!(
+            "{registry} is npm's registry, which doesn't have Bit's packages that are only on bit.cloud, and bit.cloud's registry is off here (BITX_BIT_CLOUD=off or installFromBitDevRegistry: false): allow bit.cloud, or use a company registry that proxies {BIT_REGISTRY} for {}",
+            BIT_CLOUD_SCOPES.join(", ")
+        );
+    }
+    format!("{registry} has to proxy {BIT_REGISTRY} for {} (and npm for the rest)", BIT_CLOUD_SCOPES.join(", "))
+}
 pub const BIT_REGISTRY: &str = "https://node-registry.bit.cloud";
 
 /// npm's registry: `BITX_NPM_REGISTRY_URL` when set (for tests: a local registry standing in for npm, so what bitx
@@ -83,6 +99,9 @@ pub struct Registries {
     /// `name@version`s whose tarball wasn't where it was looked for, and came from the packument's dist.tarball
     /// instead: a lockfile's record of where it is is rewritten (see `Registries::tarball_moved`)
     moved: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// an install bitx runs for itself in ~/.bitx/runtime (Bit's runtime): its messages don't suggest the workspace's
+    /// remedies
+    bitx_tool: bool,
 }
 
 /// Whether a default registry is npm's, the one legacy replaces with Bit's: registry.npmjs.org (legacy compares with
@@ -91,6 +110,55 @@ pub struct Registries {
 fn is_npm_registry(uri: &str) -> bool {
     let uri = uri.trim();
     uri.is_empty() || uri == NPM_REGISTRY || format!("{NPM_REGISTRY}/").starts_with(uri) || uri.trim_end_matches('/') == npm_registry()
+}
+
+/// The workspace's `teambit.dependencies/dependency-resolver` config (null without one)
+fn dependency_resolver_config(workspace_root: &Path) -> serde_json::Value {
+    let ws_config = crate::workspace::Workspace::find(workspace_root).ok().and_then(|ws| ws.config().ok().flatten());
+    ws_config.as_ref().map(|c| c["teambit.dependencies/dependency-resolver"].clone()).unwrap_or(serde_json::Value::Null)
+}
+
+/// The default registry ([`Registries::load`]), where it comes from, and whether it's Bit's put in place of npm's
+fn default_registry_of(npm: &super::npm_config::NpmConfig, dr: &serde_json::Value) -> (String, String, bool) {
+    let bit = bit_registry();
+    let from_bit = dr["installFromBitDevRegistry"] != false
+        // BITX_BIT_CLOUD=off: never ask bit.cloud's own registry (sandboxed runs, tests that must stay off
+        // bit.cloud); a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers, and Bit's
+        // `registry` set to a company's registry (an Artifactory) stays the default as legacy has it
+        && (crate::remote::cloud_url_allowed(&bit) || !crate::remote::is_cloud_registry_url(&bit));
+    match npm.registry() {
+        Some((r, s)) if !(from_bit && is_npm_registry(&r)) => (r, s, false),
+        Some((_, s)) => (bit, format!("{}, in place of npm's registry set in {s}", bit_default_source()), true),
+        None if from_bit => (bit, bit_default_source(), true),
+        None => (npm_registry(), "npm's default".to_string(), false),
+    }
+}
+
+/// Where `project`'s installs would fetch packages from when that isn't bit.cloud's own registry (None: it is) - its
+/// default registry, or a scope route for one of [`BIT_CLOUD_SCOPES`]. Bit's release lockfile records bit.cloud's tarballs
+/// (bit.cloud builds its own `@teambit/*`, `@bitdev/*` and `@pnpm/network.*` - npm's copies have other integrities,
+/// some versions are on bit.cloud only), so it holds only for installs from bit.cloud's registry: a company registry
+/// (an Artifactory proxying npm, even with Bit's scopes routed to bit.cloud) serves other bytes for some of them.
+/// Read without [`Registries::load`]'s side effects (the network settings it installs).
+pub fn not_bit_cloud(project: &Path) -> Option<String> {
+    // (read once per project and process: `outdated()` asks on every command that may need the runtime)
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Option<String>>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(r) = seen.lock().unwrap().get(project) {
+        return r.clone();
+    }
+    let r = not_bit_cloud_with(project, &super::npm_config::Inputs::current());
+    seen.lock().unwrap().insert(project.to_path_buf(), r.clone());
+    r
+}
+
+fn not_bit_cloud_with(project: &Path, sys: &super::npm_config::Inputs) -> Option<String> {
+    let npm = super::npm_config::NpmConfig::from_inputs(project, sys);
+    let (default, ..) = default_registry_of(&npm, &dependency_resolver_config(project));
+    let scoped = npm.scoped_registries();
+    let stand_in = url_override("BITX_BIT_REGISTRY_URL");
+    let on_bit = |url: &str| crate::remote::is_cloud_registry_url(url) || stand_in.as_deref() == Some(url.trim_end_matches('/'));
+    std::iter::once(default).chain(BIT_CLOUD_SCOPES.iter().filter_map(|s| scoped.get(*s).map(|(r, _)| r.clone()))).find(|r| !on_bit(r))
 }
 
 impl Registries {
@@ -102,24 +170,12 @@ impl Registries {
     /// bit.cloud's own registry (a loopback stand-in for it, `BITX_BIT_REGISTRY_URL`, is still put in its place, and
     /// so is Bit's `registry` set to another host - a company's registry).
     pub fn load(workspace_root: &Path, bit_token: Option<String>) -> Self {
-        let ws_config = crate::workspace::Workspace::find(workspace_root).ok().and_then(|ws| ws.config().ok().flatten());
-        let dr = ws_config.as_ref().map(|c| c["teambit.dependencies/dependency-resolver"].clone()).unwrap_or(serde_json::Value::Null);
-        let bit = bit_registry();
-        let from_bit = dr["installFromBitDevRegistry"] != false
-            // BITX_BIT_CLOUD=off: never ask bit.cloud's own registry (sandboxed runs, tests that must stay off
-            // bit.cloud); a local stand-in for it (BITX_BIT_REGISTRY_URL on loopback) still answers, and Bit's
-            // `registry` set to a company's registry (an Artifactory) stays the default as legacy has it
-            && (crate::remote::cloud_url_allowed(&bit) || !crate::remote::is_cloud_registry_url(&bit));
+        let dr = dependency_resolver_config(workspace_root);
         let sys = super::npm_config::Inputs::current();
         let npm = super::npm_config::NpmConfig::from_inputs(workspace_root, &sys);
         let globals = crate::remote::GlobalConfig::load();
         let network = super::network::install(super::network::Network::resolve(&npm, &sys, &dr, &|k| globals.get(k)));
-        let (default, default_source, bit_default) = match npm.registry() {
-            Some((r, s)) if !(from_bit && is_npm_registry(&r)) => (r, s, false),
-            Some((_, s)) => (bit_registry(), format!("{}, in place of npm's registry set in {s}", bit_default_source()), true),
-            None if from_bit => (bit_registry(), bit_default_source(), true),
-            None => (npm_registry(), "npm's default".to_string(), false),
-        };
+        let (default, default_source, bit_default) = default_registry_of(&npm, &dr);
         let scoped_full = npm.scoped_registries();
         // (a registry's own path may hold a token - Gemfury's - so the log never shows it)
         crate::diag::redact::register_registry(&default);
@@ -141,6 +197,7 @@ impl Registries {
             scopes: super::scope_registry::ScopePackages::new(workspace_root),
             tarballs: Default::default(),
             moved: Default::default(),
+            bitx_tool: super::is_bitx_tool_install(workspace_root),
         }
     }
 
@@ -782,6 +839,13 @@ impl Downloader {
                 if published == integrity {
                     return Err(e);
                 }
+                if !accept_published && regs.bitx_tool {
+                    return Err(anyhow!(
+                        "{e:#}: the recorded integrity is Bit's release's (bit.cloud's tarball); {registry} serves another ({published}). \
+                         Bit's runtime installs from the registry npm is configured with: {}",
+                        bit_cloud_scopes_hint(&registry)
+                    ));
+                }
                 if !accept_published {
                     return Err(anyhow!(
                         "{e:#}: the recorded integrity matches no tarball the registry serves; the registry publishes {published}. \
@@ -1283,6 +1347,7 @@ mod retry_tests {
             scopes: super::super::scope_registry::ScopePackages::new(&dir),
             tarballs: Default::default(),
             moved: Default::default(),
+            bitx_tool: false,
         };
         (regs, dir)
     }
@@ -1421,5 +1486,51 @@ mod retry_tests {
         for r in ["https://artifactory.example/api/npm/npm", "https://registry.yarnpkg.com", "http://registry.npmjs.org"] {
             assert!(!is_npm_registry(r), "{r}");
         }
+    }
+}
+
+#[cfg(test)]
+mod release_lock_registry_tests {
+    use super::*;
+
+    fn not_bit_cloud_for(env: &[(&str, &str)]) -> Option<String> {
+        let sys = super::super::npm_config::Inputs {
+            env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            home: "/nonexistent-home".into(),
+            cwd: "/nonexistent-cwd".into(),
+            node: None,
+            npm: None,
+            windows: false,
+            macos: false,
+        };
+        not_bit_cloud_with(&std::env::temp_dir().join(format!("bitx-rl-{}", uuid::Uuid::new_v4().simple())), &sys)
+    }
+
+    /// Bit's release lockfile (bit.cloud's tarballs) holds for installs from bit.cloud's registry only: npm's default
+    /// is replaced by it; a company registry - even with Bit's scopes routed to bit.cloud - or a route of `@teambit`
+    /// elsewhere serves other bytes for some of its packages.
+    #[test]
+    fn release_lock_needs_bit_clouds_registry() {
+        if url_override("BITX_BIT_REGISTRY_URL").is_some() || configured_bit_registry().is_some() || crate::remote::bit_cloud_off() {
+            return;
+        }
+        assert_eq!(not_bit_cloud_for(&[]), None);
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", "https://registry.npmjs.org/")]), None);
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", "https://node-registry.bit.cloud/")]), None);
+        let company = "https://artifactory.example.com/api/npm/npm";
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", company)]).as_deref(), Some(company));
+        assert_eq!(not_bit_cloud_for(&[("npm_config_registry", company), ("npm_config_@teambit:registry", "https://node-registry.bit.cloud/")]).as_deref(), Some(company));
+        assert_eq!(not_bit_cloud_for(&[("npm_config_@teambit:registry", company)]).as_deref(), Some(company));
+    }
+
+    /// What helps when Bit's packages don't come: a company registry proxies bit.cloud for Bit's scopes; npm's own
+    /// registry (bit.cloud's left out) can't have the ones only on bit.cloud - never "npm has to proxy bit.cloud"
+    #[test]
+    fn bit_cloud_scopes_hint_by_registry() {
+        let company = bit_cloud_scopes_hint("https://artifactory.example.com/api/npm/npm");
+        assert!(company.contains("has to proxy https://node-registry.bit.cloud for @teambit, @bitdev, @bitdesign"), "{company}");
+        let npm = bit_cloud_scopes_hint(&npm_registry());
+        assert!(!npm.contains("has to proxy"), "{npm}");
+        assert!(npm.contains("only on bit.cloud") && npm.contains("allow bit.cloud, or use a company registry that proxies"), "{npm}");
     }
 }

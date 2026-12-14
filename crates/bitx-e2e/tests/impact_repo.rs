@@ -58,7 +58,7 @@ fn each_use_of_what_changed_is_found_by_file_and_line() {
     assert!(out.contains("src/pay.ts:4") && out.contains("passes 1 argument"), "{out}");
     // a namespace call passing both arguments, and a require of what didn't change: safe
     assert!(!out.contains("admin.tsx") && !out.contains("misc.js:"), "{out}");
-    assert!(out.contains("2 other files use the packages safely"), "{out}");
+    assert!(out.contains("2 other files use the package safely"), "{out}");
     assert!(!out.contains("node_modules") && !out.contains("dist/"), "{out}");
 }
 
@@ -69,7 +69,7 @@ fn markdown_is_the_pull_request_report() {
     let h = workspace();
     let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
     assert!(md.starts_with("### 🔴 2 API changes · 2 breaking (major)\n"), "{md}");
-    assert!(md.contains("| Unit | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
+    assert!(md.contains("| Component | Change | Verdict | Bump |") && md.contains("`PaymentError` "), "{md}");
     assert!(md.contains("🔴 **Breaks `../app`** · 3 uses\n\n- `PaymentError` was removed · 2 uses: `src/pay.ts:1`, `src/pay.ts:3`\n"), "{md}");
     assert!(md.contains("- `retryPayment`: passes 1 argument"), "{md}");
     assert_eq!(md.matches("**Breaks `../app`**").count(), 1, "the repository once: {md}");
@@ -97,6 +97,69 @@ fn a_repo_that_does_not_import_the_changes_is_said_so() {
     std::fs::write(other.join("src/a.ts"), "export const a = 1;\n").unwrap();
     let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../other"));
     assert!(out.contains("doesn't import what changed"), "{out}");
+}
+
+/// A change with no API change (an implementation edited) to a package the repository imports: the repository uses
+/// the changed package safely - never "doesn't import what changed", the files importing it counted (the verdict and
+/// the counts agree, in the terminal, the JSON and the pull request's markdown).
+#[test]
+fn a_repo_importing_a_change_without_an_api_change_uses_it_safely() {
+    let h = workspace();
+    h.write("packages/checkout-flow/index.ts", "export interface PaymentError { code: string }\nexport function retryPayment(orderId: string): Promise<boolean> { return Promise.resolve(orderId !== ''); }\nexport function other(): number { return 2; }\n");
+    let out = common::strip_ansi(&h.bit("impact --base HEAD --offline --repo ../app"));
+    assert!(!out.contains("doesn't import what changed"), "{out}");
+    assert!(out.contains("safe") && out.contains("3 files use the package safely"), "{out}");
+    let v = h.json("impact --base HEAD --offline --repo ../app");
+    assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(3), Some(3)), "{v}");
+    let md = h.bit("impact --base HEAD --offline --repo ../app --markdown");
+    assert!(md.contains("is safe: 3 files use the package, none of what changed") && !md.contains("doesn't import"), "{md}");
+}
+
+/// A repository importing only a subpath of the changed package (`@acme/checkout-flow/sub`), judged by syntax alone:
+/// it imports the package - counted, safe - not "doesn't import what changed".
+#[test]
+fn a_subpath_import_of_a_changed_package_is_an_import() {
+    let h = workspace();
+    h.write("packages/checkout-flow/index.ts", "export interface PaymentError { code: string }\nexport function retryPayment(orderId: string): Promise<boolean> { return Promise.resolve(orderId !== ''); }\nexport function other(): number { return 2; }\n");
+    let sub = h.root.join("sub");
+    std::fs::create_dir_all(sub.join("src")).unwrap();
+    std::fs::write(sub.join("src/a.ts"), "import { helper } from '@acme/checkout-flow/sub';\nexport const a = helper;\n").unwrap();
+    let r = h.run_with("impact --base HEAD --offline --repo ../sub --json", &[("BITX_IMPACT_TYPESCRIPT", "off")]);
+    assert!(r.ok, "{}", r.out);
+    let v: serde_json::Value = serde_json::from_str(&r.out[r.out.find('{').unwrap()..]).unwrap();
+    assert_eq!((v["consumers"][0]["filesUsing"].as_u64(), v["consumers"][0]["filesSafe"].as_u64()), (Some(1), Some(1)), "{v}");
+    let r = h.run_with("impact --base HEAD --offline --repo ../sub", &[("BITX_IMPACT_TYPESCRIPT", "off")]);
+    let out = common::strip_ansi(&r.out);
+    assert!(!out.contains("doesn't import what changed") && out.contains("1 file uses the package safely"), "{out}");
+}
+
+/// Three changed packages, `web` → `menu` → `dough`: within the changes, dough is used by menu and only reached by
+/// web, through menu - web doesn't import dough, so it isn't listed as using it.
+#[test]
+fn within_the_changes_a_component_reached_through_another_is_not_said_to_use_it() {
+    let h = Helper::new();
+    h.remove(".bitmap");
+    h.write("package.json", &json!({ "name": "root", "private": true, "workspaces": ["packages/*"] }).to_string());
+    let pkg = |name: &str, deps: &[&str], src: &str| {
+        let deps: serde_json::Map<String, serde_json::Value> = deps.iter().map(|d| (format!("@acme/{d}"), json!("workspace:*"))).collect();
+        h.write(&format!("packages/{name}/package.json"), &json!({ "name": format!("@acme/{name}"), "version": "1.0.0", "main": "index.ts", "dependencies": deps }).to_string());
+        h.write(&format!("packages/{name}/index.ts"), src);
+    };
+    pkg("dough", &[], "export const flour = 1;\n");
+    pkg("menu", &["dough"], "import { flour } from '@acme/dough';\nexport const menu = flour;\n");
+    pkg("web", &["menu"], "import { menu } from '@acme/menu';\nexport const page = menu;\n");
+    git(&h, &["init", "-q"]);
+    git(&h, &["add", "-A"]);
+    git(&h, &["commit", "-qm", "init"]);
+    for (name, src) in [("dough", "export const flour = 2;\n"), ("menu", "import { flour } from '@acme/dough';\nexport const menu = flour + 1;\n"), ("web", "import { menu } from '@acme/menu';\nexport const page = menu + 1;\n")] {
+        h.write(&format!("packages/{name}/index.ts"), src);
+    }
+    let out = common::strip_ansi(&h.bit("impact --base HEAD --offline"));
+    let line = out.lines().find(|l| l.trim_start().starts_with("general/dough") && l.contains("used by")).unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("used by general/menu ·") && line.contains("reached by general/web through general/menu"), "{out}");
+    let v = h.json("impact --base HEAD --offline");
+    let through: Vec<(String, String, String)> = v["withinThrough"].as_object().into_iter().flatten().flat_map(|(seed, m)| m.as_object().unwrap().iter().map(move |(u, via)| (seed.clone(), u.clone(), via.as_str().unwrap().to_string()))).collect();
+    assert!(through.len() == 1 && through[0].0.ends_with("dough") && through[0].1.ends_with("web") && through[0].2.ends_with("menu"), "{v}");
 }
 
 #[test]

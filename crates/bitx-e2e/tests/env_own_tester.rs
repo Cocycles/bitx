@@ -60,3 +60,50 @@ fn an_env_s_own_tester_runs_through_the_env() {
     let r = h.run("test");
     assert!(!r.ok, "{}", r.out);
 }
+
+/// An env's own tester reporting failed tests (legacy's Tests: a test's `failureErrOrStr` with its stack): in CI each one
+/// is annotated at its spec file's line, and the run's failure names it - what the pull request's comment and check say.
+const FAILING_ENV: &str = r#"class FailingTester {
+  async test(context) {
+    const components = context.patterns.toArray().map(([component, entry]) => ({
+      componentId: component.id,
+      results: {
+        testFiles: entry.paths.map((p) => ({
+          file: p.relative,
+          pass: 1,
+          failed: 1,
+          pending: 0,
+          tests: [
+            { ancestor: [], name: 'passes', status: 'passed', duration: 1 },
+            { ancestor: [], name: 'adds two', status: 'failed', duration: 2, failureErrOrStr: { message: 'expected 3 to be 4', stack: `AssertionError: expected 3 to be 4\n    at Context.<anonymous> (${p.path}:3:15)\n    at node_modules/runner/index.js:1:1` } },
+          ],
+        })),
+      },
+    }));
+    return { components };
+  }
+}
+class FailingEnv {
+  constructor() { this.name = 'failing-env'; }
+  tester() {
+    return () => new FailingTester();
+  }
+}
+module.exports.default = new FailingEnv();
+"#;
+
+#[test]
+fn an_env_s_own_tester_s_failed_test_is_named_at_its_line() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let h = workspace();
+    h.write("framework-env/framework-env.bit-env.js", FAILING_ENV);
+    let summary = h.root.join("step-summary.md");
+    let r = h.run_with("test", &[("GITHUB_ACTIONS", "true"), ("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())]);
+    assert!(!r.ok, "{}", r.out);
+    assert!(r.out.contains("::error file=comp1/comp1.spec.js,line=3,col=15,title=Test failed · adds two · my-scope/comp1::AssertionError: expected 3 to be 4"), "{}", r.out);
+    assert!(r.out.contains("1 component · 1 failed test"), "{}", r.out);
+    let md = std::fs::read_to_string(&summary).unwrap();
+    assert!(md.contains("❌ failed: 1 failed test") && md.contains("`comp1/comp1.spec.js:3` Test failed · adds two"), "{md}");
+}

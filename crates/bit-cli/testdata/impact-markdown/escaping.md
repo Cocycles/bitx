@@ -2,7 +2,7 @@
 
 #### API changes · since `main`
 
-| Unit | Change | Verdict | Bump |
+| Component | Change | Verdict | Bump |
 |---|---|---|---|
 | [`acme.shop/types`](https://bit.cloud/acme/shop/types) | `Box<T>` type parameter `U` added without a default to Box&lt;T&gt; | 🔴 breaking | **major** |
 |  | ``tick`s`` a \| b \* c \[x\] | 🟢 feature |  |

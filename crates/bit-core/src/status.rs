@@ -59,6 +59,9 @@ pub struct ComponentStatus {
     pub unavailable_on_main: bool,
     pub locally_removed: bool,
     pub remotely_removed: bool,
+    /// deleted on the remote (its version records the deletion) and recovered here (`bitx recover`): its next version
+    /// releases it again
+    pub recovered: bool,
     pub during_merge: bool,
     /// bitmap mainFile isn't among the component's files
     pub main_file_missing: bool,
@@ -320,8 +323,8 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
     // back after the release): the released versions are the current ones - else every later change would read the
     // released ones as changes and snap them again
     let released = if ws.is_manifest_mode() {
-        let (settled, dropped) = crate::snap::settle_in(bitmap, r);
-        !settled.is_empty() || !dropped.is_empty()
+        let (settled, dropped, cleared) = crate::snap::settle_in(&ws.root, bitmap, r);
+        !settled.is_empty() || !dropped.is_empty() || cleared
     } else {
         false
     };
@@ -333,7 +336,9 @@ pub fn sync_bitmap_with_scope(ws: &Workspace, bitmap: &mut crate::workspace::Bit
     }
     {
         let mut synced = released;
-        for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()) {
+        // (manifest mode: a new package with a soft tag is the settle's - adopted only when the version is its own)
+        let manifest = ws.is_manifest_mode();
+        for e in bitmap.entries.iter_mut().filter(|e| e.is_new() || e.scope().is_empty()).filter(|e| !(manifest && e.is_new() && e.next_version().is_some())) {
             let id = e.id();
             let model = match ModelComponent::load(r, &id) {
                 Ok(Some(m)) => m,
@@ -1080,6 +1085,21 @@ fn component_status(
     let pending = |mut st: ComponentStatus| -> Result<ComponentStatus> {
         st.import_pending = true;
         st.pending_import_deps = fs_deps_without_version(ctx, ignore, entry, root_dirs);
+        // the install's status (lock first): its dependencies as its files and manifest declare them, as a new
+        // component's - an install that couldn't fetch its version would otherwise plan without it, and drop its
+        // packages and its env's from bit.lock
+        if ctx.lock_first {
+            let prefix = format!("{}/", entry.root_dir());
+            let nested: Vec<String> = root_dirs.iter().filter(|d| d.starts_with(&prefix) && d.len() > prefix.len()).cloned().collect();
+            let files = component_files(ignore, entry.root_dir(), &nested)?;
+            if !files.is_empty() {
+                let hashes: std::collections::BTreeMap<String, String> = files.iter().map(|f| (f.relative_path.clone(), String::new())).collect();
+                let empty = Version { hash: String::new(), value: serde_json::json!({ "extensions": [], "files": [] }) };
+                if let Ok((_, issues)) = from_filesystem(ctx, entry, &files, &hashes, &empty) {
+                    st.issues = issues;
+                }
+            }
+        }
         Ok(st)
     };
     let (Some(repo), Some(refs)) = (repo, refs) else {
@@ -1157,12 +1177,14 @@ fn component_status(
         st.warnings.push("PinnedDependencies");
     }
     // remotely soft-removed: the stored version carries `teambit.component/remove` config removed:true
-    st.remotely_removed = !st.during_merge
+    let stored_removed = !st.during_merge
         && version.value["extensions"].as_array().into_iter().flatten().any(|e| {
             crate::models::ext_id(e).as_deref() == Some("teambit.component/remove") && e["config"]["removed"].as_bool() == Some(true)
-        })
-        // (recovered here: `removed: false`, or the aspect unset with "-")
-        && entry.config().and_then(|c| c.get("teambit.component/remove")).map_or(true, |v| v.as_str() != Some("-") && v["removed"] != false);
+        });
+    // (recovered here: `removed: false`, or the aspect unset with "-")
+    let recovered_here = entry.config().and_then(|c| c.get("teambit.component/remove")).is_some_and(|v| v.as_str() == Some("-") || v["removed"] == false);
+    st.remotely_removed = stored_removed && !recovered_here;
+    st.recovered = stored_removed && recovered_here;
     // snapped on main (tag pending): main head is a snap
     if on_main && !st.during_merge && !st.local_only {
         if let Some(head) = model.head() {

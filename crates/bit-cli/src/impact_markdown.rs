@@ -57,11 +57,17 @@ pub struct Options<'a> {
     /// what a tag (or the merge) bumping by the API gives each unit (`bit_core::snap::api_tag_preview`): the Bump
     /// column says that - the release type applied and the versions - rather than the verdict's bump alone
     pub next: Option<&'a std::collections::BTreeMap<String, bit_core::snap::TagPreview>>,
+    /// "N components changed …, with no public API change" when nothing's API changed: off where what changed isn't
+    /// released (a pull request whose merge tags nothing says that instead)
+    pub changed_line: bool,
+    /// the seeds merging records as deletions: not counted as changed "with no public API change" (their whole API
+    /// is removed; the caller says so)
+    pub deleted: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Options { component_url: None, top: 5, rows: 10, heading: "####", dependents: true, next: None }
+        Options { component_url: None, top: 5, rows: 10, heading: "####", dependents: true, next: None, changed_line: true, deleted: None }
     }
 }
 
@@ -353,13 +359,14 @@ fn api_section(r: &Impact, o: &Options) -> String {
     let mut md = String::new();
     if r.api_changes.is_empty() {
         // (not when the API couldn't be checked: that's said instead)
-        if !r.seeds.is_empty() && api_error(r).is_none() {
+        let changed = r.seeds.iter().filter(|id| o.deleted.is_none_or(|d| !d.contains(*id))).count();
+        if changed > 0 && api_error(r).is_none() && o.changed_line {
             let since = r.base.as_deref().map(|b| format!(" since {}", code(b))).unwrap_or_default();
-            md.push_str(&format!("{} changed{since}, with no public API change.\n\n", plural(r.seeds.len(), "unit")));
+            md.push_str(&format!("{} changed{since}, with no public API change.\n\n", plural(changed, "component")));
         }
     } else {
         md.push_str(&format!("{} API changes{since}\n\n", o.heading));
-        let head = "| Unit | Change | Verdict | Bump |\n|---|---|---|---|\n";
+        let head = "| Component | Change | Verdict | Bump |\n|---|---|---|---|\n";
         let mut rows: Vec<String> = Vec::new();
         for (id, changes) in ordered(r) {
             let owned: Vec<ApiChange> = changes.iter().map(|c| (*c).clone()).collect();
@@ -440,10 +447,12 @@ fn consumer(c: &ConsumerReport, o: &Options) -> String {
         return format!("⚠️ **{name}** couldn't be read: {}\n\n", text(e));
     }
     if c.uses.is_empty() {
-        return if c.files_using == 0 {
+        return if c.imports_nothing() {
             format!("✅ **{name}** doesn't import what changed\n\n")
         } else {
-            format!("✅ **{name}** is safe: {} the packages, none of what changed\n\n", if c.files_safe == 1 { "1 file uses".to_string() } else { format!("{} files use", c.files_safe) })
+            // (TypeScript's files when syntax saw no import: a package reached under another name)
+            let n = if c.files_safe > 0 { c.files_safe } else { c.typescript.as_ref().map_or(0, |t| t.checked) };
+            format!("✅ **{name}** is safe: {} {}, none of what changed\n\n", if n == 1 { "1 file uses".to_string() } else { format!("{n} files use") }, c.the_packages())
         };
     }
     // the repository once, with its worst verdict and every use; then one line per reason, what breaks first
@@ -509,7 +518,7 @@ fn dependents(r: &Impact, o: &Options) -> Option<String> {
         }
         md.push_str(&format!("**{source}** · nothing outside these changes uses them\n\n"));
     } else {
-        md.push_str(&format!("**{source}** · {} {} these changes\n\n", plural(r.total, "unit"), if r.total == 1 { "uses" } else { "use" }));
+        md.push_str(&format!("**{source}** · {} {} these changes\n\n", plural(r.total, "component"), if r.total == 1 { "uses" } else { "use" }));
         let mut groups: Vec<(String, &[String])> = Vec::new();
         if !r.components.is_empty() {
             groups.push((format!("{} (your scope)", code(&r.lane_scope)), &r.components));
@@ -704,6 +713,16 @@ mod tests {
     }
 
     #[test]
+    fn one_changed_package_is_said_in_the_singular() {
+        let mut r = base(vec![("acme.shop/price", vec![ch("total", "added", FEATURE, None, None, None)])]);
+        let safe = |packages: usize| ConsumerReport { target: "../drone".into(), kind: "repo".into(), files_using: 3, files_safe: 3, packages, ..Default::default() };
+        r.consumers = vec![safe(1)];
+        assert!(render(&r).contains("is safe: 3 files use the package, none of what changed"), "{}", render(&r));
+        r.consumers = vec![safe(2)];
+        assert!(render(&r).contains("is safe: 3 files use the packages, none of what changed"), "{}", render(&r));
+    }
+
+    #[test]
     fn with_many_uses_folding() {
         let mut r = base(vec![("acme.shop/price", vec![ch("legacyTotal", "removed", BREAKING, None, None, Some("export removed"))])]);
         let uses: Vec<Use> = (1..=9).map(|i| use_(&format!("src/f{i}.ts"), i * 10, "legacyTotal", if i % 3 == 0 { "review" } else { "breaks" }, "`legacyTotal` was removed")).collect();
@@ -722,7 +741,7 @@ mod tests {
         // a long table folds too
         let many: Vec<ApiChange> = (0..14).map(|i| ch(&format!("f{i:02}"), "added", FEATURE, None, None, None)).collect();
         let md = render(&base(vec![("acme.shop/cart", many)]));
-        assert!(md.contains("<details><summary>4 more changes</summary>\n\n| Unit | Change | Verdict | Bump |"), "{md}");
+        assert!(md.contains("<details><summary>4 more changes</summary>\n\n| Component | Change | Verdict | Bump |"), "{md}");
     }
 
     #[test]

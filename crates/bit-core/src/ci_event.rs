@@ -312,7 +312,11 @@ mod tests {
     use std::collections::HashMap;
 
     fn detect_with(name: &str, payload: Value) -> Detected {
-        let file = std::env::temp_dir().join(format!("bitx-ci-event-{}-{}.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        // (a file of its own per call: tests run in parallel, and the clock's resolution - microseconds on macOS -
+        // gave two calls the same name, one removing the file while the other read it)
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!("bitx-ci-event-{}-{n}-{}.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::write(&file, payload.to_string()).unwrap();
         let env: HashMap<&str, String> = [("GITHUB_EVENT_NAME", name.to_string()), ("GITHUB_EVENT_PATH", file.to_string_lossy().to_string()), ("GITHUB_REPOSITORY", "acme/shop".into())].into();
         let d = detect(&|k| env.get(k).cloned()).unwrap();

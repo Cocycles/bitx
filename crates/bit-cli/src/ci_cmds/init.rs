@@ -353,9 +353,18 @@ pub fn init(opts: InitOptions) -> Result<()> {
     }
     let changed = existing.as_deref() != Some(composed.text.as_str());
     let edited = composed.blocks.iter().any(|b| b.edited);
+    // a block bitx wrote before, with the same secret: the one-time steps (the secret, the required check) were asked
+    // for then - a reminder of the secret instead of its steps (whether it's set isn't something bitx can read)
+    let set_up = existing.as_deref().is_some_and(|t| t.lines().any(managed::is_start) && t.contains(ctx.token.secret.as_str()));
+    let release_switched = existing.as_deref().is_some_and(|t| asks_release_pr(t) != ctx.release_pr);
     if !changed && edits.iter().all(|(r, _)| r == rel) {
-        println!(" {} {rel} is up to date{}", st.green("✓"), if edited { " (its block was edited by hand: kept)" } else { "" });
-        print_steps(&st, &ws, &ctx, provider);
+        if edited {
+            // (not compared with the template: it's the hand-edited block that's kept, not an up-to-date one)
+            println!(" {} {rel}'s bitx ci block was edited by hand: kept as it is, not compared with the current template (--force replaces it)", st.cyan("ℹ"));
+        } else {
+            println!(" {} {rel} is up to date", st.green("✓"));
+        }
+        print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed: false, release_switched });
         return Ok(());
     }
     if edited && !opts.force && changed {
@@ -425,8 +434,17 @@ pub fn init(opts: InitOptions) -> Result<()> {
             print_diff(&st, rel, old, &composed.text);
         }
     }
-    print_steps(&st, &ws, &ctx, provider);
+    print_steps(&st, &ws, &ctx, provider, Steps { set_up, changed, release_switched });
     Ok(())
+}
+
+/// What `print_steps` says: `set_up`, the file had bitx's block with the same secret (the one-time steps are done);
+/// `changed`, the file was written (it's to commit); `release_switched`, how merges release changed.
+#[derive(Clone, Copy)]
+struct Steps {
+    set_up: bool,
+    changed: bool,
+    release_switched: bool,
 }
 
 /// The file bitx's blocks make of a provider's file (None: a new file, from the template's preamble).
@@ -558,6 +576,8 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
     let mut problems = Vec::new();
     // an older template: it works, but isn't what `ci init` writes now
     let mut outdated = false;
+    // a hand-edited block: what it runs isn't compared with the template
+    let mut edited = false;
     match target {
         None => problems.push(bit_core::cmds!("missing: no CI file has a bitx ci block - run `{BIT} ci init`").to_string()),
         Some((rel, existing, expected)) => {
@@ -572,6 +592,7 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
                         println!(" {} outdated: {rel}'s block is template v{v}, bitx writes v{TEMPLATE_VERSION} - it keeps working; `{BIT} ci init` upgrades it", st.yellow("⚠"));
                     }
                     if blocks.iter().any(|b| b.edited) {
+                        edited = true;
                         println!(" {} {rel}'s block was edited by hand since bitx wrote it: `{BIT} ci init` keeps it (--force replaces it)", st.cyan("ℹ"));
                     } else if v == TEMPLATE_VERSION {
                         match expected {
@@ -592,7 +613,9 @@ fn check(st: &Style, target: Option<(&str, Option<&str>, Result<String>)>, found
     }
     print_findings(st, found);
     if problems.is_empty() {
-        if outdated {
+        if edited {
+            println!(" {} the Bit CI is set up: its hand-edited block isn't compared with the template", st.green("✓"));
+        } else if outdated {
             println!(" {} the Bit CI works (an older template: `{BIT} ci init` upgrades it)", st.green("✓"));
         } else {
             println!(" {} the Bit CI is up to date", st.green("✓"));
@@ -652,8 +675,9 @@ fn print_diff(st: &Style, rel: &str, old: &str, new: &str) {
     }
 }
 
-/// What only a person can do: the bit.cloud token as a secret, the host token's permissions, the required status.
-fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider) {
+/// What only a person can do: the bit.cloud token as a secret, the host token's permissions, the required status. A
+/// block bitx wrote before (`set_up`) had them done: only the commit, when the file changed.
+fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider, how: Steps) {
     let scope = ws.default_scope().ok().flatten().unwrap_or_else(|| "<your scope>".into());
     let db = &ctx.default_branch;
     let rel = provider.rel();
@@ -700,7 +724,6 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider) {
             format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"),
         ],
     };
-    let mut steps = steps;
     // how merges release: on merge unless asked otherwise (the release pull request is opt-in)
     let release = if ctx.release_pr {
         let noun = if provider == Provider::GitLab { "merge request" } else { "pull request" };
@@ -711,6 +734,27 @@ fn print_steps(st: &Style, ws: &Workspace, ctx: &Context, provider: Provider) {
     } else {
         String::new()
     };
+    // set up before: the commit when the file changed, and how merges release when that changed
+    if how.set_up {
+        let mut left: Vec<String> = Vec::new();
+        if how.release_switched && !release.is_empty() {
+            left.push(release);
+        }
+        if how.changed {
+            left.push(format!("Commit and push it: git add {rel} && git commit -m 'ci: Bit' && git push"));
+        }
+        if !left.is_empty() {
+            section(st, "Next steps");
+            for (i, s) in left.iter().enumerate() {
+                println!("   {}. {s}", i + 1);
+            }
+        }
+        // (not checked: bitx can't read the repository's secrets without a host tool of its own - a reminder, not a
+        // claim it's set)
+        println!("   {}", st.dim(&format!("(the block bitx wrote before already uses the secret {secret}: make sure it's set in the repository; the other one-time settings are unchanged)")));
+        return;
+    }
+    let mut steps = steps;
     if !release.is_empty() {
         let at = steps.len().saturating_sub(1);
         steps.insert(at, release);
@@ -771,7 +815,7 @@ mod tests {
         let blocks = managed::blocks(&old).unwrap();
         assert!(blocks[0].version == 0 && !blocks[0].edited, "{old}");
         let up = compose(Provider::GitLab, Some(&old), &ctx, false).unwrap();
-        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v6) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
+        assert!(up.text.starts_with("test:\n  script: [make]\n# >>> bitx ci (managed, template v7) sha1:") && up.text.contains("bitx ci run --wait"), "{}", up.text);
         let edited = old.replace("[bitx ci run]", "[bitx ci run --verbose]");
         assert!(compose(Provider::GitLab, Some(&edited), &ctx, false).unwrap().blocks[0].edited);
     }

@@ -976,9 +976,11 @@ async function devPatterns(job) {
   // an aspect-based env stands on Bit's core envs, whose package.json props aren't here: unknown (null)
   const plugin = !(job.aspectEnvDir || job.coreReactDir);
   const packageJson = plugin ? packageJsonProps(env, job.envId) : null;
+  // whether the env has package.json props at all (`{}` above either way): legacy's RemoveTypesTask tells them apart
+  const packageJsonDefined = plugin ? typeof env.package === 'function' || typeof env.getPackageJsonProps === 'function' : null;
   // a *.bit-env's descriptor as legacy's EnvPlugin gives it (transformToLegacyEnv: `type` the env's type, else its name)
   const descriptor = plugin ? JSON.parse(JSON.stringify({ type: env.type || env.name, name: env.name, icon: env.icon, description: env.description })) : null;
-  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson, descriptor, previewConfig: plugin ? previewConfig(env, job.envId) : null };
+  return { tests: ask('getTestsDevPatterns'), compositions: ask('getCompositionsDevPatterns'), docs: ask('getDocsDevPatterns'), env: ask('getDevPatterns'), packageJson, packageJsonDefined, descriptor, previewConfig: plugin ? previewConfig(env, job.envId) : null };
 }
 
 /** the env's preview config as legacy's preview aspect reads it (PreviewService.transform: `env.preview()(context)`'s

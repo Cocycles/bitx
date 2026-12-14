@@ -81,6 +81,25 @@ fn a_tagged_package_is_clean_after_its_tag_and_the_next_tag_tags_nothing() {
     assert_eq!(modified(&h), Vec::<String>::new(), "after the second tag");
 }
 
+/// a package whose dependency moved on (only its dependency's version differs from its last tag): the default status
+/// shows it changed, as legacy's status and `--classic` do - the next tag releases it
+#[test]
+fn a_dependency_only_change_shows_in_the_default_status() {
+    let h = kitchen();
+    h.bit("tag -m first");
+    h.write("packages/dough/index.js", "export const knead = (n) => n * 3;\n");
+    let out = h.bit(&format!("tag {R}/dough --skip-auto-tag -m dough"));
+    assert!(out.contains("dough") && !out.contains("oven"), "{out}");
+    let st = h.json("status");
+    assert_eq!(st["dependencyUpdateComponents"], json!([format!("{R}/oven")]), "{st}");
+    let oven = st["units"].as_array().and_then(|a| a.iter().find(|u| u["id"] == format!("{R}/oven")).cloned()).unwrap_or_else(|| panic!("{st}"));
+    assert_eq!(oven["dependenciesChanged"], true, "{oven}");
+    let out = common::strip_ansi(&h.bit("status"));
+    let line = out.lines().find(|l| l.trim_start().starts_with(&format!("{R}/oven "))).unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("◌ dependencies") && line.contains("dough"), "{out}");
+    assert!(out.contains("1 unit changed"), "{out}");
+}
+
 #[test]
 fn a_package_deleted_after_its_export_is_soft_removed_and_export_marks_it_deleted() {
     let h = kitchen();
@@ -318,6 +337,21 @@ fn files_removed_without_git_are_not_a_deletion() {
     // once git removes them too, it is
     h.git(&["rm", "-rq", "--cached", "packages/sauce"]);
     assert_eq!(soft_removed(&h), vec![format!("{R}/sauce")]);
+}
+
+/// `bitx delete` removes the files and records the deletion, leaving git's index alone: deleted before any staging,
+/// not "kept, not removed"
+#[test]
+fn a_package_bitx_delete_removed_is_deleted_before_git_stages_it() {
+    let h = released();
+    h.bit(&format!("delete {R}/sauce -s"));
+    assert!(!h.path("packages/sauce").exists());
+    assert_eq!(soft_removed(&h), vec![format!("{R}/sauce")]);
+    let status = common::strip_ansi(&h.bit("status"));
+    assert!(status.contains("✖ deleted") && !status.contains("not on disk") && !status.contains("kept, not removed"), "{status}");
+    // and the next tag records it
+    let out = h.bit("tag -m removal");
+    assert!(out.contains("sauce") && !out.contains("dough"), "{out}");
 }
 
 /// deleted on a lane, then restored: the next snap recovers it (legacy `bit recover`)

@@ -205,6 +205,17 @@ pub(crate) fn run_json(args: &[&str]) -> Result<Value> {
     serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
 }
 
+/// [`run_json`] in read-only mode (`BITX_READ_ONLY=1`, crate::read_only): the command writes nothing in the workspace
+/// or its scope.
+fn run_json_read_only(args: &[&str]) -> Result<Value> {
+    let exe = std::env::current_exe()?;
+    let out = std::process::Command::new(exe).args(args).env("BITX_READ_ONLY", "1").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).output()?;
+    if !out.status.success() {
+        bail!("{BIT} {} failed", args.join(" "));
+    }
+    serde_json::from_slice(&out.stdout).with_context(|| format!("{BIT} {} didn't print JSON", args.join(" ")))
+}
+
 /// legacy's adjustCheckoutResultsToIde, from the .bitmap before and after: the components whose version changed
 /// succeeded, the others were skipped.
 fn checkout_results(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Value {
@@ -230,7 +241,8 @@ fn changed_ids(before: &BTreeMap<String, String>, after: &BTreeMap<String, Strin
 fn cli(cmd: &str, args: &[Value], options: &Map<String, Value>) -> Result<Value> {
     match cmd {
         "version" => Ok(json!({ "bit": bit_core::install::bit_runtime_version(), "bitx": env!("CARGO_PKG_VERSION") })),
-        "status" => run_json(&["status", "--json"]),
+        // (read-only: the IDE's status writes nothing - no bit.lock settle, no .bitmap sync)
+        "status" => run_json_read_only(&["status", "--json"]),
         "mini-status" => mini_status(arg_str(args, 0).as_deref()),
         "show" => run_json(&["show", &req_str(args, 0, "a component id")?, "--json"]),
         "log" => {

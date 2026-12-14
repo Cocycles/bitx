@@ -90,11 +90,12 @@ pub(super) fn merged(st: &Style, opts: &super::RunOptions, sum: &mut Summary, gu
     let w = ws()?;
     let continued = bit_core::impact::import_untagged_releases(&w, &Remote::new());
     if !continued.is_empty() {
-        note(st, &format!("{} package(s) continue the versions released to their scope", continued.len()));
+        note(st, &super::continued_note(&continued));
     }
     // (a dry run writes nothing, bit.lock included)
     let settled = if opts.dry_run { Vec::new() } else { bit_core::snap::settle_soft_tags(&w, Some(&Remote::new()))? };
     if !settled.is_empty() {
+        super::record_settled(&settled);
         note(st, &format!("{} soft tag(s) already released: {}", settled.len(), settled.iter().map(|(id, v)| format!("{id}@{v}")).collect::<Vec<_>>().join(", ")));
     }
 
@@ -189,7 +190,9 @@ fn refresh(st: &Style, opts: &super::RunOptions, sum: &mut Summary, release_bran
     let status = bit_core::status::status(&w)?;
     // (a deletion is a patch, as a merge on release tags it: its version only records the removal)
     let deleted: std::collections::HashSet<String> = status.components.iter().filter(|c| c.pending_delete).map(|c| c.id.to_string()).collect();
-    let releases: std::collections::HashMap<String, String> = sum.api.iter().filter(|(id, _)| !deleted.contains(*id)).map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
+    let mut releases: std::collections::HashMap<String, String> = sum.api.iter().filter(|(id, _)| !deleted.contains(*id)).map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
+    // (a recovery re-adds its API: at least a minor - a feature, as the pull request's report and `bitx impact` say)
+    bit_core::snap::floor_recoveries(&w, &mut releases);
     // (a deletion alone is a release too: its next version records the removal)
     let pending: Vec<String> = status.components.iter().filter(|c| c.is_new || c.is_modified() || c.snapped_head.is_some() || c.pending_delete).map(|c| c.id.to_string()).collect();
     if pending.is_empty() {
@@ -304,6 +307,11 @@ fn commit_versions(st: &Style, w: &Workspace, releases: &std::collections::HashM
     Ok((planned, sha))
 }
 
+/// The change column's text: why the version (a first release is that, not a bump).
+fn change_cell(p: &Planned) -> String {
+    if p.from.is_empty() && !p.removed && p.why == "patch" { "first release".into() } else { p.why.clone() }
+}
+
 fn title(planned: &[Planned]) -> String {
     match planned.len() {
         0 => "release".into(),
@@ -319,7 +327,7 @@ fn describe(planned: &[Planned], sum: &Summary, default: &str) -> (String, Strin
         let from = if p.from.is_empty() { "new".to_string() } else { format!("`{}`", p.from) };
         // (a deletion's API change is its whole API gone: said as the deletion)
         let api = sum.api.get(&p.id).filter(|_| !p.removed).map(|(_, line)| format!(" · {line}")).unwrap_or_default();
-        md.push_str(&format!("| `{}` | {from} → **`{}`** | {}{api} |\n", p.id, p.to, p.why));
+        md.push_str(&format!("| `{}` | {from} → **`{}`** | {}{api} |\n", p.id, p.to, change_cell(p)));
     }
     if planned.iter().any(|p| p.removed) {
         md.push_str("\nA deleted component's version records its deletion: its scope marks it deleted.\n");
@@ -340,4 +348,18 @@ fn close_open(st: &Style, opts: &super::RunOptions, release_branch: &str, defaul
         println!(" {} {} closed: nothing left to release", st.green("✓"), host.pull_label(n));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_first_release_says_so_in_the_change_column() {
+        let p = |from: &str, why: &str, removed: bool| Planned { id: "acme.kitchen/salad".into(), from: from.into(), to: "0.0.1".into(), why: why.into(), removed };
+        assert_eq!(change_cell(&p("", "patch", false)), "first release");
+        assert_eq!(change_cell(&p("", "minor", false)), "minor");
+        assert_eq!(change_cell(&p("0.0.1", "patch", false)), "patch");
+        assert_eq!(change_cell(&p("0.0.1", "🗑️ deleted", true)), "🗑️ deleted");
+    }
 }

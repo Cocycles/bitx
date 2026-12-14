@@ -67,6 +67,10 @@ pub fn run(opts: RunOptions) -> Result<()> {
     // installs them before its first status (an up-to-date install takes under a second)
     IMPORT_FIRST.store(true, std::sync::atomic::Ordering::Relaxed);
     INSTALL_FIRST.store(!opts.skip_install, std::sync::atomic::Ordering::Relaxed);
+    DRY_RUN.store(opts.dry_run, std::sync::atomic::Ordering::Relaxed);
+    // a dry run writes nothing in the workspace or its scope - status's sync of bit.lock included (read-only mode,
+    // for the whole run)
+    let _read_only = opts.dry_run.then(bit_core::read_only::enable);
     let mut sum = Summary::new("run");
     sum.fail_on = opts.fail_on;
     sum.impact_repos = opts.impact_repos.clone();
@@ -452,6 +456,10 @@ fn merge_default_branch(st: &Style, opts: &RunOptions, sum: &mut Summary, guard:
         no_bitmap_commit: false,
         json: false,
         change_request: opts.change_request,
+        // (`ci run` checks the release's Ripple CI build in its report, after the merge)
+        wait: false,
+        wait_timeout: opts.wait_timeout,
+        wait_interval: opts.wait_interval,
     };
     run_merge(st, &merge_opts, sum, guard)
 }
@@ -538,7 +546,7 @@ fn delete_lane(st: &Style, opts: &RunOptions, branch: &str, sum: &mut Summary) -
 fn remove_remote_lane(st: &Style, lane: &LaneId) -> Result<()> {
     section(st, "🧹 Lane Cleanup");
     if !remote_has_lane(lane)? {
-        println!(" {} lane '{lane}' isn't on the remote: nothing to archive", st.dim("·"));
+        println!(" {} {}", st.dim("·"), super::no_remote_lane(lane));
         return Ok(());
     }
     if !archive_lane(st, lane)? && remote_has_lane(lane)? {

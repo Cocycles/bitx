@@ -1,6 +1,6 @@
 ### ✅ No public API changes
 
-1 unit changed since `main`, with no public API change.
+1 component changed since `main`, with no public API change.
 
 #### Affected
 

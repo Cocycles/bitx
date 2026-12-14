@@ -470,9 +470,16 @@ pub fn delete(patterns: &[String], update_main: bool, lane: bool, range: Option<
     Ok(())
 }
 
-pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
+pub fn recover(pattern: &str, skip_install: bool, path: Option<String>) -> Result<()> {
     let st = Style::detect();
-    let r = bit_core::remove::recover(&workspace()?, pattern)?;
+    // `--path`: one component, into a directory of the workspace that's free - checked before anything is written
+    if let Some(p) = &path {
+        if pattern.contains(['*', '?', '{', '[']) {
+            anyhow::bail!("--path takes one component: \"{pattern}\" is a pattern - recover them one by one");
+        }
+        bit_core::remove::check_recover_path(&workspace()?, p)?;
+    }
+    let r = bit_core::remove::recover_with(&workspace()?, Some(&bit_core::remote::Remote::new()), pattern)?;
     if !r.restored.is_empty() {
         println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&r.restored))), st.dim("files written back from the local scope"));
     }
@@ -483,7 +490,29 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         println!(" {} {}", st.dim("·"), st.dim(&format!("{} wasn't deleted", which(&r.not_deleted))));
     }
     if !r.to_import.is_empty() {
-        crate::remote_cmds::import_with(r.to_import.clone(), None, false, true, false, skip_install, true)?;
+        let ws = workspace()?;
+        let remote = bit_core::remote::Remote::new();
+        let mut written: Vec<(String, String, Vec<String>)> = Vec::new();
+        for id in &r.to_import {
+            // the files of its last version before the deletion (a deletion's Version doesn't keep them all), where
+            // --path says, else in the workspace's default directory (the scope records no directory)
+            let at = match bit_core::remove::last_version_before_deletion(&ws, &remote, id) {
+                Some(v) => format!("{id}@{v}"),
+                None => id.clone(),
+            };
+            // where: --path, else (manifest mode) where bit.lock recorded it before its deletion, else under the
+            // workspace's package globs - the default directory otherwise. Nothing in the workspace is written over:
+            // the directory is free
+            let place = path.clone().or_else(|| bit_core::remove::recover_dir(&ws, id));
+            crate::remote_cmds::import_with(vec![at], place.clone(), false, true, false, true, place.is_none())?;
+            let ws = workspace()?;
+            let dir = ws.bitmap()?.entries.iter().find(|e| e.id() == bit_core::models::ComponentId::parse_scoped(id).0).map(|e| e.root_dir().to_string());
+            if let Some(dir) = dir {
+                // manifest mode: its package.json, made from what its Version records
+                let missing = bit_core::remove::write_package_json_from_scope(&ws, id, &dir)?;
+                written.push((id.clone(), dir, missing));
+            }
+        }
         // back in .bitmap at their deleted head: marked recovered (`removed: false`) so the next snap undoes the deletion
         let ws = workspace()?;
         let mut again = Vec::new();
@@ -495,11 +524,52 @@ pub fn recover(pattern: &str, skip_install: bool) -> Result<()> {
         if !again.is_empty() {
             println!(" {} {} {}", st.green("✓"), st.bold(&format!("recovered {}", which(&again))), st.dim("not deleted on the next snap or tag"));
         }
+        for (id, dir, missing) in &written {
+            println!("   {} {}", st.dim(&format!("{id} restored in")), dir);
+            if !missing.is_empty() {
+                println!("   {} {}", st.yellow("!"), st.dim(&format!("its package.json is made from what its version records - check: {}", missing.join("; "))));
+            }
+        }
+        if !skip_install {
+            println!();
+            recover_install(&st);
+        }
+        // a pnpm-lock.yaml bitx doesn't keep (not pnpm mode) that doesn't list the package: pnpm's frozen installs fail
+        // until it does - said (in pnpm mode the install above updated it)
+        let ws = workspace()?;
+        if let Ok(lock) = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")) {
+            let missing: Vec<&str> = written.iter().map(|(_, d, _)| d.as_str()).filter(|d| !lock.contains(&format!("\n  {d}:"))).collect();
+            if !missing.is_empty() {
+                println!(" {} pnpm-lock.yaml doesn't list {} yet: run {} to add it (bitx updates it only with \"lockfile\": \"pnpm\" in workspace.jsonc)", st.yellow("⚠"), missing.join(", "), if skip_install { bit_core::cmds!("{BIT} install").to_string() } else { "pnpm install".to_string() });
+            }
+        }
+    }
+    // recovered in place (its files there already) with a pnpm-lock.yaml: installed, so the lockfile lists it again
+    // as install keeps it (pnpm mode; otherwise install says the lockfile isn't bitx's)
+    if r.to_import.is_empty() && (!r.undeleted.is_empty() || !r.restored.is_empty()) && !skip_install && workspace()?.root.join("pnpm-lock.yaml").is_file() {
+        println!();
+        recover_install(&st);
+        let ws = workspace()?;
+        let lock = std::fs::read_to_string(ws.root.join("pnpm-lock.yaml")).unwrap_or_default();
+        let bitmap = ws.bitmap()?;
+        let missing: Vec<String> = r.undeleted.iter().chain(r.restored.iter()).filter_map(|id| bitmap.entries.iter().find(|e| e.id() == *id).map(|e| e.root_dir().to_string())).filter(|d| !lock.contains(&format!("\n  {d}:"))).collect();
+        if !missing.is_empty() {
+            println!(" {} pnpm-lock.yaml doesn't list {} yet: run pnpm install to add it (bitx updates it only with \"lockfile\": \"pnpm\" in workspace.jsonc)", st.yellow("⚠"), missing.join(", "));
+        }
     }
     if !r.restored.is_empty() || !r.undeleted.is_empty() {
         println!("\n {} {}", st.dim("next ›"), st.dim(bit_core::cmds!("{BIT} snap (or {BIT} tag), then {BIT} export")));
     }
     Ok(())
+}
+
+/// recover's install of the recovered components' dependencies: a failure doesn't undo the recovery (it's done) -
+/// said, with what to run.
+fn recover_install(st: &Style) {
+    if let Err(e) = crate::remote_cmds::install(false, false, false, false, false, false) {
+        bit_core::ci_format::end_group();
+        println!(" {} recovered; the install failed ({}): run {}", st.yellow("⚠"), format!("{e:#}").lines().next().unwrap_or_default(), bit_core::cmds!("{BIT} install"));
+    }
 }
 
 pub fn rename(source: &str, new_name: &str, opts: bit_core::rename::RenameOptions) -> Result<()> {
@@ -1498,17 +1568,18 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
             "breaks" => st.red(&format!("breaks · {} of what changed, in {}{to_review}", plural(breaks.len(), "use"), plural(files_of("breaks"), "file"))),
             "review" => st.yellow(&format!("review · {} to check, in {}", plural(reviews, "use"), plural(files_of("review"), "file"))),
             "unknown" => st.yellow("unknown"),
-            _ if c.files_using == 0 => st.dim("doesn't import what changed"),
+            _ if c.imports_nothing() => st.dim("doesn't import what changed"),
             _ => st.green("safe"),
         };
-        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} the packages safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" })) } else { String::new() };
+        let safe = if c.files_safe > 0 { st.dim(&format!(" · {} {} {} safely", if c.uses.is_empty() { plural(c.files_safe, "file") } else { format!("{} other file{}", c.files_safe, if c.files_safe == 1 { "" } else { "s" }) }, if c.files_safe == 1 { "uses" } else { "use" }, c.the_packages())) } else { String::new() };
         section(&c.kind, String::new(), c.target.clone());
         println!("   {verdict}{safe}");
         if let Some(e) = &c.error {
             println!("   {} {e}", st.yellow("⚠"));
         }
         match &c.typescript {
-            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes", t.version, plural(t.checked, "file")))),
+            // (through the repo's own files too: more than import the packages - both said, so neither reads as wrong)
+            Some(t) if t.ran => println!("   {}", st.dim(&format!("type-checked by TypeScript {} · {} reaching the changes{}", t.version, plural(t.checked, "file"), if t.checked != c.files_using { format!(" · {} importing them", c.files_using) } else { String::new() }))),
             Some(t) => println!("   {}", st.dim(&format!("syntax only: {}", typescript_why(t.skipped.as_deref().unwrap_or_default())))),
             None => {}
         }
@@ -1632,9 +1703,21 @@ pub fn impact(pattern: Option<&str>, offline: bool, details: bool, json_out: boo
         section("within your changes", within_n.to_string(), "changing together · check them together".into());
         let w = name_w(&mut r.within.keys().take(top).map(|c| in_org(c).len()));
         for (c, users) in r.within.iter().take(top) {
-            let mut names: Vec<String> = users.iter().map(|u| in_org(u)).collect();
-            names.sort();
-            println!("   {} {}", fit(&in_org(c), w), st.dim(&format!("used by {}", names.join(", "))));
+            // those that import it themselves, then those reaching it through another component (not an import of it)
+            let through = r.within_through.get(c);
+            let via = |u: &String| through.and_then(|t| t.get(u));
+            let mut direct: Vec<String> = users.iter().filter(|u| via(u).is_none()).map(|u| in_org(u)).collect();
+            let mut indirect: Vec<String> = users.iter().filter_map(|u| via(u).map(|v| format!("{} through {}", in_org(u), in_org(v)))).collect();
+            direct.sort();
+            indirect.sort();
+            let mut parts = Vec::new();
+            if !direct.is_empty() {
+                parts.push(format!("used by {}", direct.join(", ")));
+            }
+            if !indirect.is_empty() {
+                parts.push(format!("reached by {}", indirect.join(", ")));
+            }
+            println!("   {} {}", fit(&in_org(c), w), st.dim(&parts.join(" · ")));
         }
         if r.within.len() > top {
             println!("   {}", st.dim(&format!("+{} more · {BIT} impact --json", r.within.len() - top)));

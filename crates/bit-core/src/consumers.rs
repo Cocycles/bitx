@@ -57,6 +57,9 @@ pub struct ConsumerReport {
     /// are then syntax's)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typescript: Option<ConsumerTypes>,
+    /// how many changed packages it was checked for (0: not said)
+    #[serde(skip)]
+    pub packages: usize,
 }
 
 /// The TypeScript pass over a consumer's code
@@ -85,6 +88,20 @@ impl ConsumerReport {
         } else {
             None
         }
+    }
+
+    /// The changed packages its files use, in a sentence: `the package` for one, else `the packages`.
+    pub fn the_packages(&self) -> &'static str {
+        if self.packages == 1 {
+            "the package"
+        } else {
+            "the packages"
+        }
+    }
+
+    /// Whether none of the consumer's files imports a changed package: neither syntax nor TypeScript found one
+    pub fn imports_nothing(&self) -> bool {
+        self.files_using == 0 && self.typescript.as_ref().is_none_or(|t| t.checked == 0)
     }
 
     /// breaks, else review, else safe (or unknown when the consumer couldn't be read)
@@ -164,8 +181,14 @@ pub fn targets_for(ws: &crate::workspace::Workspace, api_changes: &BTreeMap<Stri
             Err(_) => {}
         }
     }
+    // every changed component's package, whether or not its API changed: a file importing one uses the changes (it's
+    // counted, and safe when it uses nothing that changed) - not a file that "doesn't import what changed"
+    let package_of = |id: &str| names.get(id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
+    for id in seeds.iter().chain(api_changes.keys()) {
+        out.changes.entry(package_of(id)).or_default();
+    }
     for (id, changes) in api_changes {
-        let pkg = names.get(id).cloned().unwrap_or_else(|| crate::deps::detect::component_package_name(&crate::models::ComponentId::parse_scoped(id).0));
+        let pkg = package_of(id);
         for c in changes.iter().filter(|c| c.verdict == BREAKING || c.verdict == REVIEW || conventional_member(c)) {
             // `./sub:Name`: the subpath's own specifier
             let (spec, name) = match c.name.split_once(':').filter(|(s, _)| s.starts_with("./")) {
@@ -434,6 +457,7 @@ fn check_tree(dir: &Path, label: &str, targets: &Targets, whole: bool) -> Consum
         report.error = Some(format!("{} isn't a directory", dir.display()));
         return report;
     }
+    report.packages = targets.changes.len();
     if targets.is_empty() {
         return report;
     }
@@ -693,8 +717,10 @@ impl Scan<'_> {
     fn line(&self, span: Span) -> usize {
         self.cm.lookup_char_pos(span.lo).line
     }
+    /// a changed package's specifier, or a subpath of one (`@acme/pkg/sub`: the package is imported, whether or not
+    /// the subpath has changes of its own)
     fn wanted(&self, spec: &str) -> bool {
-        self.targets.contains_key(spec)
+        self.targets.contains_key(spec) || self.targets.keys().any(|k| spec.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('/')))
     }
     fn bind(&mut self, local: &Ident, spec: &str, export: Option<String>) {
         self.decl_spans.insert((local.span.lo.0, local.span.hi.0));
@@ -1642,6 +1668,18 @@ mod tests {
         assert_eq!(u, [(2, "retryPayment".into(), "breaks".into())]);
         let u = uses("import { PaymentError } from '@acme/checkout-flow';\nexport const A = () => <PaymentError />;\n", "a.tsx");
         assert_eq!(u.len(), 2, "{u:?}");
+    }
+
+    /// a subpath import of a changed package with no API change: the file imports it (counted), and uses nothing
+    /// that changed
+    #[test]
+    fn a_subpath_import_of_a_changed_package_counts_as_an_import() {
+        let targets: HashMap<String, Vec<ApiChange>> = HashMap::from([("@acme/pkg".to_string(), Vec::new())]);
+        let (imports, uses) = scan(Path::new("a.ts"), "import { x } from '@acme/pkg/sub';\nexport const y = x;\n", &targets).expect("parses");
+        assert_eq!((imports, uses.len()), (1, 0));
+        // (another package sharing the prefix isn't it)
+        let (imports, _) = scan(Path::new("a.ts"), "import { x } from '@acme/pkg-other';\n", &targets).expect("parses");
+        assert_eq!(imports, 0);
     }
 
     #[test]

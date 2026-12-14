@@ -2,7 +2,8 @@
 //! deleted only on git's positive evidence: git runs, the directory had tracked files (at HEAD, or before the commit
 //! that deleted them), git has none of them now (not in the index - a sparse checkout keeps them there, skip-worktree
 //! - nor on disk), it isn't inside a submodule and git doesn't ignore it. A package git saw renamed or moved, or whose
-//! package name another package has now, moved. Anything else is uncertain, and never a deletion.
+//! package name another package has now, moved. A package whose bit.lock entry records its deletion (`bitx delete`)
+//! is deleted. Anything else is uncertain, and never a deletion.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -205,6 +206,12 @@ fn classify_uncached(root: &Path, gone: &[(&String, &Value)], lock: &BTreeMap<St
     // the same id discovered elsewhere: moved (no git needed)
     let mut pending: Vec<(&String, &Value)> = Vec::new();
     for (path, l) in gone {
+        // its entry records the deletion (`bitx delete`, which removes the files but leaves git's index to the
+        // user): deleted, whatever git still has
+        if l["config"]["teambit.component/remove"]["removed"] == true {
+            out.insert(path.to_string(), Gone::Deleted);
+            continue;
+        }
         let id = l["id"].as_str().unwrap_or_default();
         let same_id = id.split_once('/').and_then(|(scope, name)| free.iter().find(|d| d.name == name && d.scope.as_deref().unwrap_or(default_scope) == scope));
         match same_id {

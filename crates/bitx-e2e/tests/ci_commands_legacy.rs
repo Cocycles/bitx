@@ -775,6 +775,27 @@ fn behind_main_reports_skipping_the_merge() {
     assert!(lower(&second.out).contains("pr branch is behind the default branch"), "{}", second.out);
 }
 
+/// bitx: the note names what isn't synced - and a branch behind a main with no newer config (main's code moved, a
+/// release's commit) gets none: a stale branch alone is no news on every run.
+#[test]
+fn behind_main_names_the_config_and_says_nothing_without_any() {
+    let (_h, second) = behind_main();
+    assert!(second.out.contains("main's newer config of remote-scope/comp1 isn't synced onto the lane"), "{}", second.out);
+
+    let (h, branch) = repo(2);
+    git(&h, &["checkout", "-q", "-b", "feature/behind-code-only"]);
+    commit_file(&h, "comp1/comp1.js", "console.log(\"pr commit 1\");", "feat: pr commit 1");
+    h.bit("ci pr --keep-lane --message \"first pr commit\"");
+    git(&h, &["checkout", "-q", &branch]);
+    commit_file(&h, "README.md", "# the repository\n", "docs: readme on main");
+    git(&h, &["push", "-q", "origin", &branch]);
+    git(&h, &["checkout", "-q", "feature/behind-code-only"]);
+    commit_file(&h, "comp2/comp2.js", "console.log(\"pr commit 2\");", "feat: pr commit 2");
+    let r = h.run("ci pr --keep-lane --message \"second pr commit\"");
+    assert!(r.ok, "{}", r.out);
+    assert!(!lower(&r.out).contains("behind the default branch"), "{}", r.out);
+}
+
 /// … when the PR branch is behind › should NOT propagate main's deps-set change to comp1 on the lane.
 #[test]
 fn behind_main_does_not_propagate_deps_set() {

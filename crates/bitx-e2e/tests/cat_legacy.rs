@@ -93,3 +93,22 @@ fn shows_the_latest_version_by_default() {
     let out = versioned().bit("cat bar/foo");
     assert!(out.contains("return 'v2'"), "{out}");
 }
+
+/// `cat-object --scope <dir>` reads that scope only: in a workspace whose local scope is gone it doesn't rebuild it
+/// (it doesn't load the workspace, as legacy's debug commands don't); a command that loads the workspace does.
+#[test]
+fn cat_object_of_another_scope_leaves_the_workspace_alone() {
+    let h = Helper::with_remote("remote-scope");
+    h.write("bar/foo.js", V1);
+    h.bit("add bar -i bar/foo");
+    h.bit("tag");
+    h.bit("export");
+    let head = h.json("cat-component remote-scope/bar/foo")["head"].as_str().unwrap().to_string();
+    std::fs::remove_dir_all(h.ws.join(".bit")).unwrap();
+    let remote = h.root.join("remote-scope");
+    let out = h.bit(&format!("cat-object {head} --scope {}", remote.display()));
+    assert!(out.contains("bar/foo") || out.contains("foo.js"), "{out}");
+    assert!(!h.ws.join(".bit").exists(), "the workspace's local scope was rebuilt by a command reading another scope");
+    h.bit("status");
+    assert!(h.ws.join(".bit").join("scope.json").is_file(), "a command loading the workspace rebuilds its scope");
+}
