@@ -279,8 +279,8 @@ impl BranchScope {
             .entries
             .iter()
             .filter(|e| !e.root_dir().is_empty() && e.root_dir() != ".")
-            // (a deletion or a recovery is the branch's)
-            .filter(|e| e.config().and_then(|c| c.get("teambit.component/remove")).is_none())
+            // (a deletion or a recovery is the branch's when its bit.lock entry changed since the base: compared below -
+            // main's pending recovery merged into the branch isn't)
             .filter(|e| !paths.iter().any(|p| under(p, e.root_dir())))
             .filter(|e| before.contains_key(e.root_dir()) && before.get(e.root_dir()) == now.get(e.root_dir()))
             .map(|e| e.id())
@@ -330,6 +330,9 @@ struct MergePreview {
     /// deleted on the remote and recovered (`bitx recover`): the merge releases them again, bumped from their last
     /// version (the deletion's)
     recovered: std::collections::BTreeSet<String>,
+    /// main's recoveries merged into the branch (not the branch's own, left out of `recovered` and `changed`) - listed
+    /// again when the lane snaps one anyway (its files differ from main's version)
+    mains_recovered: std::collections::BTreeSet<String>,
 }
 
 /// A bump keyword the merge may read, and where it is. The merge reads its merged commit's message (first-parent
@@ -380,7 +383,7 @@ impl MergePreview {
         };
         let remote_deleted = st.components.iter().filter(|c| c.remotely_removed && !c.pending_delete && !c.locally_removed).map(|c| c.id.to_string()).collect();
         let recovered = st.components.iter().filter(|c| c.recovered && !c.pending_delete).map(|c| c.id.to_string()).collect();
-        MergePreview { changed, deleted, keyword, release_pr, remote_deleted, recovered }
+        MergePreview { changed, deleted, keyword, release_pr, remote_deleted, recovered, mains_recovered: Default::default() }
     }
 }
 
@@ -489,15 +492,16 @@ impl Summary {
                             // no API change to report, and a deleted one is reported as its deletion
                             if let Some(p) = &self.merge_preview {
                                 impact.api_changes.retain(|id, _| p.changed.contains(id));
-                                // a component recovered after its deletion on the remote: its files aren't in the
-                                // base, so everything reads as added - the release compares it with its last version
+                                // a component recovered after its deletion on the remote re-adds its API: its files
+                                // aren't in the base, so everything reads as added - a feature, as `bitx impact` says
+                                // and the release bumps it (at least a minor). A breaking change since its last version
+                                // is what's reported instead, as the release bumps that
                                 if !p.recovered.is_empty() {
                                     let since_last = bit_core::api::changed_components(ws, true);
                                     for id in &p.recovered {
-                                        match since_last.iter().find(|(c, _)| c.to_string() == *id) {
-                                            Some((_, c)) => impact.api_changes.insert(id.clone(), c.clone()),
-                                            None => impact.api_changes.remove(id),
-                                        };
+                                        if let Some((_, c)) = since_last.iter().find(|(c, _)| c.to_string() == *id).filter(|(_, c)| bit_core::api::bump(c) == "major") {
+                                            impact.api_changes.insert(id.clone(), c.clone());
+                                        }
                                     }
                                 }
                             }
@@ -1667,6 +1671,13 @@ fn run_pr(st: &Style, opts: &PrOptions, sum: &mut Summary, guard: &mut Option<Ro
                     };
                     preview.changed.retain(|id| !sc.unchanged.iter().any(|u| u.to_string() == *id && at_released(u)));
                 }
+                // a recovery the branch didn't make (main's, pending its release, merged in) isn't the branch's
+                if let Some(sc) = sum.branch_scope.as_ref() {
+                    let mains: Vec<String> = preview.recovered.iter().filter(|id| sc.unchanged.iter().any(|u| u.to_string() == **id)).cloned().collect();
+                    preview.recovered.retain(|id| !mains.contains(id));
+                    preview.changed.retain(|id| !mains.contains(id));
+                    preview.mains_recovered.extend(mains);
+                }
                 sum.merge_preview = Some(preview);
             }
             None => println!(" {} what merging releases couldn't be read: the report's bumps are each component's API change", st.yellow("⚠")),
@@ -1717,6 +1728,16 @@ fn snap_all(st: &Style, message: &str, sum: &mut Summary, guard: &mut Rollback) 
     };
     prog.finish();
     let (r, left_out) = r?;
+    // main's recovery snapped on the lane anyway (its files aren't main's version): the report says what the lane has
+    if let Some(p) = sum.merge_preview.as_mut() {
+        for s in r.snapped.iter().filter(|s| !s.auto) {
+            let id = s.id.to_string();
+            if p.mains_recovered.remove(&id) {
+                p.recovered.insert(id.clone());
+                p.changed.insert(id);
+            }
+        }
+    }
     if !left_out.is_empty() {
         let ids: Vec<String> = left_out.iter().map(|i| i.to_string()).collect();
         let shown = if ids.len() > 10 { format!("{} and {} more", ids[..10].join(", "), ids.len() - 10) } else { ids.join(", ") };
@@ -3048,6 +3069,15 @@ fn run_merge(st: &Style, opts: &MergeOptions, sum: &mut Summary, guard: &mut Opt
             }
             if let Some(why) = pass.api_error.as_deref().or(pass.skipped.as_deref()).filter(|_| !pass.ran) {
                 note(&st, &format!("dependents' API not compared through their dependencies ({}): bumped as patches", crate::component_cmds::typescript_why(why)));
+            }
+        }
+        // (a recovery re-adds its API: at least a minor, as the pull request's report promised - unless a keyword's
+        // release says otherwise)
+        let mut floored = releases.clone();
+        bit_core::snap::floor_recoveries(&w, &mut floored);
+        for (id, r) in floored {
+            if !keyword_bumps.contains_key(&id) {
+                releases.insert(id, r);
             }
         }
         tag_opts.releases = Some(releases);

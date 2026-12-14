@@ -92,6 +92,39 @@ version this file doesn't describe, and the section becomes the GitHub release's
 
 ### Fixed
 
+- Manifest mode: another package in a directory bit.lock tracks a component in is a new package, not the tracked
+  component changed: one put where a deleted package was, or one replacing a package (another name, and its main
+  file isn't the tracked one's). It used to be adopted as the tracked component, read as a breaking change to it,
+  and a tag would release its code under that id, undoing a pending deletion. A deleted component's path never
+  adopts a package of another name, whatever its files. Once the deletion is released the new package is released
+  as itself; while it isn't, bit.lock's entry stays as it was and a tag leaves the new package out, saying why. A tag
+  that can't tell (the version isn't in the local scope) asks for `bitx import` first. A package renamed in place
+  keeps its main file and its id.
+- A recovery is at least a minor in every mode that bumps by API change: `bitx tag`, `ci merge` and the release pull
+  request, as the pull request's report says.
+- `bitx recover` whose install fails afterwards succeeds: the recovery is done, and it says to run `bitx install`.
+- Status in a fresh clone no longer looks up the version of a released deletion's record in bit.lock.
+- On a pull request's lane, a package is recovered only when `bitx recover` marked it so, not when an old bit.lock
+  entry was checked out with its directory.
+- Release-PR mode: main's recovery merged into a branch, when the branch's lane snaps it anyway (its files differ),
+  is listed in the report as what the lane has.
+
+- `bitx recover` of a component that isn't in the workspace puts it back where it was. In manifest mode bit.lock now
+  keeps a record of a released deletion (its path, id and the version that recorded the deletion, marked
+  `deleted`) instead of dropping the entry, and recover writes the package there. With no record, the package goes
+  under the package manager's workspace globs (pnpm-workspace.yaml, package.json `workspaces`) rather than
+  `{scope}/{name}`, which those globs don't list: the package then had no main file, and the pull request failed.
+  `--path` still decides. The package.json it writes has the version bit.lock records (the deleted head) and keeps
+  the env (`bit.env`). In pnpm mode its install updates pnpm-lock.yaml; with a pnpm-lock.yaml bitx doesn't keep, it
+  says to run `pnpm install`.
+- Release-PR mode: a pull request recovering a component snaps the recovery on its lane, so the pull request builds
+  what merging releases. It said "a recovery has nothing to snap on a lane" and created none.
+- Release-PR mode: main's recovery, merged into a branch before its release, is no longer reported as the branch's
+  own recovery, nor snapped on the branch's lane; only a recovery the branch's bit.lock changed since its fork is.
+- A recovery re-adds the component's API: the pull request's report shows it as a feature, as `bitx impact` does,
+  and the release bumps it as one (at least a minor; below 1.0 that's a patch). The report said "No public API
+  changes" while the impact report said "feature · minor".
+
 - A Ripple CI read bit.cloud refuses now says how to fix it, in the pull request's comment, its check run and the
   job's warning: "the token can't read Ripple CI for <owner>: set BIT_CLOUD_TOKEN to a token with Ripple access".
   The reason is no longer double-parenthesised, and the old "the build itself isn't affected" is gone.

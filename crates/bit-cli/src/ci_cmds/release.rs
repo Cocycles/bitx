@@ -190,7 +190,9 @@ fn refresh(st: &Style, opts: &super::RunOptions, sum: &mut Summary, release_bran
     let status = bit_core::status::status(&w)?;
     // (a deletion is a patch, as a merge on release tags it: its version only records the removal)
     let deleted: std::collections::HashSet<String> = status.components.iter().filter(|c| c.pending_delete).map(|c| c.id.to_string()).collect();
-    let releases: std::collections::HashMap<String, String> = sum.api.iter().filter(|(id, _)| !deleted.contains(*id)).map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
+    let mut releases: std::collections::HashMap<String, String> = sum.api.iter().filter(|(id, _)| !deleted.contains(*id)).map(|(id, (bump, _))| (id.clone(), bit_core::snap::api_release(bump).to_string())).collect();
+    // (a recovery re-adds its API: at least a minor - a feature, as the pull request's report and `bitx impact` say)
+    bit_core::snap::floor_recoveries(&w, &mut releases);
     // (a deletion alone is a release too: its next version records the removal)
     let pending: Vec<String> = status.components.iter().filter(|c| c.is_new || c.is_modified() || c.snapped_head.is_some() || c.pending_delete).map(|c| c.id.to_string()).collect();
     if pending.is_empty() {
