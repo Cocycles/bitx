@@ -124,6 +124,9 @@ pub struct NpmRegistry {
 
 /// A package to publish: package.json fields over `{name, version, main: index.js}`, and its files (an `index.js`
 /// exporting nothing unless given).
+/// The default env's (teambit.harmony/node) forced dev packages and the versions its policy sets.
+pub const DEFAULT_ENV_TYPES: [(&str, &str); 2] = [("@types/jest", "26.0.20"), ("@types/node", "22.10.5")];
+
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -209,6 +212,15 @@ impl NpmRegistry {
         });
         let (status, text) = http_as(&self.url, "PUT", &format!("/{}", name.replace('/', "%2f")), &serde_json::to_vec(&body).unwrap(), self.token.as_deref());
         assert!(status == 201, "publishing {name}@{version}: HTTP {status} {text}");
+    }
+
+    /// Stubs of the default env's forced dev packages (teambit.harmony/node's `@types/jest`, `@types/node`), which
+    /// every component with no env configured asks for: a case's registry that every package comes from serves them.
+    /// (each with an index.d.ts, as a type library TypeScript loads from node_modules/@types)
+    pub fn publish_default_env_types(&self, h: &Helper) {
+        for (name, version) in DEFAULT_ENV_TYPES {
+            self.publish(h, &Package::new(name, version).manifest(json!({ "types": "index.d.ts" })).file("index.d.ts", "export {};\n"));
+        }
     }
 
     /// The registry's packument of `name` (None: it doesn't serve the package).

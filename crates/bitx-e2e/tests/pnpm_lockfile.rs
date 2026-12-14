@@ -46,6 +46,9 @@ fn packages() -> Vec<Pkg> {
         Pkg { name: "@pl/peer-user-s", version: "2.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": "^2.0.0" } }) },
         Pkg { name: "@pl/peer-any-s", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
         Pkg { name: "pl-peer-any", version: "1.0.0", extra: json!({ "peerDependencies": { "pl-peer-host": ">=1.0.0" } }) },
+        // the default env's forced dev packages, which every component here (no env configured) asks for
+        Pkg { name: DEFAULT_ENV_TYPES[0].0, version: DEFAULT_ENV_TYPES[0].1, extra: json!({ "types": "index.d.ts" }) },
+        Pkg { name: DEFAULT_ENV_TYPES[1].0, version: DEFAULT_ENV_TYPES[1].1, extra: json!({ "types": "index.d.ts" }) },
     ]
 }
 
@@ -67,6 +70,9 @@ fn mock_registry(h: &Helper) -> (String, HashMap<String, String>) {
         }
         fs::write(src.join("package.json"), serde_json::to_string_pretty(&manifest).unwrap()).unwrap();
         fs::write(src.join("index.js"), format!("module.exports = '{}';\n", p.version)).unwrap();
+        if p.name.starts_with("@types/") {
+            fs::write(src.join("index.d.ts"), "export {};\n").unwrap();
+        }
         let tgz = dir.join(format!("{flat}.tgz"));
         assert!(Command::new("tar").arg("-czf").arg(&tgz).arg("-C").arg(dir.join(&flat)).arg("package").status().unwrap().success());
         let integrity = format!("sha512-{}", digest(&tgz, "-sha512", true));
