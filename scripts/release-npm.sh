@@ -131,6 +131,9 @@ if [ -n "$BINS" ]; then
   done
 else
   REV=$(git rev-parse --short HEAD)
+  # the build's id (`bitx version --build`: <version>+<commit>): build.rs can't read it from the git archive copy,
+  # which isn't a git checkout, so it's passed in (as the commit build.rs would take: 12 hex digits)
+  BUILD_ID=$(git rev-parse --short=12 HEAD)
   SRC=$ROOT/target/release-src/$REV
   if [ ! -f "$SRC/Cargo.toml" ]; then
     rm -rf "$SRC" && mkdir -p "$SRC"
@@ -143,10 +146,15 @@ else
     rustup target add "$triple" >/dev/null 2>&1 || true
     cmd=(cargo build); [ "$tool" = zigbuild ] && cmd=(cargo zigbuild)
     echo "== $p: ${cmd[*]} --target $triple ($REV)"
-    if ! (cd "$SRC" && CARGO_TARGET_DIR="$ROOT/target/npm-build" "${cmd[@]}" --release --locked -p bit-cli --target "$triple"); then
+    if ! (cd "$SRC" && BITX_BUILD_ID="$BUILD_ID" CARGO_TARGET_DIR="$ROOT/target/npm-build" "${cmd[@]}" --release --locked -p bit-cli --target "$triple"); then
       skipped+=("$p (build failed)"); continue
     fi
     src=$ROOT/target/npm-build/$triple/release/bit; [ "$p" = win32-x64 ] && src=$src.exe
+    # a binary without its build id breaks CI's cache of Bit's runtime (keyed on it): fail, don't ship it. Checked
+    # where the binary runs (the host's own platform; Rosetta runs darwin-x64 on an arm Mac too)
+    if out=$("$src" version --build 2>/dev/null); then
+      case $out in *"+$BUILD_ID") ;; *) echo "$p: \`bitx version --build\` printed '$out', not <version>+$BUILD_ID" >&2; exit 1 ;; esac
+    fi
     mkdir -p "$STAGE/bins/$p" && cp "$src" "$STAGE/bins/$p/$(exe_name "$p")"
     built+=("$p")
   done

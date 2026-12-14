@@ -509,49 +509,50 @@ fn tester_patterns(version: Option<&Version>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The env's tester, from its `tester()` (inherited from the env it extends when it doesn't define one).
+/// The env's tester, from its `tester()` (inherited from the env it extends when it doesn't define one). Why it can't
+/// run doesn't name the env again: it's the group's label, which every report prints beside it.
 fn env_runner(ws: &Workspace, env: &str) -> Runner {
     if crate::env_policy::is_core_env(env) {
-        return core_runner(ws, env, env, None);
+        return core_runner(ws, env, None);
     }
     // an env id always names its scope, dotted or not (legacy's default remote names have no dot)
     let (id, ver) = ComponentId::parse_scoped(env);
     let pkg = crate::deps::detect::component_package_name(&id);
     let nm = ws.root.join("node_modules");
     let Some(dir) = crate::compile::find_package_version(&nm, &pkg, ver.as_deref().unwrap_or("")).or_else(|| crate::compile::find_package_version(&nm, &pkg, "")) else {
-        return Runner::Unsupported(format!("{env} isn't installed (run {BIT} install)"));
+        return Runner::Unsupported(format!("not installed (run {BIT} install)"));
     };
     if let Some(runner) = tester_of(&dir, 0) {
         // an env's own tester: the env itself is loaded (its tester() may be inherited)
         if let Runner::EnvTester { .. } = runner {
             // (an aspect-based env's core tester first, as before)
             if let Some((core, config)) = aspect_env_tester(&dir) {
-                return core_runner(ws, env, core, config);
+                return core_runner(ws, core, config);
             }
-            let Some(env_main) = env_main_file(&dir) else { return Runner::Unsupported(format!("{env}: no env file to run its tester from")) };
+            let Some(env_main) = env_main_file(&dir) else { return Runner::Unsupported("no env file to run its tester from".into()) };
             return Runner::EnvTester { env_id: id.to_string(), env_version: ver.unwrap_or_default(), env_main };
         }
         return runner;
     }
     match aspect_env_tester(&dir) {
-        Some((core, config)) => core_runner(ws, env, core, config),
-        None => Runner::Unsupported(format!("{env}: no tester bitx can run")),
+        Some((core, config)) => core_runner(ws, core, config),
+        None => Runner::Unsupported("no tester bitx can run".into()),
     }
 }
 
-/// A core env's Jest tester (`core`, for the env `env`): the react env's CJS Jest setup
+/// A core env's Jest tester (`core`, for an env on it): the react env's CJS Jest setup
 /// (ReactEnv.createCjsJestTester), with the node env's config for the node env (NodeEnv.getTester: React's CJS
 /// config in a node test environment), or `config` when the env overrides it.
 /// @teambit/react comes from the workspace, else Bit's runtime in ~/.bitx (installed once, like the core envs' linter
 /// and formatter): the node and react envs' components don't get Bit's framework linked into the workspace.
-fn core_runner(ws: &Workspace, env: &str, core: &str, config: Option<PathBuf>) -> Runner {
+fn core_runner(ws: &Workspace, core: &str, config: Option<PathBuf>) -> Runner {
     let ws_react = ws.root.join("node_modules").join("@teambit").join("react");
     let react = if ws_react.join("package.json").exists() {
         ws_react
     } else {
         match crate::ui::runtime::bit_core() {
             Ok(nm) => nm.join("@teambit").join("react"),
-            Err(e) => return Runner::Unsupported(format!("{env}'s Jest tester needs Bit's runtime: {e:#}")),
+            Err(e) => return Runner::Unsupported(format!("its Jest tester needs Bit's runtime: {e:#}")),
         }
     };
     // @teambit/node beside the @teambit/react in use (the workspace's, else the runtime's), before following its link
@@ -570,7 +571,7 @@ fn core_runner(ws: &Workspace, env: &str, core: &str, config: Option<PathBuf>) -
         .filter(|p| p.exists());
     match (config, jest) {
         (Some(config), Some(jest)) => Runner::Jest { jest, config, snapshot_resolver },
-        _ => Runner::Unsupported(format!("{env}'s Jest tester needs Bit's runtime installed (run {BIT} install)")),
+        _ => Runner::Unsupported(format!("its Jest tester needs Bit's runtime installed (run {BIT} install)")),
     }
 }
 

@@ -106,3 +106,27 @@ fn a_failing_spec_fails() {
     let out = h.fails("test");
     assert!(jest_has(&out, "✕ should fail"), "{out}");
 }
+
+/// An env with no tester bitx can run: its line names the env once (the label), not again in the reason.
+#[test]
+fn an_env_without_a_tester_is_named_once() {
+    const NONE: &str = "teambit.dot-symphony/envs/no-tester";
+    let h = ws(PASSING);
+    let pkg = "node_modules/@teambit/dot-symphony.envs.no-tester";
+    h.write(
+        &format!("{pkg}/package.json"),
+        &serde_json::to_string_pretty(&json!({
+            "name": "@teambit/dot-symphony.envs.no-tester",
+            "version": "0.0.1",
+            "main": "dist/index.js",
+            "componentId": { "scope": "teambit.dot-symphony", "name": "envs/no-tester", "version": "0.0.1" }
+        }))
+        .unwrap(),
+    );
+    h.write(&format!("{pkg}/dist/index.js"), "\"use strict\";\nmodule.exports = {};\n");
+    add_ext_to_variant(&h, "comp1", "teambit.envs/envs", json!({ "env": NONE }));
+    let out = h.run("test").out;
+    let line = out.lines().find(|l| l.contains("not run")).unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("no tester bitx can run"), "{out}");
+    assert_eq!(line.matches(NONE).count(), 1, "{line}");
+}
