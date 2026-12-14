@@ -42,7 +42,8 @@ rm -f "$LOGS"/*.log "$LOGS"/*.time
 # the test binaries, built once: "<file name> <executable>" - or a packed list's, built elsewhere
 LIST=$(mktemp)
 if [ -n "${E2E_BINS:-}" ]; then
-  dir=$(cd "$(dirname "$E2E_BINS")" && pwd)
+  # (Git Bash: `pwd -W`'s D:/a/… - Python, which lists the binaries' tests, can't run a /d/a/… path)
+  dir=$(cd "$(dirname "$E2E_BINS")" && { pwd -W 2>/dev/null || pwd; })
   while read -r name rel; do [ -n "$name" ] && echo "$name $dir/$rel"; done <"$E2E_BINS" >"$LIST"
 else
 # (cargo's progress and errors to stderr, as they come: a build that fails says why)

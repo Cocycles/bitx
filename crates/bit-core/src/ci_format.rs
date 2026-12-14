@@ -697,7 +697,17 @@ impl PathMap {
     /// `path` workspace-relative, `component` the rootDir of the component it's reported for (a relative path is
     /// that component's, or the capsules root's). None: outside the workspace and its capsules, or in node_modules.
     pub fn to_workspace(&self, path: &str, component: Option<&str>) -> Option<String> {
-        let p = path.trim().trim_start_matches("file://").replace('\\', "/");
+        let path = path.trim();
+        let p = match path.strip_prefix("file://") {
+            // a URL's path (Node's ESM frames): `/C:/…` on Windows is `C:/…`, and `%7E` (an 8.3 name's `~`) decoded
+            Some(url) => {
+                let url = percent_decoded(url);
+                let b = url.as_bytes();
+                if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { url[1..].to_string() } else { url }
+            }
+            None => path.to_string(),
+        }
+        .replace('\\', "/");
         if p.is_empty() || p.contains("/node_modules/") || p.starts_with("node_modules/") || p.starts_with("node:") || p.starts_with("internal/") {
             return None;
         }
@@ -748,6 +758,26 @@ impl PathMap {
         let (first, rest) = p.split_once('/')?;
         self.capsules.iter().find(|(_, name, _)| name == first).map(|(_, _, root)| join(root, rest))
     }
+}
+
+/// A URL's path with its `%XX` escapes decoded (one that isn't valid kept as it is).
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 fn join(root: &str, rest: &str) -> String {
@@ -1190,22 +1220,7 @@ fn map_text(text: &str, paths: &PathMap) -> String {
 /// A word that is (or starts with) an absolute path, the path workspace-relative; None when it isn't one, or isn't
 /// the workspace's.
 fn map_word(w: &str, paths: &PathMap, root: Option<&str>) -> Option<String> {
-    let (lead, rest) = w.split_at(w.find('/')?);
-    // (a path's own word, maybe quoted or in parentheses: not the end of a relative path)
-    if rest.len() < 2 || lead.chars().any(char::is_alphanumeric) {
-        return None;
-    }
-    let end = rest.find(['(', ':', '\'', '"', ',']).unwrap_or(rest.len());
-    let (p, tail) = rest.split_at(end);
-    if !p.starts_with('/') {
-        return None;
-    }
-    // a relative path (`./x`, `../../x`) isn't an absolute one: only one into a capsule is the workspace's (its dots
-    // dropped)
-    let (lead, relative) = split_dots(lead);
-    if relative && !p.contains("/capsules/") {
-        return None;
-    }
+    let (lead, p, tail) = split_path(w)?;
     paths.to_workspace(p, root).map(|mapped| format!("{lead}{mapped}{tail}"))
 }
 
@@ -1213,24 +1228,35 @@ fn map_word(w: &str, paths: &PathMap, root: Option<&str>) -> Option<String> {
 fn map_paths(text: &str, paths: &PathMap, root: Option<&str>) -> String {
     text.split(' ')
         .map(|w| {
-            let (lead, rest) = w.split_at(w.find('/').unwrap_or(w.len()));
-            // (a path's own word, maybe quoted or in parentheses - not a component id, `acme.shop/button`, nor the
-            // end of a relative path: as map_word)
-            if !rest.starts_with('/') || rest.len() < 2 || lead.chars().any(char::is_alphanumeric) {
-                return w.to_string();
-            }
-            let end = rest.find(['(', ':', '\'', '"', ',']).unwrap_or(rest.len());
-            let (p, tail) = rest.split_at(end);
-            // (a relative path, `./x` or `../x`, isn't an absolute one: as it is, unless it's into a capsule)
-            let (lead, relative) = split_dots(lead);
-            if relative && !p.contains("/capsules/") {
-                return w.to_string();
-            }
-            let mapped = paths.to_workspace(p, root).unwrap_or_else(|| Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            let Some((lead, p, tail)) = split_path(w) else { return w.to_string() };
+            let mapped = paths.to_workspace(p, root).unwrap_or_else(|| Path::new(&p.replace('\\', "/")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
             format!("{lead}{mapped}{tail}")
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A word that is (or starts with) an absolute path - `/x/y` or, on Windows, `C:\x\y` / `C:/x/y` - as what's before
+/// it, the path, and what follows it (`(3,1): …`). Only a path's own word, maybe quoted or in parentheses: not a
+/// component id (`acme.shop/button`) nor the end of a relative path; a relative one (`./x`, `../../x`) only into a
+/// capsule (its dots dropped).
+fn split_path(w: &str) -> Option<(&str, &str, &str)> {
+    let b = w.as_bytes();
+    let drive = |i: usize| b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), Some(b'\\' | b'/'));
+    let start = (0..b.len()).find(|&i| b[i] == b'/' || drive(i))?;
+    let (lead, rest) = w.split_at(start);
+    if rest.len() < 2 || lead.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    // (past a drive's `C:`: its colon isn't the end)
+    let skip = if rest.starts_with('/') { 0 } else { 2 };
+    let end = rest[skip..].find(['(', ':', '\'', '"', ',']).map_or(rest.len(), |e| e + skip);
+    let (p, tail) = rest.split_at(end);
+    let (lead, relative) = split_dots(lead);
+    if relative && !p.replace('\\', "/").contains("/capsules/") {
+        return None;
+    }
+    Some((lead, p, tail))
 }
 
 /// A word's lead before its first `/` without the dots of a relative path (`(..` → `(`), and whether it had them.
@@ -1498,6 +1524,22 @@ mod tests {
         let text = "not compiled: its dependency cocycles.slice/oven failed to compile, so there are no declarations to type-check it with";
         assert_eq!(map_paths(text, &m, None), text);
         assert_eq!(map_paths("see bitdev.node/node-env@6.0.29 (/cache/capsules/abc/oven/x.ts:3:1)", &m, None), "see bitdev.node/node-env@6.0.29 (packages/oven/x.ts:3:1)");
+    }
+
+    /// A Windows path - backslashes or forward slashes after its drive - is mapped too: its drive's colon isn't the
+    /// end of it, and a word with a scheme (`https://…`) still isn't one.
+    #[test]
+    fn a_windows_path_is_mapped_to_the_workspace() {
+        let m = PathMap::new(Path::new("/ws")).capsule(Path::new("/cache/capsules/abc/comp2"), "comp2");
+        let ts = r"C:\Users\me\AppData\Local\bitx\capsules\ee67\comp2\index.js(1,1): error TS2322: Type 'string' is not assignable to type 'number'.";
+        assert_eq!(map_text(ts, &m), "comp2/index.js(1,1): error TS2322: Type 'string' is not assignable to type 'number'.");
+        assert_eq!(map_text("at (C:/Users/me/AppData/Local/bitx/capsules/ee67/comp2/a.ts:3:15)", &m), "at (comp2/a.ts:3:15)");
+        assert_eq!(map_paths(r"from C:\elsewhere\x.js:", &m, None), "from x.js:");
+        assert_eq!(map_text("see https://bit.dev/x", &m), "see https://bit.dev/x");
+        // a frame's file URL (Node's ESM): its drive after a slash, an 8.3 name's `~` escaped
+        let m = PathMap::new(Path::new("C:/Users/RUNNER~1/ws"));
+        assert_eq!(m.to_workspace("file:///C:/Users/RUNNER%7E1/ws/comp1/comp1.spec.ts", None).as_deref(), Some("comp1/comp1.spec.ts"));
+        assert_eq!(m.to_workspace("file:///home/u/x%zz.ts", None), None);
     }
 
     #[test]

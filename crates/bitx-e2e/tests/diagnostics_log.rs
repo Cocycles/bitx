@@ -40,9 +40,9 @@ fn a_command_logs_its_start_and_end_and_a_failure_its_error_chain() {
     let log = log_since(&h, from);
     let lines = command_lines(&log, "status");
     let joined = lines.join("\n");
-    // the start: version, OS, cwd, workspace; the end: the exit code, the time and the memory
+    // the start: version, OS, cwd, workspace; the end: the exit code, the time and the memory (not measured on Windows)
     assert!(joined.contains("  bitx 0.") && joined.contains(" cwd ") && joined.contains("(workspace root)"), "{joined}");
-    assert!(lines.last().is_some_and(|l| l.contains("exit 0 after") && l.contains("peak RSS")), "{joined}");
+    assert!(lines.last().is_some_and(|l| l.contains("exit 0 after") && (cfg!(windows) || l.contains("peak RSS"))), "{joined}");
     // a healthy quick command adds a handful of lines, not one per file, request or process
     assert!(lines.len() <= 6, "{} lines:\n{joined}", lines.len());
 

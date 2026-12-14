@@ -199,13 +199,16 @@ jobs:
       # which only bit.cloud's registry serves (392 Linux failures). bit.cloud is reachable for this step only.
       # ~/.bitx as the warm step leaves it (Bit's runtime, the templates, the package store), cached: a hit leaves the
       # warm step little to do (it took ~1 minute a shard). Keyed by the pinned runtime and the install code, exactly -
-      # no partial match: a store laid out by older install code is never reused
+      # no partial match: a store laid out by older install code is never reused. Not on Windows: pnpm links a
+      # package's dependencies there with junctions, which the cache's tar doesn't bring back - a restored
+      # generators runtime couldn't find its own dependencies (`Cannot find module 'prompts'` at `bit create`)
       - name: Bit's runtime version
         id: runtime
         shell: bash
         run: echo "version=$(grep -A1 'pub fn bit_runtime_version' crates/bit-core/src/install/mod.rs | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: bitx-home
+        if: runner.os != 'Windows'
         with:
           path: ~/.bitx
           key: bitx-home-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-${{ hashFiles('crates/bit-core/src/install/**', 'crates/bit-pnpm/src/**') }}
@@ -235,7 +238,7 @@ jobs:
           ls "$HOME/.bitx/runtime"
       # (saved here, not at the job's end: the cases write into ~/.bitx too)
       - uses: actions/cache/save@v4
-        if: steps.bitx-home.outputs.cache-hit != 'true'
+        if: runner.os != 'Windows' && steps.bitx-home.outputs.cache-hit != 'true'
         with:
           path: ~/.bitx
           key: ${{ steps.bitx-home.outputs.cache-primary-key }}
