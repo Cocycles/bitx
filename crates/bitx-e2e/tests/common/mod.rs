@@ -60,6 +60,19 @@ pub fn wait_for_background(ws: &Path) {
     }
 }
 
+/// `fs::remove_dir_all`, tried again for up to 10 s while a file in it is in use: Windows doesn't delete a file
+/// another process has open (os error 32), and a process that just ended, or the antivirus scanning what was just
+/// written, can hold one a moment longer.
+pub fn remove_dir_all_retrying(p: &Path) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match fs::remove_dir_all(p) {
+            Err(e) if e.raw_os_error() == Some(32) && started.elapsed() < std::time::Duration::from_secs(10) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            r => return r,
+        }
+    }
+}
+
 /// [`wait_for_background`] for every live case's workspaces in this test process (for helpers that get none).
 pub fn settle_all() {
     let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
